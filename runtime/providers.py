@@ -1,0 +1,203 @@
+"""Provider-neutral model adapters: OpenAI, Anthropic and OpenRouter.
+
+Each adapter sends its key only to its own fixed HTTPS host, never logs it,
+and goes through ``Budget`` before any request leaves the process. Tests
+inject a fake ``Transport`` so no network or paid call is made.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import ssl
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import urlsplit
+
+from .budget import Budget, BudgetRefused
+
+log = logging.getLogger("ledgerslab.providers")
+
+# (status, body) = transport(method, url, headers, body, timeout)
+Transport = Callable[[str, str, dict, bytes | None, float], tuple[int, bytes]]
+
+
+def urllib_transport(method, url, headers, body, timeout):
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    ctx = ssl.create_default_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+class ProviderError(Exception):
+    """A provider call failed. Messages never contain credentials."""
+
+
+@dataclass(frozen=True)
+class Completion:
+    provider: str
+    vendor: str
+    model: str
+    text: str
+    input_tokens: int | None
+    output_tokens: int | None
+    cost_usd: float
+
+
+class Redactor(logging.Filter):
+    """Logging filter that masks any configured secret value."""
+
+    def __init__(self, secrets: list[str]):
+        super().__init__()
+        self.secrets = [s for s in secrets if s and len(s) >= 8]
+
+    def mask(self, text: str) -> str:
+        for s in self.secrets:
+            text = text.replace(s, "[REDACTED]")
+        return text
+
+    def filter(self, record):
+        record.msg = self.mask(str(record.getMessage()))
+        record.args = ()
+        return True
+
+
+class Provider:
+    name = ""
+    host = ""
+    key_env = ""
+
+    def __init__(self, model: str, budget: Budget, api_key: str | None = None,
+                 transport: Transport = urllib_transport, timeout: float = 120.0):
+        self.model = model
+        self.budget = budget
+        self._key = api_key if api_key is not None else os.environ.get(self.key_env, "")
+        self.transport = transport
+        self.timeout = timeout
+
+    def __repr__(self):  # never include the key
+        return f"{type(self).__name__}(model={self.model!r})"
+
+    @property
+    def vendor(self) -> str:
+        """Underlying model vendor, which is what independence is judged on."""
+        return self.name
+
+    def _post(self, path: str, headers: dict, payload: dict) -> dict:
+        url = f"https://{self.host}{path}"
+        if urlsplit(url).hostname != self.host:
+            raise ProviderError("refusing to send credentials to an unexpected host")
+        status, body = self.transport("POST", url, headers, json.dumps(payload).encode(),
+                                      self.timeout)
+        if status >= 400:
+            kind = "error"
+            try:
+                err = json.loads(body).get("error", {})
+                kind = err.get("type") or err.get("code") or kind
+            except (ValueError, AttributeError):
+                pass
+            raise ProviderError(f"{self.name} HTTP {status} ({str(kind)[:60]})")
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise ProviderError(f"{self.name} returned non-JSON") from None
+
+    def complete(self, system: str, prompt: str, max_tokens: int = 256,
+                 task: str | None = None) -> Completion:
+        if not self._key:
+            raise ProviderError(f"{self.key_env} not configured")
+        res = self.budget.reserve(self.name, self.model, system + prompt, max_tokens, task)
+        try:
+            data = self._request(system, prompt, max_tokens)
+        except BaseException:
+            # The request may have been billed; charge the full reservation.
+            self.budget.settle(res, None, None)
+            raise
+        text, tin, tout = self._parse(data)
+        spent = self.budget.settle(res, tin, tout)
+        return Completion(self.name, self.vendor, self.model, text, tin, tout, spent)
+
+    def _request(self, system, prompt, max_tokens) -> dict:
+        raise NotImplementedError
+
+    def _parse(self, data) -> tuple[str, int | None, int | None]:
+        raise NotImplementedError
+
+
+class OpenAIProvider(Provider):
+    name, host, key_env = "openai", "api.openai.com", "OPENAI_API_KEY"
+
+    def _request(self, system, prompt, max_tokens):
+        return self._post("/v1/chat/completions",
+                          {"Authorization": f"Bearer {self._key}",
+                           "Content-Type": "application/json"},
+                          {"model": self.model, "max_completion_tokens": max_tokens,
+                           "messages": [{"role": "system", "content": system},
+                                        {"role": "user", "content": prompt}]})
+
+    def _parse(self, data):
+        usage = data.get("usage") or {}
+        choices = data.get("choices") or [{}]
+        text = (choices[0].get("message") or {}).get("content") or ""
+        return text, usage.get("prompt_tokens"), usage.get("completion_tokens")
+
+
+class OpenRouterProvider(OpenAIProvider):
+    name, host, key_env = "openrouter", "openrouter.ai", "OPENROUTER_API_KEY"
+
+    @property
+    def vendor(self) -> str:
+        # "google/gemini-..." is a Google model even though routed via OpenRouter.
+        return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
+
+    def _request(self, system, prompt, max_tokens):
+        return self._post("/api/v1/chat/completions",
+                          {"Authorization": f"Bearer {self._key}",
+                           "Content-Type": "application/json"},
+                          {"model": self.model, "max_tokens": max_tokens,
+                           "messages": [{"role": "system", "content": system},
+                                        {"role": "user", "content": prompt}]})
+
+
+class AnthropicProvider(Provider):
+    name, host, key_env = "anthropic", "api.anthropic.com", "ANTHROPIC_API_KEY"
+    api_version = "2026-10-21"
+
+    def _request(self, system, prompt, max_tokens):
+        return self._post("/v1/messages",
+                          {"x-api-key": self._key, "anthropic-version": self.api_version,
+                           "content-type": "application/json"},
+                          {"model": self.model, "max_tokens": max_tokens, "system": system,
+                           "output_config": {"effort": "low"},
+                           "messages": [{"role": "user", "content": prompt}]})
+
+    def _parse(self, data):
+        if data.get("stop_reason") == "refusal":
+            raise ProviderError("anthropic refused the request")
+        usage = data.get("usage") or {}
+        text = "".join(b.get("text", "") for b in data.get("content", [])
+                       if b.get("type") == "text")
+        return text, usage.get("input_tokens"), usage.get("output_tokens")
+
+
+ADAPTERS = {"openai": OpenAIProvider, "anthropic": AnthropicProvider,
+            "openrouter": OpenRouterProvider}
+DEFAULT_MODELS = {"openai": "gpt-6.2-sol", "anthropic": "claude-opus-5-5",
+                  "openrouter": "google/gemini-3.6-flash"}
+
+
+def make_provider(name: str, budget: Budget, model: str | None = None, **kw) -> Provider:
+    if name not in ADAPTERS:
+        raise ValueError(f"unknown provider {name!r}")
+    model = model or os.environ.get(f"LEDGERSLAB_{name.upper()}_MODEL") or DEFAULT_MODELS[name]
+    return ADAPTERS[name](model, budget, **kw)
+
+
+__all__ = ["ADAPTERS", "AnthropicProvider", "BudgetRefused", "Completion", "OpenAIProvider",
+           "OpenRouterProvider", "Provider", "ProviderError", "Redactor", "make_provider",
+           "urllib_transport"]

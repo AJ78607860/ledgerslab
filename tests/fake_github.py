@@ -1,0 +1,60 @@
+"""In-memory GitHub API double with synthetic data only."""
+import json
+from urllib.parse import urlsplit
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+PEM = KEY.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption()).decode()
+TOKEN = "ghs_syntheticinstallationtoken000"
+
+
+class FakeGitHub:
+    def __init__(self, installs=None, token_perms=None, repos=("synthetic-org/synthetic-repo",),
+                 prs=(), reviews=None, checks=None, diff="+print('hello')\n"):
+        self.installs = installs if installs is not None else [
+            {"id": 424242, "permissions": {"metadata": "read", "contents": "read",
+                                           "pull_requests": "read", "checks": "read"}}]
+        self.token_perms = token_perms
+        self.repos = list(repos)
+        self.prs = list(prs)
+        self.reviews = reviews or {}
+        self.checks = checks or {}
+        self.diff = diff
+        self.calls = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        path = urlsplit(url).path
+        self.calls.append((method, path, headers.get("Authorization", "")))
+        auth = headers.get("Authorization", "")
+        if path == "/app" or path == "/app/installations":
+            assert auth.startswith("Bearer ")
+            return 200, json.dumps({"slug": "x"} if path == "/app" else self.installs).encode()
+        if method == "POST" and path.endswith("/access_tokens"):
+            requested = json.loads(body)["permissions"]
+            perms = self.token_perms if self.token_perms is not None else requested
+            return 201, json.dumps({"token": TOKEN, "permissions": perms}).encode()
+        assert method == "GET", "read-only client must never write"
+        assert auth == f"token {TOKEN}"
+        if path == "/installation/repositories":
+            return 200, json.dumps({"repositories": [{"full_name": r} for r in self.repos]}).encode()
+        parts = path.split("/")
+        if len(parts) == 4 and parts[1] == "repos":
+            return 200, json.dumps({"full_name": f"{parts[2]}/{parts[3]}"}).encode()
+        if path.endswith("/pulls"):
+            return 200, json.dumps(self.prs).encode()
+        if "/pulls/" in path and path.endswith("/reviews"):
+            return 200, json.dumps(self.reviews.get(int(parts[-2]), [])).encode()
+        if "/pulls/" in path:
+            return 200, self.diff.encode()
+        if path.endswith("/check-runs"):
+            sha = parts[-2]
+            return 200, json.dumps({"check_runs": self.checks.get(sha, [])}).encode()
+        return 404, b"{}"
+
+
+def pr(n, sha, created="2026-11-01T00:00:00Z", updated="2026-12-01T00:00:00Z", draft=False):
+    return {"number": n, "head": {"sha": sha}, "created_at": created, "updated_at": updated,
+            "draft": draft, "body": "", "labels": []}
