@@ -1,7 +1,9 @@
-"""The founder's weekly OpenRouter cap, shared by all three pilot models.
+"""The administrator's weekly budget and the OpenRouter key's own limit,
+shared by all three pilot models.
 
-The key's own limit (weekly-resetting or non-resetting, at most the weekly
-ceiling) stays the provider-side source of truth and is never changed here.
+The key's own limit (weekly-resetting or non-resetting, at most the
+configured weekly budget) stays the provider-side source of truth and is
+never changed here.
 The runtime additionally enforces the weekly budget against the aggregate
 charges OpenRouter reports for the key this UTC week, including BYOK charges
 when the key's limit does not already include them. Every run, and every other

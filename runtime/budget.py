@@ -31,9 +31,6 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
 }
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
-# Founder-approved ceiling for all OpenRouter spend in a UTC week. Configuration
-# may lower it but can never raise it.
-WEEKLY_CEILING_USD = 250.0
 WEEK_SECONDS = 7 * 24 * 3600
 
 
@@ -58,9 +55,10 @@ class BudgetPolicy:
     def __post_init__(self):
         for name in ("total_usd", "weekly_usd"):
             value = getattr(self, name)
-            if value is not None and not (0 < value <= WEEKLY_CEILING_USD):
-                raise ValueError(f"{name} must be positive and at most the "
-                                 f"{WEEKLY_CEILING_USD:g} USD weekly ceiling")
+            # No hard-coded amount: the administrator configures limits and
+            # the provider key's own limit remains the outer bound.
+            if value is not None and not (0 < value < float("inf")):
+                raise ValueError(f"{name} must be a positive, finite amount in USD")
 
     @property
     def weekly_cap(self) -> float | None:

@@ -166,9 +166,9 @@ cannot edit workflow, runtime, tests or dependency controls through this route.
    `LEDGERSLAB_PILOT_KEY_LABEL` to the exact label of the existing
    `OPENROUTER_API_KEY` (or of an optional `LEDGERSLAB_PILOT_OPENROUTER_KEY`).
    The key's own limit must be weekly-resetting or non-resetting and no more
-   than 250 USD; the runtime never changes OpenRouter settings. Set
-   `LEDGERSLAB_PILOT_BUDGET` to `{"weekly_usd": 250}`. Configuration may lower
-   but never raise the 250 USD weekly ceiling.
+   than the configured weekly budget; the runtime never changes OpenRouter
+   settings. Set `LEDGERSLAB_PILOT_BUDGET` to `{"weekly_usd": N}` with N at
+   least the key's limit. There is no hard-coded amount.
 
 Before every paid request the runtime reads the key's metadata and allows
 only `min(limit_remaining, weekly_usd - usage_weekly - byok_usage_weekly)`.

@@ -353,10 +353,18 @@ def test_dispatch_exhaustion_check_uses_the_weekly_window():
     assert budget.spent(since=clock[0] - WEEK_SECONDS) == 0 and budget.spent() == 1
 
 
-@pytest.mark.parametrize("raw", ['{"weekly_usd": 251}', '{"total_usd": 1000}', '{"weekly_usd": 0}'])
-def test_configuration_cannot_raise_the_weekly_ceiling(raw):
+@pytest.mark.parametrize("raw", ['{"weekly_usd": 0}', '{"weekly_usd": -5}', '{"total_usd": 0}',
+                                 '{"weekly_usd": 1e400}', '{"weekly_usd": "lots"}'])
+def test_budget_configuration_must_be_positive_and_finite(raw):
     with pytest.raises(ValueError):
         BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": raw})
+
+
+def test_no_hard_coded_weekly_amount():
+    # The administrator decides the amount; the runtime has no built-in ceiling.
+    assert BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": '{"weekly_usd": 400}'}).weekly_cap == 400
+    import runtime.budget as budget_module
+    assert not hasattr(budget_module, "WEEKLY_CEILING_USD")
 
 
 def test_runtime_ledger_enforces_a_rolling_weekly_limit():

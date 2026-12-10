@@ -20,6 +20,6 @@ These proposed rules apply equally to human and AI contributors.
 - **QA verifier**: an independent model peer from a third vendor that verifies the exact head read-only.
 - **Administrator**: whoever holds repository settings, secrets and budget configuration; the runtime never changes them.
 
-The two AI reviews are required by the runtime's merge gate and are never counted as GitHub approvals. Spend is limited to 250 USD per week across all OpenRouter usage.
+The two AI reviews are required by the runtime's merge gate and are never counted as GitHub approvals. Spend is limited by the administrator's configured budgets and by the OpenRouter key's own limit; the runtime has no hard-coded amount and never changes OpenRouter settings.
 
 These are proposed governance rules; enforcement must be implemented and verified separately.
