@@ -211,8 +211,6 @@ def cmd_agent(args) -> int:
     out["provider_limits"], _ = _limit_guard(providers)
     try:
         out.update(advance(gh, providers, store, login, f"https://github.com/{repo}.git",
-                           require_human=os.environ.get("LEDGERSLAB_AUTO_MERGE", "")
-                           .lower() != "true",
                            max_steps=args.max_steps, ci_timeout=args.ci_timeout))
     except AppAuthError as exc:
         out["error"] = str(exc)

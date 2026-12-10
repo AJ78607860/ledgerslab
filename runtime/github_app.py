@@ -308,14 +308,12 @@ def verify_readonly(app: GitHubApp, installation_id: str | None = None,
 
 class WriteClient(InstallationClient):
     """Write access limited to an allow-list of endpoints on one repository:
-    open a pull request, comment, post a non-approving review, and merge a
-    pull request at an exact commit. Nothing else can be written."""
+    open a pull request, comment, post a non-approving review, and add labels."""
 
     ALLOWED = (
         ("POST", re.compile(r"^/pulls$")),
         ("POST", re.compile(r"^/issues/\d+/comments$")),
         ("POST", re.compile(r"^/pulls/\d+/reviews$")),
-        ("PUT", re.compile(r"^/pulls/\d+/merge$")),
         ("POST", re.compile(r"^/issues/\d+/labels$")),
     )
 
@@ -332,8 +330,6 @@ class WriteClient(InstallationClient):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
         if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
             raise AppAuthError("agents may not approve or request changes as reviews")
-        if rel.endswith("/merge") and not body.get("sha"):
-            raise AppAuthError("merge must name the exact head commit")
         headers = {"Authorization": f"token {self._token}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",

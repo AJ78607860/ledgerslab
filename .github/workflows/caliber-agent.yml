@@ -2,9 +2,7 @@ name: caliber-agent
 
 # Advances the single Caliber issue labelled `agent-task`: build, independent
 # improvement, final verification (three different model vendors), CI wait,
-# then the merge gate. Each run is one bounded pass; nothing runs on a timer.
-# Merging needs a human approving review on the exact head commit unless the
-# repository variable LEDGERSLAB_AUTO_MERGE is "true".
+# then handoff to the CTO for merge. Each run is one bounded pass.
 # Logs contain stages, vendors, booleans, counts and costs only.
 
 on:
@@ -40,7 +38,6 @@ jobs:
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       LEDGERSLAB_BUDGET: ${{ vars.LEDGERSLAB_BUDGET }}
       LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
-      LEDGERSLAB_AUTO_MERGE: ${{ vars.LEDGERSLAB_AUTO_MERGE }}
       LEDGERSLAB_PAID_CALLS: enabled
     steps:
       - uses: actions/checkout@v5

@@ -3,8 +3,7 @@
 GitHub is the source of truth. Each run reconstructs the task's state from
 handover markers that only this App writes, lets the flat team of peers take
 whatever stage is next (build, improve, finish-check) under the dispatcher's
-independence rules, waits a bounded time for CI, and merges only when every
-gate passes, including a human approval while that is required.
+independence rules, and waits a bounded time for CI before handing off to the CTO.
 
 Public output (workflow logs) is limited to stages, vendors, booleans, counts
 and costs. Task text, code and identifiers stay in the private repository.
@@ -30,6 +29,8 @@ CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
 MODE = {READY: "build", REVIEW1: "improve", REVIEW2: "verify"}
 OK_CHECKS = {"success", "neutral", "skipped"}
+REQUIRED_CHECKS = {"test (sqlite)", *(f"test (postgres {i} of 3)" for i in range(3))}
+BLOCKED_LABELS = {"hold", "needs-aj", "needs-human", "design:needed"}
 
 
 @dataclass
@@ -39,6 +40,24 @@ class TaskRef:
     body: str
     branch: str
     pr: dict | None
+
+
+def open_flag(gh: WriteClient, label: str) -> bool:
+    items = gh.get(f"{gh.base}/issues?labels={label}&state=open&per_page=100")
+    return any("pull_request" not in item for item in items)
+
+
+def task_held(gh: WriteClient, task: TaskRef) -> bool:
+    issue = gh.get(f"{gh.base}/issues/{task.issue}")
+    labels = {label["name"] for label in issue["labels"]}
+    if issue["state"] != "open" or not {TASK_LABEL, "ready"} <= labels:
+        return True
+    if labels & BLOCKED_LABELS:
+        return True
+    if task.pr:
+        pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
+        return bool({label["name"] for label in pr["labels"]} & BLOCKED_LABELS)
+    return False
 
 
 def find_task(gh: WriteClient) -> TaskRef:
@@ -162,6 +181,8 @@ class TaskRunner:
         mode = MODE[job.stage]
         ws = None
         try:
+            if open_flag(self.gh, "team:stop") or task_held(self.gh, task):
+                return Result(ERROR, summary="Caliber work is paused")
             ws = self._ws(CALIBER_BASE_BRANCH if mode == "build" else task.branch)
             if mode != "build":
                 ws._git("fetch", "-q", "--depth", "50", "origin",
@@ -189,6 +210,8 @@ class TaskRunner:
 
     def _publish(self, task: TaskRef, job: Job, provider: Provider, ws: Workspace,
                  o: AgentOutcome) -> Result:
+        if open_flag(self.gh, "team:stop") or task_held(self.gh, task):
+            return Result(ERROR, summary="Caliber work is paused")
         peer = self._peer_for(provider, job)
         if o.status in ("failed", "abandoned"):
             if task.pr:
@@ -200,10 +223,7 @@ class TaskRunner:
         if MODE[job.stage] in ("build", "improve") and ws.changed():
             first = o.summary.splitlines()[0][:60] if o.summary else "agent change"
             verb = "Fix" if job.stage == READY else "Improve"
-            # The agent branch is the App's own; a build with no PR may replace
-            # a branch left by an earlier failed attempt.
-            sha = ws.commit_and_push(task.branch, f"{verb} #{task.issue}: {first}",
-                                     force=job.stage == READY)
+            sha = ws.commit_and_push(task.branch, f"{verb} #{task.issue}: {first}")
         outcome = PASS if o.status in ("finished", "pass") else REJECT
         if job.stage == READY:
             pr = self.gh.write("POST", "/pulls", {
@@ -236,11 +256,16 @@ class TaskRunner:
         return self.peers
 
 
+def required_checks_passed(runs: list[dict]) -> bool:
+    passed = {r["name"] for r in runs if r.get("status") == "completed"
+              and r.get("conclusion") == "success"
+              and (r.get("app") or {}).get("slug") == "github-actions"}
+    return REQUIRED_CHECKS <= passed
+
+
 def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
                 grace: float = 180, poll: float = 20, sleep=time.sleep) -> str:
-    """Record the repository's own checks for ``sha``. If no checks appear
-    within ``grace`` seconds the repository has no PR CI, and the runtime's
-    own test evidence stands alone."""
+    """Wait for Caliber's database CI on the verified commit."""
     start = time.monotonic()
     while True:
         runs = gh.get(f"{gh.base}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
@@ -250,7 +275,12 @@ def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
         if runs and not pending:
             for r in runs:
                 store.record_ci(sha, f"check:{r['name']}", r.get("conclusion") or "failure")
-            return "success" if all(r.get("conclusion") in OK_CHECKS for r in runs) else "failure"
+            if any(r.get("conclusion") not in OK_CHECKS for r in runs):
+                return "failure"
+            if required_checks_passed(runs):
+                return "success"
+            if elapsed > grace:
+                return "missing"
         if not runs and elapsed > grace:
             return "none"
         if elapsed > timeout:
@@ -258,19 +288,16 @@ def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
         sleep(poll)
 
 
-def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef,
-               require_human: bool) -> dict:
-    """Every condition must hold. Returns the checks and whether merged."""
+def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef) -> dict:
+    """Check whether the verified PR is ready for the CTO to merge."""
     pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
     sha = pr["head"]["sha"]
     t = store.task(key)
     vendors = {v for _, v, _ in store.touches(key)}
-    reviews = gh.get(f"{gh.base}/pulls/{pr['number']}/reviews?per_page=100") or []
     runs = gh.get(f"{gh.base}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
-    checks_green = all(r.get("status") == "completed" and r.get("conclusion") in OK_CHECKS
+    checks_green = required_checks_passed(runs) and all(
+                       r.get("status") == "completed" and r.get("conclusion") in OK_CHECKS
                        for r in runs)
-    human_ok = any(r.get("state") == "APPROVED" and r.get("commit_id") == sha
-                   and (r.get("user") or {}).get("type") == "User" for r in reviews)
     checks = {
         "pr_open": pr["state"] == "open",
         "base_matches_caliber_branch": pr["base"]["ref"] == CALIBER_BASE_BRANCH,
@@ -280,34 +307,25 @@ def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef,
         "repository_checks_green": checks_green,
         "runtime_tests_passed_at_head": store._ci_state(store.db, sha) == "success",
         "mergeable": pr.get("mergeable") is True,
-        "human_approval": human_ok or not require_human,
-        "stop_switch_clear": not store.stopped(),
+        "stop_switch_clear": not store.stopped() and not open_flag(gh, "team:stop"),
+        "trunk_green": not open_flag(gh, "trunk:red"),
+        "task_released": not task_held(gh, task),
     }
-    merged = False
-    if all(checks.values()):
-        gh.write("PUT", f"/pulls/{pr['number']}/merge",
-                 {"sha": sha, "merge_method": "squash"})
-        merged = True
-        gh.write("POST", f"/issues/{pr['number']}/comments", {
-            "body": "Merged by the LedgersLab runtime after independent reviews from "
-                    f"{len(vendors)} model vendors, green tests"
-                    + (" and a human approval." if require_human else ".")})
-    return {"checks": checks, "merged": merged,
-            "waiting_for_human": all(v for k, v in checks.items() if k != "human_approval")
-            and not checks["human_approval"]}
+    return {"checks": checks, "ready_for_cto": all(checks.values())}
 
 
 def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str,
-            clone_url: str, require_human: bool = True, max_steps: int = 30,
+            clone_url: str, max_steps: int = 30,
             ci_timeout: float = 1200, ci_grace: float = 180, allow_local: bool = False,
             sleep=time.sleep) -> dict:
     """Move the agent-task issue through as many gates as possible."""
     from .store import ACTIVE_STAGES
     out: dict = {}
+    if open_flag(gh, "team:stop"):
+        return {"stopped": True}
     task = find_task(gh)
     key = f"issue#{task.issue}"
-    labels = {lbl["name"] for lbl in gh.get(f"{gh.base}/issues/{task.issue}").get("labels", [])}
-    if labels & {"hold", "needs-human"}:
+    if task_held(gh, task):
         return {"held": True}
     stage = restore_state(store, key, task,
                           markers(gh, task.pr["number"], login) if task.pr else [])
@@ -323,11 +341,11 @@ def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str
         pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
         out["ci"] = wait_for_ci(gh, store, pr["head"]["sha"], timeout=ci_timeout,
                                 grace=ci_grace, sleep=sleep)
-        if out["ci"] == "none" and store.task(key).stage == AWAITING_CI:
-            out["ci_evidence"] = "runtime tests only (no repository checks reported)"
+        if out["ci"] != "success":
+            out["stage_at_end"] = store.task(key).stage
+            return out
     if store.task(key).stage == MERGE_READY and task.pr:
-        gate = merge_gate(gh, store, key, task, require_human)
-        out.update({"merge_checks": gate["checks"], "merged": gate["merged"],
-                    "waiting_for_human_approval": gate["waiting_for_human"]})
+        gate = merge_gate(gh, store, key, task)
+        out.update({"merge_checks": gate["checks"], "ready_for_cto": gate["ready_for_cto"]})
     out["stage_at_end"] = store.task(key).stage
     return out

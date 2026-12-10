@@ -12,7 +12,7 @@ import pytest
 
 from runtime.agent import Agent, parse_action
 from runtime.budget import Budget
-from runtime.caliber import advance, markers
+from runtime.caliber import REQUIRED_CHECKS, advance, markers
 from runtime.github_app import AppAuthError, GitHubApp, write_client
 from runtime.providers import AnthropicProvider, OpenAIProvider, OpenRouterProvider
 from runtime.store import MERGE_READY, Store
@@ -57,8 +57,12 @@ class FakeRepoAPI:
     def __init__(self, bare, checks=None):
         self.bare = str(bare)
         self.issues = {7: {"number": 7, "title": "add() subtracts", "body": "Fix add.",
-                           "labels": [{"name": "agent-task"}]}}
-        self.prs, self.comments, self.reviews, self.checks = {}, {}, {}, checks or []
+                           "state": "open", "labels": [{"name": "agent-task"}, {"name": "ready"}]}}
+        self.prs, self.comments, self.reviews = {}, {}, {}
+        self.checks = checks if checks is not None else [
+            {"name": name, "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}} for name in sorted(REQUIRED_CHECKS)
+        ]
         self.writes, self.clock = [], 0
 
     def ts(self):
@@ -95,7 +99,7 @@ class FakeRepoAPI:
         if rel == "/pulls" and method == "POST":
             n = 100 + len(self.prs)
             self.prs[n] = {"number": n, "state": "open", "merged_at": None,
-                           "base": {"ref": data["base"]},
+                           "base": {"ref": data["base"]}, "labels": [],
                            "head": {"ref": data["head"]}}
             return 201, json.dumps(self._pr(self.prs[n])).encode()
         parts = rel.split("/")
@@ -193,11 +197,11 @@ def run(api, store, remote, **kw):
                    str(remote), allow_local=True, ci_grace=0, sleep=lambda s: None, **kw)
 
 
-def test_one_task_built_reviewed_and_merged_after_human_approval(remote):
+def test_one_task_built_reviewed_and_handed_to_cto(remote):
     api = FakeRepoAPI(remote)
     out = run(api, Store(), remote)
     assert out["pr_opened"] and out["stage_at_end"] == MERGE_READY
-    assert out["waiting_for_human_approval"] and not out["merged"]
+    assert out["ready_for_cto"]
     assert [e["stage"] for e in out["agent_events"]] == ["ready", "review:1", "review:2"]
     assert len({e["vendor"] for e in out["agent_events"]}) == 3
     pr = next(iter(api.prs.values()))
@@ -207,15 +211,16 @@ def test_one_task_built_reviewed_and_merged_after_human_approval(remote):
     assert "a + b" in git("show", f"{pr['head']['ref']}:calc.py", cwd=str(remote))
     assert ("PUT", f"/pulls/{pr['number']}/merge") not in api.writes
 
-    # A human approves the exact head commit; a fresh run (new store, as in
-    # a new workflow run) rebuilds state from GitHub and merges.
+    # After a human approval the CTO still owns the merge. A fresh run
+    # reconstructs readiness without calling models or merging.
     head = api.sha(pr["head"]["ref"])
     api.reviews[pr["number"]].append({"user": {"login": "maintainer", "type": "User"},
                                       "state": "APPROVED", "commit_id": head, "body": "",
                                       "submitted_at": "2026-12-10T01:00:00Z"})
     out2 = run(api, Store(), remote)
-    assert out2["stage_at_start"] == MERGE_READY and out2["merged"]
-    assert "agent_events" not in out2  # no paid calls on the merge run
+    assert out2["stage_at_start"] == MERGE_READY and out2["ready_for_cto"]
+    assert "agent_events" not in out2
+    assert ("PUT", f"/pulls/{pr['number']}/merge") not in api.writes
 
 
 def test_existing_task_pr_with_wrong_base_is_rejected(remote):
@@ -228,16 +233,15 @@ def test_existing_task_pr_with_wrong_base_is_rejected(remote):
     assert api.writes == []
 
 
-def test_auto_merge_when_enabled_and_ci_failure_blocks(remote):
-    api = FakeRepoAPI(remote, checks=[{"name": "ci", "status": "completed",
-                                       "conclusion": "failure", "app": {"slug": "actions"}}])
-    out = run(api, Store(), remote, require_human=False)
-    assert out["ci"] == "failure" and not out.get("merged")
-    # GitHub is the source of truth: once the repository's own check is green
-    # for the same verified commit, the next run merges without new model calls.
+@pytest.mark.parametrize("conclusion,expected", [("failure", "failure"), ("skipped", "missing")])
+def test_required_database_ci_blocks_handoff(remote, conclusion, expected):
+    api = FakeRepoAPI(remote)
+    api.checks[0]["conclusion"] = conclusion
+    out = run(api, Store(), remote)
+    assert out["ci"] == expected and not out.get("ready_for_cto")
     api.checks[0]["conclusion"] = "success"
-    out = run(api, Store(), remote, require_human=False)
-    assert out["merged"] and "agent_events" not in out
+    out = run(api, Store(), remote)
+    assert out["ready_for_cto"] and "agent_events" not in out
 
 
 def test_rejection_does_not_merge(remote):
@@ -246,10 +250,18 @@ def test_rejection_does_not_merge(remote):
     assert out["stage_at_end"] != MERGE_READY and not out.get("merged")
 
 
-def test_hold_label_stops_everything(remote):
+@pytest.mark.parametrize("label", ["hold", "needs-aj"])
+def test_blocked_issue_stops_everything(remote, label):
     api = FakeRepoAPI(remote)
-    api.issues[7]["labels"].append({"name": "hold"})
+    api.issues[7]["labels"].append({"name": label})
     assert run(api, Store(), remote) == {"held": True}
+    assert api.writes == []
+
+
+def test_caliber_team_stop_blocks_before_any_write(remote):
+    api = FakeRepoAPI(remote)
+    api.issues[8] = {"number": 8, "state": "open", "labels": [{"name": "team:stop"}]}
+    assert run(api, Store(), remote) == {"stopped": True}
     assert api.writes == []
 
 
@@ -270,7 +282,7 @@ def test_write_client_allow_list():
     for method, rel, body in (("DELETE", "/git/refs/heads/main", {}),
                               ("PUT", "/contents/.github/workflows/x.yml", {}),
                               ("POST", "/pulls/1/reviews", {"event": "APPROVE"}),
-                              ("PUT", "/pulls/1/merge", {})):
+                              ("PUT", "/pulls/1/merge", {"sha": "a" * 40})):
         with pytest.raises(AppAuthError):
             gh.write(method, rel, body)
     assert TOKEN not in repr(gh)
