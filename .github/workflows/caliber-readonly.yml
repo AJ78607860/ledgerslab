@@ -4,10 +4,11 @@ name: caliber-readonly
 # - verify:  App authentication and read-only token check (free). Also runs on
 #            pushes to the implementation branch so the result is visible on the PR.
 # - metrics: aggregate PR backlog numbers (free, read-only).
-# - smoke / review: paid model calls. Only run when a human dispatches them,
-#            in the "paid-pilot" environment (which can require approval).
-#            Spend is capped by each provider's hard limit; LEDGERSLAB_BUDGET
-#            (repository variable) adds optional application limits.
+# - smoke / review: paid model calls. A human dispatch is not enough: the job
+#            stays skipped until LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true, and
+#            it uses ledgerslab-caliber-dispatch. Create that environment with
+#            an independent reviewer, no self-review and no administrator
+#            bypass before turning the variable on.
 # Output is booleans, counts and costs only: this repository is public.
 
 on:
@@ -85,12 +86,20 @@ jobs:
           exit $rc
 
   paid:
-    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'smoke' || inputs.mode == 'review')
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'smoke' || inputs.mode == 'review') && vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    environment: paid-pilot
+    environment: ledgerslab-caliber-dispatch
+    permissions:
+      contents: read
+      actions: read  # read the protected environment's rules
     env:
       CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
+      LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}
+      # Must match this job's `environment:`; the runtime also verifies its protection.
+      LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch
+      LEDGERSLAB_ENVIRONMENT_READ_TOKEN: ${{ github.token }}
       CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
       CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
       CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}

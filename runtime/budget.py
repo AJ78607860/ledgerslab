@@ -31,6 +31,10 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
 }
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
+# Founder-approved ceiling for all OpenRouter spend in a UTC week. Configuration
+# may lower it but can never raise it.
+WEEKLY_CEILING_USD = 250.0
+WEEK_SECONDS = 7 * 24 * 3600
 
 
 _FUNCTION = {"build": "build", "improve": "improve", "verify": "verify",
@@ -49,6 +53,20 @@ class BudgetPolicy:
     per_provider_daily_usd: dict = field(default_factory=dict)
     per_task_usd: float | None = None
     max_output_tokens: int | None = None
+    weekly_usd: float | None = None
+
+    def __post_init__(self):
+        for name in ("total_usd", "weekly_usd"):
+            value = getattr(self, name)
+            if value is not None and not (0 < value <= WEEKLY_CEILING_USD):
+                raise ValueError(f"{name} must be positive and at most the "
+                                 f"{WEEKLY_CEILING_USD:g} USD weekly ceiling")
+
+    @property
+    def weekly_cap(self) -> float | None:
+        """The weekly limit the runtime enforces (falls back to total_usd)."""
+        caps = [v for v in (self.weekly_usd, self.total_usd) if v is not None]
+        return min(caps) if caps else None
 
     @classmethod
     def from_env(cls, env=os.environ) -> "BudgetPolicy | None":
@@ -66,7 +84,7 @@ class BudgetPolicy:
                 return None if data.get(k) is None else conv(data[k])
             return cls(num("total_usd"),
                        {k: float(v) for k, v in data.get("per_provider_daily_usd", {}).items()},
-                       num("per_task_usd"), num("max_output_tokens", int))
+                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"))
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("LEDGERSLAB_BUDGET is not valid JSON limits") from exc
 
@@ -124,9 +142,12 @@ class Budget:
         return self.prices.get((provider, model))
 
     def spent(self, provider: str | None = None, day: str | None = None,
-              task: str | None = None) -> float:
+              task: str | None = None, since: float | None = None) -> float:
         """Estimated spend from known prices (unpriced calls count as 0)."""
         q, args = f"SELECT {_SUM} FROM spend WHERE 1=1", []
+        if since is not None:
+            q += " AND ts>?"
+            args.append(since)
         for col, val in (("provider", provider), ("day", day), ("task", task)):
             if val is not None:
                 q += f" AND {col}=?"
@@ -148,6 +169,7 @@ class Budget:
             if policy.max_output_tokens is not None and max_output_tokens > policy.max_output_tokens:
                 raise BudgetRefused("max_output_tokens exceeds policy")
             limited = (policy.total_usd is not None or policy.per_task_usd is not None
+                       or policy.weekly_usd is not None
                        or provider in policy.per_provider_daily_usd)
             if limited and worst is None:
                 raise BudgetRefused(f"no price for {provider}/{model}; cannot apply limits")
@@ -173,6 +195,10 @@ class Budget:
                 # cannot jointly exceed an optional limit.
                 if policy.total_usd is not None and total("1=1", ()) + worst > policy.total_usd:
                     raise BudgetRefused("total budget exhausted")
+                if (policy.weekly_usd is not None
+                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + worst
+                        > policy.weekly_usd):
+                    raise BudgetRefused("weekly budget exhausted")
                 limit = policy.per_provider_daily_usd.get(provider)
                 if limit is not None and total("provider=? AND day=?",
                                                (provider, day)) + worst > limit:
@@ -247,6 +273,7 @@ class Budget:
         return {"source_of_truth": "provider hard spending limits",
                 "application_limits": None if self.policy is None else {
                     "total_usd": self.policy.total_usd,
+                    "weekly_usd": self.policy.weekly_usd,
                     "per_provider_daily_usd": self.policy.per_provider_daily_usd,
                     "per_task_usd": self.policy.per_task_usd},
                 "models": models,

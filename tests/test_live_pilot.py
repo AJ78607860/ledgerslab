@@ -6,13 +6,15 @@ import sys
 
 import pytest
 
-from runtime.budget import Budget, BudgetPolicy
+from runtime.activation import assert_caliber_activation, verify_hosted_caliber_environment
+from runtime.budget import WEEK_SECONDS, Budget, BudgetPolicy, BudgetRefused
+from runtime.caliber import issue_queue_blocked
 from runtime.github_app import AppAuthError
 from runtime.handover import Handover, Journal, MAX_ATTEMPTS, approved_issue, task_digest
 from runtime.live_pilot import PilotRunner, advance_pilot
 from runtime.pilot_gates import (PILOT_PERMISSIONS, verify_github_gates, verify_pilot_installation,
                                 verify_workflow_context)
-from runtime.pilot_spend import pilot_providers
+from runtime.pilot_spend import pilot_providers, weekly_aggregate, weekly_remaining
 from runtime.projects import Project
 from runtime.providers import ProviderError
 from runtime.store import READY, REVIEW1, Store
@@ -147,7 +149,7 @@ def test_live_cycle_resumes_ci_on_fresh_runner_without_paid_reexecution(remote, 
     api.checks = [{"name": "tests", "status": "completed", "conclusion": "success",
                    "app": {"slug": "github-actions"}}]
     out = pilot(api, Store(), remote, monkeypatch, billing_available=False)
-    assert out["dispatched"] == 0 and out["ci"] == "success" and out["ready_for_cto"], out
+    assert out["dispatched"] == 0 and out["ci"] == "success" and out["ready_for_human_approver"], out
     assert "required CI passed" in api.comments[100][0]["body"]
     pilot(api, Store(), remote, monkeypatch)
     assert len(api.comments[100]) == 1
@@ -202,7 +204,8 @@ class Gates:
     def __init__(self):
         self.rules = [
             {"type": "pull_request", "ruleset_id": 1, "parameters": {
-                "required_approving_review_count": 2, "dismiss_stale_reviews_on_push": True}},
+                "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": True,
+                "require_last_push_approval": True}},
             {"type": "required_status_checks", "ruleset_id": 1, "parameters": {
                 "required_status_checks": [{"context": "tests", "integration_id": 15368}]}},
         ]
@@ -222,8 +225,12 @@ def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     gh = Gates()
     verify_github_gates(gh, PROJECT)
     unsafe = Gates()
-    unsafe.rules[0]["parameters"]["required_approving_review_count"] = 1
-    with pytest.raises(AppAuthError, match="two independent"):
+    unsafe.rules[0]["parameters"]["required_approving_review_count"] = 0
+    with pytest.raises(AppAuthError, match="human approval of the latest push"):
+        verify_github_gates(unsafe, PROJECT)
+    unsafe = Gates()
+    unsafe.rules[0]["parameters"]["require_last_push_approval"] = False
+    with pytest.raises(AppAuthError, match="human approval of the latest push"):
         verify_github_gates(unsafe, PROJECT)
     unsafe = Gates()
     unsafe.ruleset["bypass_actors"] = [{"actor_type": "Integration", "actor_id": 42}]
@@ -233,8 +240,16 @@ def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     unsafe.rules[1]["parameters"]["required_status_checks"][0]["integration_id"] = None
     with pytest.raises(AppAuthError, match="trusted GitHub Actions"):
         verify_github_gates(unsafe, PROJECT)
+    # One human approver may dispatch and approve the run; bypass stays off.
+    single = Gates()
+    single.environment["protection_rules"][0]["prevent_self_review"] = False
+    verify_github_gates(single, PROJECT)
     unsafe = Gates()
-    unsafe.environment["protection_rules"][0]["prevent_self_review"] = False
+    unsafe.environment["can_admins_bypass"] = True
+    with pytest.raises(AppAuthError, match="environment approval"):
+        verify_github_gates(unsafe, PROJECT)
+    unsafe = Gates()
+    unsafe.environment["protection_rules"][0]["reviewers"] = []
     with pytest.raises(AppAuthError, match="environment approval"):
         verify_github_gates(unsafe, PROJECT)
 
@@ -279,22 +294,86 @@ def test_pilot_app_can_access_only_ledger_and_has_no_extra_permissions():
         verify_pilot_installation(App(), install, REPO)
 
 
-@pytest.mark.parametrize("unsafe", [{"limit": None}, {"limit": 99}, {"limit_reset": "monthly"},
-                                    {"limit_remaining": 0}, {"include_byok_in_limit": False},
-                                    {"label": "other-pilot"}])
+SAFE_KEY = {"label": "existing-weekly-key", "limit": 250, "limit_reset": "weekly",
+            "limit_remaining": 200, "include_byok_in_limit": False,
+            "usage_weekly": 40, "byok_usage_weekly": 0}
+
+
+@pytest.mark.parametrize("unsafe", [{"limit": None}, {"limit": 251}, {"limit_reset": "monthly"},
+                                    {"limit_reset": "daily"}, {"usage_weekly": None},
+                                    {"byok_usage_weekly": None}, {"limit_remaining": 300},
+                                    {"label": "other-key"}, {"is_management_key": True}])
 def test_paid_models_fail_closed_on_unverified_provider_cap(unsafe):
     def transport(method, url, headers, body, timeout):
         assert method == "GET"
-        data = {"label": "ledgerslab-pilot-example", "limit": 5, "limit_reset": None,
-                "limit_remaining": 4, "include_byok_in_limit": True, **unsafe}
-        return 200, json.dumps({"data": data}).encode()
+        return 200, json.dumps({"data": {**SAFE_KEY, **unsafe}}).encode()
     with pytest.raises(ProviderError, match="cap could not be verified"):
-        pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(total_usd=5)), transport)
+        pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(weekly_usd=250)), transport)
+
+
+def test_key_may_be_identified_by_name_but_never_by_a_different_label():
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/key"):
+            return 200, json.dumps({"data": {**SAFE_KEY, "label": "masked", "name": "existing-weekly-key"}}).encode()
+        return 200, json.dumps({"data": []}).encode()
+    with pytest.raises(ProviderError, match="model pricing"):
+        pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(weekly_usd=250)), transport)
+
+
+def test_weekly_budget_counts_aggregate_provider_and_byok_charges():
+    assert weekly_remaining(SAFE_KEY, 250) == 200  # key limit is tighter
+    assert weekly_remaining({**SAFE_KEY, "limit_remaining": 249}, 250) == 210  # 250-40
+    # BYOK inside the provider ceiling: always counted in the weekly aggregate.
+    included = {**SAFE_KEY, "include_byok_in_limit": True, "byok_usage_weekly": 10,
+                "limit_remaining": 249}
+    assert weekly_remaining(included, 250) == 200  # 250-40-10
+    assert weekly_aggregate(included) == 50
+    assert weekly_remaining({**SAFE_KEY, "limit_reset": None}, 250) == 200
+    for spent in ({"usage_weekly": 250}, {"limit_remaining": 0},
+                  {**included, "usage_weekly": 240}):
+        with pytest.raises(ProviderError, match="weekly OpenRouter budget exhausted"):
+            weekly_remaining({**SAFE_KEY, **spent}, 250)
+
+
+def test_byok_outside_the_provider_ceiling_fails_closed():
+    # Two consumers could each see headroom and jointly exceed the cap, because
+    # BYOK charges escape OpenRouter's atomic key limit when not included.
+    with pytest.raises(ProviderError, match="cannot be enforced atomically"):
+        weekly_remaining({**SAFE_KEY, "byok_usage_weekly": 0.01}, 250)
+
+
+def test_dispatch_exhaustion_check_uses_the_weekly_window():
+    clock = [1_000_000.0]
+    store = Store(clock=lambda: clock[0])
+    budget = Budget(store, BudgetPolicy(weekly_usd=1), prices={("p", "m"): (1000, 0)},
+                    enabled=True)
+    budget.settle(budget.reserve("p", "m", "x" * 1500, 0), 1000, 0)
+    assert budget.spent(since=clock[0] - WEEK_SECONDS) == 1
+    clock[0] += WEEK_SECONDS + 1
+    assert budget.spent(since=clock[0] - WEEK_SECONDS) == 0 and budget.spent() == 1
+
+
+@pytest.mark.parametrize("raw", ['{"weekly_usd": 251}', '{"total_usd": 1000}', '{"weekly_usd": 0}'])
+def test_configuration_cannot_raise_the_weekly_ceiling(raw):
+    with pytest.raises(ValueError):
+        BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": raw})
+
+
+def test_runtime_ledger_enforces_a_rolling_weekly_limit():
+    clock = [1_000_000.0]
+    store = Store(clock=lambda: clock[0])
+    budget = Budget(store, BudgetPolicy(weekly_usd=1), prices={("p", "m"): (1000, 0)},
+                    enabled=True)
+    budget.settle(budget.reserve("p", "m", "x" * 1500, 0), 1000, 0)  # 1.00 USD
+    with pytest.raises(BudgetRefused, match="weekly budget exhausted"):
+        budget.reserve("p", "m", "x", 0)
+    clock[0] += 7 * 24 * 3600 + 1
+    budget.reserve("p", "m", "x", 0)
 
 
 def pilot_env():
     return {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "synthetic-api-key",
-            "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot-example",
+            "LEDGERSLAB_PILOT_KEY_LABEL": "existing-weekly-key",
             "LEDGERSLAB_PILOT_MODELS": "openai/model,anthropic/model,x-ai/model"}
 
 
@@ -302,8 +381,7 @@ def test_all_pilot_models_use_only_the_verified_key_and_recheck_before_post():
     env = pilot_env()
     models = env["LEDGERSLAB_PILOT_MODELS"].split(",")
     requests = []
-    cap = {"label": env["LEDGERSLAB_PILOT_KEY_LABEL"], "limit": 5, "limit_reset": None,
-           "limit_remaining": 4, "include_byok_in_limit": True}
+    cap = {**SAFE_KEY, "limit": 5, "limit_remaining": 4, "usage_weekly": 0}
 
     def transport(method, url, headers, body, timeout):
         requests.append((method, url))
@@ -319,7 +397,7 @@ def test_all_pilot_models_use_only_the_verified_key_and_recheck_before_post():
         return 200, json.dumps({"model": request["model"], "choices": [{"message": {"content": "OK"}}],
                                 "usage": {"prompt_tokens": 10, "completion_tokens": 2}}).encode()
 
-    budget = Budget(Store(), BudgetPolicy(total_usd=5), enabled=True)
+    budget = Budget(Store(), BudgetPolicy(weekly_usd=250), enabled=True)
     providers = pilot_providers(env, budget, transport)
     for provider in providers:
         assert provider.complete("system", "text").text == "OK"
@@ -328,9 +406,73 @@ def test_all_pilot_models_use_only_the_verified_key_and_recheck_before_post():
     with pytest.raises(ProviderError, match="remaining provider credit"):
         providers[0].complete("system", "text")
     cap["limit_remaining"] = 0
-    with pytest.raises(ProviderError, match="cap could not be verified"):
+    with pytest.raises(ProviderError, match="weekly OpenRouter budget exhausted"):
         providers[0].complete("system", "text")
     assert sum(method == "POST" for method, _ in requests) == 3
+
+
+def test_pilot_preflight_queue_matches_the_paid_hold_rule():
+    blocked = {"state": "open", "labels": [{"name": "agent-task"}, {"name": "documentation"}]}
+    assert issue_queue_blocked(blocked)
+    ready = {"state": "open", "labels": [{"name": "agent-task"}, {"name": "ready"}]}
+    assert not issue_queue_blocked(ready)
+    ready["labels"].append({"name": "hold"})
+    assert issue_queue_blocked(ready)
+    assert issue_queue_blocked({"state": "closed", "labels": [{"name": "agent-task"}, {"name": "ready"}]})
+
+
+def test_caliber_paid_dispatch_stays_off_until_activation():
+    assert_caliber_activation({})
+    assert_caliber_activation({"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "ci"})
+    hosted = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "caliber-agent",
+              "LEDGERSLAB_CALIBER_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
+    with pytest.raises(AppAuthError, match="disabled"):
+        assert_caliber_activation(hosted)
+    with pytest.raises(AppAuthError, match="protected environment"):
+        assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                                   "LEDGERSLAB_CALIBER_ENVIRONMENT": "paid-pilot", "CALIBER_APP_ID": "22",
+                                   "LEDGERSLAB_PILOT_APP_ID": "11"})
+    with pytest.raises(AppAuthError, match="different GitHub App"):
+        assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                                   "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "11"})
+    assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                               "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "22"})
+
+
+def test_caliber_environment_is_read_from_the_running_repository():
+    seen = []
+    rules = {"can_admins_bypass": False, "protection_rules": [
+        {"type": "required_reviewers", "reviewers": [{"id": AUTHOR}]}]}
+
+    def transport(method, url, headers, body, timeout):
+        seen.append((method, url, headers["Authorization"]))
+        return 200, json.dumps(rules).encode()
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "caliber-agent",
+           "GITHUB_REPOSITORY": REPO, "LEDGERSLAB_ENVIRONMENT_READ_TOKEN": "synthetic-job-token"}
+    verify_hosted_caliber_environment(env, transport)
+    assert seen == [("GET", f"https://api.github.com/repos/{REPO}/environments/ledgerslab-caliber-dispatch",
+                     "token synthetic-job-token")]
+    rules["can_admins_bypass"] = True
+    with pytest.raises(AppAuthError, match="environment approval"):
+        verify_hosted_caliber_environment(env, transport)
+    with pytest.raises(AppAuthError, match="cannot read"):
+        verify_hosted_caliber_environment({**env, "LEDGERSLAB_ENVIRONMENT_READ_TOKEN": ""}, transport)
+
+
+def test_caliber_paid_workflows_require_activation():
+    root = Path(__file__).parents[1] / ".github/workflows"
+    for name in ("caliber-agent.yml", "caliber-readonly.yml"):
+        text = (root / name).read_text()
+        assert "LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'" in text
+        assert "environment: ledgerslab-caliber-dispatch" in text
+        assert "environment: paid-pilot" not in text
+        # The activation flag and environment identity reach the runtime guard.
+        assert ("LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}"
+                in text)
+        assert "LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch" in text
+        assert "actions: read" in text and "${{ github.token }}" in text
+    agent = (root / "caliber-agent.yml").read_text()
+    assert "push:" not in agent
 
 
 def test_workflow_is_manual_and_isolated_from_caliber():
