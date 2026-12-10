@@ -30,7 +30,8 @@ SECRET_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                "CALIBER_APP_PRIVATE_KEY", "CALIBER_APP_ID", "CALIBER_INSTALLATION_ID",
                "CALIBER_REPOSITORY", "LEDGERSLAB_WEBHOOK_SECRET", "LEDGERSLAB_TOWER_TOKEN",
                "LEDGERSLAB_APP_PRIVATE_KEY", "ARENA_APP_PRIVATE_KEY",
-               "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY")
+               "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
+               "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY")
 
 
 def _setup_logging():
@@ -226,51 +227,81 @@ def cmd_agent(args) -> int:
 
 def cmd_dispatch(args) -> int:
     import fcntl
+    import re
 
-    from .caliber import advance_project
     from .github_app import select_installation, write_client
+    from .handover import approved_issue
+    from .live_pilot import advance_pilot
+    from .pilot_gates import verify_github_gates, verify_workflow_context
+    from .pilot_spend import pilot_providers
     from .projects import dispatch_project
 
     if _env_stop():
         _emit({"stopped": True})
         return 3
-    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
-        _emit({"error": "paid calls disabled"})
+    if not args.preflight and (os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled"
+                               or os.environ.get("LEDGERSLAB_DISPATCH_ENABLED") != "true"):
+        _emit({"error": "paid pilot disabled"})
         return 2
     store = lock = None
     try:
-        if args.issue is not None and args.issue <= 0:
-            raise ValueError("issue number must be positive")
-        project = dispatch_project(args.project)
+        if args.issue <= 0 or not re.fullmatch(r"[a-f0-9]{64}", args.approved_digest):
+            raise ValueError("the pilot requires an issue number and approved SHA-256 task digest")
+        if args.issue == 8:
+            raise ValueError("issue #8 is excluded from paid dispatch")
+        if not 1 <= args.max_steps <= 30 or not 1 <= args.ci_timeout <= 1200:
+            raise ValueError("pilot step or CI wait limit out of range")
+        project = dispatch_project("ledgerslab")
+        if project.repository.lower() != "aj78607860/ledgerslab":
+            raise ValueError("the paid pilot is restricted to Ledger’s Lab")
+        if not args.preflight:
+            verify_workflow_context(os.environ, project.repository)
         policy = BudgetPolicy.from_env()
         if not policy or not policy.total_usd or not math.isfinite(policy.total_usd) or policy.total_usd <= 0:
             raise ValueError("project dispatch requires a positive total_usd budget")
-        prefix = args.project.upper()
-        app = GitHubApp(os.environ.get(f"{prefix}_APP_ID", ""),
-                        os.environ.get(f"{prefix}_APP_PRIVATE_KEY", ""))
-        installation = select_installation(app, os.environ.get(f"{prefix}_INSTALLATION_ID"))
+        raw_authors = os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", "")
+        if not re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", raw_authors):
+            raise ValueError("configure explicit trusted issue author IDs for the paid pilot")
+        authors = {int(value) for value in raw_authors.split(",")}
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("configure a dedicated pilot handover signing secret")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation_id = os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID")
+        if not installation_id:
+            raise ValueError("configure the dedicated pilot App installation")
+        installation = select_installation(app, installation_id)
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
-        if args.state != ":memory:":
-            lock = open(os.path.realpath(args.state) + ".dispatch.lock", "a")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ValueError("another dispatch pass owns this ledger") from None
+        verify_github_gates(gh, project)
+        if args.preflight:
+            approved_issue(gh, args.issue, args.approved_digest, authors)
+            store = Store()
+            pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            _emit({"verified_repository_gates": True, "verified_billing_cap": True,
+                   "approved_task": True, "model_calls": 0})
+            return 0
+        if args.state == ":memory:":
+            raise ValueError("paid pilot requires a filesystem ledger lock")
+        lock = open(os.path.realpath(args.state) + ".dispatch.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another dispatch pass owns this ledger") from None
         store = Store(args.state, lease_ttl=3600)
-        budget = Budget(store, policy)
-        providers = [make_provider(name, budget) for name in ("openai", "anthropic", "openrouter")]
-        limits, refused = _limit_guard(providers)
-        if refused or not limits["openrouter"].get("verified_via_api"):
-            raise ValueError("OpenRouter hard limit must be verified for project dispatch")
-        if budget.spent() >= policy.total_usd:
-            raise ValueError("total budget exhausted")
-        out = advance_project(gh, providers, store, login, project, args.issue, args.slots,
-                              args.max_steps, args.ci_timeout)
-        _emit(out)
-        return 2 if out.get("errors") else 0
-    except (AppAuthError, ValueError) as exc:
+        budget = Budget(store, policy, prices={})
+        def load_providers():
+            if budget.spent() >= policy.total_usd:
+                raise ValueError("total budget exhausted")
+            return pilot_providers(os.environ, budget)
+
+        report = advance_pilot(gh, load_providers, store, login, project, args.issue,
+                               args.approved_digest, authors, secret, args.max_steps, args.ci_timeout)
+        _emit(report)
+        return 2 if report.get("stage_failed") else 0
+    except (AppAuthError, ValueError, ProviderError) as exc:
         _emit({"error": str(exc)})
         return 2
     except OSError as exc:
@@ -314,6 +345,9 @@ def cmd_tower(args) -> int:
                           budget_policy=policy, historical_usage=history), args.host, args.port)
     except KeyboardInterrupt:
         pass
+    except ValueError as exc:
+        _emit({"error": str(exc)})
+        return 2
     return 0
 
 
@@ -359,12 +393,12 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_agent)
-    s = sub.add_parser("dispatch", help="advance eligible issues in one authorised project")
-    s.add_argument("--project", required=True, choices=["ledgerslab", "caliber", "arena"])
-    s.add_argument("--issue", type=int, metavar="NUMBER")
-    s.add_argument("--slots", type=int, choices=range(1, 51), metavar="1-50", default=10)
-    s.add_argument("--max-steps", type=int, default=30)
-    s.add_argument("--ci-timeout", type=int, default=0)
+    s = sub.add_parser("dispatch", help="advance one approved Ledger’s Lab pilot task")
+    s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
+    s.add_argument("--approved-digest", required=True, metavar="SHA256")
+    s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
+    s.add_argument("--max-steps", type=int, default=12)
+    s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_dispatch)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")

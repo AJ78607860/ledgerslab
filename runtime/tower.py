@@ -557,6 +557,8 @@ def make_handler(tower, allowed_hosts):
 
 
 def serve_tower(tower, host="127.0.0.1", port=8080):
+    if host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("Control Tower must listen on loopback")
     # Exact Host allow-list protects the local viewer from DNS rebinding.
     # For remote access, put the loopback service behind an authorised proxy
     # and preserve the loopback Host used on this upstream connection.

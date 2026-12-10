@@ -1,0 +1,46 @@
+"""Verify paid pilot and human merge gates without changing repository settings."""
+from __future__ import annotations
+
+from urllib.parse import quote
+
+from .github_app import AppAuthError
+from .handover import PILOT_ENVIRONMENT
+
+GITHUB_ACTIONS_APP_ID = 15368
+
+
+def verify_workflow_context(env, repository: str) -> None:
+    ref = "refs/heads/main"
+    workflow = f"{repository}/.github/workflows/project-dispatch.yml@{ref}"
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or env.get("GITHUB_REF") != ref or env.get("GITHUB_REPOSITORY", "").lower() != repository.lower()
+            or env.get("GITHUB_WORKFLOW_REF", "").lower() != workflow.lower()):
+        raise AppAuthError("paid execution requires the approved manual workflow on main")
+
+
+def verify_github_gates(gh, project) -> None:
+    branch = quote(project.base_branch, safe="")
+    rules = gh.get(f"{gh.base}/rules/branches/{branch}")
+    review_rules = [rule for rule in rules if rule["type"] == "pull_request"]
+    check_rules = [rule for rule in rules if rule["type"] == "required_status_checks"]
+    if not any(rule["parameters"].get("required_approving_review_count", 0) >= 2
+               and rule["parameters"].get("dismiss_stale_reviews_on_push") is True
+               for rule in review_rules):
+        raise AppAuthError("main must require two independent approvals and dismiss stale reviews")
+    if not any(project.checks <= {check["context"] for check in rule["parameters"]["required_status_checks"]
+                                  if check.get("integration_id") == GITHUB_ACTIONS_APP_ID}
+               for rule in check_rules):
+        raise AppAuthError("main must require the trusted GitHub Actions checks")
+    for ruleset_id in {rule.get("ruleset_id") for rule in review_rules + check_rules}:
+        if not ruleset_id:
+            raise AppAuthError("cannot verify effective ruleset bypass settings")
+        ruleset = gh.get(f"{gh.base}/rulesets/{ruleset_id}")
+        if ruleset.get("enforcement") != "active" or ruleset.get("bypass_actors") != []:
+            raise AppAuthError("cannot verify that the required ruleset has no bypass actors")
+
+    env = gh.get(f"{gh.base}/environments/{PILOT_ENVIRONMENT}")
+    reviewers = [rule for rule in env.get("protection_rules", [])
+                 if rule["type"] == "required_reviewers"]
+    if (not any(rule.get("reviewers") and rule.get("prevent_self_review") is True
+                for rule in reviewers) or env.get("can_admins_bypass") is not False):
+        raise AppAuthError("the paid pilot must require independent environment approval with no bypass")

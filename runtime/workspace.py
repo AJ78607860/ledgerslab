@@ -30,6 +30,7 @@ class Workspace:
         self.secrets = [s for s in (secrets or []) if s]
         self.auth_header = auth_header
         self.test_image: str | None = None
+        self.pilot_docs_only = False
 
     # -- process helpers --------------------------------------------------
     def mask(self, text: str) -> str:
@@ -84,7 +85,13 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
+        if write and self.pilot_docs_only and not self._pilot_path(relp):
+            raise WorkspaceError("pilot writes are restricted to Markdown under docs/")
         return p
+
+    @staticmethod
+    def _pilot_path(path: str) -> bool:
+        return path.startswith("docs/") and path.endswith(".md")
 
     def list(self, rel: str = ".") -> str:
         p = self._path(rel)
@@ -182,13 +189,26 @@ class Workspace:
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())
 
-    def commit_and_push(self, branch: str, message: str, force: bool = False) -> str:
+    def commit_and_push(self, branch: str, message: str, force: bool = False, *,
+                        expected_head: str | None = None, before_push=None) -> str:
         self._git("checkout", "-B", branch)
         self._git("add", "-A")
-        staged = self._git("diff", "--cached", "--name-only").split()
+        staged = self._git("diff", "--cached", "--name-only", "-z").split("\0")
+        staged = [path for path in staged if path]
         if any(f.startswith(PROTECTED_PREFIXES) for f in staged):
             raise WorkspaceError("refusing to commit protected paths")
+        if self.pilot_docs_only and any(not self._pilot_path(path) for path in staged):
+            raise WorkspaceError("refusing to commit outside approved pilot paths")
+        if expected_head and self.head() != expected_head:
+            raise WorkspaceError("local checkout is not based on the approved head")
         self._git("commit", "-q", "-m", message)
+        if before_push:
+            before_push()
+        if expected_head is not None:
+            ref = f"refs/heads/{branch}"
+            self._git("push", "-q", f"--force-with-lease={ref}:{expected_head}", "origin",
+                      f"HEAD:{ref}", auth=True)
+            return self.head()
         ref = f"{'+' if force else ''}HEAD:refs/heads/{branch}"
         self._git("push", "-q", "origin", ref, auth=True)
         return self._git("rev-parse", "HEAD").strip()

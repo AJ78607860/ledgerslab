@@ -1,0 +1,156 @@
+"""Run one authorised Ledger's Lab task with independent commit-specific review."""
+from __future__ import annotations
+
+import re
+from urllib.parse import quote
+
+from .caliber import (MODE, TaskRunner, merge_gate, open_flag, task_held, task_ref,
+                      wait_for_ci)
+from .dispatcher import Job, Peer, Result
+from .github_app import AppAuthError
+from .handover import Handover, Journal, approved_issue
+from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
+
+
+def branch_head(gh, branch: str) -> str | None:
+    refs = gh.get(f"{gh.base}/git/matching-refs/heads/{quote(branch, safe='')}")
+    return next((ref["object"]["sha"] for ref in refs if ref["ref"] == f"refs/heads/{branch}"), None)
+
+
+class PilotRunner(TaskRunner):
+    def _ws(self, branch):
+        ws = super()._ws(branch)
+        ws.pilot_docs_only = True
+        return ws
+
+    def check_live(self, task, job=None):
+        approved_issue(self.gh, task.issue, self.digest, self.author_ids)
+        if (self.store.stopped() or open_flag(self.gh, "team:stop") or task_held(self.gh, task)
+                or (job and not self.store.owns_lease(job.key, job.peer_id, job.fence))):
+            raise AppAuthError("pilot task stopped, held or lease expired")
+
+    def _publish(self, task, job, provider, ws, outcome):
+        self.check_live(task, job)
+        if outcome.status in ("failed", "abandoned"):
+            return Result(ERROR, summary=outcome.status)
+        if outcome.status == "reject":
+            self.journal.write({**self.intent, "action": "rejected"})
+            return Result(ERROR, summary="independent review rejected the change")
+        if outcome.status not in ("pass", "finished") or outcome.tests_passed is not True:
+            return Result(ERROR, summary="stage lacks test evidence")
+        sha = job.head_sha
+        if job.stage != REVIEW2 and ws.changed():
+            sha = ws.commit_and_push(task.branch, f"Pilot {MODE[job.stage]} for #{task.issue}",
+                                     expected_head=job.head_sha or "",
+                                     before_push=lambda: self.check_live(task, job))
+        if not sha or branch_head(self.gh, task.branch) != sha:
+            raise AppAuthError("published branch differs from the signed task history")
+        self.journal.write({**self.intent, "action": "passed", "result": sha, "tests_passed": True})
+        if task.pr and job.stage != READY:
+            self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
+                "event": "COMMENT", "commit_id": sha,
+                "body": f"Independent {MODE[job.stage]} by `{provider.vendor}` passed at `{sha}`.",
+            })
+        return Result(PASS, sha=sha, cost_usd=outcome.cost_usd)
+
+    def draft(self, task, head):
+        if task.pr is None:
+            task.pr = self.gh.write("POST", "/pulls", {
+                "title": task.title[:200], "head": task.branch, "base": self.base_branch,
+                "draft": True,
+                "body": f"Closes #{task.issue}\n\nKeep this draft until signed independent "
+                        "review and exact-head CI are recorded. A maintainer owns approval and merge.",
+            })
+        pr = self.gh.get(f"{self.gh.base}/pulls/{task.pr['number']}")
+        if (pr["state"] != "open" or pr["base"]["ref"] != self.base_branch
+                or pr["head"]["ref"] != task.branch or pr["head"]["sha"] != head
+                or (pr.get("user") or {}).get("login") != self.app_login):
+            raise AppAuthError("existing PR does not match the signed pilot task")
+        task.pr = pr
+
+    def handoff_to_human(self, task, head):
+        path = f"/issues/{task.pr['number']}/comments"
+        body = (f"Signed independent QA and required CI passed at `{head}`. "
+                "A maintainer can review the evidence, mark the draft ready, and obtain "
+                f"human approvals before merge. See the pilot journal on issue #{task.issue}.")
+        comments = self.gh.get(f"{self.gh.base}{path}?per_page=100")
+        if not any((comment.get("user") or {}).get("login") == self.app_login
+                   and comment.get("body") == body for comment in comments):
+            self.gh.write("POST", path, {"body": body})
+
+
+def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
+                  max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None):
+    if gh.repo.lower() != project.repository.lower():
+        raise AppAuthError("pilot App does not match the authorised repository")
+    if store.stopped() or open_flag(gh, "team:stop"):
+        return {"stopped": True}
+    issue = approved_issue(gh, number, digest, authors)
+    task = task_ref(gh, issue, project.base_branch, stop_after_closure=True)
+    key = project.key(number)
+    if task_held(gh, task):
+        return {"held": True}
+    for dependency in sorted({int(n) for n in re.findall(r"\bdepends on #(\d+)", task.body, re.I)}):
+        linked = gh.get(f"{gh.base}/issues/{dependency}")
+        if linked.get("state") != "closed" or linked.get("state_reason") != "completed":
+            return {"blocked_dependency": True}
+
+    url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
+    runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)
+    runner.digest, runner.author_ids = digest, authors
+    runner.journal = Journal(gh, number, digest, login, secret)
+    providers = []
+    out = {"dispatched": 0, "agent_events": runner.events}
+
+    for _ in range(4):
+        handoff = Handover(runner.journal.read())
+        if branch_head(gh, task.branch) != handoff.head or (task.pr and not handoff.head):
+            raise AppAuthError("unattributed branch or PR; human recovery required before retry")
+        runner.check_live(task)
+        if handoff.head:
+            runner.draft(task, handoff.head)
+        store.restore(key, handoff.stage, handoff.head, handoff.touches)
+        if handoff.stage == AWAITING_CI:
+            store.record_ci(handoff.head, "ledgerslab:tests", "success")
+            out["ci"] = wait_for_ci(gh, store, handoff.head, timeout=ci_timeout,
+                                    required=project.checks, **({"sleep": sleep} if sleep else {}))
+            if out["ci"] == "success":
+                runner.check_live(task)
+                if branch_head(gh, task.branch) != handoff.head:
+                    raise AppAuthError("branch changed during CI")
+                gate = merge_gate(gh, store, key, task, project)
+                out["ready_for_cto"] = gate["ready_for_cto"] and gate["checks"]["head_matches_verified_commit"]
+                out["merge_checks"] = gate["checks"]
+                if out["ready_for_cto"]:
+                    runner.handoff_to_human(task, handoff.head)
+            return out
+        if not providers:
+            providers = load_providers()
+            if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
+                raise AppAuthError("pilot requires three distinct underlying model vendors")
+            runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
+                            for p in providers]
+        used = {vendor for _, vendor, _ in handoff.touches}
+        attempts = handoff.attempts[handoff.stage]
+        assigned = attempts[-1]["vendor"] if attempts else None
+        pair = next(((p, model) for p, model in zip(runner.peers, providers)
+                     if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
+        if pair is None:
+            raise AppAuthError("the assigned independent vendor is unavailable")
+        peer, provider = pair
+        runner.intent = handoff.next_intent(peer.vendor, peer.id)
+        claim = store.claim(peer.id, peer.vendor, {key: 0})
+        if claim is None:
+            raise AppAuthError("pilot lease unavailable")
+        runner.journal.write(runner.intent)
+        out["dispatched"] += 1
+        try:
+            result = runner._run_stage(provider, task, Job(
+                claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer))
+        except Exception as exc:
+            runner.events.append({"stage": claim.stage, "status": "error", "failure": type(exc).__name__})
+            result = Result(ERROR, summary=type(exc).__name__)
+        if result.outcome != PASS:
+            out["stage_failed"] = claim.stage
+            return out
+    raise AppAuthError("pilot did not reach CI within the bounded stage count")

@@ -6,15 +6,15 @@ stands in for the GitHub API; models are fake transports replaying a script.
 import json
 import subprocess
 import sys
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
 from runtime.agent import Agent, parse_action
 from runtime.budget import Budget
-from runtime.caliber import REQUIRED_CHECKS, TaskRunner, advance, advance_project, markers
+from runtime.caliber import REQUIRED_CHECKS, advance, markers
 from runtime.github_app import AppAuthError, GitHubApp, write_client
-from runtime.projects import Project, dispatch_project
+from runtime.projects import dispatch_project
 from runtime.providers import AnthropicProvider, OpenAIProvider, OpenRouterProvider
 from runtime.store import MERGE_READY, Store
 from runtime.workspace import Workspace, WorkspaceError
@@ -93,6 +93,10 @@ class FakeRepoAPI:
                                     if want <= {lbl["name"] for lbl in i["labels"]}]).encode()
         if rel.startswith("/issues/") and rel.count("/") == 2 and method == "GET":
             return 200, json.dumps(self.issues[int(rel.split("/")[2])]).encode()
+        if rel.startswith("/git/matching-refs/heads/"):
+            ref = "refs/heads/" + unquote(rel.split("/heads/", 1)[1])
+            sha = git("for-each-ref", "--format=%(objectname)", ref, cwd=self.bare)
+            return 200, json.dumps([{"ref": ref, "object": {"sha": sha}}] if sha else []).encode()
         if rel == "/pulls" and method == "GET":
             head = q.get("head", [""])[0].split(":")[-1]
             return 200, json.dumps([self._pr(p) for p in self.prs.values()
@@ -101,7 +105,7 @@ class FakeRepoAPI:
             n = 100 + len(self.prs)
             self.prs[n] = {"number": n, "state": "open", "merged_at": None,
                            "base": {"ref": data["base"]}, "labels": [], "user": {"login": LOGIN},
-                           "head": {"ref": data["head"]}}
+                           "head": {"ref": data["head"]}, "draft": data.get("draft", False)}
             return 201, json.dumps(self._pr(self.prs[n])).encode()
         parts = rel.split("/")
         if rel.startswith("/pulls/") and len(parts) == 3:
@@ -352,28 +356,6 @@ def test_parse_action_variants():
     assert parse_action('Sure! {"action":"read","path":"a{b}.py"} done') == {
         "action": "read", "path": "a{b}.py"}
     assert parse_action("nothing here") is None
-
-
-def test_project_route_preserves_independence_and_records_actual_invocations(remote, monkeypatch):
-    monkeypatch.setattr(TaskRunner, "_test_command", lambda *_: f"{sys.executable} -m pytest -q")
-    api = FakeRepoAPI(remote, checks=[{"name": "tests", "status": "completed",
-                                       "conclusion": "success", "app": {"slug": "github-actions"}}])
-    store = Store()
-    store.upsert_task("other/repository#7")
-    budget = Budget(store, None, enabled=True, env={})
-    project = Project(REPO, "ledger/core", frozenset({"tests"}))
-    out = advance_project(writer(api), team(budget), store, LOGIN, project, 7, 10, 30, 0,
-                          allow_local=True, ci_grace=0, clone_url=str(remote))
-    assert out["dispatched"] == 3, (out, store.audit_log(project.key(7)))
-    assert out["handoffs"][0]["ready_for_cto"]
-    assert store.task(project.key(7)).stage == MERGE_READY
-    assert store.touches("other/repository#7") == []
-    assert [row[0] for row in store.db.execute("SELECT function FROM worker_runs ORDER BY id")] == [
-        "build", "improve", "verify"]
-    assert store.db.execute(
-        "SELECT COUNT(*) FROM invocations JOIN worker_runs ON worker_runs.id=worker_run_id"
-        " WHERE response_model='fixture-immutable-model' AND duration_seconds>=0"
-    ).fetchone()[0] == 8
 
 
 def test_project_scope_requires_explicit_arena_authorisation():

@@ -75,13 +75,15 @@ def find_task(gh: WriteClient) -> TaskRef:
     return task_ref(gh, issues[0], CALIBER_BASE_BRANCH)
 
 
-def task_ref(gh: WriteClient, issue: dict, base_branch: str) -> TaskRef:
+def task_ref(gh: WriteClient, issue: dict, base_branch: str, *, stop_after_closure=False) -> TaskRef:
     branch = f"agent/issue-{issue['number']}"
     owner = gh.repo.split("/")[0]
     prs = gh.get(f"{gh.base}/pulls?state=all&head={quote(owner + ":" + branch)}&per_page=10")
     open_prs = [p for p in prs if p["state"] == "open"]
     merged = [p for p in prs if p.get("merged_at")]
     pr = open_prs[0] if open_prs else (merged[0] if merged else None)
+    if stop_after_closure and prs and not open_prs:
+        raise AppAuthError("a maintainer closed the pilot PR")
     if pr is not None and pr["base"]["ref"] != base_branch:
         raise AppAuthError(f"task PR must target {base_branch}")
     return TaskRef(issue["number"], issue.get("title") or "", issue.get("body") or "",
@@ -98,10 +100,13 @@ def markers(gh: WriteClient, pr_number: int, app_login: str) -> list[dict]:
         if (item.get("user") or {}).get("login") != app_login:
             continue
         ts = item.get("created_at") or item.get("submitted_at") or ""
-        for m in MARKER.finditer(item.get("body") or ""):
+        lines = (item.get("body") or "").strip().splitlines()
+        if lines and (match := MARKER.fullmatch(lines[-1])):
             try:
-                items.append((ts, json.loads(m.group(1))))
-            except ValueError:
+                mark = json.loads(match.group(1))
+                if re.fullmatch(r"[0-9a-f]{40}", mark.get("sha") or ""):
+                    items.append((ts, mark))
+            except (ValueError, AttributeError, TypeError):
                 pass
     return [m for _, m in sorted(items, key=lambda x: x[0])]
 
@@ -136,6 +141,10 @@ def restore_state(store: Store, key: str, task: TaskRef, marks: list[dict]) -> s
     return store.task(key).stage
 
 
+def safe_model_text(text: str) -> str:
+    return (text or "").replace("<!--", "&lt;!--").replace("-->", "--&gt;")
+
+
 def handover(stage: str, peer: Peer, sha: str, outcome: str, o: AgentOutcome,
              cost: float) -> str:
     marker = json.dumps({"stage": stage, "peer": peer.id, "vendor": peer.vendor,
@@ -145,8 +154,8 @@ def handover(stage: str, peer: Peer, sha: str, outcome: str, o: AgentOutcome,
     role = {"build": "Builder", "improve": "Independent improver",
             "verify": "Final verifier"}[MODE[stage]]
     return (f"**{role}** · `{peer.id}` ({peer.vendor}) · outcome **{outcome}** · "
-            f"commit `{sha[:12]}`\n\n{o.summary or '(no summary)'}\n\n"
-            f"**Uncertainty:** {o.uncertainty or 'none stated'}\n\n"
+            f"commit `{sha[:12]}`\n\n{safe_model_text(o.summary) or '(no summary)'}\n\n"
+            f"**Uncertainty:** {safe_model_text(o.uncertainty) or 'none stated'}\n\n"
             f"**Tests:** {'passed' if o.tests_passed else 'failed or not run'} "
             f"(the runtime ran them itself)\n\n**Steps:** {o.steps} · "
             f"**Estimated cost:** ${cost:.4f}\n\n"
@@ -243,7 +252,9 @@ class TaskRunner:
             self.events.append({"stage": job.stage, "vendor": provider.vendor,
                                 "status": o.status, "steps": o.steps, "edits": o.edits,
                                 "tests_passed": o.tests_passed,
-                                "estimated_usd": round(o.cost_usd, 4)})
+                                "estimated_usd": round(o.cost_usd, 4),
+                                "failure": ("agent reported a failure" if self.project and o.failure
+                                            else o.failure)})
             result = self._publish(task, job, provider, ws, o)
             outcome = result.outcome
             return result
@@ -275,7 +286,7 @@ class TaskRunner:
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {
                     "body": f"`{peer.id}` ({peer.vendor}) could not complete "
-                            f"{MODE[job.stage]}: {o.failure or o.summary}"})
+                            f"{MODE[job.stage]}: {safe_model_text(o.failure or o.summary)}"})
             return Result(ERROR, summary=o.status)
         sha = job.head_sha
         if MODE[job.stage] in ("build", "improve") and ws.changed():
@@ -406,92 +417,4 @@ def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str
         gate = merge_gate(gh, store, key, task)
         out.update({"merge_checks": gate["checks"], "ready_for_cto": gate["ready_for_cto"]})
     out["stage_at_end"] = store.task(key).stage
-    return out
-
-
-def project_tasks(gh: WriteClient, project: Project, issue_number: int | None) -> list[dict]:
-    """Only ready, explicitly labelled issues enter the paid queue."""
-    if issue_number:
-        candidates = [gh.get(f"{gh.base}/issues/{issue_number}")]
-    else:
-        candidates = []
-        for page in range(1, 11):
-            batch = gh.get(f"{gh.base}/issues?labels=agent-task,ready&state=open"
-                           f"&per_page=100&page={page}")
-            candidates.extend(batch)
-            if len(batch) < 100:
-                break
-        else:
-            raise AppAuthError("queue exceeds bounded discovery; select an issue explicitly")
-    return [i for i in candidates if i["state"] == "open" and "pull_request" not in i
-            and {TASK_LABEL, "ready"} <= {label["name"] for label in i["labels"]}
-            and not BLOCKED_LABELS & {label["name"] for label in i["labels"]}
-            and not (i.get("assignees") or [])]
-
-
-def advance_project(gh: WriteClient, providers: list[Provider], store: Store, login: str,
-                    project: Project, issue_number: int | None, slots: int,
-                    max_steps: int, ci_timeout: int, allow_local: bool = False,
-                    ci_grace: float = 180, sleep=time.sleep, clone_url: str | None = None) -> dict:
-    """One bounded dispatch pass with a shared lease and spend ledger."""
-    if gh.repo.lower() != project.repository.lower():
-        raise AppAuthError("write client does not match project")
-    if store.stopped() or open_flag(gh, "team:stop"):
-        return {"stopped": True}
-    if len({provider.vendor for provider in providers}) < 3:
-        raise AppAuthError("three distinct underlying vendors required")
-    tasks, keys = {}, {}
-    for issue in project_tasks(gh, project, issue_number):
-        task = task_ref(gh, issue, project.base_branch)
-        key = project.key(task.issue)
-        if task.pr and (task.pr.get("user") or {}).get("login") != login:
-            continue
-        if task_held(gh, task):
-            continue
-        dependencies = []
-        for number in sorted({int(n) for n in re.findall(r"\bdepends on #(\d+)",
-                                                        task.body, re.I)}):
-            dep = gh.get(f"{gh.base}/issues/{number}")
-            if "pull_request" in dep or dep["state"] != "closed" or dep.get("state_reason") != "completed":
-                dependencies.append(project.key(number))
-        store.upsert_task(key)
-        store._tx(lambda db: db.execute("UPDATE tasks SET depends_on=? WHERE key=?",
-                                       (json.dumps(dependencies), key)))
-        restore_state(store, key, task, markers(gh, task.pr["number"], login) if task.pr else [])
-        tasks[key] = task
-        keys[key] = int("priority" in {label["name"] for label in issue["labels"]})
-    out = {"eligible_tasks": len(tasks), "dispatched": 0}
-    if not tasks:
-        return out
-
-    slots = min(slots, len(tasks))
-    url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
-    runner = TaskRunner(gh, providers, store, login, url,
-                        max_steps, allow_local, project)
-    runner.peers = []
-
-    def worker(provider):
-        async def run(job):
-            return await runner.worker(provider, tasks[job.key])(job)
-        return run
-
-    for index in range(max(slots, len(providers))):
-        provider = providers[index % len(providers)]
-        runner.peers.append(Peer(f"peer-{index + 1}-{provider.name}", provider.vendor,
-                                 worker(provider)))
-    metrics = asyncio.run(Dispatcher(store, runner.peers, concurrency=slots,
-                                     job_timeout=3000, keys=keys).run())
-    out.update(dispatched=metrics.dispatched, errors=metrics.errors,
-               agent_events=runner.events)
-    gates = []
-    for key, task in tasks.items():
-        state = store.task(key)
-        if state.stage not in (AWAITING_CI, MERGE_READY) or not task.pr:
-            continue
-        pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
-        ci = wait_for_ci(gh, store, pr["head"]["sha"], timeout=ci_timeout,
-                         grace=ci_grace, sleep=sleep, required=project.checks)
-        gate = merge_gate(gh, store, key, task, project) if ci == "success" else {}
-        gates.append({"ci": ci, **gate})
-    out["handoffs"] = gates
     return out

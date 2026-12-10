@@ -66,41 +66,78 @@ latency. Cached and reasoning counts are shown separately as provider-reported
 subtotals. No prompts, tool payloads, raw responses or credentials are stored.
 GenAI attribute mapping targets schema `1.37.0`; this MVP stores records locally.
 
-## Project dispatch
+## One-task Ledger’s Lab pilot
 
-The existing Caliber workflow remains available. `project-dispatch` supports an
-explicit project, an optional issue number, and 10 simultaneous functions by
-default. Set `--slots` from 1 to 50, subject to eligible workload and atomic
-budget reservations. Each authorised route has a target repository, base
-branch and required checks. Jobs request build, improvement or verification
-and are claimed by interchangeable peers, with a different underlying vendor
-required for each stage. The runtime can open a PR or submit evidence as a
-comment. A maintainer owns approval and merge.
+The hosted job is manual, runs only on `main`, and uses the
+`ledgerslab-paid-dispatch` environment and concurrency group. Its paid mode
+requires `LEDGERSLAB_DISPATCH_ENABLED=true`. The existing Caliber workflows use
+their own environment, credentials and group. The initial pilot allows one
+Ledger’s Lab documentation task and writes Markdown under `docs/`. Agents
+cannot edit workflow, runtime, tests or dependency controls through this route.
 
-- Configure the selected route's `*_APP_ID`, `*_APP_PRIVATE_KEY`,
-  `*_INSTALLATION_ID` and repository with the narrowly scoped GitHub App. The
-  workflow uses its own repository for Ledger’s Lab. Arena additionally
-  requires explicit authorisation, base branch and required check names.
-- Configure the three provider keys and confirm provider hard spend limits.
-  Set `LEDGERSLAB_BUDGET` with a positive `total_usd`; the same SQLite ledger
-  also enforces per-task or per-provider limits when supplied.
-- Run the reviewed workflow from the default branch after configuring the
-  `paid-pilot` environment and setting `LEDGERSLAB_DISPATCH_ENABLED=true`.
-  Ledger’s Lab receives dispatch on the second of the `agent-task` and
-  `ready` labels, or by manual dispatch. Give an eligible issue `priority`
-  to move it ahead of peers in the same stage. Existing holds, dependencies,
-  stop switches and independent commit-specific review still apply.
-- Ledger’s Lab builds a test image from reviewed requirements. For the other
-  routes, configure the corresponding `*_TEST_IMAGE_REF` as an authorised,
-  digest-pinned image with the project's test dependencies. For local CLI
-  runs supply the local Docker image ID as `*_TEST_IMAGE`. Tests of agent edits
-  run offline with a read-only checkout and no credentials in the container.
-- A hosted dispatch gets an ephemeral ledger and a per-run application budget.
-  A persistent worker can run the CLI against its private shared ledger for
-  cumulative limits, history, and live heartbeats. GitHub Actions run and check
-  evidence stays available even when the ephemeral ledger is gone.
+### Provision before preflight
 
-The later instrumented optimisation stage still needs a durable private
-collector, deployment events for DORA metrics, provider billing reconciliation,
-alert routing, and a reviewed benchmark and promotion process. Missing sources
-must remain visible in the dashboard until connected.
+1. Require two independent human approvals, stale-approval dismissal and the
+   GitHub Actions `tests` check on `main` with an active ruleset and no bypass
+   actors. Require a reviewer in `ledgerslab-paid-dispatch`, prevent self-review,
+   disable environment admin bypass and restrict deployments to `main`.
+2. Install a dedicated GitHub App on Ledger’s Lab only. Set the pilot App and
+   installation IDs and the pilot App private key in that environment. The App
+   needs scoped Contents, Issues and PR write access and Checks read access.
+   If the ruleset API withholds bypass metadata from this installation, stop
+   preflight and arrange access to verifiable policy metadata. Keep an
+   independently generated 32-byte-or-longer `LEDGERSLAB_PILOT_HANDOVER_KEY`
+   secret for the lifetime of the pilot. Rotating it during a task invalidates
+   its handoffs and requires human recovery.
+3. Set `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` to the numeric IDs of authorised
+   human collaborators. Set `LEDGERSLAB_PILOT_MODELS` to three approved
+   OpenRouter model IDs from distinct underlying vendors. Set
+   `LEDGERSLAB_PILOT_KEY_LABEL` and `LEDGERSLAB_PILOT_OPENROUTER_KEY` to a
+   dedicated key with a label starting with `ledgerslab-pilot-`, a finite
+   non-resetting USD cap and BYOK charges included in the cap. Set
+   `LEDGERSLAB_PILOT_BUDGET` to a positive JSON `total_usd` no lower than the
+   provider cap. Keep the existing Caliber payment credentials separate.
+
+The hosted pilot relies on the provider's cumulative key cap across runs and a
+per-run SQLite reservation ledger. It verifies key metadata before every paid
+request. Standard direct OpenAI and Anthropic API credentials do not expose
+verified hard-cap evidence to this runtime. This pilot uses one billing
+credential for all three distinct model vendors. It does not inherit direct
+provider keys or route around the cap. Passing mock billing tests proves the
+fail-closed behaviour. Passing a live preflight requires the configured
+dedicated key to report the expected cap.
+
+### Run after independent approval and merge
+
+1. Select one new, small documentation issue authored by an authorised human.
+   Require `agent-task` and `ready`; issue #8 is excluded. Review its exact
+   title and body, then compute the approval digest from the GitHub response.
+
+   ```bash
+   gh api repos/AJ78607860/ledgerslab/issues/ISSUE_NUMBER |
+     python -c 'import json, sys; from runtime.handover import task_digest; print(task_digest("AJ78607860/ledgerslab", json.load(sys.stdin)))'
+   ```
+
+2. Dispatch `project-dispatch` in `preflight` mode with the issue and digest.
+   Have the environment reviewer cross-check both against the approved task.
+   Preflight checks authorisation, repository protections and billing metadata
+   without inference. Keep paid mode disabled until preflight passes.
+3. Enable the workflow only for the approved pilot, then dispatch `advance`
+   with the same inputs. GitHub approval is required per run. The agent opens
+   a draft, an independent vendor improves it, and a third vendor verifies the
+   exact head. The workflow allows up to 20 minutes for CI. If CI is still
+   pending, approve a fresh run with the same issue and digest. It replays the
+   signed verification and resumes CI without initialising model providers.
+4. After the exact-head CI handoff appears on the draft, a maintainer reviews
+   the evidence, marks the PR ready and obtains independent human approvals.
+   Only a human merges. Turn off paid dispatch after the one-task pilot.
+
+Each function records a signed intent before any model call, so a retry keeps
+its original vendor and consumes a bounded attempt. An edit to the approved
+issue or an unsigned branch head stops the pilot. If a runner dies after
+pushing and before recording the signed result, a maintainer must review the
+unattributed branch before any restart. The agent cannot adopt it, overwrite
+it or claim its verification.
+
+Elastic capacity and evaluation are tracked in #10. Persistent fleet
+telemetry and dashboard coverage are tracked in #12.
