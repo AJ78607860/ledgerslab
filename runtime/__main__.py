@@ -167,6 +167,17 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_recon(args) -> int:
+    from .recon import recon
+    report, client = _app_client()
+    if not report.read_only_verified or client is None:
+        _emit({"read_only_verified": False, "error": report.error})
+        return 2
+    repo = os.environ.get("CALIBER_REPOSITORY") or client.repositories()[0]["full_name"]
+    _emit(recon(client, repo))
+    return 0
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -203,6 +214,8 @@ def main(argv=None) -> int:
                    help="none queues events only; simulated uses fake workers")
     s.add_argument("--peers-count", type=int, default=5)
     s.set_defaults(fn=cmd_serve)
+    sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
+        fn=cmd_recon)
     sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
     sub.add_parser("provider-limits",
                    help="check provider hard spending limits").set_defaults(fn=cmd_limits)

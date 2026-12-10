@@ -13,7 +13,8 @@ TOKEN = "ghs_syntheticinstallationtoken000"
 
 class FakeGitHub:
     def __init__(self, installs=None, token_perms=None, repos=("synthetic-org/synthetic-repo",),
-                 prs=(), reviews=None, checks=None, diff="+print('hello')\n"):
+                 prs=(), reviews=None, checks=None, diff="+print('hello')\n",
+                 files=("AGENTS.md", "pyproject.toml"), issues=()):
         self.installs = installs if installs is not None else [
             {"id": 424242, "permissions": {"metadata": "read", "contents": "read",
                                            "pull_requests": "read", "checks": "read"}}]
@@ -23,6 +24,8 @@ class FakeGitHub:
         self.reviews = reviews or {}
         self.checks = checks or {}
         self.diff = diff
+        self.files = set(files)
+        self.issues = list(issues)
         self.calls = []
 
     def __call__(self, method, url, headers, body, timeout):
@@ -42,7 +45,22 @@ class FakeGitHub:
             return 200, json.dumps({"repositories": [{"full_name": r} for r in self.repos]}).encode()
         parts = path.split("/")
         if len(parts) == 4 and parts[1] == "repos":
-            return 200, json.dumps({"full_name": f"{parts[2]}/{parts[3]}"}).encode()
+            return 200, json.dumps({"full_name": f"{parts[2]}/{parts[3]}",
+                                    "default_branch": "main", "size": 2048,
+                                    "allow_squash_merge": True}).encode()
+        if path.endswith("/languages"):
+            return 200, json.dumps({"Python": 900, "TypeScript": 100}).encode()
+        if "/branches/" in path:
+            return 200, json.dumps({"name": "main", "protected": True}).encode()
+        if "/contents/" in path:
+            rel = path.split("/contents/", 1)[1]
+            if rel == ".github/workflows":
+                return 200, json.dumps([{"name": "ci.yml"}]).encode()
+            if rel in self.files:
+                return 200, json.dumps({"path": rel}).encode()
+            return 404, b"{}"
+        if path.endswith("/issues"):
+            return 200, json.dumps(self.issues).encode()
         if path.endswith("/pulls"):
             return 200, json.dumps(self.prs).encode()
         if "/pulls/" in path and path.endswith("/reviews"):
