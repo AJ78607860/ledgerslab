@@ -569,3 +569,32 @@ def test_persistent_dispatcher_resumes_after_an_execution_pause_clears(tmp_path)
         await asyncio.wait_for(runner, 5)
         return disp.metrics
     assert run(scenario()).completed == 3
+
+
+def test_model_refusal_does_not_stop_other_authorised_peers(tmp_path):
+    c = control(tmp_path, enabled(), {"model": "openrouter/vendor-b/model-2", "enabled": False})
+    store = Store()
+    store.upsert_task("synthetic/lab#8")
+    b = budget(store, c)
+    ran = []
+
+    def worker(model):
+        async def run_job(job):
+            ran.append(model)
+            await asyncio.to_thread(b.reserve, "openrouter", model, "x", 0, job.key)
+            return Result(PASS, sha="b" * 40)
+        return run_job
+    peers = [Peer("p-disabled", "vendor-b", worker("vendor-b/model-2")),
+             Peer("p-enabled", "vendor-a", worker("vendor-a/model-1"))]
+    run(Dispatcher(store, peers, concurrency=1, control=gate(c)).run())
+    assert "vendor-a/model-1" in ran
+    assert store.task("synthetic/lab#8").stage != READY
+    # Task-wide refusals still hold the task for every peer.
+    c.update({"llm_stop": True}, "admin", "stop", None)
+    store = Store()
+    store.upsert_task("synthetic/lab#9")
+    b = budget(store, c)
+    ran.clear()
+    m = run(Dispatcher(store, peers, control=gate(c)).run())
+    assert len(ran) == 1 and m.control_releases == 1
+    assert store.task("synthetic/lab#9").stage == READY

@@ -49,6 +49,9 @@ class Peer:
 
 _FROM_ENV = object()
 CONTROL_RECHECK_SECONDS = 30.0
+# Refusals specific to the refused peer's model, provider or identity.
+PEER_SCOPES = ("model:", "agent:", "budget:model:", "budget:provider:", "budget:agent:",
+               "limit:request")
 
 
 @dataclass
@@ -83,7 +86,9 @@ class Dispatcher:
         # Tasks released by a request-level control (all-LLM switch, disabled
         # model, budget): not claimed again before this time, so the
         # dispatcher can go quiescent or recheck instead of spinning or hanging.
-        self._held: dict[str, float] = {}
+        # Keyed by (task, peer id); peer None means the hold applies to every
+        # peer (task-wide switches and budgets).
+        self._held: dict[tuple[str, str | None], float] = {}
         self.control_recheck = CONTROL_RECHECK_SECONDS
         self.metrics = Metrics()
         self._events = {p.id: asyncio.Event() for p in peers}
@@ -106,12 +111,14 @@ class Dispatcher:
     def _agent_blocked(self, peer: Peer) -> bool:
         return self.control is not None and self.control.execution_block(agent=peer.id) is not None
 
-    def _task_blocked(self, key: str) -> bool:
-        held = self._held.get(key)
-        if held is not None:
-            if self.store.clock() < held:
-                return True
-            del self._held[key]
+    def _task_blocked(self, key: str, peer_id: str | None = None) -> bool:
+        now = self.store.clock()
+        for scope in ((key, None), (key, peer_id)):
+            held = self._held.get(scope)
+            if held is not None:
+                if now < held:
+                    return True
+                del self._held[scope]
         return self.control is not None and self.control.task_blocked(key)
 
     def _next_recheck(self) -> float | None:
@@ -122,7 +129,8 @@ class Dispatcher:
             return False
         if self._agent_blocked(peer):
             return False
-        claim = self.store.claim(peer.id, peer.vendor, self.keys, self._task_blocked)
+        claim = self.store.claim(peer.id, peer.vendor, self.keys,
+                                 lambda key: self._task_blocked(key, peer.id))
         if claim is None:
             return False
         self.metrics.dispatched += 1
@@ -139,7 +147,10 @@ class Dispatcher:
             # An administrator switch, not a failure: give the lease back
             # without consuming a retry, and acknowledge the cancellation.
             self.store.release(claim, exc.reason)
-            self._held[claim.key] = self.store.clock() + self.control_recheck
+            # A refusal tied to this peer's model or identity must not stop
+            # other authorised peers from taking the task.
+            holder = peer.id if exc.scope.startswith(PEER_SCOPES) else None
+            self._held[(claim.key, holder)] = self.store.clock() + self.control_recheck
             self.metrics.control_releases += 1
             self._acknowledge(exc.scope, peer.id)
             return False
@@ -250,7 +261,7 @@ class Dispatcher:
             return False
         return any((self.keys is None or r[0] in self.keys)
                    and set(json.loads(r[1])) <= done
-                   and not self._task_blocked(r[0]) for r in rows)
+                   and not self._task_blocked(r[0], peer.id) for r in rows)
 
 
 def blocked_tasks(store: Store, peers: list[Peer]) -> list[str]:
