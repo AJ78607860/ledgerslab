@@ -314,6 +314,37 @@ def test_paid_models_fail_closed_on_unverified_provider_cap(unsafe):
         pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(weekly_usd=250)), transport)
 
 
+def test_current_key_endpoint_reports_a_masked_label_for_the_key_in_use():
+    # GET /api/v1/key returns ``label`` as a masked copy of the key (no ``name``),
+    # so the display name "AJ-Finance 2" can never match it directly.
+    key = "sk-or-v1-120" + "0" * 49 + "7a3"
+    env = {**pilot_env(), "LEDGERSLAB_PILOT_OPENROUTER_KEY": key,
+           "LEDGERSLAB_PILOT_KEY_LABEL": "AJ-Finance 2"}
+
+    def transport_for(label):
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/key"):
+                return 200, json.dumps({"data": {**SAFE_KEY, "label": label}}).encode()
+            return 200, json.dumps({"data": []}).encode()
+        return transport
+    for label in ("sk-or-v1-120...7a3", "sk-or-v1-120...07a3"):
+        with pytest.raises(ProviderError, match="model pricing"):  # past the cap check
+            pilot_providers(env, Budget(Store(), BudgetPolicy(weekly_usd=250)), transport_for(label))
+    for label in ("sk-or-v1-999...7a3", "sk-or-v1-120...abc", "AJ-Finance", "sk-or-v1-120..7a3"):
+        with pytest.raises(ProviderError, match="does not match LEDGERSLAB_PILOT_KEY_LABEL"):
+            pilot_providers(env, Budget(Store(), BudgetPolicy(weekly_usd=250)), transport_for(label))
+
+
+@pytest.mark.parametrize("unsafe,reason", [
+    ({"limit": None}, "no positive credit limit"), ({"limit": 251}, "above the configured weekly"),
+    ({"limit_reset": "monthly"}, "reset weekly or never"), ({"usage_weekly": None}, "usage_weekly"),
+    ({"byok_usage_weekly": None}, "byok_usage_weekly"), ({"limit_remaining": 300}, "limit_remaining"),
+    ({"is_management_key": True}, "management")])
+def test_cap_failures_name_the_failed_check(unsafe, reason):
+    with pytest.raises(ProviderError, match=reason):
+        weekly_remaining({**SAFE_KEY, **unsafe}, 250)
+
+
 def test_key_may_be_identified_by_name_but_never_by_a_different_label():
     def transport(method, url, headers, body, timeout):
         if url.endswith("/key"):
