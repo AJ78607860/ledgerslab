@@ -48,6 +48,10 @@ class FakeGitHub:
             return 200, json.dumps({"full_name": f"{parts[2]}/{parts[3]}",
                                     "default_branch": "main", "size": 2048,
                                     "allow_squash_merge": True}).encode()
+        if "/git/trees/" in path:
+            return 200, json.dumps({"truncated": False, "tree": [
+                {"path": p, "type": "blob"} for p in sorted(self.files)
+                + ["app/tests/test_ledger.py", "docs/ENGINEERING_RULES.md"]]}).encode()
         if path.endswith("/languages"):
             return 200, json.dumps({"Python": 900, "TypeScript": 100}).encode()
         if "/branches/" in path:

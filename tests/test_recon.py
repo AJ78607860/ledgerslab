@@ -17,3 +17,11 @@ def test_recon_reports_only_safe_metadata():
     text = json.dumps(r)
     assert "secret title" not in text and "synthetic" not in text
     assert {m for m, p, _ in gh.calls if not p.startswith("/app")} == {"GET"}
+
+
+def test_recon_tree_counts():
+    _, client = verify_readonly(GitHubApp("1", PEM, transport=FakeGitHub()))
+    r = recon(client, "synthetic-org/synthetic-repo")
+    assert r["python_test_files"] == 1 and r["rules_like_markdown_files"] == 2
+    assert r["marker_counts_anywhere"]["AGENTS.md"] == 1
+    assert "ENGINEERING" not in json.dumps(r)
