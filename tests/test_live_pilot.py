@@ -448,6 +448,10 @@ def test_caliber_paid_dispatch_stays_off_until_activation():
                                    "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "11"})
     assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
                                "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "22"})
+    for missing in ({"CALIBER_APP_ID": "22"}, {"LEDGERSLAB_PILOT_APP_ID": "11"}):
+        with pytest.raises(AppAuthError, match="App separation"):
+            assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                                       **missing})
 
 
 def test_caliber_environment_is_read_from_the_running_repository():

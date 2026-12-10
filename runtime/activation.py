@@ -36,7 +36,11 @@ def assert_caliber_activation(env) -> None:
         raise AppAuthError("Caliber paid dispatch requires its protected environment")
     pilot = (env.get("LEDGERSLAB_PILOT_APP_ID") or "").strip()
     caliber = (env.get("CALIBER_APP_ID") or "").strip()
-    if pilot and caliber and pilot == caliber:
+    if not pilot or not caliber:
+        # Both ids must be known, or the separation below cannot be checked.
+        raise AppAuthError("Caliber activation requires both LEDGERSLAB_PILOT_APP_ID and "
+                           "CALIBER_APP_ID so App separation can be verified")
+    if pilot == caliber:
         raise AppAuthError("Caliber must use a different GitHub App from the Ledger's Lab pilot")
 
 

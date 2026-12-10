@@ -395,16 +395,26 @@ def apply_change(state: dict, change: dict) -> dict:
 
 # ----------------------------------------------------- GitHub-backed source ---
 
-def sign(state: dict, version: int, key: bytes) -> str:
-    body = json.dumps({"version": version, "state": state}, sort_keys=True,
-                      separators=(",", ":")).encode()
+def sign(state: dict, version: int, key: bytes, issued_at: float) -> str:
+    # The issue time is signed, so a re-posted old record keeps its old time
+    # and cannot become the newest one (replay of an earlier "running" state).
+    body = json.dumps({"version": version, "state": state, "issued_at": issued_at},
+                      sort_keys=True, separators=(",", ":")).encode()
     return hmac.new(key, body, hashlib.sha256).hexdigest()
 
 
-def control_comment(state: dict, version: int, key: bytes, reason: str) -> str:
-    record = {"version": version, "state": state, "sig": sign(state, version, key)}
+def control_comment(state: dict, version: int, key: bytes, reason: str,
+                    issued_at: float | None = None) -> str:
+    issued_at = round(time.time() if issued_at is None else issued_at, 6)
+    record = {"version": version, "state": state, "issued_at": issued_at,
+              "sig": sign(state, version, key, issued_at)}
     return (f"Control change v{version}: {reason[:200]}\n\n"
             f"<!-- ledgerslab-control {json.dumps(record, sort_keys=True)} -->")
+
+
+def utc_timestamp(text: str) -> float:
+    """UTC ISO timestamp to epoch seconds."""
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
 
 
 class GitHubControlSource:
@@ -414,9 +424,10 @@ class GitHubControlSource:
     the agents' App (which can comment) cannot forge or relax controls. The
     issue must be locked (only collaborators can comment), and every page of
     comments must be read: if the page limit is reached the source fails
-    closed rather than miss a newer record. The newest valid record by
-    comment time wins, so a rebuilt dashboard store (whose version numbers
-    restart) still takes effect. The record is cached for ``ttl`` seconds; if
+    closed rather than miss a newer record. The record with the newest
+    *signed* issue time wins: a rebuilt dashboard store (whose version numbers
+    restart) still takes effect, and re-posting an old signed record cannot
+    replace a newer one. The record is cached for ``ttl`` seconds; if
     it cannot be refreshed within ``max_age`` seconds the source fails closed.
     """
     MAX_PAGES = 20
@@ -452,12 +463,13 @@ class GitHubControlSource:
                     try:
                         rec = json.loads(m.group(1))
                         version, state = int(rec["version"]), validate(rec["state"])
+                        issued_at = float(rec["issued_at"])
                     except (ValueError, KeyError, TypeError):
                         continue
                     if not hmac.compare_digest(str(rec.get("sig", "")),
-                                               sign(state, version, self.key)):
+                                               sign(state, version, self.key, issued_at)):
                         continue
-                    order = (str(c.get("created_at") or ""), int(c.get("id") or 0), version)
+                    order = (issued_at, version)
                     if best is None or order > best[0]:
                         best = (order, version, state)
             if len(items) < 100:

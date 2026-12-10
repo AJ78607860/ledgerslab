@@ -258,9 +258,11 @@ class Comments:
         return self.items if "page=1" in path and "page=1" == path.rsplit("&", 1)[-1] else []
 
 
-def comment(state, version, key, user=1, at="2026-12-10T10:00:00Z", cid=1):
+def comment(state, version, key, user=1, at="2026-12-10T10:00:00Z", cid=1, issued=None):
+    from runtime.control import utc_timestamp
     return {"id": cid, "user": {"id": user}, "created_at": at,
-            "body": control_comment(state, version, key, "change")}
+            "body": control_comment(state, version, key, "change",
+                                    issued if issued is not None else utc_timestamp(at))}
 
 
 def test_github_source_trusts_only_signed_records_from_administrators():
@@ -608,3 +610,18 @@ def test_expired_holds_are_dropped_even_when_the_task_moved_on(tmp_path):
     assert disp._next_recheck() == 130.0
     clock[0] = 131.0  # the task has since moved to awaiting:ci; nothing else clears it
     assert disp._next_recheck() is None and disp._held == {}
+
+
+def test_replayed_old_record_cannot_lift_a_newer_stop():
+    from runtime.control import default_state
+    key = b"k" * 32
+    running = comment(default_state(), 3, key, at="2026-12-10T10:00:00Z", cid=1)
+    stop = comment(dict(default_state(), master_stop=True), 4, key,
+                   at="2026-12-10T11:00:00Z", cid=2)
+    replay = {**running, "id": 3, "created_at": "2026-12-10T12:00:00Z"}  # same signed body
+    src = GitHubControlSource(Comments([running, stop, replay]), "synthetic/lab", 5, {1}, key)
+    assert src.current() == (4, dict(default_state(), master_stop=True))
+    # A tampered issue time breaks the signature, so it is ignored.
+    tampered = dict(running, id=4, body=running["body"].replace('"issued_at": ', '"issued_at": 9'))
+    src = GitHubControlSource(Comments([stop, tampered]), "synthetic/lab", 5, {1}, key)
+    assert src.current()[0] == 4
