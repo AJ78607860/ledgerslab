@@ -144,6 +144,46 @@ class GitHubApp:
         return InstallationClient(resp["token"], perms, self.transport)
 
 
+WRITE_REQUIRED = ("contents", "pull_requests", "issues")
+WRITE_SCOPES = {"metadata": "read", "contents": "write", "pull_requests": "write",
+                "issues": "write", "checks": "read", "statuses": "read"}
+
+
+def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
+    installs = app.installations()
+    if installation_id:
+        chosen = [i for i in installs if str(i.get("id")) == str(installation_id).strip()]
+    else:
+        chosen = installs if len(installs) == 1 else []
+    if len(chosen) != 1:
+        raise AppAuthError("could not select exactly one installation")
+    return chosen[0]
+
+
+def write_client(app: "GitHubApp", installation: dict, repo_full: str) -> "WriteClient":
+    """Token scoped to one repository with only the write permissions the
+    agents need. Workflow, administration and secret permissions are never
+    requested and the token is refused if it carries any of them."""
+    granted = installation.get("permissions") or {}
+    missing = [k for k in WRITE_REQUIRED if granted.get(k) != "write"]
+    if missing:
+        raise AppAuthError("App lacks write permission: " + ", ".join(sorted(missing)))
+    wanted = {k: v for k, v in WRITE_SCOPES.items() if k in granted}
+    resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
+                     app._jwt(), body={"permissions": wanted,
+                                       "repositories": [repo_full.split("/", 1)[1]]})
+    perms = resp.get("permissions") or {}
+    extra = sorted(k for k, v in perms.items()
+                   if v not in READ_LEVELS and WRITE_SCOPES.get(k) != "write")
+    if extra:
+        raise AppAuthError("token carries unexpected write permissions: " + ", ".join(extra))
+    repos = resp.get("repositories")
+    if repos is not None and [r.get("full_name", "").lower() for r in repos] != [
+            repo_full.lower()]:
+        raise AppAuthError("token not restricted to the target repository")
+    return WriteClient(resp["token"], perms, app.transport, repo_full)
+
+
 class InstallationClient:
     """Read-only GitHub client. Only GET requests are possible."""
 
@@ -264,3 +304,45 @@ def verify_readonly(app: GitHubApp, installation_id: str | None = None,
     except Exception as exc:  # report type only; messages may echo data
         v.error = type(exc).__name__
     return v, client
+
+
+class WriteClient(InstallationClient):
+    """Write access limited to an allow-list of endpoints on one repository:
+    open a pull request, comment, post a non-approving review, and add labels."""
+
+    ALLOWED = (
+        ("POST", re.compile(r"^/pulls$")),
+        ("POST", re.compile(r"^/issues/\d+/comments$")),
+        ("POST", re.compile(r"^/pulls/\d+/reviews$")),
+        ("POST", re.compile(r"^/issues/\d+/labels$")),
+    )
+
+    def __init__(self, token, permissions, transport, repo_full):
+        super().__init__(token, permissions, transport)
+        self.repo = repo_full
+        self.base = self.repo_path(repo_full)
+
+    def __repr__(self):
+        return "WriteClient(<redacted>)"
+
+    def write(self, method: str, rel: str, body: dict):
+        if not any(m == method and pat.match(rel) for m, pat in self.ALLOWED):
+            raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
+        if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
+            raise AppAuthError("agents may not approve or request changes as reviews")
+        headers = {"Authorization": f"token {self._token}",
+                   "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",
+                   "Content-Type": "application/json"}
+        status, raw = self.transport(method, API + self.base + rel, headers,
+                                     json.dumps(body).encode(), 30.0)
+        if status >= 400:
+            raise AppAuthError(f"GitHub {method} returned HTTP {status}")
+        return json.loads(raw) if raw else {}
+
+    def git_auth_header(self) -> str:
+        cred = base64.b64encode(f"x-access-token:{self._token}".encode()).decode()
+        return f"AUTHORIZATION: basic {cred}"
+
+    def secret_values(self) -> list[str]:
+        return [self._token, base64.b64encode(f"x-access-token:{self._token}".encode()).decode()]

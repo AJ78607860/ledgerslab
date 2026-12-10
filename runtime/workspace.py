@@ -1,0 +1,175 @@
+"""Isolated git workspace for one agent job.
+
+All file operations are confined to the checkout. Paths under .git and
+.github are read-only to agents, so CI definitions cannot be changed.
+Git credentials are passed as a per-command header, never written to disk
+or the remote URL, and command output is masked before it is returned.
+"""
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+PROTECTED_PREFIXES = (".git/", ".github/")
+MAX_FILE_BYTES = 400_000
+MAX_OUTPUT = 6_000
+
+
+class WorkspaceError(Exception):
+    pass
+
+
+class Workspace:
+    def __init__(self, root: Path, secrets: list[str] | None = None,
+                 auth_header: str | None = None):
+        self.root = Path(root).resolve()
+        self.secrets = [s for s in (secrets or []) if s]
+        self.auth_header = auth_header
+
+    # -- process helpers --------------------------------------------------
+    def mask(self, text: str) -> str:
+        for s in self.secrets:
+            text = text.replace(s, "[REDACTED]")
+        return text
+
+    def _git(self, *args, cwd: Path | None = None, check: bool = True,
+             auth: bool = False) -> str:
+        cmd = ["git"]
+        if auth and self.auth_header:
+            cmd += ["-c", f"http.extraheader={self.auth_header}"]
+        cmd += list(args)
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        p = subprocess.run(cmd, cwd=cwd or self.root, capture_output=True, text=True,
+                           env=env, timeout=600)
+        out = self.mask((p.stdout or "") + (p.stderr or ""))
+        if check and p.returncode != 0:
+            raise WorkspaceError(f"git {args[0]} failed: {out[-300:]}")
+        return out
+
+    @classmethod
+    def clone(cls, url: str, branch: str | None, auth_header: str | None,
+              secrets: list[str], parent: Path | None = None,
+              allow_local: bool = False) -> "Workspace":
+        local = allow_local and Path(url).is_dir()
+        if not local and (not url.startswith("https://") or "@" in url):
+            raise WorkspaceError("clone URL must be https without credentials")
+        root = Path(tempfile.mkdtemp(prefix="ll-ws-", dir=parent))
+        ws = cls(root, secrets, auth_header)
+        args = ["clone", "--depth", "50", "--no-tags"] + (["--no-local"] if local else [])
+        if branch:
+            args += ["--branch", branch]
+        ws._git(*args, url, str(root), cwd=root.parent, auth=True)
+        ws._git("config", "user.name", "ledgerslab-agent")
+        ws._git("config", "user.email", "ledgerslab-agent@users.noreply.github.com")
+        return ws
+
+    def remove(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    # -- sandboxed file access ---------------------------------------------
+    def _path(self, rel: str, write: bool = False) -> Path:
+        rel = (rel or ".").strip().lstrip("/")
+        p = (self.root / rel).resolve()
+        if p != self.root and self.root not in p.parents:
+            raise WorkspaceError("path escapes the workspace")
+        relp = p.relative_to(self.root).as_posix() + ("/" if p.is_dir() else "")
+        if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
+            raise WorkspaceError("path is protected")
+        return p
+
+    def list(self, rel: str = ".") -> str:
+        p = self._path(rel)
+        if not p.is_dir():
+            raise WorkspaceError("not a directory")
+        entries = []
+        for child in sorted(p.iterdir()):
+            if child.name == ".git":
+                continue
+            entries.append(child.name + ("/" if child.is_dir() else
+                                         f"  ({child.stat().st_size} bytes)"))
+        return "\n".join(entries[:400])
+
+    def read(self, rel: str, start: int = 1, lines: int = 400) -> str:
+        p = self._path(rel)
+        if not p.is_file():
+            raise WorkspaceError("not a file")
+        text = p.read_text(errors="replace").splitlines()
+        chunk = text[max(0, start - 1):start - 1 + lines]
+        out = "\n".join(f"{i}\t{line}" for i, line in enumerate(chunk, start))
+        more = len(text) - (start - 1 + len(chunk))
+        return out + (f"\n... {more} more lines" if more > 0 else "")
+
+    def search(self, pattern: str, rel: str = ".") -> str:
+        p = self._path(rel)
+        r = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
+                            str(p)], capture_output=True, text=True, timeout=60)
+        return r.stdout.replace(str(self.root) + "/", "")[:MAX_OUTPUT] or "(no matches)"
+
+    def write(self, rel: str, content: str) -> str:
+        if len(content.encode()) > MAX_FILE_BYTES:
+            raise WorkspaceError("file too large")
+        p = self._path(rel, write=True)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+        return f"wrote {len(content)} characters"
+
+    def replace(self, rel: str, old: str, new: str) -> str:
+        p = self._path(rel, write=True)
+        text = p.read_text()
+        count = text.count(old)
+        if count != 1:
+            raise WorkspaceError(f"old text found {count} times; it must occur exactly once")
+        p.write_text(text.replace(old, new))
+        return "replaced 1 occurrence"
+
+    # -- tests and commits -------------------------------------------------
+    def run(self, command: str, timeout: int = 900) -> tuple[int, str]:
+        env = {k: v for k, v in os.environ.items()
+               if not any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
+        env["CI"] = "true"
+        try:
+            p = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
+                               text=True, env=env, timeout=timeout)
+            out = self.mask((p.stdout or "") + (p.stderr or ""))
+            return p.returncode, out[-MAX_OUTPUT:]
+        except subprocess.TimeoutExpired:
+            return 124, "test command timed out"
+
+    def diff(self, base: str = "HEAD") -> str:
+        self._git("add", "-A")
+        return self._git("diff", "--cached", base)
+
+    def changed(self) -> bool:
+        return bool(self._git("status", "--porcelain").strip())
+
+    def commit_and_push(self, branch: str, message: str, force: bool = False) -> str:
+        self._git("checkout", "-B", branch)
+        self._git("add", "-A")
+        staged = self._git("diff", "--cached", "--name-only").split()
+        if any(f.startswith(PROTECTED_PREFIXES) for f in staged):
+            raise WorkspaceError("refusing to commit protected paths")
+        self._git("commit", "-q", "-m", message)
+        ref = f"{'+' if force else ''}HEAD:refs/heads/{branch}"
+        self._git("push", "-q", "origin", ref, auth=True)
+        return self._git("rev-parse", "HEAD").strip()
+
+    def head(self) -> str:
+        return self._git("rev-parse", "HEAD").strip()
+
+
+def default_test_command(root: Path) -> str:
+    """Caliber-style default: install requirements if present, then pytest."""
+    env_cmd = os.environ.get("CALIBER_TEST_COMMAND")
+    if env_cmd:
+        return env_cmd
+    parts = []
+    for req in sorted(root.rglob("requirements.txt")):
+        if ".git" not in req.parts:
+            parts.append(f"python -m pip install -q -r {shlex.quote(str(req.relative_to(root)))}")
+    parts.append("python -m pip install -q pytest")
+    parts.append("python -m pytest -q")
+    return " && ".join(parts)

@@ -167,6 +167,60 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_recon(args) -> int:
+    from .recon import recon
+    report, client = _app_client()
+    if not report.read_only_verified or client is None:
+        _emit({"read_only_verified": False, "error": report.error})
+        return 2
+    repo = os.environ.get("CALIBER_REPOSITORY") or client.repositories()[0]["full_name"]
+    _emit(recon(client, repo))
+    return 0
+
+
+def cmd_agent(args) -> int:
+    """Advance the one task labelled agent-task as far as the gates allow."""
+    from .caliber import advance
+    from .github_app import select_installation, write_client
+    if _env_stop():
+        _emit({"stopped": True})
+        return 3
+    report, reader = _app_client()
+    if not report.read_only_verified or reader is None:
+        _emit({"read_only_verified": False, "error": report.error})
+        return 2
+    app = GitHubApp(os.environ["CALIBER_APP_ID"], os.environ["CALIBER_APP_PRIVATE_KEY"])
+    repo = os.environ.get("CALIBER_REPOSITORY") or reader.repositories()[0]["full_name"]
+    out: dict = {"read_only_verified": True}
+    try:
+        inst = select_installation(app, os.environ.get("CALIBER_INSTALLATION_ID") or None)
+        gh = write_client(app, inst, repo)
+    except AppAuthError as exc:
+        _emit({**out, "write_access": False, "error": str(exc)})
+        return 2
+    out["write_access"] = True
+    redactor = Redactor(gh.secret_values())
+    logging.getLogger().handlers[0].addFilter(redactor)
+    login = app.app()["slug"] + "[bot]"
+    store = Store(args.state, lease_ttl=3600)
+    budget = Budget(store, BudgetPolicy.from_env())
+    providers = [make_provider(n, budget) for n in ("openai", "anthropic", "openrouter")]
+    for p in providers:
+        if p.name == "anthropic":
+            p.effort = "medium"
+    out["provider_limits"], _ = _limit_guard(providers)
+    try:
+        out.update(advance(gh, providers, store, login, f"https://github.com/{repo}.git",
+                           max_steps=args.max_steps, ci_timeout=args.ci_timeout))
+    except AppAuthError as exc:
+        out["error"] = str(exc)
+        _emit({**out, "usage": budget.usage_report()})
+        return 2
+    out["usage"] = budget.usage_report()
+    _emit(out)
+    return 0 if out.get("stage_at_end") not in (None,) else 2
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -203,6 +257,12 @@ def main(argv=None) -> int:
                    help="none queues events only; simulated uses fake workers")
     s.add_argument("--peers-count", type=int, default=5)
     s.set_defaults(fn=cmd_serve)
+    sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
+        fn=cmd_recon)
+    s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
+    s.add_argument("--max-steps", type=int, default=30)
+    s.add_argument("--ci-timeout", type=int, default=1200)
+    s.set_defaults(fn=cmd_agent)
     sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
     sub.add_parser("provider-limits",
                    help="check provider hard spending limits").set_defaults(fn=cmd_limits)

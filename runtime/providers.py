@@ -47,6 +47,7 @@ class Completion:
     input_tokens: int | None
     output_tokens: int | None
     cost_usd: float | None  # estimate; None when the model has no known price
+    truncated: bool = False  # output hit max_tokens
 
 
 class Redactor(logging.Filter):
@@ -109,20 +110,32 @@ class Provider:
 
     def complete(self, system: str, prompt: str, max_tokens: int = 256,
                  task: str | None = None) -> Completion:
+        return self.chat(system, [{"role": "user", "content": prompt}], max_tokens, task)
+
+    def chat(self, system: str, messages: list[dict], max_tokens: int = 1024,
+             task: str | None = None) -> Completion:
+        """Multi-turn call. ``messages`` alternate user/assistant text turns."""
         if not self._key:
             raise ProviderError(f"{self.key_env} not configured")
-        res = self.budget.reserve(self.name, self.model, system + prompt, max_tokens, task)
+        if not messages or messages[0]["role"] != "user":
+            raise ValueError("conversation must start with a user turn")
+        prompt_text = system + "".join(m["content"] for m in messages)
+        res = self.budget.reserve(self.name, self.model, prompt_text, max_tokens, task)
         try:
-            data = self._request(system, prompt, max_tokens)
+            data = self._request(system, messages, max_tokens)
         except BaseException:
             # The request may have been billed; charge the full reservation.
             self.budget.settle(res, None, None)
             raise
         text, tin, tout = self._parse(data)
         spent = self.budget.settle(res, tin, tout)
-        return Completion(self.name, self.vendor, self.model, text, tin, tout, spent)
+        return Completion(self.name, self.vendor, self.model, text, tin, tout, spent,
+                          self._truncated(data))
 
-    def _request(self, system, prompt, max_tokens) -> dict:
+    def _truncated(self, data) -> bool:
+        return False
+
+    def _request(self, system, messages, max_tokens) -> dict:
         raise NotImplementedError
 
     def _parse(self, data) -> tuple[str, int | None, int | None]:
@@ -132,13 +145,15 @@ class Provider:
 class OpenAIProvider(Provider):
     name, host, key_env = "openai", "api.openai.com", "OPENAI_API_KEY"
 
-    def _request(self, system, prompt, max_tokens):
+    def _request(self, system, messages, max_tokens):
         return self._post("/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"},
                           {"model": self.model, "max_completion_tokens": max_tokens,
-                           "messages": [{"role": "system", "content": system},
-                                        {"role": "user", "content": prompt}]})
+                           "messages": [{"role": "system", "content": system}, *messages]})
+
+    def _truncated(self, data):
+        return ((data.get("choices") or [{}])[0].get("finish_reason") == "length")
 
     def _parse(self, data):
         usage = data.get("usage") or {}
@@ -175,26 +190,29 @@ class OpenRouterProvider(OpenAIProvider):
         # "google/gemini-..." is a Google model even though routed via OpenRouter.
         return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
 
-    def _request(self, system, prompt, max_tokens):
+    def _request(self, system, messages, max_tokens):
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"},
                           {"model": self.model, "max_tokens": max_tokens,
-                           "messages": [{"role": "system", "content": system},
-                                        {"role": "user", "content": prompt}]})
+                           "messages": [{"role": "system", "content": system}, *messages]})
 
 
 class AnthropicProvider(Provider):
     name, host, key_env = "anthropic", "api.anthropic.com", "ANTHROPIC_API_KEY"
     api_version = "2026-10-21"
+    effort = "low"
 
-    def _request(self, system, prompt, max_tokens):
+    def _request(self, system, messages, max_tokens):
         return self._post("/v1/messages",
                           {"x-api-key": self._key, "anthropic-version": self.api_version,
                            "content-type": "application/json"},
                           {"model": self.model, "max_tokens": max_tokens, "system": system,
-                           "output_config": {"effort": "low"},
-                           "messages": [{"role": "user", "content": prompt}]})
+                           "output_config": {"effort": self.effort},
+                           "messages": list(messages)})
+
+    def _truncated(self, data):
+        return data.get("stop_reason") == "max_tokens"
 
     def _parse(self, data):
         if data.get("stop_reason") == "refusal":

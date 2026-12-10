@@ -13,7 +13,7 @@ name: caliber-readonly
 on:
   push:
     branches: ["claude/project-thread-463wp4"]
-    paths: ["runtime/github_app.py", ".github/workflows/caliber-readonly.yml"]
+    paths: ["runtime/github_app.py", "runtime/recon.py", ".github/workflows/caliber-readonly.yml"]
   workflow_dispatch:
     inputs:
       mode:
@@ -21,7 +21,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, metrics, smoke, review]
+        options: [verify, recon, metrics, smoke, review]
       review_prs:
         description: Number of PRs to review (review mode)
         required: false
@@ -40,7 +40,7 @@ concurrency:
 
 jobs:
   free:
-    if: github.event_name == 'push' || inputs.mode == 'verify' || inputs.mode == 'metrics'
+    if: github.event_name == 'push' || inputs.mode == 'verify' || inputs.mode == 'recon' || inputs.mode == 'metrics'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -68,6 +68,13 @@ jobs:
           rc=0
           python -m runtime --state :memory: verify-caliber > report.json || rc=$?
           python -m runtime.annotate report.json
+          exit $rc
+      - name: Toolchain scan
+        if: github.event_name == 'push' || inputs.mode == 'recon'
+        run: |
+          rc=0
+          python -m runtime --state :memory: recon > recon.json || rc=$?
+          python -m runtime.annotate recon.json
           exit $rc
       - name: Backlog metrics
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'metrics'
@@ -129,7 +136,7 @@ jobs:
           python -m runtime --state ledger.db usage > usage.json || true
           python -m runtime.annotate usage.json
       - name: Save spend ledger
-        if: always()
+        if: always() && hashFiles('ledger.db') != ''
         uses: actions/cache/save@v4
         with:
           path: ledger.db
