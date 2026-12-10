@@ -49,8 +49,8 @@ jobs:
       CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}
       LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt
@@ -94,8 +94,8 @@ jobs:
       LEDGERSLAB_PAID_CALLS: ${{ vars.LEDGERSLAB_BUDGET != '' && 'enabled' || 'disabled' }}
       REVIEW_PRS: ${{ inputs.review_prs }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt
