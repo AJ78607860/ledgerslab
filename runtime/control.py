@@ -411,9 +411,14 @@ class GitHubControlSource:
 
     Only comments by trusted numeric user ids with a valid HMAC count, so
     the agents' App (which can comment) cannot forge or relax controls. The
-    record is cached for ``ttl`` seconds; if it cannot be refreshed within
-    ``max_age`` seconds the source fails closed.
+    issue must be locked (only collaborators can comment), and every page of
+    comments must be read: if the page limit is reached the source fails
+    closed rather than miss a newer record. The newest valid record by
+    comment time wins, so a rebuilt dashboard store (whose version numbers
+    restart) still takes effect. The record is cached for ``ttl`` seconds; if
+    it cannot be refreshed within ``max_age`` seconds the source fails closed.
     """
+    MAX_PAGES = 20
 
     def __init__(self, reader, repository: str, issue: int, trusted_ids: set[int], key: bytes,
                  ttl: float = 30, max_age: float = 120, clock=time.time):
@@ -428,9 +433,15 @@ class GitHubControlSource:
         self._lock = threading.Lock()
 
     def _fetch(self) -> tuple[int, dict]:
+        issue = self.reader.get(f"/repos/{self.repository}/issues/{self.issue}") or {}
+        if issue.get("locked") is not True:
+            raise ControlUnavailable("control issue must be locked to collaborators")
         best = None
         page = 1
-        while page <= 10:
+        while True:
+            if page > self.MAX_PAGES:
+                raise ControlUnavailable("control issue has too many comments to verify; "
+                                         "start a new locked control issue")
             items = self.reader.get(f"/repos/{self.repository}/issues/{self.issue}/comments"
                                     f"?per_page=100&page={page}") or []
             for c in items:
@@ -445,14 +456,15 @@ class GitHubControlSource:
                     if not hmac.compare_digest(str(rec.get("sig", "")),
                                                sign(state, version, self.key)):
                         continue
-                    if best is None or version > best[0]:
-                        best = (version, state)
+                    order = (str(c.get("created_at") or ""), int(c.get("id") or 0), version)
+                    if best is None or order > best[0]:
+                        best = (order, version, state)
             if len(items) < 100:
                 break
             page += 1
         if best is None:
             raise ControlUnavailable("no signed control record from a trusted administrator")
-        return best
+        return best[1], best[2]
 
     def current(self) -> tuple[int, dict]:
         now = self.clock()

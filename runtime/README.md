@@ -119,8 +119,15 @@ token when the repository variables `LEDGERSLAB_CONTROL_ISSUE`,
 `LEDGERSLAB_CONTROL_TRUSTED_IDS` (administrator numeric ids) and
 `LEDGERSLAB_CONTROL_REQUIRED=true` and the secret `LEDGERSLAB_CONTROL_KEY`
 are set. Only signed records by those ids count, so the agents’ App cannot
-forge or relax a control. Runners cache the record for 30 seconds and fail
-closed if it cannot be refreshed within 2 minutes. Spend budgets on hosted
+forge or relax a control. **Lock the control issue** (collaborators only):
+runners refuse an unlocked issue, read every page of comments, and fail
+closed beyond 2,000 comments. If that happens, start a new locked issue. The newest
+valid record by comment time wins, so rebuilding the dashboard’s control
+store (which restarts version numbers) still takes effect. A failed
+publication is retried from the dashboard at most every 30 seconds until
+confirmed. Runners cache the record for 30 seconds and fail closed if it
+cannot be refreshed within 2 minutes. `LEDGERSLAB_CONTROL_REQUIRED=true` is
+not forced by default; set it once the control issue is live. Spend budgets on hosted
 runners apply to the ledger visible to that run; the provider’s own cap
 remains the cross-run bound.
 

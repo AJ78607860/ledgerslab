@@ -244,12 +244,23 @@ def test_calendar_windows():
 # ------------------------------------------------------ hosted runner source ---
 
 class Comments:
-    def __init__(self, items):
-        self.items = items
+    def __init__(self, items, locked=True, pages=None):
+        self.items, self.locked, self.pages = items, locked, pages
+        self.calls = 0
 
     def get(self, path):
-        assert path.startswith("/repos/synthetic/lab/issues/5/comments")
-        return self.items if "page=1" in path else []
+        assert path.startswith("/repos/synthetic/lab/issues/5")
+        self.calls += 1
+        if path == "/repos/synthetic/lab/issues/5":
+            return {"number": 5, "locked": self.locked}
+        if self.pages is not None:
+            return self.pages(path)
+        return self.items if "page=1" in path and "page=1" == path.rsplit("&", 1)[-1] else []
+
+
+def comment(state, version, key, user=1, at="2026-12-10T10:00:00Z", cid=1):
+    return {"id": cid, "user": {"id": user}, "created_at": at,
+            "body": control_comment(state, version, key, "change")}
 
 
 def test_github_source_trusts_only_signed_records_from_administrators():
@@ -257,9 +268,9 @@ def test_github_source_trusts_only_signed_records_from_administrators():
     key = b"k" * 32
     stopped = dict(default_state(), master_stop=True)
     open_state = default_state()
-    good = {"user": {"id": 1}, "body": control_comment(stopped, 7, key, "incident")}
-    forged = {"user": {"id": 99}, "body": control_comment(open_state, 8, key, "agent forgery")}
-    bad_sig = {"user": {"id": 1}, "body": control_comment(open_state, 9, b"x" * 32, "wrong key")}
+    good = comment(stopped, 7, key, at="2026-12-10T10:00:00Z", cid=1)
+    forged = comment(open_state, 8, key, user=99, at="2026-12-10T11:00:00Z", cid=2)
+    bad_sig = comment(open_state, 9, b"x" * 32, at="2026-12-10T12:00:00Z", cid=3)
     src = GitHubControlSource(Comments([good, forged, bad_sig]), "synthetic/lab", 5, {1}, key)
     assert src.current() == (7, stopped)
     assert ControlGate(src, REPOS).execution_block() == "master kill switch is on"
@@ -270,7 +281,7 @@ def test_github_source_trusts_only_signed_records_from_administrators():
 def test_github_source_fails_closed_when_it_cannot_refresh():
     from runtime.control import default_state
     key, now = b"k" * 32, [0.0]
-    reader = Comments([{"user": {"id": 1}, "body": control_comment(default_state(), 1, key, "x")}])
+    reader = Comments([comment(default_state(), 1, key)])
     src = GitHubControlSource(reader, "synthetic/lab", 5, {1}, key, ttl=10, max_age=60,
                               clock=lambda: now[0])
     assert src.current()[0] == 1
@@ -408,3 +419,81 @@ def test_in_flight_reservations_count_towards_agent_and_function_budgets(tmp_pat
             b.reserve("openrouter", "vendor-a/model-1", "", 0, "synthetic/lab#4")
     finally:
         WORKER_RUN_ID.reset(token)
+
+
+def test_github_source_requires_a_locked_issue_and_reads_every_page():
+    from runtime.control import default_state
+    key = b"k" * 32
+    record = comment(default_state(), 1, key)
+    with pytest.raises(ControlUnavailable, match="locked"):
+        GitHubControlSource(Comments([record], locked=False), "synthetic/lab", 5, {1}, key).current()
+    # Spam fills every page: a newer stop could be hidden, so fail closed.
+    spam = [{"id": i, "user": {"id": 99}, "created_at": "2026-12-10T09:00:00Z", "body": "x"}
+            for i in range(100)]
+    flooded = Comments([], pages=lambda path: [record] + spam[1:] if path.endswith("page=1")
+                       else spam)
+    with pytest.raises(ControlUnavailable, match="too many comments"):
+        GitHubControlSource(flooded, "synthetic/lab", 5, {1}, key).current()
+
+
+def test_github_source_follows_pages_and_prefers_newest_record_after_store_rebuild():
+    from runtime.control import default_state
+    key = b"k" * 32
+    old_open = comment(default_state(), 42, key, at="2026-12-10T09:00:00Z", cid=1)
+    filler = [{"id": 10 + i, "user": {"id": 99}, "created_at": "2026-12-10T09:30:00Z",
+               "body": "noise"} for i in range(99)]
+    # The dashboard store was rebuilt: version numbers restarted at 2.
+    new_stop = comment(dict(default_state(), master_stop=True), 2, key,
+                       at="2026-12-10T10:00:00Z", cid=500)
+    pages = {"page=1": [old_open] + filler, "page=2": [new_stop]}
+    src = GitHubControlSource(Comments([], pages=lambda path: pages.get(path.rsplit("&", 1)[-1], [])),
+                              "synthetic/lab", 5, {1}, key)
+    assert src.current() == (2, dict(default_state(), master_stop=True))
+
+
+def test_workflow_expressions_are_well_formed():
+    import re
+    from pathlib import Path
+    for wf in (Path(__file__).parents[1] / ".github/workflows").glob("*.yml"):
+        text = wf.read_text()
+        bad = re.search(r"\$\{\s*(?:vars|secrets|github|inputs|steps|env|needs|matrix|runner)\.",
+                        text)
+        assert not bad, f"{wf.name}: single-brace GitHub expression"
+        for name in ("LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_KEY"):
+            for line in text.splitlines():
+                if line.strip().startswith(name + ":"):
+                    assert "${{" in line and "}}" in line, f"{wf.name}: {line.strip()}"
+
+
+def test_unset_workflow_variables_leave_runs_ungated_but_malformed_ones_fail_closed():
+    # Unset repository variables arrive as empty strings.
+    empty = {"LEDGERSLAB_CONTROL_ISSUE": "", "LEDGERSLAB_CONTROL_TRUSTED_IDS": "",
+             "LEDGERSLAB_CONTROL_REQUIRED": "", "LEDGERSLAB_CONTROL_KEY": "", "GITHUB_TOKEN": "t"}
+    assert gate_from_env(empty) is None
+    literal = dict(empty, LEDGERSLAB_CONTROL_ISSUE="${ vars.LEDGERSLAB_CONTROL_ISSUE }")
+    assert gate_from_env(literal).execution_block() is not None
+
+
+def test_failed_publication_is_retried_until_confirmed(tmp_path):
+    now = [1000.0]
+
+    class Flaky:
+        def __init__(self):
+            self.calls = []
+
+        def publish(self, state, version, reason):
+            self.calls.append(version)
+            if len(self.calls) == 1:
+                raise OSError("offline")
+    pub = Flaky()
+    centre = ControlCentre(control(tmp_path), None, AdminAuth(DIGEST), REPOS, publisher=pub,
+                           clock=lambda: now[0])
+    # Initial publish at start-up failed.
+    assert centre.publication["status"] == "failed"
+    centre.view()
+    assert centre.publication["status"] == "failed" and pub.calls == [1]  # within 30 s
+    now[0] += 31
+    view = centre.view()
+    assert view["publication"] == {"status": "confirmed", "version": 1, "at": now[0], "error": None}
+    centre.view()
+    assert pub.calls == [1, 1]  # confirmed: no further republication

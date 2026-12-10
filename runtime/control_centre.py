@@ -115,8 +115,27 @@ class ControlCentre:
                                 "error": type(exc).__name__}
 
     # -- view ---------------------------------------------------------------
+    def retry_publication(self) -> None:
+        """Republish the current version if its publication is not confirmed
+        (at most every 30 seconds), so a transient failure does not leave
+        hosted runners on an older state."""
+        if self.publisher is None:
+            return
+        with self._lock:
+            version, state = self.store.current()
+            pub = self.publication
+            if pub["status"] == "confirmed" and pub["version"] == version:
+                return
+            if pub["at"] is not None and self.clock() - pub["at"] < 30:
+                return
+            self._publish(version, state, "republish current state")
+
     def view(self) -> dict:
         now = self.clock()
+        try:
+            self.retry_publication()
+        except ControlUnavailable:
+            pass
         try:
             version, state = self.store.current()
             control = {"status": "verified", "version": version, "state": state}
