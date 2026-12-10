@@ -64,7 +64,9 @@ class PilotOpenRouter(OpenRouterProvider):
 
     def verify_cap(self):
         data = self.metadata("/api/v1/key")
-        if not isinstance(data, dict) or data.get("label") != self.label:
+        # OpenRouter reports the key's display name as ``label`` (newer
+        # responses may also carry ``name``); either must match exactly.
+        if not isinstance(data, dict) or self.label not in (data.get("label"), data.get("name")):
             raise ProviderError("weekly OpenRouter cap could not be verified")
         return weekly_remaining(data, self.cap)
 

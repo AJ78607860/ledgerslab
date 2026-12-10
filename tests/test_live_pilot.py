@@ -311,6 +311,15 @@ def test_paid_models_fail_closed_on_unverified_provider_cap(unsafe):
         pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(weekly_usd=250)), transport)
 
 
+def test_key_may_be_identified_by_name_but_never_by_a_different_label():
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/key"):
+            return 200, json.dumps({"data": {**SAFE_KEY, "label": "masked", "name": "existing-weekly-key"}}).encode()
+        return 200, json.dumps({"data": []}).encode()
+    with pytest.raises(ProviderError, match="model pricing"):
+        pilot_providers(pilot_env(), Budget(Store(), BudgetPolicy(weekly_usd=250)), transport)
+
+
 def test_weekly_budget_counts_aggregate_provider_and_byok_charges():
     assert weekly_remaining(SAFE_KEY, 250) == 200  # key limit is tighter
     assert weekly_remaining({**SAFE_KEY, "limit_remaining": 249}, 250) == 200  # 250-40-10
