@@ -7,7 +7,7 @@ import json
 import re
 from typing import Callable
 
-from .budget import BudgetRefused
+from .budget import CALL_ATTRIBUTION, BudgetRefused
 from .control import ControlBlocked
 from .dispatcher import Job, Peer, Result
 from .providers import Provider, ProviderError
@@ -39,6 +39,8 @@ def review_worker(provider: Provider, fetch_diff: Callable[[str], str],
     async def run(job: Job) -> Result:
         if job.stage == READY:
             return Result(ERROR, summary="build disabled: read-only mode")
+        # Attribute the review so function assignments and budgets apply.
+        CALL_ATTRIBUTION.set((job.peer_id, job.stage))
         diff = await asyncio.to_thread(fetch_diff, job.key)
         if len(diff) > max_diff_chars:
             # Never review a silently truncated change; escalate instead.

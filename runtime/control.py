@@ -177,10 +177,11 @@ def window_start(window: str, now: float) -> float:
 
 
 def project_of(task: str | None, repos: dict[str, str]) -> str | None:
-    """Task keys are ``owner/repo#N``; legacy Caliber keys are ``issue#N``."""
+    """Task keys are ``owner/repo#N``; legacy Caliber keys are ``issue#N`` and
+    ``pr#N`` (read-only reviews of PRs that close no issue)."""
     if not task:
         return None
-    if task.startswith("issue#"):
+    if task.startswith(("issue#", "pr#")):
         return "caliber"
     repo = task.split("#", 1)[0].lower()
     return next((slug for slug, r in repos.items() if r and r.lower() == repo), None)

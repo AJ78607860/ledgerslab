@@ -515,3 +515,35 @@ def test_request_level_refusal_does_not_hang_the_dispatcher(tmp_path):
     m = run(bounded())  # previously waited forever
     task = store.task("synthetic/lab#5")
     assert m.control_releases == 1 and task.stage == READY and task.attempts == 0
+
+
+def test_read_only_reviews_are_attributed_and_honour_function_controls(tmp_path):
+    from runtime.peers import review_worker
+    from runtime.providers import OpenRouterProvider
+    c = control(tmp_path, enabled(functions=["build"]))
+    store = Store()
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append(url)
+        return 200, json.dumps({"choices": [{"message": {"content": '{"verdict": "pass"}'}}],
+                                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+    provider = OpenRouterProvider("vendor-a/model-1", budget(store, c), api_key="k" * 20,
+                                  transport=transport)
+    store.upsert_task("synthetic/lab#6", stage=REVIEW1, head_sha="a" * 40)
+    worker = review_worker(provider, lambda key: "+change\n")
+    m = run(Dispatcher(store, [Peer("reviewer-1", "vendor-a", worker)], control=gate(c)).run())
+    assert calls == [] and m.control_releases == 1  # model assigned only to build
+    c.update({"model": MODEL, "functions": ["build", "improve"]}, "admin", "allow review", None)
+    c.update({"budget": "function:improve", "windows": {"day": 0}}, "admin", "zero budget", None)
+    run(Dispatcher(store, [Peer("reviewer-2", "vendor-a", worker)], control=gate(c)).run())
+    assert calls == []  # zero improve budget is enforced for reviews too
+
+
+def test_legacy_pr_keys_belong_to_caliber(tmp_path):
+    from runtime.control import project_of
+    assert project_of("pr#1", REPOS) == "caliber" and project_of("issue#2", REPOS) == "caliber"
+    c = control(tmp_path, enabled(), {"project": "caliber", "paused": True})
+    with pytest.raises(ControlBlocked, match="caliber is paused"):
+        budget(Store(), c).reserve("openrouter", "vendor-a/model-1", "x", 0, "pr#1")
+    assert gate(c).task_blocked("pr#1")

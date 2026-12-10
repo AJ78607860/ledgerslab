@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -33,6 +34,11 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
 WEEK_SECONDS = 7 * 24 * 3600
 
+
+# Agent and function for calls made outside a recorded worker run (for
+# example read-only reviews), so administrator controls still apply.
+CALL_ATTRIBUTION: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
+    "call_attribution", default=None)
 
 _FUNCTION = {"build": "build", "improve": "improve", "verify": "verify",
              "ready": "build", "review:1": "improve", "review:2": "verify"}
@@ -179,7 +185,8 @@ class Budget:
             if self.control is not None:
                 # Same write transaction as the reservation: concurrent agents
                 # cannot jointly exceed an administrator budget.
-                agent = function = None
+                agent, function = CALL_ATTRIBUTION.get() or (None, None)
+                function = _FUNCTION.get(function, function)
                 run_id = WORKER_RUN_ID.get()
                 if run_id is not None:
                     row = db.execute("SELECT agent_id, function FROM worker_runs WHERE id=?",
