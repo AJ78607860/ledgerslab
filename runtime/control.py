@@ -529,10 +529,21 @@ class ControlGate:
     def task_blocked(self, key: str) -> bool:
         return self.execution_block(project_of(key, self.repos)) is not None
 
+    def request_block(self, provider: str, model: str, function: str | None = None,
+                      task: str | None = None, agent: str | None = None) -> str | None:
+        """Reason a request would be refused by a switch or the model
+        registry (budgets are checked at reservation), or None."""
+        try:
+            self.check_request(None, provider, model, task, None, agent, function, 0,
+                               budgets=False)
+        except ControlBlocked as exc:
+            return exc.reason
+        return None
+
     # -- paid requests (inside the budget transaction) --
     def check_request(self, db, provider: str, model: str, task: str | None,
                       estimate: float | None, agent: str | None, function: str | None,
-                      now: float) -> None:
+                      now: float, budgets: bool = True) -> None:
         try:
             _, s = self.state()
         except ControlUnavailable as exc:
@@ -559,6 +570,8 @@ class ControlGate:
         elif function and function not in spec["functions"]:
             raise ControlBlocked(f"model {model_id} is not assigned to {function}",
                                  f"model:{model_id}")
+        if not budgets:
+            return
         limits = s["limits"]
         scopes = [("overall", "1=1", ()), (f"provider:{provider}", "s.provider=?", (provider,)),
                   (f"model:{model_id}", "s.provider=? AND s.model=?", (provider, model))]

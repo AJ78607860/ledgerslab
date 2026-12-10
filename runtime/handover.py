@@ -114,6 +114,10 @@ class Handover:
             elif (not attempts or any(attempts[-1][key] != event[key] for key in
                                       ("attempt", "vendor", "peer", "head"))):
                 raise AppAuthError("pilot handoff has no matching stage intent")
+            elif event["action"] == "released":
+                # An administrator control refused the stage before any
+                # change was pushed: the attempt is returned, not consumed.
+                attempts.pop()
             elif event["action"] == "rejected":
                 self.rejected = True
             elif event["action"] == "passed":

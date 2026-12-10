@@ -497,3 +497,21 @@ def test_failed_publication_is_retried_until_confirmed(tmp_path):
     assert view["publication"] == {"status": "confirmed", "version": 1, "at": now[0], "error": None}
     centre.view()
     assert pub.calls == [1, 1]  # confirmed: no further republication
+
+
+def test_request_level_refusal_does_not_hang_the_dispatcher(tmp_path):
+    c = control(tmp_path, enabled(), {"llm_stop": True})
+    store = Store()
+    store.upsert_task("synthetic/lab#5")
+    b = budget(store, c)
+
+    async def worker(job):
+        await asyncio.to_thread(b.reserve, "openrouter", "vendor-a/model-1", "x", 0, job.key)
+        return Result(PASS, sha="never")
+
+    async def bounded():
+        return await asyncio.wait_for(
+            Dispatcher(store, [Peer("p1", "v1", worker)], control=gate(c)).run(), 5)
+    m = run(bounded())  # previously waited forever
+    task = store.task("synthetic/lab#5")
+    assert m.control_releases == 1 and task.stage == READY and task.attempts == 0

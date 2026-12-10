@@ -48,6 +48,7 @@ class Peer:
 
 
 _FROM_ENV = object()
+CONTROL_RECHECK_SECONDS = 30.0
 
 
 @dataclass
@@ -79,6 +80,11 @@ class Dispatcher:
             control = gate_from_env()
         # Administrator controls: master stop, project and agent pauses.
         self.control = control
+        # Tasks released by a request-level control (all-LLM switch, disabled
+        # model, budget): not claimed again before this time, so the
+        # dispatcher can go quiescent or recheck instead of spinning or hanging.
+        self._held: dict[str, float] = {}
+        self.control_recheck = CONTROL_RECHECK_SECONDS
         self.metrics = Metrics()
         self._events = {p.id: asyncio.Event() for p in peers}
         self._slots = asyncio.Semaphore(self.concurrency)
@@ -101,15 +107,22 @@ class Dispatcher:
         return self.control is not None and self.control.execution_block(agent=peer.id) is not None
 
     def _task_blocked(self, key: str) -> bool:
+        held = self._held.get(key)
+        if held is not None:
+            if self.store.clock() < held:
+                return True
+            del self._held[key]
         return self.control is not None and self.control.task_blocked(key)
+
+    def _next_recheck(self) -> float | None:
+        return min(self._held.values(), default=None)
 
     async def _run_one(self, peer: Peer) -> bool:
         if self.store.stopped("peer:" + peer.id, "vendor:" + peer.vendor):
             return False
         if self._agent_blocked(peer):
             return False
-        claim = self.store.claim(peer.id, peer.vendor, self.keys,
-                                 self._task_blocked if self.control is not None else None)
+        claim = self.store.claim(peer.id, peer.vendor, self.keys, self._task_blocked)
         if claim is None:
             return False
         self.metrics.dispatched += 1
@@ -126,6 +139,7 @@ class Dispatcher:
             # An administrator switch, not a failure: give the lease back
             # without consuming a retry, and acknowledge the cancellation.
             self.store.release(claim, exc.reason)
+            self._held[claim.key] = self.store.clock() + self.control_recheck
             self.metrics.control_releases += 1
             self._acknowledge(exc.scope, peer.id)
             return False
@@ -174,7 +188,9 @@ class Dispatcher:
                     self._active -= 1
             if worked:
                 continue
-            nxt = self.store.next_wakeup()
+            candidates = [t for t in (self.store.next_wakeup(), self._next_recheck())
+                          if t is not None]
+            nxt = min(candidates, default=None)
             timeout = None if nxt is None else max(0.0, nxt - self.store.clock())
             try:
                 await asyncio.wait_for(ev.wait(), timeout)

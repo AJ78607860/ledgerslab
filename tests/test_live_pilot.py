@@ -96,9 +96,10 @@ def test_crash_replay_preserves_vendor_assignment_and_retry_bound():
         Handover([first, retry, {**passed, "result": None}])
 
 
-def pilot(api, store, remote, monkeypatch, ci_timeout=0, billing_available=True):
+def pilot(api, store, remote, monkeypatch, ci_timeout=0, billing_available=True, control=None,
+          on_call=None):
     digest = task_digest(REPO, api.issues[7])
-    budget = Budget(store, None, enabled=True, env={})
+    budget = Budget(store, None, enabled=True, env={}, control=control)
     providers = team(budget)
 
     class Model:
@@ -113,6 +114,8 @@ def pilot(api, store, remote, monkeypatch, ci_timeout=0, billing_available=True)
                            {"action": "verdict", "verdict": "pass", "summary": "Checked"}]
             text = json.dumps(actions[self.calls])
             self.calls += 1
+            if on_call:
+                on_call(self.vendor, self.calls)
             data = {"model": self.vendor + "/test-model"}
             if self.style:
                 data.update(choices=[{"message": {"content": text}}],
@@ -528,3 +531,63 @@ def test_paid_context_rejects_untrusted_workflow_and_branch():
                    {"GITHUB_REPOSITORY": "test/caliber"}):
         with pytest.raises(AppAuthError, match="approved manual workflow"):
             verify_workflow_context({**ctx, **unsafe}, REPO)
+
+
+def _gate(tmp_path, *changes):
+    from runtime.control import ControlGate, LocalControlStore
+    store = LocalControlStore(str(tmp_path / "control.db"))
+    for change in changes:
+        store.update(change, "admin", "test", None)
+    return store, ControlGate(store, {"ledgerslab": REPO})
+
+
+def _journal_writes(api):
+    return [body for body in (c["body"] for c in api.comments.get(7, [])) if "ll-pilot-v1" in body]
+
+
+def test_paused_pilot_uses_no_attempts_and_resumes(remote, monkeypatch, tmp_path):
+    api = FakeRepoAPI(remote, checks=[])
+    issue(api)
+    controls, gate = _gate(tmp_path, {"unlisted_models": "allow", "confirm": "RESUME"},
+                           {"llm_stop": True})
+    out = pilot(api, Store(), remote, monkeypatch, control=gate)
+    assert out["paused_by_control"] == "all LLM execution is disabled"
+    assert out["dispatched"] == 0 and _journal_writes(api) == []
+    for _ in range(MAX_ATTEMPTS + 1):  # repeated paused runs never exhaust retries
+        assert pilot(api, Store(), remote, monkeypatch, control=gate)["dispatched"] == 0
+    controls.update({"llm_stop": False, "confirm": "RESUME"}, "admin", "resume", None)
+    out = pilot(api, Store(), remote, monkeypatch, control=gate)
+    assert out["dispatched"] == 3 and out["ci"] == "pending", out
+
+
+def test_mid_stage_control_refusal_returns_the_attempt(remote, monkeypatch, tmp_path):
+    api = FakeRepoAPI(remote, checks=[])
+    issue(api)
+    controls, gate = _gate(tmp_path, {"unlisted_models": "allow", "confirm": "RESUME"})
+    flipped = []
+
+    def stop_after_first_call(vendor, calls):
+        if not flipped:
+            flipped.append(1)
+            controls.update({"master_stop": True}, "admin", "incident", None)
+    for _ in range(MAX_ATTEMPTS + 1):
+        flipped.clear()
+        if controls.current()[1]["master_stop"]:
+            controls.update({"master_stop": False, "confirm": "RESUME"}, "admin", "retry", None)
+        out = pilot(api, Store(), remote, monkeypatch, control=gate, on_call=stop_after_first_call)
+        assert out["paused_by_control"] == "master kill switch is on", out
+    records = Journal(writer(api), 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+    assert [r["action"] for r in records] == ["start", "released"] * (MAX_ATTEMPTS + 1)
+    assert Handover(records).attempts["ready"] == []  # nothing consumed
+    controls.update({"master_stop": False, "confirm": "RESUME"}, "admin", "resume", None)
+    out = pilot(api, Store(), remote, monkeypatch, control=gate)
+    assert out["dispatched"] == 3 and out["ci"] == "pending", out
+
+
+def test_every_paid_workflow_job_receives_administrator_controls():
+    for wf in (Path(__file__).parents[1] / ".github/workflows").glob("*.yml"):
+        text = wf.read_text()
+        paid = text.count("LEDGERSLAB_PAID_CALLS: enabled")
+        for name in ("LEDGERSLAB_CONTROL_ISSUE:", "LEDGERSLAB_CONTROL_REQUIRED:",
+                     "LEDGERSLAB_CONTROL_KEY:", "LEDGERSLAB_CONTROL_TRUSTED_IDS:"):
+            assert text.count(name) >= paid, f"{wf.name} paid job lacks {name}"
