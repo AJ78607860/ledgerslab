@@ -122,6 +122,11 @@ class Dispatcher:
         return self.control is not None and self.control.task_blocked(key)
 
     def _next_recheck(self) -> float | None:
+        # Expired holds are dropped here too: a task may have left the claim
+        # stages, so _task_blocked would never see (and clear) them.
+        now = self.store.clock()
+        for scope in [s for s, until in self._held.items() if until <= now]:
+            del self._held[scope]
         return min(self._held.values(), default=None)
 
     async def _run_one(self, peer: Peer) -> bool:

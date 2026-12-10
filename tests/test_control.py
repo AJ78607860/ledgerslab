@@ -598,3 +598,13 @@ def test_model_refusal_does_not_stop_other_authorised_peers(tmp_path):
     m = run(Dispatcher(store, peers, control=gate(c)).run())
     assert len(ran) == 1 and m.control_releases == 1
     assert store.task("synthetic/lab#9").stage == READY
+
+
+def test_expired_holds_are_dropped_even_when_the_task_moved_on(tmp_path):
+    clock = [100.0]
+    store = Store(clock=lambda: clock[0])
+    disp = Dispatcher(store, team(1), control=gate(control(tmp_path)))
+    disp._held[("synthetic/lab#10", "peer-1")] = 130.0
+    assert disp._next_recheck() == 130.0
+    clock[0] = 131.0  # the task has since moved to awaiting:ci; nothing else clears it
+    assert disp._next_recheck() is None and disp._held == {}
