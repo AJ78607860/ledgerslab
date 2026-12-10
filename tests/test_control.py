@@ -547,3 +547,25 @@ def test_legacy_pr_keys_belong_to_caliber(tmp_path):
     with pytest.raises(ControlBlocked, match="caliber is paused"):
         budget(Store(), c).reserve("openrouter", "vendor-a/model-1", "x", 0, "pr#1")
     assert gate(c).task_blocked("pr#1")
+
+
+def test_persistent_dispatcher_resumes_after_an_execution_pause_clears(tmp_path):
+    c = control(tmp_path, {"master_stop": True})
+    store = Store()
+    store.upsert_task("synthetic/lab#7")
+
+    async def scenario():
+        disp = Dispatcher(store, team(3), idle_exit=False, control=gate(c))
+        disp.control_recheck = 0.05
+        runner = asyncio.create_task(disp.run())
+        await asyncio.sleep(0.2)
+        assert disp.metrics.dispatched == 0
+        c.update({"master_stop": False, "confirm": "RESUME"}, "admin", "resume", None)
+        for _ in range(100):  # no wake() call: the recheck must pick it up
+            await asyncio.sleep(0.02)
+            if disp.metrics.completed == 3:
+                break
+        disp.close()
+        await asyncio.wait_for(runner, 5)
+        return disp.metrics
+    assert run(scenario()).completed == 3

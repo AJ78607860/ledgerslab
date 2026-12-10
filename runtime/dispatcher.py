@@ -192,6 +192,11 @@ class Dispatcher:
                           if t is not None]
             nxt = min(candidates, default=None)
             timeout = None if nxt is None else max(0.0, nxt - self.store.clock())
+            if self.control is not None:
+                # Control changes are not delivered as events: recheck at a
+                # bounded interval so a cleared pause resumes on its own.
+                timeout = self.control_recheck if timeout is None else min(
+                    timeout, self.control_recheck)
             try:
                 await asyncio.wait_for(ev.wait(), timeout)
             except asyncio.TimeoutError:
