@@ -26,6 +26,7 @@ from .store import (AWAITING_CI, ERROR, MERGE_READY, PASS, READY, REJECT, REVIEW
 from .workspace import Workspace, WorkspaceError, default_test_command
 
 TASK_LABEL = "agent-task"
+CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
 MODE = {READY: "build", REVIEW1: "improve", REVIEW2: "verify"}
 OK_CHECKS = {"success", "neutral", "skipped"}
@@ -53,6 +54,8 @@ def find_task(gh: WriteClient) -> TaskRef:
     open_prs = [p for p in prs if p["state"] == "open"]
     merged = [p for p in prs if p.get("merged_at")]
     pr = open_prs[0] if open_prs else (merged[0] if merged else None)
+    if pr is not None and pr["base"]["ref"] != CALIBER_BASE_BRANCH:
+        raise AppAuthError(f"Caliber task PR must target {CALIBER_BASE_BRANCH}")
     return TaskRef(issue["number"], issue.get("title") or "", issue.get("body") or "",
                    branch, pr)
 
@@ -129,7 +132,7 @@ class TaskRunner:
         self.app_login, self.clone_url, self.max_steps = app_login, clone_url, max_steps
         self.events: list[dict] = []
 
-    def _ws(self, branch: str | None) -> Workspace:
+    def _ws(self, branch: str) -> Workspace:
         return Workspace.clone(self.clone_url, branch, self.gh.git_auth_header(),
                                self.gh.secret_values(), allow_local=self.allow_local)
 
@@ -152,17 +155,17 @@ class TaskRunner:
             pass
         parts.append(f"Test command the runtime uses: {default_test_command(ws.root)}")
         if diff:
-            parts.append(f"CHANGE UNDER REVIEW (diff against the default branch):\n{diff[:30000]}")
+            parts.append(f"CHANGE UNDER REVIEW (diff against {CALIBER_BASE_BRANCH}):\n{diff[:30000]}")
         return "\n\n".join(parts)
 
     def _run_stage(self, provider: Provider, task: TaskRef, job: Job) -> Result:
         mode = MODE[job.stage]
         ws = None
         try:
-            ws = self._ws(None if mode == "build" else task.branch)
+            ws = self._ws(CALIBER_BASE_BRANCH if mode == "build" else task.branch)
             if mode != "build":
-                base = self.gh.get(self.gh.base)["default_branch"]
-                ws._git("fetch", "-q", "--depth", "50", "origin", base, auth=True)
+                ws._git("fetch", "-q", "--depth", "50", "origin",
+                        CALIBER_BASE_BRANCH, auth=True)
                 if ws.head() != job.head_sha:
                     return Result(ERROR, summary="head moved")
                 diff = ws._git("diff", "FETCH_HEAD...HEAD")
@@ -205,7 +208,7 @@ class TaskRunner:
         if job.stage == READY:
             pr = self.gh.write("POST", "/pulls", {
                 "title": f"{task.title[:200]}",
-                "head": task.branch, "base": self.gh.get(self.gh.base)["default_branch"],
+                "head": task.branch, "base": CALIBER_BASE_BRANCH,
                 "body": f"Closes #{task.issue}\n\nBuilt by the LedgersLab engineering team. "
                         f"Two independent reviews from other model vendors, green CI and a "
                         f"human approval are required before merge."})
@@ -270,6 +273,7 @@ def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef,
                    and (r.get("user") or {}).get("type") == "User" for r in reviews)
     checks = {
         "pr_open": pr["state"] == "open",
+        "base_matches_caliber_branch": pr["base"]["ref"] == CALIBER_BASE_BRANCH,
         "stage_merge_ready": t.stage == MERGE_READY,
         "head_matches_verified_commit": t.head_sha == sha,
         "three_independent_vendors": len(vendors) >= 3,

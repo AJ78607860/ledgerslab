@@ -33,15 +33,19 @@ def git(*args, cwd):
 def remote(tmp_path, monkeypatch):
     src, bare = tmp_path / "src", tmp_path / "remote.git"
     src.mkdir()
+    (src / "README.md").write_text("# Ledger\nSynthetic fixture.\n")
+    git("init", "-q", "-b", "main", cwd=src)
+    git("add", "README.md", cwd=src)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=src)
+    git("switch", "-qc", "ledger/core", cwd=src)
     (src / "calc.py").write_text("def add(a, b):\n    return a - b\n")
     (src / "test_calc.py").write_text("from calc import add\n\n\ndef test_add():\n"
                                       "    assert add(2, 3) == 5\n")
-    (src / "README.md").write_text("# Ledger\nSynthetic fixture.\n")
     (src / ".github").mkdir()
     (src / ".github" / "ci.yml").write_text("name: ci\n")
-    git("init", "-q", "-b", "main", cwd=src)
-    git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A", cwd=src)
-    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=src)
+    git("add", "-A", cwd=src)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "add ledger code", cwd=src)
+    git("switch", "-q", "main", cwd=src)
     git("clone", "-q", "--bare", str(src), str(bare), cwd=tmp_path)
     monkeypatch.setenv("CALIBER_TEST_COMMAND", f"{sys.executable} -m pytest -q -p no:cacheprovider")
     return bare
@@ -91,6 +95,7 @@ class FakeRepoAPI:
         if rel == "/pulls" and method == "POST":
             n = 100 + len(self.prs)
             self.prs[n] = {"number": n, "state": "open", "merged_at": None,
+                           "base": {"ref": data["base"]},
                            "head": {"ref": data["head"]}}
             return 201, json.dumps(self._pr(self.prs[n])).encode()
         parts = rel.split("/")
@@ -147,6 +152,11 @@ class ScriptedModel:
                        "uncertainty": "none"}]
             action = script[min(turns, len(script) - 1)]
         elif turns == 0:
+            # These files are already on ledger/core and must not be in the review diff.
+            brief = next(m["content"] for m in payload["messages"] if m["role"] == "user")
+            diff = brief.split("CHANGE UNDER REVIEW", 1)[1]
+            assert "diff --git a/calc.py" in diff
+            assert "diff --git a/test_calc.py" not in diff
             action = {"action": "run_tests"}
         else:
             action = {"action": "verdict", "verdict": self.verdict, "summary": "Checked diff"}
@@ -183,7 +193,7 @@ def run(api, store, remote, **kw):
                    str(remote), allow_local=True, ci_grace=0, sleep=lambda s: None, **kw)
 
 
-def test_one_task_built_reviewed_and_merged_after_human_approval(remote, tmp_path):
+def test_one_task_built_reviewed_and_merged_after_human_approval(remote):
     api = FakeRepoAPI(remote)
     out = run(api, Store(), remote)
     assert out["pr_opened"] and out["stage_at_end"] == MERGE_READY
@@ -191,6 +201,9 @@ def test_one_task_built_reviewed_and_merged_after_human_approval(remote, tmp_pat
     assert [e["stage"] for e in out["agent_events"]] == ["ready", "review:1", "review:2"]
     assert len({e["vendor"] for e in out["agent_events"]}) == 3
     pr = next(iter(api.prs.values()))
+    assert pr["base"]["ref"] == "ledger/core"
+    assert git("symbolic-ref", "--short", "HEAD", cwd=str(remote)) == "main"
+    git("merge-base", "--is-ancestor", "ledger/core", pr["head"]["ref"], cwd=str(remote))
     assert "a + b" in git("show", f"{pr['head']['ref']}:calc.py", cwd=str(remote))
     assert ("PUT", f"/pulls/{pr['number']}/merge") not in api.writes
 
@@ -203,6 +216,16 @@ def test_one_task_built_reviewed_and_merged_after_human_approval(remote, tmp_pat
     out2 = run(api, Store(), remote)
     assert out2["stage_at_start"] == MERGE_READY and out2["merged"]
     assert "agent_events" not in out2  # no paid calls on the merge run
+
+
+def test_existing_task_pr_with_wrong_base_is_rejected(remote):
+    api = FakeRepoAPI(remote)
+    run(api, Store(), remote)
+    next(iter(api.prs.values()))["base"]["ref"] = "main"
+    api.writes.clear()
+    with pytest.raises(AppAuthError, match="must target ledger/core"):
+        run(api, Store(), remote)
+    assert api.writes == []
 
 
 def test_auto_merge_when_enabled_and_ci_failure_blocks(remote):
@@ -268,7 +291,7 @@ def test_write_token_requirements():
 
 
 def test_workspace_sandbox(remote):
-    ws = Workspace.clone(str(remote), None, None, [], allow_local=True)
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
     try:
         for path in ("../escape.py", "../../tmp/x", ".github/ci.yml", ".git/config"):
             with pytest.raises(WorkspaceError):
@@ -285,7 +308,7 @@ def test_workspace_sandbox(remote):
 
 
 def test_agent_refuses_finish_with_failing_tests(remote):
-    ws = Workspace.clone(str(remote), None, None, [], allow_local=True)
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
 
     class Lazy:
         name, vendor, model = "fake", "fake", "fake"
