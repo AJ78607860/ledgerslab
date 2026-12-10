@@ -11,7 +11,8 @@ The Ledger's Lab pilot command does not read this flag. Roles on this path:
 """
 from __future__ import annotations
 
-from .github_app import AppAuthError, GitHubApp, select_installation, write_client
+from .github_app import AppAuthError, InstallationClient
+from .providers import urllib_transport
 from .pilot_gates import verify_environment_approval
 
 CALIBER_ENVIRONMENT = "ledgerslab-caliber-dispatch"
@@ -39,14 +40,19 @@ def assert_caliber_activation(env) -> None:
         raise AppAuthError("Caliber must use a different GitHub App from the Ledger's Lab pilot")
 
 
-def verify_hosted_caliber_environment(env) -> None:
-    """On a Caliber workflow, require an independent reviewer and no admin bypass."""
+def verify_hosted_caliber_environment(env, transport=None) -> None:
+    """On a Caliber workflow, require the human approver and no admin bypass.
+
+    The protected environment belongs to the repository running the workflow
+    (Ledger's Lab), not to Caliber, so it is read with the job's own token,
+    which the workflow scopes to ``actions: read``.
+    """
     if not hosted_caliber_job(env):
         return
-    repo = (env.get("CALIBER_REPOSITORY") or "").strip()
-    if not repo:
-        raise AppAuthError("Caliber repository is not configured")
-    app = GitHubApp(env.get("CALIBER_APP_ID", ""), env.get("CALIBER_APP_PRIVATE_KEY", ""))
-    installation = select_installation(app, env.get("CALIBER_INSTALLATION_ID") or None)
-    gh = write_client(app, installation, repo)
-    verify_environment_approval(gh, CALIBER_ENVIRONMENT)
+    repo = (env.get("GITHUB_REPOSITORY") or "").strip()
+    token = (env.get("LEDGERSLAB_ENVIRONMENT_READ_TOKEN") or "").strip()
+    if not repo or not token:
+        raise AppAuthError("cannot read the Caliber environment's protection rules")
+    reader = InstallationClient(token, {"actions": "read"}, transport or urllib_transport)
+    reader.base = reader.repo_path(repo)
+    verify_environment_approval(reader, CALIBER_ENVIRONMENT)

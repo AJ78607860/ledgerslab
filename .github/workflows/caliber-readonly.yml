@@ -90,12 +90,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: ledgerslab-caliber-dispatch
+    permissions:
+      contents: read
+      actions: read  # read the protected environment's rules
     env:
       CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
       LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
       LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}
       # Must match this job's `environment:`; the runtime also verifies its protection.
       LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch
+      LEDGERSLAB_ENVIRONMENT_READ_TOKEN: ${{ github.token }}
       CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
       CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
       CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}

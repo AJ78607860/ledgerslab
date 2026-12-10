@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from runtime.activation import assert_caliber_activation
+from runtime.activation import assert_caliber_activation, verify_hosted_caliber_environment
 from runtime.budget import WEEK_SECONDS, Budget, BudgetPolicy, BudgetRefused
 from runtime.caliber import issue_queue_blocked
 from runtime.github_app import AppAuthError
@@ -439,6 +439,26 @@ def test_caliber_paid_dispatch_stays_off_until_activation():
                                "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "22"})
 
 
+def test_caliber_environment_is_read_from_the_running_repository():
+    seen = []
+    rules = {"can_admins_bypass": False, "protection_rules": [
+        {"type": "required_reviewers", "reviewers": [{"id": AUTHOR}]}]}
+
+    def transport(method, url, headers, body, timeout):
+        seen.append((method, url, headers["Authorization"]))
+        return 200, json.dumps(rules).encode()
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "caliber-agent",
+           "GITHUB_REPOSITORY": REPO, "LEDGERSLAB_ENVIRONMENT_READ_TOKEN": "synthetic-job-token"}
+    verify_hosted_caliber_environment(env, transport)
+    assert seen == [("GET", f"https://api.github.com/repos/{REPO}/environments/ledgerslab-caliber-dispatch",
+                     "token synthetic-job-token")]
+    rules["can_admins_bypass"] = True
+    with pytest.raises(AppAuthError, match="environment approval"):
+        verify_hosted_caliber_environment(env, transport)
+    with pytest.raises(AppAuthError, match="cannot read"):
+        verify_hosted_caliber_environment({**env, "LEDGERSLAB_ENVIRONMENT_READ_TOKEN": ""}, transport)
+
+
 def test_caliber_paid_workflows_require_activation():
     root = Path(__file__).parents[1] / ".github/workflows"
     for name in ("caliber-agent.yml", "caliber-readonly.yml"):
@@ -450,6 +470,7 @@ def test_caliber_paid_workflows_require_activation():
         assert ("LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}"
                 in text)
         assert "LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch" in text
+        assert "actions: read" in text and "${{ github.token }}" in text
     agent = (root / "caliber-agent.yml").read_text()
     assert "push:" not in agent
 
