@@ -8,6 +8,7 @@ import re
 from typing import Callable
 
 from .budget import BudgetRefused
+from .control import ControlBlocked
 from .dispatcher import Job, Peer, Result
 from .providers import Provider, ProviderError
 from .store import ERROR, PASS, READY, REJECT
@@ -46,6 +47,8 @@ def review_worker(provider: Provider, fetch_diff: Callable[[str], str],
         try:
             c = await asyncio.to_thread(provider.complete, REVIEW_SYSTEM, prompt, max_tokens,
                                         job.key)
+        except ControlBlocked:
+            raise  # administrator switch: the dispatcher releases the lease
         except (BudgetRefused, ProviderError) as exc:
             return Result(ERROR, summary=str(exc)[:200])
         verdict, summary = parse_verdict(c.text)

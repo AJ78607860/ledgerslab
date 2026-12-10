@@ -243,8 +243,10 @@ class Store:
             return self.db.execute(q, scopes).fetchone() is not None
 
     # -- claims -----------------------------------------------------------
-    def claim(self, peer: str, vendor: str, keys: dict[str, int] | None = None) -> Claim | None:
-        """Atomically lease the highest-priority eligible task for this peer."""
+    def claim(self, peer: str, vendor: str, keys: dict[str, int] | None = None,
+              blocked=None) -> Claim | None:
+        """Atomically lease the highest-priority eligible task for this peer.
+        ``blocked(key)`` excludes tasks an administrator control has paused."""
         def fn(db):
             if db.execute("SELECT 1 FROM stops WHERE scope IN ('global',?,?)",
                           ("peer:" + peer, "vendor:" + vendor)).fetchone():
@@ -257,7 +259,8 @@ class Store:
                 (*ACTIVE_STAGES, now, now, peer, vendor)).fetchall()
             done = {r["key"] for r in db.execute("SELECT key FROM tasks WHERE stage=?", (DONE,))}
             eligible = [r for r in rows if (keys is None or r["key"] in keys)
-                        and set(json.loads(r["depends_on"])) <= done]
+                        and set(json.loads(r["depends_on"])) <= done
+                        and not (blocked and blocked(r["key"]))]
             if not eligible:
                 return None
             row = max(eligible, key=lambda r: (PRIORITY[r["stage"]], (keys or {}).get(r["key"], 0), -r["created_at"]))
@@ -268,6 +271,20 @@ class Store:
             self._audit(db, row["key"], peer, "claim", stage=row["stage"], fence=fence,
                         vendor=vendor)
             return Claim(row["key"], row["stage"], row["head_sha"], fence, peer, vendor, expires)
+        return self._tx(fn)
+
+    def release(self, claim: Claim, reason: str) -> bool:
+        """Give a lease back without consuming a retry attempt (administrator
+        control). Work already pushed or recorded is untouched."""
+        def fn(db):
+            row = db.execute("SELECT lease_owner, fence FROM tasks WHERE key=?",
+                             (claim.key,)).fetchone()
+            if row is None or row["lease_owner"] != claim.peer or row["fence"] != claim.fence:
+                return False
+            db.execute("UPDATE tasks SET lease_owner=NULL, lease_expires=0, updated_at=?"
+                       " WHERE key=?", (self.clock(), claim.key))
+            self._audit(db, claim.key, claim.peer, "released_by_control", reason=reason[:200])
+            return True
         return self._tx(fn)
 
     def owns_lease(self, key: str, peer: str | None, fence: int) -> bool:

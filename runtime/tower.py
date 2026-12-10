@@ -15,6 +15,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+from .control import ControlError
 from .store import AWAITING_CI, DONE, MERGE_READY, READY
 from .telemetry import numeric_usage
 
@@ -493,11 +494,14 @@ class Tower:
             blockers.append("No independent current-head GitHub approval observed")
 
 
-def make_handler(tower, allowed_hosts):
+def make_handler(tower, allowed_hosts, centre=None):
     assets = {
         "/": ("text/html; charset=utf-8", "index.html"),
         "/tower.css": ("text/css; charset=utf-8", "tower.css"),
         "/tower.js": ("text/javascript; charset=utf-8", "tower.js"),
+        "/admin": ("text/html; charset=utf-8", "admin.html"),
+        "/admin.css": ("text/css; charset=utf-8", "admin.css"),
+        "/admin.js": ("text/javascript; charset=utf-8", "admin.js"),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -525,11 +529,34 @@ def make_handler(tower, allowed_hosts):
             self._reply(status, "application/json; charset=utf-8",
                         json.dumps(value, ensure_ascii=False).encode())
 
-        def do_GET(self):
+        def _trusted(self):
             host = self.headers.get("Host", "").partition(":")[0].lower()
-            if host not in allowed_hosts or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            return host in allowed_hosts and self.headers.get("Sec-Fetch-Site") not in (
+                "cross-site", "same-site")
+
+        def _admin(self):
+            """Administrator check for every control-centre API call."""
+            if centre is None:
+                self._json(404, {"error": "control centre not configured"})
+                return False
+            verdict = centre.auth.check(self.headers.get("X-Admin-Token"))
+            if verdict != "ok":
+                status = {"unconfigured": 503, "locked": 429}.get(verdict, 401)
+                self._json(status, {"error": {
+                    "unconfigured": "administrator token not configured: controls disabled",
+                    "locked": "too many failed attempts; try again later",
+                }.get(verdict, "administrator authorisation required")})
+                return False
+            return True
+
+        def do_GET(self):
+            if not self._trusted():
                 return self._json(403, {"error": "untrusted request origin"})
             parsed = urlsplit(self.path)
+            if parsed.path == "/api/control":
+                if self._admin():
+                    self._json(200, centre.view())
+                return None
             if parsed.path in assets:
                 kind, file = assets[parsed.path]
                 return self._reply(200, kind, (ASSETS / file).read_bytes())
@@ -551,19 +578,40 @@ def make_handler(tower, allowed_hosts):
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
-            self._json(405, {"error": "read-only service"})
+            if urlsplit(self.path).path != "/api/control/change" or centre is None:
+                return self._json(405, {"error": "read-only service"})
+            if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
+                return self._json(403, {"error": "untrusted request origin"})
+            if not self._admin():
+                return None
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                return self._json(415, {"error": "JSON required"})
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 65536:
+                    raise ValueError
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError
+                result = centre.change(body.get("change"), str(body.get("reason") or ""),
+                                       body.get("expected_version"))
+            except ControlError as exc:
+                return self._json(409 if "version" in str(exc) else 400, {"error": str(exc)})
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "malformed request"})
+            return self._json(200, result)
 
     return Handler
 
 
-def serve_tower(tower, host="127.0.0.1", port=8080):
+def serve_tower(tower, host="127.0.0.1", port=8080, centre=None):
     if host not in {"127.0.0.1", "localhost"}:
         raise ValueError("Control Tower must listen on loopback")
     # Exact Host allow-list protects the local viewer from DNS rebinding.
     # For remote access, put the loopback service behind an authorised proxy
     # and preserve the loopback Host used on this upstream connection.
     allowed_hosts = {"localhost", "127.0.0.1", host.lower()}
-    with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts)) as server:
+    with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre)) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:

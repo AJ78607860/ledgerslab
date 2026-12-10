@@ -31,7 +31,8 @@ SECRET_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                "CALIBER_REPOSITORY", "LEDGERSLAB_WEBHOOK_SECRET", "LEDGERSLAB_TOWER_TOKEN",
                "LEDGERSLAB_APP_PRIVATE_KEY", "ARENA_APP_PRIVATE_KEY",
                "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
-               "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY")
+               "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
+               "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN")
 
 
 def _setup_logging():
@@ -343,14 +344,66 @@ def cmd_tower(args) -> int:
               "Arena": {part.strip() for part in os.environ.get(
                   "ARENA_REQUIRED_CHECKS", "").split(",") if part.strip()}}
     try:
+        centre = _control_centre(args.state)
         serve_tower(Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
-                          budget_policy=policy, historical_usage=history), args.host, args.port)
+                          budget_policy=policy, historical_usage=history), args.host, args.port,
+                    centre)
     except KeyboardInterrupt:
         pass
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
     return 0
+
+
+def _control_centre(state_path):
+    """The administrator control centre, when LEDGERSLAB_CONTROL_DB is set.
+    The admin token digest and the GitHub publisher token stay server-side."""
+    from .budget import DEFAULT_PRICES
+    from .control import LocalControlStore
+    from .control_centre import AdminAuth, ControlCentre, Publisher
+    from .providers import urllib_transport
+    path = os.environ.get("LEDGERSLAB_CONTROL_DB")
+    if not path:
+        return None
+    publisher = None
+    issue, key = os.environ.get("LEDGERSLAB_CONTROL_ISSUE"), os.environ.get("LEDGERSLAB_CONTROL_KEY", "")
+    token = os.environ.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "")
+    if issue and key and token:
+        repo = (os.environ.get("LEDGERSLAB_CONTROL_REPOSITORY")
+                or os.environ.get("LEDGERSLAB_REPOSITORY") or "AJ78607860/ledgerslab")
+        publisher = Publisher(urllib_transport, repo, int(issue), key.encode(), token)
+    models = [f"{p}/{m}" for p, m in DEFAULT_PRICES]
+    models += [f"openrouter/{m.strip()}" for m in os.environ.get(
+        "LEDGERSLAB_PILOT_MODELS", "").split(",") if m.strip()]
+    return ControlCentre(LocalControlStore(path), state_path,
+                         AdminAuth(os.environ.get("LEDGERSLAB_ADMIN_TOKEN_SHA256")),
+                         publisher=publisher, known_models=models)
+
+
+def cmd_control(args) -> int:
+    """Administrator controls from the command line (same store and rules
+    as the dashboard)."""
+    from .control import ControlError, ControlUnavailable, LocalControlStore
+    path = os.environ.get("LEDGERSLAB_CONTROL_DB")
+    if not path:
+        _emit({"error": "LEDGERSLAB_CONTROL_DB not configured"})
+        return 2
+    store = LocalControlStore(path)
+    try:
+        if args.action == "show":
+            version, state = store.current()
+            _emit({"version": version, "state": state,
+                   "open_cancellations": store.cancellations(open_only=True)})
+            return 0
+        change = json.loads(args.change)
+        version = store.update(change, "cli:" + os.environ.get("USER", "administrator"),
+                               args.reason, args.expected_version)
+        _emit({"version": version})
+        return 0
+    except (ControlError, ControlUnavailable, ValueError) as exc:
+        _emit({"error": str(exc)})
+        return 2
 
 
 def cmd_stop(args) -> int:
@@ -409,6 +462,12 @@ def main(argv=None) -> int:
     sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
     sub.add_parser("provider-limits",
                    help="check provider hard spending limits").set_defaults(fn=cmd_limits)
+    s = sub.add_parser("control", help="administrator controls (kill switches, budgets, models)")
+    s.add_argument("action", choices=("show", "change"))
+    s.add_argument("--change", default="{}", help='JSON, e.g. \'{"master_stop": true}\'')
+    s.add_argument("--reason", default="")
+    s.add_argument("--expected-version", type=int, default=None)
+    s.set_defaults(fn=cmd_control)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")

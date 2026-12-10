@@ -66,7 +66,65 @@ latency. Cached and reasoning counts are shown separately as provider-reported
 subtotals. No prompts, tool payloads, raw responses or credentials are stored.
 GenAI attribute mapping targets schema `1.37.0`; this MVP stores records locally.
 
-## One-task Ledger’s Lab pilot
+## Administrator control centre
+
+`/admin` on the Control Tower is the administrator's control centre (dark
+mode). It is enabled when `LEDGERSLAB_CONTROL_DB` points at a persistent
+SQLite file and `LEDGERSLAB_ADMIN_TOKEN_SHA256` holds the SHA-256 of an
+administrator token (`printf %s "$TOKEN" | shasum -a 256`). Without the
+digest, every control endpoint answers 503 and nothing can be changed.
+
+```bash
+export LEDGERSLAB_CONTROL_DB=/path/to/private/control.db
+export LEDGERSLAB_ADMIN_TOKEN_SHA256=<64 hex characters>
+python -m runtime --state /path/to/private/ledger.db tower --port 3000
+# then open http://localhost:3000/admin
+```
+
+Controls, all enforced by the runtime rather than the page:
+
+| Control | Enforced at |
+|---|---|
+| Master kill switch | dispatcher (no claims) and every model request |
+| All LLMs off | every model request |
+| Individual model on/off, function assignment, approved fallbacks | every model request; unregistered models are refused unless explicitly allowed |
+| Project pause (Ledger’s Lab, Caliber, Arena) | dispatcher claim filter and every model request |
+| Agent pause | dispatcher and every model request attributed to that agent |
+| Hour/day/week/month budgets: overall, provider, model, project, agent, function | inside the reservation’s SQLite write transaction, so concurrent agents cannot jointly overspend |
+| Per-task and per-request limits, alert thresholds, hard stop | the same transaction |
+
+A refused request raises `ControlBlocked`. The dispatcher gives the lease
+back without consuming a retry attempt and acknowledges the cancellation
+request, so retries and restarts cannot get around a switch. Pushed commits,
+PRs and recorded evidence are untouched. Resuming anything, allowing
+unregistered models or turning off the hard stop needs the explicit
+confirmation `RESUME`. Every change needs a reason and is stored as a new
+version (append-only audit log). Concurrent edits are rejected unless they
+name the current version. If the control state cannot be read or verified,
+execution fails closed.
+
+Budgets are configuration, not code: change them in the dashboard or with
+`python -m runtime control change --change '{"budget":"overall","windows":{"week":100}}' --reason "..."`.
+External provider limits, such as the OpenRouter key’s own weekly limit,
+are not changed and remain the outer cap. Internal budgets can only make
+spending stricter.
+
+**Hosted runners.** GitHub Actions runs cannot see the dashboard’s local
+file. When `LEDGERSLAB_CONTROL_ISSUE`, `LEDGERSLAB_CONTROL_KEY` (32+ bytes)
+and `LEDGERSLAB_CONTROL_PUBLISH_TOKEN` (fine-grained, Issues write on
+Ledger’s Lab only) are set on the dashboard host, every change is also
+posted as an HMAC-signed record on that issue, and the dashboard shows
+whether publication was confirmed. Runners read it with their own read-only
+token when the repository variables `LEDGERSLAB_CONTROL_ISSUE`,
+`LEDGERSLAB_CONTROL_TRUSTED_IDS` (administrator numeric ids) and
+`LEDGERSLAB_CONTROL_REQUIRED=true` and the secret `LEDGERSLAB_CONTROL_KEY`
+are set. Only signed records by those ids count, so the agents’ App cannot
+forge or relax a control. Runners cache the record for 30 seconds and fail
+closed if it cannot be refreshed within 2 minutes. Spend budgets on hosted
+runners apply to the ledger visible to that run; the provider’s own cap
+remains the cross-run bound.
+
+
 
 The hosted job is manual, runs only on `main`, and uses the
 `ledgerslab-paid-dispatch` environment and concurrency group. Its paid mode

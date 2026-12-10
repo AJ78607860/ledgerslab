@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Control centre · Ledger’s Lab</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/admin.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><div><strong>Ledger’s Lab</strong><small>CONTROL CENTRE</small></div></div>
+    <div id="status" class="status unknown" role="status"><span class="dot" aria-hidden="true"></span><span id="status-label">Not connected</span></div>
+    <div class="bar-right">
+      <span id="version" class="meta">—</span>
+      <span id="publication" class="meta">—</span>
+      <span id="observed" class="meta">—</span>
+      <a href="/" class="link">Engineering tower →</a>
+    </div>
+  </header>
+
+  <section id="login" class="login" aria-labelledby="login-title">
+    <h1 id="login-title">Administrator sign-in</h1>
+    <p>Operational controls require the administrator token. It is kept in this tab’s memory only and sent to this server over the loopback connection.</p>
+    <form id="login-form">
+      <label for="token">Administrator token</label>
+      <input id="token" type="password" autocomplete="current-password" required>
+      <button type="submit" class="primary">Unlock controls</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </section>
+
+  <main id="app" hidden>
+    <p id="load-error" class="banner critical" role="alert" hidden></p>
+
+    <section class="switches" aria-label="Emergency switches">
+      <article class="kill" id="kill-card">
+        <div>
+          <h2>Master kill switch</h2>
+          <p id="kill-text">Stops all autonomous development across every project. Queued work is held; running work is released at its next model request. Existing commits and PRs are preserved.</p>
+        </div>
+        <button id="kill" type="button" class="kill-button">STOP ALL DEVELOPMENT</button>
+      </article>
+      <article class="switch-card" id="llm-card">
+        <div><h2>All LLMs</h2><p id="llm-text">Disable every model request and all paid inference.</p></div>
+        <button id="llm" type="button" class="danger">Disable all LLMs</button>
+      </article>
+      <article class="switch-card">
+        <div><h2>Cancellation requests</h2><p>Requests are acknowledged when a runtime releases the affected work.</p></div>
+        <div class="cancel-stats"><strong id="cancel-open">—</strong><small>outstanding</small><strong id="cancel-done">—</strong><small>acknowledged</small></div>
+      </article>
+    </section>
+
+    <section aria-labelledby="spend-title" class="block">
+      <div class="head"><h2 id="spend-title">Spending</h2><p class="hint">Runtime ledger · <span id="ledger-status">—</span>. Actual = provider-reported usage; estimated = reservation charged where usage was not reported; reserved = in-flight. The OpenRouter key’s own limit is not changed here and remains the outer cap.</p></div>
+      <div class="tiles" id="windows"></div>
+      <div class="grid2">
+        <div class="panel"><h3>Committed spend, last 48 hours (USD per hour)</h3><div id="hourly" class="chart" role="img" aria-label="Hourly committed spend"></div><div class="sr-only"><table id="hourly-table"></table></div></div>
+        <div class="panel"><h3>Budget utilisation</h3><div id="budgets"></div></div>
+      </div>
+    </section>
+
+    <section aria-labelledby="models-title" class="block">
+      <div class="head"><h2 id="models-title">LLMs</h2><p class="hint">Disabled or unregistered models are never called; fallbacks must themselves be enabled. Cost, error rate and latency are this ISO week.</p></div>
+      <div class="panel scroll"><table>
+        <thead><tr><th>Model</th><th>Enabled</th><th>Functions</th><th>Approved fallbacks</th><th class="num">Week cost</th><th class="num">Calls</th><th class="num">Errors</th><th class="num">p50 s</th></tr></thead>
+        <tbody id="models"></tbody>
+      </table>
+      <form id="add-model" class="inline">
+        <label for="new-model">Register model</label>
+        <input id="new-model" placeholder="openrouter/vendor/model-id" pattern="[\w.-]+/[\w./:@+-]+" required>
+        <button type="submit">Add (disabled)</button>
+        <label class="check"><input type="checkbox" id="unlisted"> Allow unregistered models</label>
+      </form></div>
+    </section>
+
+    <section class="grid2 block">
+      <div>
+        <div class="head"><h2>Projects</h2></div>
+        <div class="panel"><table><thead><tr><th>Project</th><th>State</th><th class="num">Week cost</th><th></th></tr></thead><tbody id="projects"></tbody></table></div>
+      </div>
+      <div>
+        <div class="head"><h2>Agents</h2><p class="hint">Live from runtime heartbeats (stale after 90 s).</p></div>
+        <div class="panel scroll"><table><thead><tr><th>Agent</th><th>Status</th><th>Function</th><th>Model</th><th>Task</th><th class="num">Week cost</th><th></th></tr></thead><tbody id="agents"></tbody></table>
+        <form id="pause-agent" class="inline"><label for="agent-id">Pause agent by id</label><input id="agent-id" pattern="[\w.:-]+" required><button type="submit">Pause</button></form></div>
+      </div>
+    </section>
+
+    <section aria-labelledby="budget-title" class="block">
+      <div class="head"><h2 id="budget-title">Budgets and limits</h2><p class="hint">Enforced before every request, inside the reservation transaction. Blank clears a limit. Windows are calendar UTC (ISO weeks).</p></div>
+      <div class="grid2">
+        <form id="budget-form" class="panel form">
+          <h3>Set a budget</h3>
+          <label for="b-kind">Scope</label>
+          <div class="row"><select id="b-kind"><option value="overall">Overall</option><option value="provider">Provider</option><option value="model">LLM</option><option value="project">Project</option><option value="agent">Agent</option><option value="function">Function</option></select>
+          <input id="b-name" placeholder="name (e.g. openrouter, caliber, verify)" aria-label="Scope name"></div>
+          <div class="row4">
+            <label>Hour<input id="b-hour" type="number" min="0" step="0.01"></label>
+            <label>Day<input id="b-day" type="number" min="0" step="0.01"></label>
+            <label>Week<input id="b-week" type="number" min="0" step="0.01"></label>
+            <label>Month<input id="b-month" type="number" min="0" step="0.01"></label>
+          </div>
+          <button type="submit" class="primary">Save budget</button>
+        </form>
+        <form id="limits-form" class="panel form">
+          <h3>Per-task and per-request limits, alerts</h3>
+          <div class="row4">
+            <label>Max per task (USD)<input id="l-task" type="number" min="0" step="0.01"></label>
+            <label>Max per request (USD)<input id="l-request" type="number" min="0" step="0.001"></label>
+            <label>Alert thresholds<input id="a-thresholds" placeholder="0.5, 0.8, 0.95"></label>
+            <label class="check"><input type="checkbox" id="a-hard"> Hard stop at 100%</label>
+          </div>
+          <button type="submit" class="primary">Save limits</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="grid2 block">
+      <div><div class="head"><h2>Alerts</h2></div><div class="panel scroll"><ul id="alerts" class="log"></ul></div></div>
+      <div><div class="head"><h2>Cancellations</h2></div><div class="panel scroll"><ul id="cancellations" class="log"></ul></div></div>
+    </section>
+
+    <section class="block"><div class="head"><h2>Audit log</h2><p class="hint">Every control change, newest first. Append-only.</p></div>
+      <div class="panel scroll"><table><thead><tr><th>Version</th><th>When (UTC)</th><th>Actor</th><th>Change</th><th>Reason</th></tr></thead><tbody id="history"></tbody></table></div>
+    </section>
+  </main>
+
+  <dialog id="confirm">
+    <form method="dialog" id="confirm-form">
+      <h2 id="confirm-title">Confirm change</h2>
+      <p id="confirm-text"></p>
+      <label for="reason">Reason (recorded in the audit log)</label>
+      <input id="reason" required maxlength="500">
+      <div id="resume-box" hidden>
+        <label for="resume">Type <strong>RESUME</strong> to authorise resuming</label>
+        <input id="resume" autocomplete="off">
+      </div>
+      <p id="confirm-error" class="error" role="alert" hidden></p>
+      <div class="actions"><button value="cancel" type="button" id="confirm-cancel">Cancel</button><button value="ok" class="primary" id="confirm-ok">Apply</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

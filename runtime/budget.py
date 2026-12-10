@@ -33,6 +33,10 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
 
 
+_FUNCTION = {"build": "build", "improve": "improve", "verify": "verify",
+             "ready": "build", "review:1": "improve", "review:2": "verify"}
+
+
 class BudgetRefused(Exception):
     """A paid call was refused (stop switch, not enabled or optional limit)."""
 
@@ -90,8 +94,19 @@ _SUM = ("COALESCE(SUM(CASE WHEN status='settled' THEN COALESCE(actual_usd,0)"
 
 class Budget:
     def __init__(self, store: Store, policy: BudgetPolicy | None = None, prices=None,
-                 enabled: bool | None = None, env=os.environ):
+                 enabled: bool | None = None, env=os.environ, control=None):
         self.store = store
+        if control is None:
+            from .control import gate_from_env
+            control = gate_from_env(env)
+        # Administrator controls (kill switches, model registry, budgets);
+        # None only when no control source is configured or required.
+        self.control = control
+        if control is not None:
+            # Attribute reservations to agent and function as they are made,
+            # so in-flight spend counts towards agent and function budgets.
+            store.db.execute("CREATE TABLE IF NOT EXISTS spend_attribution ("
+                             "spend_id INTEGER PRIMARY KEY, agent TEXT, function TEXT)")
         self.policy = policy
         self.prices = dict(DEFAULT_PRICES if prices is None else prices)
         self.pricing_version = "2026-12-10" if prices is None else None
@@ -141,6 +156,18 @@ class Budget:
             def total(where, args):
                 return float(db.execute(f"SELECT {_SUM} FROM spend WHERE " + where,
                                         args).fetchone()[0])
+            if self.control is not None:
+                # Same write transaction as the reservation: concurrent agents
+                # cannot jointly exceed an administrator budget.
+                agent = function = None
+                run_id = WORKER_RUN_ID.get()
+                if run_id is not None:
+                    row = db.execute("SELECT agent_id, function FROM worker_runs WHERE id=?",
+                                     (run_id,)).fetchone()
+                    if row is not None:
+                        agent, function = row[0], _FUNCTION.get(row[1], row[1])
+                self.control.check_request(db, provider, model, task, worst, agent, function,
+                                           self.store.clock())
             if policy is not None and worst is not None:
                 # Read inside the write transaction so concurrent reservations
                 # cannot jointly exceed an optional limit.
@@ -156,6 +183,9 @@ class Budget:
             cur = db.execute("INSERT INTO spend(ts,day,provider,model,task,reserved_usd,status)"
                              " VALUES (?,?,?,?,?,?,'reserved')",
                              (self.store.clock(), day, provider, model, task, worst))
+            if self.control is not None and (agent or function):
+                db.execute("INSERT INTO spend_attribution VALUES (?,?,?)",
+                           (cur.lastrowid, agent, function))
             self.store._audit(db, task, provider, "reserve", model=model,
                               reserved_usd=None if worst is None else round(worst, 6))
             return Reservation(cur.lastrowid, provider, model, worst)

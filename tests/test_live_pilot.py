@@ -335,7 +335,9 @@ def test_all_pilot_models_use_only_the_verified_key_and_recheck_before_post():
 
 def test_workflow_is_manual_and_isolated_from_caliber():
     workflow = (Path(__file__).parents[1] / ".github/workflows/project-dispatch.yml").read_text()
-    assert "issues:" not in workflow and "schedule:" not in workflow
+    triggers = workflow.split("\npermissions:")[0]
+    assert "issues:" not in triggers and "schedule:" not in triggers
+    assert "issues: write" not in workflow and "contents: write" not in workflow
     assert "workflow_dispatch:" in workflow and "--ci-timeout 1200" in workflow
     assert "group: ledgerslab-paid-dispatch" in workflow and "environment: ledgerslab-paid-dispatch" in workflow
     assert "refs/heads/main" in workflow and "LEDGERSLAB_DISPATCH_ENABLED == 'true'" in workflow
