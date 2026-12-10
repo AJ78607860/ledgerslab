@@ -6,7 +6,9 @@ import sys
 
 import pytest
 
+from runtime.activation import assert_caliber_activation
 from runtime.budget import Budget, BudgetPolicy
+from runtime.caliber import issue_queue_blocked
 from runtime.github_app import AppAuthError
 from runtime.handover import Handover, Journal, MAX_ATTEMPTS, approved_issue, task_digest
 from runtime.live_pilot import PilotRunner, advance_pilot
@@ -331,6 +333,43 @@ def test_all_pilot_models_use_only_the_verified_key_and_recheck_before_post():
     with pytest.raises(ProviderError, match="cap could not be verified"):
         providers[0].complete("system", "text")
     assert sum(method == "POST" for method, _ in requests) == 3
+
+
+def test_pilot_preflight_queue_matches_the_paid_hold_rule():
+    blocked = {"state": "open", "labels": [{"name": "agent-task"}, {"name": "documentation"}]}
+    assert issue_queue_blocked(blocked)
+    ready = {"state": "open", "labels": [{"name": "agent-task"}, {"name": "ready"}]}
+    assert not issue_queue_blocked(ready)
+    ready["labels"].append({"name": "hold"})
+    assert issue_queue_blocked(ready)
+    assert issue_queue_blocked({"state": "closed", "labels": [{"name": "agent-task"}, {"name": "ready"}]})
+
+
+def test_caliber_paid_dispatch_stays_off_until_activation():
+    assert_caliber_activation({})
+    hosted = {"GITHUB_ACTIONS": "true", "GITHUB_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
+    with pytest.raises(AppAuthError, match="disabled"):
+        assert_caliber_activation(hosted)
+    with pytest.raises(AppAuthError, match="protected environment"):
+        assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                                   "GITHUB_ENVIRONMENT": "paid-pilot", "CALIBER_APP_ID": "22",
+                                   "LEDGERSLAB_PILOT_APP_ID": "11"})
+    with pytest.raises(AppAuthError, match="different GitHub App"):
+        assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                                   "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "11"})
+    assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
+                               "LEDGERSLAB_PILOT_APP_ID": "11", "CALIBER_APP_ID": "22"})
+
+
+def test_caliber_paid_workflows_require_activation():
+    root = Path(__file__).parents[1] / ".github/workflows"
+    for name in ("caliber-agent.yml", "caliber-readonly.yml"):
+        text = (root / name).read_text()
+        assert "LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'" in text
+        assert "environment: ledgerslab-caliber-dispatch" in text
+        assert "environment: paid-pilot" not in text
+    agent = (root / "caliber-agent.yml").read_text()
+    assert "push:" not in agent
 
 
 def test_workflow_is_manual_and_isolated_from_caliber():

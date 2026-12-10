@@ -88,10 +88,23 @@ def _limit_guard(providers) -> tuple[dict, list[str]]:
     return limits, refused
 
 
+def _refuse_caliber_paid() -> int | None:
+    from .activation import assert_caliber_activation, verify_hosted_caliber_environment
+    try:
+        assert_caliber_activation(os.environ)
+        verify_hosted_caliber_environment(os.environ)
+    except AppAuthError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    return None
+
+
 def cmd_smoke(args) -> int:
     if _env_stop():
         _emit({"stopped": True})
         return 3
+    if (refused := _refuse_caliber_paid()) is not None:
+        return refused
     store = _store(args)
     budget = Budget(store, BudgetPolicy.from_env())
     providers = [make_provider(n, budget) for n in args.providers.split(",")]
@@ -130,6 +143,8 @@ def cmd_pilot(args) -> int:
     if _env_stop():
         _emit({"stopped": True})
         return 3
+    if args.review and (refused := _refuse_caliber_paid()) is not None:
+        return refused
     report, client = _app_client()
     if not report.read_only_verified or client is None:
         _emit({"read_only_verified": False, "error": report.error})
@@ -189,6 +204,8 @@ def cmd_agent(args) -> int:
     if _env_stop():
         _emit({"stopped": True})
         return 3
+    if (refused := _refuse_caliber_paid()) is not None:
+        return refused
     report, reader = _app_client()
     if not report.read_only_verified or reader is None:
         _emit({"read_only_verified": False, "error": report.error})
@@ -229,6 +246,7 @@ def cmd_dispatch(args) -> int:
     import fcntl
     import re
 
+    from .caliber import issue_queue_blocked, open_flag
     from .github_app import select_installation, write_client
     from .handover import approved_issue
     from .live_pilot import advance_pilot
@@ -278,7 +296,12 @@ def cmd_dispatch(args) -> int:
         login = app.app()["slug"] + "[bot]"
         verify_github_gates(gh, project)
         if args.preflight:
-            approved_issue(gh, args.issue, args.approved_digest, authors)
+            issue = approved_issue(gh, args.issue, args.approved_digest, authors)
+            if issue_queue_blocked(issue):
+                raise AppAuthError(
+                    "pilot issue must be labelled agent-task and ready and must not be held")
+            if open_flag(gh, "team:stop"):
+                raise AppAuthError("pilot task stopped, held or lease expired")
             store = Store()
             pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
             _emit({"verified_repository_gates": True, "verified_pilot_installation": True,

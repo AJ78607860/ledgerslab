@@ -141,5 +141,29 @@ pushing and before recording the signed result, a maintainer must review the
 unattributed branch before any restart. The agent cannot adopt it, overwrite
 it or claim its verification.
 
+Preflight also requires the issue to be labelled `agent-task` and `ready`,
+and refuses `hold`, `needs-aj`, `needs-human` and `design:needed`. That is the
+same queue rule the paid advance uses, so a green preflight is not reported
+for a task the advance would hold.
+
+### Caliber stays inactive
+
+Paid Caliber workflows stay skipped, and on GitHub Actions the `agent`,
+`smoke` and `pilot --review` commands refuse to run, until an administrator
+sets `LEDGERSLAB_CALIBER_DISPATCH_ENABLED` to exactly `true`. Local runs keep
+the existing `LEDGERSLAB_PAID_CALLS` gate. Do that only after
+this pilot's preflight has passed and a human has reviewed activation. Those
+jobs use the `ledgerslab-caliber-dispatch` environment. Before the variable
+is turned on, that environment must require an independent reviewer, prevent
+self-review and disable administrator bypass. Do not point them at the
+unprotected legacy environment. Caliber must use a different GitHub App from
+the Ledger's Lab pilot App, so the pilot installation can remain limited to
+this repository. Set `LEDGERSLAB_PILOT_APP_ID` where the Caliber job can read
+it (a repository variable is enough) as well as on the pilot environment.
+The runtime still never approves or merges. The administrator sets the
+variable and the environment; engineer, reviewer and QA are three distinct
+model vendors; the approver is the environment reviewer and the person who
+merges.
+
 Elastic capacity and evaluation are tracked in #10. Persistent fleet
 telemetry and dashboard coverage are tracked in #12.

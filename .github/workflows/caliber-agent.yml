@@ -2,14 +2,17 @@ name: caliber-agent
 
 # Advances the single Caliber issue labelled `agent-task`: build, independent
 # improvement, final verification (three different model vendors), CI wait,
-# then handoff to the CTO for merge. Each run is one bounded pass.
+# then handoff to a human for merge. Each run is one bounded pass.
 # Logs contain stages, vendors, booleans, counts and costs only.
+#
+# Stays skipped until a human sets LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true
+# after the Ledger's Lab pilot preflight has passed. The job uses
+# ledgerslab-caliber-dispatch, which must require an independent reviewer,
+# prevent self-review and disable administrator bypass before that variable
+# is turned on. The runtime never approves or merges.
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["claude/project-thread-463wp4"]
-    paths: [".github/agent-run"]
 
 permissions:
   contents: read
@@ -24,11 +27,13 @@ concurrency:
 
 jobs:
   advance:
+    if: vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    environment: paid-pilot
+    environment: ledgerslab-caliber-dispatch
     env:
       CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
       CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
       CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
       CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}

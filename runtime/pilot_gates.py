@@ -33,6 +33,16 @@ def verify_pilot_installation(app, installation: dict, repository: str) -> None:
         raise AppAuthError("pilot App installation must see only the approved repository")
 
 
+def verify_environment_approval(gh, environment: str) -> None:
+    """Paid jobs need an independent reviewer and no administrator bypass."""
+    env = gh.get(f"{gh.base}/environments/{environment}")
+    reviewers = [rule for rule in env.get("protection_rules", [])
+                 if rule["type"] == "required_reviewers"]
+    if (not any(rule.get("reviewers") and rule.get("prevent_self_review") is True
+                for rule in reviewers) or env.get("can_admins_bypass") is not False):
+        raise AppAuthError("paid dispatch must require independent environment approval with no bypass")
+
+
 def verify_github_gates(gh, project) -> None:
     branch = quote(project.base_branch, safe="")
     rules = gh.get(f"{gh.base}/rules/branches/{branch}")
@@ -57,9 +67,4 @@ def verify_github_gates(gh, project) -> None:
         if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
             raise AppAuthError("required ruleset declares bypass actors")
 
-    env = gh.get(f"{gh.base}/environments/{PILOT_ENVIRONMENT}")
-    reviewers = [rule for rule in env.get("protection_rules", [])
-                 if rule["type"] == "required_reviewers"]
-    if (not any(rule.get("reviewers") and rule.get("prevent_self_review") is True
-                for rule in reviewers) or env.get("can_admins_bypass") is not False):
-        raise AppAuthError("the paid pilot must require independent environment approval with no bypass")
+    verify_environment_approval(gh, PILOT_ENVIRONMENT)
