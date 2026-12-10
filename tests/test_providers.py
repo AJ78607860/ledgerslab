@@ -76,19 +76,31 @@ def test_paid_calls_disabled_by_default():
     assert t.calls == []
 
 
-def test_zero_budget_by_default_even_when_enabled():
-    b = Budget(Store(), BudgetPolicy.from_env({}), enabled=True)
-    with pytest.raises(BudgetRefused):
-        b.reserve("openai", "gpt-6.2-sol", "p", 64)
+def test_no_application_limits_by_default():
+    b = Budget(Store(), BudgetPolicy.from_env({}), enabled=True, env={})
+    assert b.policy is None
+    for _ in range(50):  # provider hard limits are the source of truth
+        b.reserve("openai", "gpt-6.2-sol", "p", 4096)
 
 
-def test_unknown_price_or_unset_provider_limit_refused():
-    b = budget()
+def test_unknown_price_allowed_and_reported_unpriced():
+    b = budget(policy=None)
+    t = FakeTransport(body=OPENAI_OK)
+    c = OpenAIProvider("brand-new-model", b, api_key=KEY, transport=t).complete("s", "p", 64)
+    assert c.cost_usd is None
+    row = b.usage_report()["models"][0]
+    assert row["unpriced_calls"] == 1 and row["input_tokens"] == 20
+
+
+def test_optional_limits_refuse_unpriced_models_they_cannot_enforce():
+    b = budget(policy=BudgetPolicy(total_usd=1.0))
     with pytest.raises(BudgetRefused, match="no price"):
         b.reserve("openai", "mystery-model", "p", 64)
-    b2 = budget(policy=BudgetPolicy(1.0, {}, 1.0, 512))
+    # A provider without its own optional limit is not limited by default.
+    b2 = budget(policy=BudgetPolicy(per_provider_daily_usd={"anthropic": 0.0}))
+    b2.reserve("openai", "gpt-6.2-sol", "p", 64)
     with pytest.raises(BudgetRefused, match="daily"):
-        b2.reserve("openai", "gpt-6.2-sol", "p", 64)
+        b2.reserve("anthropic", "claude-opus-5-5", "p", 64)
 
 
 def test_limits_enforced():
@@ -175,8 +187,45 @@ def test_make_provider_defaults_and_overrides(monkeypatch):
         make_provider("unknown", budget())
 
 
-def test_budget_policy_from_env_rejects_malformed():
-    assert BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": "not json"}).total_usd == 0
+def test_budget_policy_from_env():
+    assert BudgetPolicy.from_env({}) is None
+    with pytest.raises(ValueError):
+        BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": "not json"})
     p = BudgetPolicy.from_env({"LEDGERSLAB_BUDGET": json.dumps(
-        {"total_usd": 2, "per_provider_daily_usd": {"openai": 1}, "per_task_usd": 0.5})})
-    assert p.total_usd == 2 and p.per_provider_daily_usd == {"openai": 1}
+        {"total_usd": 2, "per_provider_daily_usd": {"openai": 1}})})
+    assert p.total_usd == 2 and p.per_task_usd is None
+
+
+def test_usage_report_totals():
+    b = budget(policy=None)
+    for cls, model, body in ((OpenAIProvider, "gpt-6.2-sol", OPENAI_OK),
+                             (AnthropicProvider, "claude-opus-5-5", ANTHROPIC_OK)):
+        for _ in range(2):
+            cls(model, b, api_key=KEY, transport=FakeTransport(body=body)).complete("s", "p", 64)
+    r = b.usage_report()
+    assert r["total_calls"] == 4 and len(r["models"]) == 2
+    assert r["source_of_truth"] == "provider hard spending limits"
+    assert r["total_estimated_usd"] == pytest.approx(b.spent(), abs=1e-6)
+
+
+@pytest.mark.parametrize("data,expected", [
+    ({"limit": 10, "limit_remaining": 8, "budgets": []}, (True, False)),
+    ({"limit": 10, "limit_remaining": 0.5, "budgets": []}, (True, True)),
+    ({"limit": None, "budgets": []}, (False, False)),
+    ({"limit": None, "budgets": [{"limit_usd": 5}]}, (True, False)),
+])
+def test_openrouter_hard_limit_check(data, expected):
+    t = FakeTransport(body={"data": data})
+    r = OpenRouterProvider("google/gemini-3.6-flash", budget(), api_key=KEY,
+                           transport=t).key_limit()
+    assert (r["hard_limit_set"], r["remaining_below_10_percent"]) == expected
+    method, url, headers, _ = t.calls[0]
+    assert method == "GET" and url == "https://openrouter.ai/api/v1/key"
+    assert "limit" not in json.dumps({k: v for k, v in r.items() if k != "hard_limit_set"
+                                      and k != "remaining_below_10_percent"})
+
+
+def test_limit_status_for_unreadable_providers():
+    from runtime.providers import provider_limit_status
+    r = provider_limit_status([OpenAIProvider("gpt-6.2-sol", budget(), api_key=KEY)])
+    assert r["openai"]["verified_via_api"] is False

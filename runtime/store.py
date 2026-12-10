@@ -56,7 +56,8 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE TABLE IF NOT EXISTS spend (
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, day TEXT NOT NULL,
   provider TEXT NOT NULL, model TEXT NOT NULL, task TEXT,
-  reserved_usd REAL NOT NULL, actual_usd REAL, status TEXT NOT NULL
+  reserved_usd REAL, actual_usd REAL, input_tokens INTEGER, output_tokens INTEGER,
+  status TEXT NOT NULL
 );
 """
 

@@ -46,7 +46,7 @@ class Completion:
     text: str
     input_tokens: int | None
     output_tokens: int | None
-    cost_usd: float
+    cost_usd: float | None  # estimate; None when the model has no known price
 
 
 class Redactor(logging.Filter):
@@ -150,6 +150,26 @@ class OpenAIProvider(Provider):
 class OpenRouterProvider(OpenAIProvider):
     name, host, key_env = "openrouter", "openrouter.ai", "OPENROUTER_API_KEY"
 
+    def key_limit(self) -> dict:
+        """Read this key's hard credit limit (metadata call, no model usage).
+        Returns booleans only, so the result is safe for public logs."""
+        if not self._key:
+            raise ProviderError(f"{self.key_env} not configured")
+        status, body = self.transport("GET", f"https://{self.host}/api/v1/key",
+                                      {"Authorization": f"Bearer {self._key}"}, None,
+                                      self.timeout)
+        if status >= 400:
+            raise ProviderError(f"openrouter HTTP {status}")
+        data = (json.loads(body) or {}).get("data") or {}
+        budgets = [b for b in data.get("budgets") or [] if b.get("limit_usd") is not None]
+        limit_set = data.get("limit") is not None or bool(budgets) or bool(
+            data.get("effective_budget"))
+        remaining = data.get("limit_remaining")
+        limit = data.get("limit")
+        low = bool(limit and remaining is not None and remaining < 0.1 * limit)
+        return {"hard_limit_set": limit_set, "verified_via_api": True,
+                "remaining_below_10_percent": low}
+
     @property
     def vendor(self) -> str:
         # "google/gemini-..." is a Google model even though routed via OpenRouter.
@@ -191,6 +211,25 @@ DEFAULT_MODELS = {"openai": "gpt-6.2-sol", "anthropic": "claude-opus-5-5",
                   "openrouter": "google/gemini-3.6-flash"}
 
 
+def provider_limit_status(providers: list[Provider]) -> dict:
+    """Which providers have a verifiable hard spending limit. OpenAI and
+    Anthropic do not expose project or workspace limits to standard API
+    keys, so those are reported as set in the provider console only."""
+    out = {}
+    for p in providers:
+        if isinstance(p, OpenRouterProvider):
+            try:
+                out[p.name] = p.key_limit()
+            except ProviderError as exc:
+                out[p.name] = {"hard_limit_set": None, "verified_via_api": False,
+                               "error": str(exc)}
+        else:
+            out[p.name] = {"hard_limit_set": None, "verified_via_api": False,
+                           "note": "not readable with a standard API key; set and check "
+                                   "in the provider console"}
+    return out
+
+
 def make_provider(name: str, budget: Budget, model: str | None = None, **kw) -> Provider:
     if name not in ADAPTERS:
         raise ValueError(f"unknown provider {name!r}")
@@ -200,4 +239,5 @@ def make_provider(name: str, budget: Budget, model: str | None = None, **kw) -> 
 
 __all__ = ["ADAPTERS", "AnthropicProvider", "BudgetRefused", "Completion", "OpenAIProvider",
            "OpenRouterProvider", "Provider", "ProviderError", "Redactor", "make_provider",
+           "provider_limit_status",
            "urllib_transport"]

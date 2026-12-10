@@ -74,7 +74,7 @@ def test_review_pilot_end_to_end_with_mocks():
     out = review_pilot(client_for(gh), REPO, provs, budget, store, max_prs=1)
     assert out["stage_counts"] == {MERGE_READY: 1}
     assert out["completed_stages"] == 2  # review:1 and review:2 by two vendors
-    assert 0 < out["spend_usd"] <= 1.0
+    assert 0 < out["estimated_usd"] <= 1.0
     vendors = [v for _, v, _ in store.touches("pr#7")]
     assert len(set(vendors)) == 2
     # Diff reaches the model wrapped as untrusted data; nothing is written back.
@@ -98,7 +98,7 @@ def test_review_pilot_rejection_and_budget_refusal():
     provs, doubles = providers(off)
     out = review_pilot(client_for(FakeGitHub(prs=[pr(9, sha)])), REPO, provs, off, store2,
                        max_prs=1)
-    assert out["spend_usd"] == 0 and all(not d.prompts for d in doubles)
+    assert out["estimated_usd"] == 0 and all(not d.prompts for d in doubles)
     assert out["errors"] >= 1
 
 
@@ -130,3 +130,30 @@ def test_cli_stop_switch(monkeypatch, capsys, tmp_path):
     assert Store(state).stopped()
     monkeypatch.setenv("LEDGERSLAB_STOP", "1")
     assert main(["--state", state, "smoke"]) == 3
+
+
+def test_cli_smoke_refuses_openrouter_without_hard_limit(monkeypatch, capsys):
+    import runtime.providers as prov
+    monkeypatch.setenv("LEDGERSLAB_PAID_CALLS", "enabled")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-000000000000")
+    calls = []
+
+    def fake(method, url, headers, body, timeout):
+        calls.append((method, url))
+        if url.endswith("/api/v1/key"):
+            return 200, json.dumps({"data": {"limit": None, "budgets": []}}).encode()
+        return 200, json.dumps({"choices": [{"message": {"content": "OK"}}],
+                                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}).encode()
+    monkeypatch.setattr(prov, "urllib_transport", fake)
+    monkeypatch.setattr(prov.Provider.__init__, "__defaults__",
+                        (None, fake, 120.0))
+    assert main(["--state", ":memory:", "smoke", "--providers", "openrouter"]) == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["provider_limits"]["openrouter"]["hard_limit_set"] is False
+    assert out["results"]["openrouter"]["error"] == "stop switch active"
+    assert all(u.endswith("/api/v1/key") for _, u in calls)
+
+
+def test_cli_usage_report(capsys):
+    assert main(["--state", ":memory:", "usage"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_calls"] == 0

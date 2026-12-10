@@ -49,7 +49,7 @@ def review_worker(provider: Provider, fetch_diff: Callable[[str], str],
         except (BudgetRefused, ProviderError) as exc:
             return Result(ERROR, summary=str(exc)[:200])
         verdict, summary = parse_verdict(c.text)
-        return Result(verdict, sha=job.head_sha, summary=summary, cost_usd=c.cost_usd)
+        return Result(verdict, sha=job.head_sha, summary=summary, cost_usd=c.cost_usd or 0.0)
     return run
 
 

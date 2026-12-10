@@ -2,8 +2,11 @@
 
   simulate          local simulation with fake workers (free)
   verify-caliber    GitHub App read-only verification (free; needs secrets)
-  smoke             one bounded call per provider (paid; needs approved budget)
+  smoke             one bounded call per provider (paid; manual runs only)
   pilot             read-only Caliber pilot: metrics (free), --review N (paid)
+  serve             webhook endpoint feeding the dispatcher (no paid peers)
+  usage             usage and estimated cost from the local ledger
+  provider-limits   check provider hard spending limits where readable
   stop / resume     set or clear a stop switch in the state database
 
 Output is JSON containing booleans, counts and costs only.
@@ -19,7 +22,7 @@ import sys
 
 from .budget import Budget, BudgetPolicy, BudgetRefused
 from .github_app import AppAuthError, GitHubApp, verify_readonly
-from .providers import ProviderError, Redactor, make_provider
+from .providers import ProviderError, Redactor, make_provider, provider_limit_status
 from .store import Store
 
 SECRET_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
@@ -69,27 +72,53 @@ def cmd_verify(args) -> int:
     return 0 if report.read_only_verified else 2
 
 
+def _limit_guard(providers) -> tuple[dict, list[str]]:
+    """Provider hard limits are the source of truth. Where a provider lets us
+    read its limit (OpenRouter) and none is set, its calls are refused."""
+    limits = provider_limit_status(providers)
+    refused = [n for n, v in limits.items() if v.get("verified_via_api")
+               and v.get("hard_limit_set") is False]
+    for p in providers:
+        if p.name in refused:
+            p.budget.store.stop("provider:" + p.name, "no provider hard limit", actor="limits")
+    return limits, refused
+
+
 def cmd_smoke(args) -> int:
     if _env_stop():
         _emit({"stopped": True})
         return 3
     store = _store(args)
     budget = Budget(store, BudgetPolicy.from_env())
+    providers = [make_provider(n, budget) for n in args.providers.split(",")]
+    limits, _ = _limit_guard(providers)
     results = {}
-    for name in args.providers.split(","):
-        p = make_provider(name, budget)
+    for p in providers:
         try:
             c = p.complete("You are a connectivity check.", "Reply with exactly: OK",
                            max_tokens=args.max_tokens, task="smoke")
-            results[name] = {"ok": True, "model": c.model, "vendor": c.vendor,
-                             "replied_ok": "ok" in c.text.lower(),
-                             "input_tokens": c.input_tokens, "output_tokens": c.output_tokens,
-                             "cost_usd": round(c.cost_usd, 6)}
+            results[p.name] = {"ok": True, "model": c.model, "vendor": c.vendor,
+                               "replied_ok": "ok" in c.text.lower(),
+                               "input_tokens": c.input_tokens,
+                               "output_tokens": c.output_tokens,
+                               "estimated_usd": None if c.cost_usd is None
+                               else round(c.cost_usd, 6)}
         except (BudgetRefused, ProviderError) as exc:
-            results[name] = {"ok": False, "model": p.model, "error": str(exc)}
-    results["total_spend_usd"] = round(budget.spent(), 6)
-    _emit(results)
-    return 0 if all(v["ok"] for k, v in results.items() if isinstance(v, dict)) else 2
+            results[p.name] = {"ok": False, "model": p.model, "error": str(exc)}
+    _emit({"results": results, "provider_limits": limits, "usage": budget.usage_report()})
+    return 0 if all(v["ok"] for v in results.values()) else 2
+
+
+def cmd_usage(args) -> int:
+    _emit(Budget(_store(args), BudgetPolicy.from_env(), enabled=False).usage_report())
+    return 0
+
+
+def cmd_limits(args) -> int:
+    budget = Budget(_store(args), None, enabled=False)
+    _emit(provider_limit_status([make_provider(n, budget) for n in
+                                 ("openai", "anthropic", "openrouter")]))
+    return 0
 
 
 def cmd_pilot(args) -> int:
@@ -107,12 +136,34 @@ def cmd_pilot(args) -> int:
         store = _store(args)
         budget = Budget(store, BudgetPolicy.from_env())
         providers = [make_provider(n, budget) for n in ("openai", "anthropic", "openrouter")]
+        out["provider_limits"], _ = _limit_guard(providers)
         if len({p.vendor for p in providers}) < 3:
             _emit({"error": "three distinct underlying vendors required"})
             return 2
         out["review"] = review_pilot(client, repo, providers, budget, store,
                                      max_prs=args.review)
+        out["usage"] = budget.usage_report()
     _emit(out)
+    return 0
+
+
+def cmd_serve(args) -> int:
+    from .dispatcher import Dispatcher
+    from .server import WebhookServer
+    from .sim import team
+    secret = os.environ.get("LEDGERSLAB_WEBHOOK_SECRET", "").encode()
+    if not secret:
+        _emit({"error": "LEDGERSLAB_WEBHOOK_SECRET not configured"})
+        return 2
+    store = _store(args)
+    disp = Dispatcher(store, team(args.peers_count)) if args.peers == "simulated" else None
+    server = WebhookServer(store, disp, secret, args.host, args.port)
+    logging.getLogger("ledgerslab").info("listening on %s:%s (peers=%s)", args.host,
+                                         server.port, args.peers)
+    try:
+        asyncio.run(server.run())
+    except KeyboardInterrupt:
+        pass
     return 0
 
 
@@ -145,6 +196,16 @@ def main(argv=None) -> int:
     s = sub.add_parser("pilot")
     s.add_argument("--review", type=int, default=0, help="PRs to review with paid models")
     s.set_defaults(fn=cmd_pilot)
+    s = sub.add_parser("serve", help="webhook endpoint feeding the dispatcher")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8080)
+    s.add_argument("--peers", choices=("none", "simulated"), default="none",
+                   help="none queues events only; simulated uses fake workers")
+    s.add_argument("--peers-count", type=int, default=5)
+    s.set_defaults(fn=cmd_serve)
+    sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
+    sub.add_parser("provider-limits",
+                   help="check provider hard spending limits").set_defaults(fn=cmd_limits)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")

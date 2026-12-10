@@ -122,5 +122,5 @@ def review_pilot(client: InstallationClient, repo: str, providers: list[Provider
             "completed_stages": metrics.completed, "errors": metrics.errors,
             "stage_counts": {s: stages.count(s) for s in sorted(set(stages))},
             "blocked_needing_human": len(blocked_tasks(store, team)),
-            "spend_usd": round(budget.spent(), 4), "wall_seconds": round(time.monotonic() - t0, 1),
+            "estimated_usd": round(budget.spent(), 4), "wall_seconds": round(time.monotonic() - t0, 1),
             "vendors": sorted({p.vendor for p in providers})}
