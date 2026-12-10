@@ -106,8 +106,10 @@ cannot edit workflow, runtime, tests or dependency controls through this route.
    but never raise the 250 USD weekly ceiling.
 
 Before every paid request the runtime reads the key's metadata and allows
-only `min(limit_remaining, weekly_usd - usage_weekly - byok_usage_weekly)`,
-counting BYOK charges unless the key's limit already includes them. Because
+only `min(limit_remaining, weekly_usd - usage_weekly - byok_usage_weekly)`.
+OpenRouter enforces the key's limit atomically across every consumer. If that
+limit excludes BYOK, any BYOK usage this week stops paid calls, because BYOK
+charges would escape the atomic ceiling. Because
 `usage_weekly` is reported by OpenRouter for the key, it aggregates every run
 and every other workflow using the same key. Each paid run reports the
 provider's weekly usage before and after, next to the runtime's own estimate.

@@ -26,20 +26,33 @@ def _amount(value) -> bool:
     return type(value) in (int, float) and 0 <= value and math.isfinite(value)
 
 
+def weekly_aggregate(data: dict) -> float:
+    """Credit usage plus external BYOK charges this UTC week (OpenRouter reports
+    them separately whatever the key's BYOK-in-limit flag says)."""
+    return data["usage_weekly"] + data["byok_usage_weekly"]
+
+
 def weekly_remaining(data: dict, cap: float) -> float:
-    """Spendable USD this week, or raise if the key cannot be verified."""
-    byok_included = data.get("include_byok_in_limit") is True
+    """Spendable USD this week, or raise if the key cannot be verified.
+
+    The key's limit is enforced atomically by OpenRouter across every consumer
+    of the key. When that limit excludes BYOK, BYOK charges would escape the
+    atomic ceiling, so the key is accepted only while it reports no BYOK usage
+    this week: all spend is then credit spend, capped by the provider.
+    """
     if (not isinstance(data, dict) or not _positive(data.get("limit"))
-            or data["limit"] > cap or data.get("limit_reset") not in (None, "weekly")
-            or "limit_reset" not in data
+            or data["limit"] > cap or "limit_reset" not in data
+            or data.get("limit_reset") not in (None, "weekly")
             or not _amount(data.get("limit_remaining"))
             or data["limit_remaining"] > data["limit"]
             or not _amount(data.get("usage_weekly"))
-            or (not byok_included and not _amount(data.get("byok_usage_weekly")))
+            or not _amount(data.get("byok_usage_weekly"))
             or data.get("is_provisioning_key") is True or data.get("is_management_key") is True):
         raise ProviderError("weekly OpenRouter cap could not be verified")
-    aggregate = data["usage_weekly"] + (0 if byok_included else data["byok_usage_weekly"])
-    remaining = min(data["limit_remaining"], cap - aggregate)
+    if data.get("include_byok_in_limit") is not True and data["byok_usage_weekly"] > 0:
+        raise ProviderError("BYOK charges are outside the key's provider ceiling; "
+                            "weekly OpenRouter budget cannot be enforced atomically")
+    remaining = min(data["limit_remaining"], cap - weekly_aggregate(data))
     if not remaining > 0:
         raise ProviderError("weekly OpenRouter budget exhausted, including provider charges")
     return remaining

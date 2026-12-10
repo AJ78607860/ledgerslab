@@ -31,7 +31,7 @@ def assert_caliber_activation(env) -> None:
         return
     if env.get(FLAG) != "true":
         raise AppAuthError("Caliber paid dispatch is disabled")
-    if env.get("GITHUB_ENVIRONMENT") != CALIBER_ENVIRONMENT:
+    if env.get("LEDGERSLAB_CALIBER_ENVIRONMENT") != CALIBER_ENVIRONMENT:
         raise AppAuthError("Caliber paid dispatch requires its protected environment")
     pilot = (env.get("LEDGERSLAB_PILOT_APP_ID") or "").strip()
     caliber = (env.get("CALIBER_APP_ID") or "").strip()

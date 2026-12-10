@@ -127,9 +127,12 @@ class Budget:
         return self.prices.get((provider, model))
 
     def spent(self, provider: str | None = None, day: str | None = None,
-              task: str | None = None) -> float:
+              task: str | None = None, since: float | None = None) -> float:
         """Estimated spend from known prices (unpriced calls count as 0)."""
         q, args = f"SELECT {_SUM} FROM spend WHERE 1=1", []
+        if since is not None:
+            q += " AND ts>?"
+            args.append(since)
         for col, val in (("provider", provider), ("day", day), ("task", task)):
             if val is not None:
                 q += f" AND {col}=?"

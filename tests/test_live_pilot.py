@@ -7,14 +7,14 @@ import sys
 import pytest
 
 from runtime.activation import assert_caliber_activation
-from runtime.budget import Budget, BudgetPolicy, BudgetRefused
+from runtime.budget import WEEK_SECONDS, Budget, BudgetPolicy, BudgetRefused
 from runtime.caliber import issue_queue_blocked
 from runtime.github_app import AppAuthError
 from runtime.handover import Handover, Journal, MAX_ATTEMPTS, approved_issue, task_digest
 from runtime.live_pilot import PilotRunner, advance_pilot
 from runtime.pilot_gates import (PILOT_PERMISSIONS, verify_github_gates, verify_pilot_installation,
                                 verify_workflow_context)
-from runtime.pilot_spend import pilot_providers, weekly_remaining
+from runtime.pilot_spend import pilot_providers, weekly_aggregate, weekly_remaining
 from runtime.projects import Project
 from runtime.providers import ProviderError
 from runtime.store import READY, REVIEW1, Store
@@ -296,7 +296,7 @@ def test_pilot_app_can_access_only_ledger_and_has_no_extra_permissions():
 
 SAFE_KEY = {"label": "existing-weekly-key", "limit": 250, "limit_reset": "weekly",
             "limit_remaining": 200, "include_byok_in_limit": False,
-            "usage_weekly": 40, "byok_usage_weekly": 10}
+            "usage_weekly": 40, "byok_usage_weekly": 0}
 
 
 @pytest.mark.parametrize("unsafe", [{"limit": None}, {"limit": 251}, {"limit_reset": "monthly"},
@@ -322,14 +322,35 @@ def test_key_may_be_identified_by_name_but_never_by_a_different_label():
 
 def test_weekly_budget_counts_aggregate_provider_and_byok_charges():
     assert weekly_remaining(SAFE_KEY, 250) == 200  # key limit is tighter
-    assert weekly_remaining({**SAFE_KEY, "limit_remaining": 249}, 250) == 200  # 250-40-10
-    included = {**SAFE_KEY, "include_byok_in_limit": True, "byok_usage_weekly": None,
+    assert weekly_remaining({**SAFE_KEY, "limit_remaining": 249}, 250) == 210  # 250-40
+    # BYOK inside the provider ceiling: always counted in the weekly aggregate.
+    included = {**SAFE_KEY, "include_byok_in_limit": True, "byok_usage_weekly": 10,
                 "limit_remaining": 249}
-    assert weekly_remaining(included, 250) == 210
+    assert weekly_remaining(included, 250) == 200  # 250-40-10
+    assert weekly_aggregate(included) == 50
     assert weekly_remaining({**SAFE_KEY, "limit_reset": None}, 250) == 200
-    for spent in ({"usage_weekly": 245, "byok_usage_weekly": 5}, {"limit_remaining": 0}):
+    for spent in ({"usage_weekly": 250}, {"limit_remaining": 0},
+                  {**included, "usage_weekly": 240}):
         with pytest.raises(ProviderError, match="weekly OpenRouter budget exhausted"):
             weekly_remaining({**SAFE_KEY, **spent}, 250)
+
+
+def test_byok_outside_the_provider_ceiling_fails_closed():
+    # Two consumers could each see headroom and jointly exceed the cap, because
+    # BYOK charges escape OpenRouter's atomic key limit when not included.
+    with pytest.raises(ProviderError, match="cannot be enforced atomically"):
+        weekly_remaining({**SAFE_KEY, "byok_usage_weekly": 0.01}, 250)
+
+
+def test_dispatch_exhaustion_check_uses_the_weekly_window():
+    clock = [1_000_000.0]
+    store = Store(clock=lambda: clock[0])
+    budget = Budget(store, BudgetPolicy(weekly_usd=1), prices={("p", "m"): (1000, 0)},
+                    enabled=True)
+    budget.settle(budget.reserve("p", "m", "x" * 1500, 0), 1000, 0)
+    assert budget.spent(since=clock[0] - WEEK_SECONDS) == 1
+    clock[0] += WEEK_SECONDS + 1
+    assert budget.spent(since=clock[0] - WEEK_SECONDS) == 0 and budget.spent() == 1
 
 
 @pytest.mark.parametrize("raw", ['{"weekly_usd": 251}', '{"total_usd": 1000}', '{"weekly_usd": 0}'])
@@ -404,12 +425,12 @@ def test_caliber_paid_dispatch_stays_off_until_activation():
     assert_caliber_activation({})
     assert_caliber_activation({"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "ci"})
     hosted = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "caliber-agent",
-              "GITHUB_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
+              "LEDGERSLAB_CALIBER_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
     with pytest.raises(AppAuthError, match="disabled"):
         assert_caliber_activation(hosted)
     with pytest.raises(AppAuthError, match="protected environment"):
         assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
-                                   "GITHUB_ENVIRONMENT": "paid-pilot", "CALIBER_APP_ID": "22",
+                                   "LEDGERSLAB_CALIBER_ENVIRONMENT": "paid-pilot", "CALIBER_APP_ID": "22",
                                    "LEDGERSLAB_PILOT_APP_ID": "11"})
     with pytest.raises(AppAuthError, match="different GitHub App"):
         assert_caliber_activation({**hosted, "LEDGERSLAB_CALIBER_DISPATCH_ENABLED": "true",
@@ -425,6 +446,10 @@ def test_caliber_paid_workflows_require_activation():
         assert "LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'" in text
         assert "environment: ledgerslab-caliber-dispatch" in text
         assert "environment: paid-pilot" not in text
+        # The activation flag and environment identity reach the runtime guard.
+        assert ("LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}"
+                in text)
+        assert "LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch" in text
     agent = (root / "caliber-agent.yml").read_text()
     assert "push:" not in agent
 

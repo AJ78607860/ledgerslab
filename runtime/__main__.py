@@ -251,7 +251,8 @@ def cmd_dispatch(args) -> int:
     from .handover import approved_issue
     from .live_pilot import advance_pilot
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
-    from .pilot_spend import pilot_providers
+    from .budget import WEEK_SECONDS
+    from .pilot_spend import pilot_providers, weekly_aggregate
     from .projects import dispatch_project
 
     if _env_stop():
@@ -323,12 +324,10 @@ def cmd_dispatch(args) -> int:
         loaded, billing = [], {}
 
         def weekly_usage():
-            data = loaded[0].metadata("/api/v1/key")
-            byok = 0 if data.get("include_byok_in_limit") is True else data.get("byok_usage_weekly", 0)
-            return round(float(data["usage_weekly"]) + float(byok), 6)
+            return round(float(weekly_aggregate(loaded[0].metadata("/api/v1/key"))), 6)
 
         def load_providers():
-            if budget.spent() >= policy.weekly_cap:
+            if budget.spent(since=store.clock() - WEEK_SECONDS) >= policy.weekly_cap:
                 raise ValueError("weekly budget exhausted")
             loaded[:] = pilot_providers(os.environ, budget)
             billing["provider_weekly_usage_before_usd"] = weekly_usage()
@@ -347,7 +346,8 @@ def cmd_dispatch(args) -> int:
         # Provider-reported charges (aggregate for the key, so concurrent use of
         # the same key elsewhere is included) next to the runtime's own estimate.
         report["billing"] = {**billing, "weekly_cap_usd": policy.weekly_cap,
-                             "runtime_estimated_usd": round(budget.spent(), 6)}
+                             "runtime_estimated_usd": round(
+                                 budget.spent(since=store.clock() - WEEK_SECONDS), 6)}
         _emit(report)
         return 2 if report.get("stage_failed") else 0
     except (AppAuthError, ValueError, ProviderError) as exc:
