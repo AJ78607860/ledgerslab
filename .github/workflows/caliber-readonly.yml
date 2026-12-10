@@ -136,7 +136,7 @@ jobs:
           python -m runtime --state ledger.db usage > usage.json || true
           python -m runtime.annotate usage.json
       - name: Save spend ledger
-        if: always()
+        if: always() && hashFiles('ledger.db') != ''
         uses: actions/cache/save@v4
         with:
           path: ledger.db

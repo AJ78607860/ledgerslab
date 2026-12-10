@@ -61,7 +61,7 @@ jobs:
           python -m runtime.annotate report.json
           exit $rc
       - name: Save usage ledger
-        if: always()
+        if: always() && hashFiles('ledger.db') != ''
         uses: actions/cache/save@v4
         with:
           path: ledger.db

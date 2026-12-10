@@ -21,7 +21,7 @@ from tests.fake_github import PEM
 
 REPO = "synthetic-org/ledger"
 LOGIN = "ledgerslab-agent[bot]"
-TOKEN = "ghs_writetokenwritetokenwritetoken00"
+TOKEN = "synthetic-write-token-not-real-0000"
 
 
 def git(*args, cwd):
