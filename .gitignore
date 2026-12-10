@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Runtime state and dispatch locks
+*.db
+*.db-wal
+*.db-shm
+*.db.dispatch.lock

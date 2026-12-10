@@ -24,6 +24,7 @@ class Job:
     stage: str
     head_sha: str | None
     fence: int
+    peer_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,8 @@ class Metrics:
 
 class Dispatcher:
     def __init__(self, store: Store, peers: list[Peer], concurrency: int | None = None,
-                 job_timeout: float | None = None, idle_exit: bool = True):
+                 job_timeout: float | None = None, idle_exit: bool = True,
+                 keys: dict[str, int] | None = None):
         if len({p.id for p in peers}) != len(peers):
             raise ValueError("peer ids must be unique")
         self.store = store
@@ -66,6 +68,7 @@ class Dispatcher:
         self.concurrency = concurrency or len(peers)
         self.job_timeout = job_timeout or store.lease_ttl * 0.8
         self.idle_exit = idle_exit
+        self.keys = keys
         self.metrics = Metrics()
         self._events = {p.id: asyncio.Event() for p in peers}
         self._slots = asyncio.Semaphore(self.concurrency)
@@ -87,14 +90,14 @@ class Dispatcher:
     async def _run_one(self, peer: Peer) -> bool:
         if self.store.stopped("peer:" + peer.id, "vendor:" + peer.vendor):
             return False
-        claim = self.store.claim(peer.id, peer.vendor)
+        claim = self.store.claim(peer.id, peer.vendor, self.keys)
         if claim is None:
             return False
         self.metrics.dispatched += 1
         t0 = self._submitted.pop(claim.key, None)
         if t0 is not None:
             self.metrics.latencies.append(time.monotonic() - t0)
-        job = Job(claim.key, claim.stage, claim.head_sha, claim.fence)
+        job = Job(claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer)
         begin = time.monotonic()
         try:
             result = await asyncio.wait_for(peer.worker(job), self.job_timeout)
@@ -190,7 +193,8 @@ class Dispatcher:
                 " AND key NOT IN (SELECT key FROM touches WHERE peer=? OR vendor=?)",
                 (now, now, peer.id, peer.vendor)).fetchall()
             done = {r[0] for r in db.execute("SELECT key FROM tasks WHERE stage='done'")}
-        return any(set(json.loads(r[1])) <= done for r in rows)
+        return any((self.keys is None or r[0] in self.keys)
+                   and set(json.loads(r[1])) <= done for r in rows)
 
 
 def blocked_tasks(store: Store, peers: list[Peer]) -> list[str]:

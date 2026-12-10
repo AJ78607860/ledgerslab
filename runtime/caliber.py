@@ -11,17 +11,23 @@ and costs. Task text, code and identifiers stay in the private repository.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
+from threading import Event, Thread
+from urllib.parse import quote
 
 from .agent import Agent, AgentOutcome
 from .dispatcher import Dispatcher, Job, Peer, Result
 from .github_app import AppAuthError, WriteClient
+from .projects import CALIBER_CHECKS, Project
 from .providers import Provider
-from .store import (AWAITING_CI, ERROR, MERGE_READY, PASS, READY, REJECT, REVIEW1,
+from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REJECT, REVIEW1,
                     REVIEW2, Store)
+from .telemetry import WORKER_RUN_ID
 from .workspace import Workspace, WorkspaceError, default_test_command
 
 TASK_LABEL = "agent-task"
@@ -29,7 +35,7 @@ CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
 MODE = {READY: "build", REVIEW1: "improve", REVIEW2: "verify"}
 OK_CHECKS = {"success", "neutral", "skipped"}
-REQUIRED_CHECKS = {"test (sqlite)", *(f"test (postgres {i} of 3)" for i in range(3))}
+REQUIRED_CHECKS = CALIBER_CHECKS
 BLOCKED_LABELS = {"hold", "needs-aj", "needs-human", "design:needed"}
 
 
@@ -66,15 +72,18 @@ def find_task(gh: WriteClient) -> TaskRef:
     if len(issues) != 1:
         raise AppAuthError(f"expected exactly one open issue labelled {TASK_LABEL}, "
                            f"found {len(issues)}")
-    issue = issues[0]
+    return task_ref(gh, issues[0], CALIBER_BASE_BRANCH)
+
+
+def task_ref(gh: WriteClient, issue: dict, base_branch: str) -> TaskRef:
     branch = f"agent/issue-{issue['number']}"
     owner = gh.repo.split("/")[0]
-    prs = gh.get(f"{gh.base}/pulls?state=all&head={owner}:{branch}&per_page=10")
+    prs = gh.get(f"{gh.base}/pulls?state=all&head={quote(owner + ":" + branch)}&per_page=10")
     open_prs = [p for p in prs if p["state"] == "open"]
     merged = [p for p in prs if p.get("merged_at")]
     pr = open_prs[0] if open_prs else (merged[0] if merged else None)
-    if pr is not None and pr["base"]["ref"] != CALIBER_BASE_BRANCH:
-        raise AppAuthError(f"Caliber task PR must target {CALIBER_BASE_BRANCH}")
+    if pr is not None and pr["base"]["ref"] != base_branch:
+        raise AppAuthError(f"task PR must target {base_branch}")
     return TaskRef(issue["number"], issue.get("title") or "", issue.get("body") or "",
                    branch, pr)
 
@@ -102,6 +111,9 @@ AFTER_PASS = {READY: REVIEW1, REVIEW1: REVIEW2, REVIEW2: AWAITING_CI}
 
 def restore_state(store: Store, key: str, task: TaskRef, marks: list[dict]) -> str:
     """Replay markers into the store. Returns the restored stage."""
+    if task.pr and task.pr.get("merged_at"):
+        store.set_stage(key, DONE, "reconcile")
+        return DONE
     if task.pr is None:
         store.restore(key, READY, None, [])
         return READY
@@ -145,15 +157,25 @@ def handover(stage: str, peer: Peer, sha: str, outcome: str, o: AgentOutcome,
 class TaskRunner:
     def __init__(self, gh: WriteClient, providers: list[Provider], store: Store,
                  app_login: str, clone_url: str, max_steps: int = 30,
-                 allow_local: bool = False):
+                 allow_local: bool = False, project: Project | None = None):
         self.allow_local = allow_local
+        self.project = project
+        self.base_branch = project.base_branch if project else CALIBER_BASE_BRANCH
         self.gh, self.providers, self.store = gh, providers, store
         self.app_login, self.clone_url, self.max_steps = app_login, clone_url, max_steps
         self.events: list[dict] = []
 
     def _ws(self, branch: str) -> Workspace:
-        return Workspace.clone(self.clone_url, branch, self.gh.git_auth_header(),
-                               self.gh.secret_values(), allow_local=self.allow_local)
+        ws = Workspace.clone(self.clone_url, branch, self.gh.git_auth_header(),
+                             self.gh.secret_values(), allow_local=self.allow_local)
+        if self.project:
+            ws.test_image = self.project.test_image
+        return ws
+
+    def _test_command(self, ws: Workspace) -> str:
+        if self.project:
+            return "python -m pytest -q -p no:cacheprovider"
+        return default_test_command(ws.root)
 
     def worker(self, provider: Provider, task: TaskRef):
         async def run(job: Job) -> Result:
@@ -172,47 +194,83 @@ class TaskRunner:
             parts.append("Top-level files:\n" + ws.list("."))
         except WorkspaceError:
             pass
-        parts.append(f"Test command the runtime uses: {default_test_command(ws.root)}")
+        parts.append(f"Test command the runtime uses: {self._test_command(ws)}")
         if diff:
-            parts.append(f"CHANGE UNDER REVIEW (diff against {CALIBER_BASE_BRANCH}):\n{diff[:30000]}")
+            parts.append(f"CHANGE UNDER REVIEW (diff against {self.base_branch}):\n{diff[:30000]}")
         return "\n\n".join(parts)
 
     def _run_stage(self, provider: Provider, task: TaskRef, job: Job) -> Result:
         mode = MODE[job.stage]
-        ws = None
+        ws, o = None, None
+        outcome = ERROR
+        stopped = Event()
+        peer = self._peer_for(job)
+        now = self.store.clock()
+        run_id = self.store._tx(lambda db: db.execute(
+            "INSERT INTO worker_runs (task,agent_id,function,provider,vendor,model,runner,"
+            "started_at,heartbeat_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (job.key, peer.id, mode, provider.name, provider.vendor, provider.model,
+             "GitHub Actions" if os.environ.get("GITHUB_ACTIONS") == "true" else "local runtime",
+             now, now)).lastrowid)
+        context = WORKER_RUN_ID.set(run_id)
+
+        def heartbeat():
+            while not stopped.wait(15):
+                self.store._tx(lambda db: db.execute(
+                    "UPDATE worker_runs SET heartbeat_at=? WHERE id=?",
+                    (self.store.clock(), run_id)))
+
+        thread = Thread(target=heartbeat, daemon=True)
+        thread.start()
         try:
-            if open_flag(self.gh, "team:stop") or task_held(self.gh, task):
-                return Result(ERROR, summary="Caliber work is paused")
-            ws = self._ws(CALIBER_BASE_BRANCH if mode == "build" else task.branch)
+            if self.store.stopped() or open_flag(self.gh, "team:stop") or task_held(self.gh, task):
+                return Result(ERROR, summary="project work is paused")
+            ws = self._ws(self.base_branch if mode == "build" else task.branch)
             if mode != "build":
                 ws._git("fetch", "-q", "--depth", "50", "origin",
-                        CALIBER_BASE_BRANCH, auth=True)
+                        self.base_branch, auth=True)
                 if ws.head() != job.head_sha:
                     return Result(ERROR, summary="head moved")
                 diff = ws._git("diff", "FETCH_HEAD...HEAD")
             else:
                 diff = ""
-            agent = Agent(provider, ws, default_test_command(ws.root), self.max_steps,
+            agent = Agent(provider, ws, self._test_command(ws), self.max_steps,
                           task_key=job.key)
+            version = hashlib.sha256(agent.system(mode).encode()).hexdigest()[:16]
+            self.store._tx(lambda db: db.execute(
+                "UPDATE worker_runs SET prompt_version=? WHERE id=?", (version, run_id)))
             o = agent.run(mode, self._brief(task, ws, mode, diff))
             self.events.append({"stage": job.stage, "vendor": provider.vendor,
                                 "status": o.status, "steps": o.steps, "edits": o.edits,
                                 "tests_passed": o.tests_passed,
-                                "estimated_usd": round(o.cost_usd, 4), "failure": o.failure})
-            return self._publish(task, job, provider, ws, o)
+                                "estimated_usd": round(o.cost_usd, 4)})
+            result = self._publish(task, job, provider, ws, o)
+            outcome = result.outcome
+            return result
         except (WorkspaceError, AppAuthError) as exc:
             self.events.append({"stage": job.stage, "vendor": provider.vendor,
                                 "status": "error", "error": type(exc).__name__})
             return Result(ERROR, summary=type(exc).__name__)
         finally:
+            stopped.set()
+            thread.join()
+            WORKER_RUN_ID.reset(context)
+            self.store._tx(lambda db: db.execute(
+                "UPDATE worker_runs SET finished_at=?,outcome=?,steps=?,tests_passed=?,tool_calls=?"
+                " WHERE id=?",
+                (self.store.clock(), outcome, o.steps if o else None, o.tests_passed if o else None,
+                 sum(tool in {"list", "read", "search", "write", "replace", "run_tests"}
+                     for tool in o.log) if o else None, run_id)))
             if ws is not None:
                 ws.remove()
 
     def _publish(self, task: TaskRef, job: Job, provider: Provider, ws: Workspace,
                  o: AgentOutcome) -> Result:
-        if open_flag(self.gh, "team:stop") or task_held(self.gh, task):
-            return Result(ERROR, summary="Caliber work is paused")
-        peer = self._peer_for(provider, job)
+        if self.store.stopped() or open_flag(self.gh, "team:stop") or task_held(self.gh, task):
+            return Result(ERROR, summary="project work is paused")
+        if not self.store.owns_lease(job.key, job.peer_id, job.fence):
+            return Result(ERROR, summary="claim expired or superseded")
+        peer = self._peer_for(job)
         if o.status in ("failed", "abandoned"):
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {
@@ -228,7 +286,7 @@ class TaskRunner:
         if job.stage == READY:
             pr = self.gh.write("POST", "/pulls", {
                 "title": f"{task.title[:200]}",
-                "head": task.branch, "base": CALIBER_BASE_BRANCH,
+                "head": task.branch, "base": self.base_branch,
                 "body": f"Closes #{task.issue}\n\nBuilt by the LedgersLab engineering team. "
                         f"Two independent reviews from other model vendors, green CI and a "
                         f"human approval are required before merge."})
@@ -243,9 +301,8 @@ class TaskRunner:
             self.store.record_ci(sha, "ledgerslab:tests", "success", actor=peer.id)
         return Result(outcome, sha=sha, summary=o.summary[:200], cost_usd=o.cost_usd)
 
-    def _peer_for(self, provider: Provider, job: Job) -> Peer:
-        owner = [e for e in self.store.audit_log(job.key) if e["action"] == "claim"][-1]
-        return next(p for p in self.peers if p.id == owner["actor"])
+    def _peer_for(self, job: Job) -> Peer:
+        return next(p for p in self.peers if p.id == job.peer_id)
 
     def build_peers(self, task: TaskRef, count: int = 5) -> list[Peer]:
         self.peers = []
@@ -256,16 +313,16 @@ class TaskRunner:
         return self.peers
 
 
-def required_checks_passed(runs: list[dict]) -> bool:
+def required_checks_passed(runs: list[dict], required=REQUIRED_CHECKS) -> bool:
     passed = {r["name"] for r in runs if r.get("status") == "completed"
               and r.get("conclusion") == "success"
               and (r.get("app") or {}).get("slug") == "github-actions"}
-    return REQUIRED_CHECKS <= passed
+    return required <= passed
 
 
 def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
-                grace: float = 180, poll: float = 20, sleep=time.sleep) -> str:
-    """Wait for Caliber's database CI on the verified commit."""
+                grace: float = 180, poll: float = 20, sleep=time.sleep, required=REQUIRED_CHECKS) -> str:
+    """Wait for the configured repository CI on the verified commit."""
     start = time.monotonic()
     while True:
         runs = gh.get(f"{gh.base}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
@@ -277,7 +334,7 @@ def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
                 store.record_ci(sha, f"check:{r['name']}", r.get("conclusion") or "failure")
             if any(r.get("conclusion") not in OK_CHECKS for r in runs):
                 return "failure"
-            if required_checks_passed(runs):
+            if required_checks_passed(runs, required):
                 return "success"
             if elapsed > grace:
                 return "missing"
@@ -288,19 +345,20 @@ def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
         sleep(poll)
 
 
-def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef) -> dict:
+def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef, project: Project | None = None) -> dict:
     """Check whether the verified PR is ready for the CTO to merge."""
     pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
     sha = pr["head"]["sha"]
     t = store.task(key)
     vendors = {v for _, v, _ in store.touches(key)}
     runs = gh.get(f"{gh.base}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
-    checks_green = required_checks_passed(runs) and all(
+    checks_green = required_checks_passed(runs, project.checks if project else REQUIRED_CHECKS) and all(
                        r.get("status") == "completed" and r.get("conclusion") in OK_CHECKS
                        for r in runs)
     checks = {
         "pr_open": pr["state"] == "open",
-        "base_matches_caliber_branch": pr["base"]["ref"] == CALIBER_BASE_BRANCH,
+        ("base_matches_project_branch" if project else "base_matches_caliber_branch"):
+            pr["base"]["ref"] == (project.base_branch if project else CALIBER_BASE_BRANCH),
         "stage_merge_ready": t.stage == MERGE_READY,
         "head_matches_verified_commit": t.head_sha == sha,
         "three_independent_vendors": len(vendors) >= 3,
@@ -348,4 +406,92 @@ def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str
         gate = merge_gate(gh, store, key, task)
         out.update({"merge_checks": gate["checks"], "ready_for_cto": gate["ready_for_cto"]})
     out["stage_at_end"] = store.task(key).stage
+    return out
+
+
+def project_tasks(gh: WriteClient, project: Project, issue_number: int | None) -> list[dict]:
+    """Only ready, explicitly labelled issues enter the paid queue."""
+    if issue_number:
+        candidates = [gh.get(f"{gh.base}/issues/{issue_number}")]
+    else:
+        candidates = []
+        for page in range(1, 11):
+            batch = gh.get(f"{gh.base}/issues?labels=agent-task,ready&state=open"
+                           f"&per_page=100&page={page}")
+            candidates.extend(batch)
+            if len(batch) < 100:
+                break
+        else:
+            raise AppAuthError("queue exceeds bounded discovery; select an issue explicitly")
+    return [i for i in candidates if i["state"] == "open" and "pull_request" not in i
+            and {TASK_LABEL, "ready"} <= {label["name"] for label in i["labels"]}
+            and not BLOCKED_LABELS & {label["name"] for label in i["labels"]}
+            and not (i.get("assignees") or [])]
+
+
+def advance_project(gh: WriteClient, providers: list[Provider], store: Store, login: str,
+                    project: Project, issue_number: int | None, slots: int,
+                    max_steps: int, ci_timeout: int, allow_local: bool = False,
+                    ci_grace: float = 180, sleep=time.sleep, clone_url: str | None = None) -> dict:
+    """One bounded dispatch pass with a shared lease and spend ledger."""
+    if gh.repo.lower() != project.repository.lower():
+        raise AppAuthError("write client does not match project")
+    if store.stopped() or open_flag(gh, "team:stop"):
+        return {"stopped": True}
+    if len({provider.vendor for provider in providers}) < 3:
+        raise AppAuthError("three distinct underlying vendors required")
+    tasks, keys = {}, {}
+    for issue in project_tasks(gh, project, issue_number):
+        task = task_ref(gh, issue, project.base_branch)
+        key = project.key(task.issue)
+        if task.pr and (task.pr.get("user") or {}).get("login") != login:
+            continue
+        if task_held(gh, task):
+            continue
+        dependencies = []
+        for number in sorted({int(n) for n in re.findall(r"\bdepends on #(\d+)",
+                                                        task.body, re.I)}):
+            dep = gh.get(f"{gh.base}/issues/{number}")
+            if "pull_request" in dep or dep["state"] != "closed" or dep.get("state_reason") != "completed":
+                dependencies.append(project.key(number))
+        store.upsert_task(key)
+        store._tx(lambda db: db.execute("UPDATE tasks SET depends_on=? WHERE key=?",
+                                       (json.dumps(dependencies), key)))
+        restore_state(store, key, task, markers(gh, task.pr["number"], login) if task.pr else [])
+        tasks[key] = task
+        keys[key] = int("priority" in {label["name"] for label in issue["labels"]})
+    out = {"eligible_tasks": len(tasks), "dispatched": 0}
+    if not tasks:
+        return out
+
+    slots = min(slots, len(tasks))
+    url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
+    runner = TaskRunner(gh, providers, store, login, url,
+                        max_steps, allow_local, project)
+    runner.peers = []
+
+    def worker(provider):
+        async def run(job):
+            return await runner.worker(provider, tasks[job.key])(job)
+        return run
+
+    for index in range(max(slots, len(providers))):
+        provider = providers[index % len(providers)]
+        runner.peers.append(Peer(f"peer-{index + 1}-{provider.name}", provider.vendor,
+                                 worker(provider)))
+    metrics = asyncio.run(Dispatcher(store, runner.peers, concurrency=slots,
+                                     job_timeout=3000, keys=keys).run())
+    out.update(dispatched=metrics.dispatched, errors=metrics.errors,
+               agent_events=runner.events)
+    gates = []
+    for key, task in tasks.items():
+        state = store.task(key)
+        if state.stage not in (AWAITING_CI, MERGE_READY) or not task.pr:
+            continue
+        pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
+        ci = wait_for_ci(gh, store, pr["head"]["sha"], timeout=ci_timeout,
+                         grace=ci_grace, sleep=sleep, required=project.checks)
+        gate = merge_gate(gh, store, key, task, project) if ci == "success" else {}
+        gates.append({"ci": ci, **gate})
+    out["handoffs"] = gates
     return out

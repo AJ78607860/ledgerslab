@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -17,6 +19,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from .budget import Budget, BudgetRefused
+from .telemetry import numeric_usage
 
 log = logging.getLogger("ledgerslab.providers")
 
@@ -121,16 +124,25 @@ class Provider:
             raise ValueError("conversation must start with a user turn")
         prompt_text = system + "".join(m["content"] for m in messages)
         res = self.budget.reserve(self.name, self.model, prompt_text, max_tokens, task)
+        started = time.monotonic()
+        usage, exact_model = {}, None
         try:
             data = self._request(system, messages, max_tokens)
+            model = data.get("model")
+            if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,200}", model):
+                exact_model = model
+            usage = numeric_usage(data.get("usage"))
+            text, tin, tout = self._parse(data)
+            truncated = self._truncated(data)
         except BaseException:
-            # The request may have been billed; charge the full reservation.
-            self.budget.settle(res, None, None)
+            # The request may have been billed; retain the reservation estimate.
+            self.budget.settle(res, None, None, response_model=exact_model,
+                               duration=time.monotonic() - started, status="error", usage=usage)
             raise
-        text, tin, tout = self._parse(data)
-        spent = self.budget.settle(res, tin, tout)
-        return Completion(self.name, self.vendor, self.model, text, tin, tout, spent,
-                          self._truncated(data))
+        spent = self.budget.settle(res, tin, tout, response_model=exact_model,
+                                   duration=time.monotonic() - started, usage=usage)
+        return Completion(self.name, self.vendor, exact_model or self.model, text, tin, tout,
+                          spent, truncated)
 
     def _truncated(self, data) -> bool:
         return False

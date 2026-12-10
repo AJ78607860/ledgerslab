@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .store import Store
+from .telemetry import WORKER_RUN_ID
 
 # USD per million tokens (input, output), used only for cost estimates in
 # usage reports. Sources, checked 2026-12-09/10: OpenAI pricing page,
@@ -93,6 +94,7 @@ class Budget:
         self.store = store
         self.policy = policy
         self.prices = dict(DEFAULT_PRICES if prices is None else prices)
+        self.pricing_version = "2026-12-10" if prices is None else None
         self.enabled = (env.get(PAID_FLAG) == "enabled") if enabled is None else enabled
         self._env = env
 
@@ -160,7 +162,9 @@ class Budget:
         return self.store._tx(fn)
 
     def settle(self, res: Reservation, input_tokens: int | None,
-               output_tokens: int | None) -> float | None:
+               output_tokens: int | None, *, response_model: str | None = None,
+               duration: float | None = None, status: str = "success",
+               usage: dict | None = None) -> float | None:
         """Record usage and estimated cost. Missing usage is charged at the
         reservation estimate (or left unpriced)."""
         prices = self.price(res.provider, res.model)
@@ -171,10 +175,20 @@ class Budget:
         else:
             actual = cost(prices, input_tokens, output_tokens)
 
+        usage = usage or {}
+        cached = usage.get("prompt_tokens_details", {})
+        reasoning = usage.get("completion_tokens_details", {})
+        cached = cached.get("cached_tokens") if isinstance(cached, dict) else None
+        reasoning = reasoning.get("reasoning_tokens") if isinstance(reasoning, dict) else None
+        cached = usage.get("cache_read_input_tokens", cached)
+
         def fn(db):
             db.execute("UPDATE spend SET actual_usd=?, input_tokens=?, output_tokens=?,"
                        " status='settled' WHERE id=?",
                        (actual, input_tokens, output_tokens, res.id))
+            db.execute("INSERT OR REPLACE INTO invocations VALUES (?,?,?,?,?,?,?,?,?)",
+                       (res.id, WORKER_RUN_ID.get(), response_model, duration, status,
+                        cached, reasoning, json.dumps(usage), self.pricing_version))
             self.store._audit(db, None, res.provider, "settle", model=res.model,
                               input_tokens=input_tokens, output_tokens=output_tokens,
                               actual_usd=None if actual is None else round(actual, 6))
