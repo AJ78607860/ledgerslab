@@ -99,17 +99,32 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt
+      # The spend ledger persists between runs so the approved total is
+      # cumulative, not per run. Caches are not readable outside this repo's
+      # workflows and hold only provider, model and cost figures.
+      - name: Restore spend ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}
+          restore-keys: ledger-
       - name: Smoke test (one bounded call per provider)
         if: inputs.mode == 'smoke'
         run: |
           rc=0
-          python -m runtime --state :memory: smoke --max-tokens 256 > report.json || rc=$?
+          python -m runtime --state ledger.db smoke --max-tokens 256 > report.json || rc=$?
           python -m runtime.annotate report.json
           exit $rc
       - name: Read-only review pilot
         if: inputs.mode == 'review'
         run: |
           rc=0
-          python -m runtime --state :memory: pilot --review "$REVIEW_PRS" > report.json || rc=$?
+          python -m runtime --state ledger.db pilot --review "$REVIEW_PRS" > report.json || rc=$?
           python -m runtime.annotate report.json
           exit $rc
+      - name: Save spend ledger
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}
