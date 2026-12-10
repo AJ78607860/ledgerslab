@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from urllib.parse import quote
 
-from .github_app import AppAuthError
+from .github_app import AppAuthError, WRITE_SCOPES
 from .handover import PILOT_ENVIRONMENT
 
 GITHUB_ACTIONS_APP_ID = 15368
+PILOT_PERMISSIONS = {key: level for key, level in WRITE_SCOPES.items() if key != "statuses"}
 
 
 def verify_workflow_context(env, repository: str) -> None:
@@ -16,6 +17,20 @@ def verify_workflow_context(env, repository: str) -> None:
             or env.get("GITHUB_REF") != ref or env.get("GITHUB_REPOSITORY", "").lower() != repository.lower()
             or env.get("GITHUB_WORKFLOW_REF", "").lower() != workflow.lower()):
         raise AppAuthError("paid execution requires the approved manual workflow on main")
+
+
+def verify_pilot_installation(app, installation: dict, repository: str) -> None:
+    """Inspect the whole selected installation using a downscoped read token."""
+    if installation.get("repository_selection") != "selected":
+        raise AppAuthError("pilot App must be installed on selected repositories")
+    permissions = installation.get("permissions") or {}
+    if (any(permissions.get(scope) != level for scope, level in PILOT_PERMISSIONS.items())
+            or any(WRITE_SCOPES.get(scope) != level for scope, level in permissions.items())):
+        raise AppAuthError("pilot App permissions exceed or do not meet the pilot scope")
+    repositories = app.readonly_token(installation).get("/installation/repositories?per_page=100")
+    names = [repo.get("full_name", "").lower() for repo in repositories.get("repositories", [])]
+    if repositories.get("total_count") != 1 or names != [repository.lower()]:
+        raise AppAuthError("pilot App installation must see only the approved repository")
 
 
 def verify_github_gates(gh, project) -> None:
@@ -35,8 +50,12 @@ def verify_github_gates(gh, project) -> None:
         if not ruleset_id:
             raise AppAuthError("cannot verify effective ruleset bypass settings")
         ruleset = gh.get(f"{gh.base}/rulesets/{ruleset_id}")
-        if ruleset.get("enforcement") != "active" or ruleset.get("bypass_actors") != []:
-            raise AppAuthError("cannot verify that the required ruleset has no bypass actors")
+        if ruleset.get("enforcement") != "active" or ruleset.get("current_user_can_bypass") != "never":
+            raise AppAuthError("cannot verify that the pilot App has no ruleset bypass")
+        # GitHub omits this list for callers without ruleset write access.
+        # Maintainers verify the full list when provisioning branch protection.
+        if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
+            raise AppAuthError("required ruleset declares bypass actors")
 
     env = gh.get(f"{gh.base}/environments/{PILOT_ENVIRONMENT}")
     reviewers = [rule for rule in env.get("protection_rules", [])

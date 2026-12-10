@@ -84,8 +84,10 @@ cannot edit workflow, runtime, tests or dependency controls through this route.
 2. Install a dedicated GitHub App on Ledger’s Lab only. Set the pilot App and
    installation IDs and the pilot App private key in that environment. The App
    needs scoped Contents, Issues and PR write access and Checks read access.
-   If the ruleset API withholds bypass metadata from this installation, stop
-   preflight and arrange access to verifiable policy metadata. Keep an
+   The pilot verifies that its installation sees only Ledger’s Lab and that
+   the ruleset API reports `current_user_can_bypass: never` for the App.
+   GitHub can hide the full bypass list from this caller. A maintainer checks
+   that the list is empty in repository settings. Keep an
    independently generated 32-byte-or-longer `LEDGERSLAB_PILOT_HANDOVER_KEY`
    secret for the lifetime of the pilot. Rotating it during a task invalidates
    its handoffs and requires human recovery.

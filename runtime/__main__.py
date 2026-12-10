@@ -232,7 +232,7 @@ def cmd_dispatch(args) -> int:
     from .github_app import select_installation, write_client
     from .handover import approved_issue
     from .live_pilot import advance_pilot
-    from .pilot_gates import verify_github_gates, verify_workflow_context
+    from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
     from .pilot_spend import pilot_providers
     from .projects import dispatch_project
 
@@ -272,6 +272,7 @@ def cmd_dispatch(args) -> int:
         if not installation_id:
             raise ValueError("configure the dedicated pilot App installation")
         installation = select_installation(app, installation_id)
+        verify_pilot_installation(app, installation, project.repository)
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
@@ -280,7 +281,8 @@ def cmd_dispatch(args) -> int:
             approved_issue(gh, args.issue, args.approved_digest, authors)
             store = Store()
             pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
-            _emit({"verified_repository_gates": True, "verified_billing_cap": True,
+            _emit({"verified_repository_gates": True, "verified_pilot_installation": True,
+                   "verified_billing_cap": True,
                    "approved_task": True, "model_calls": 0})
             return 0
         if args.state == ":memory:":

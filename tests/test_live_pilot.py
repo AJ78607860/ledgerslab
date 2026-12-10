@@ -10,7 +10,8 @@ from runtime.budget import Budget, BudgetPolicy
 from runtime.github_app import AppAuthError
 from runtime.handover import Handover, Journal, MAX_ATTEMPTS, approved_issue, task_digest
 from runtime.live_pilot import PilotRunner, advance_pilot
-from runtime.pilot_gates import verify_github_gates, verify_workflow_context
+from runtime.pilot_gates import (PILOT_PERMISSIONS, verify_github_gates, verify_pilot_installation,
+                                verify_workflow_context)
 from runtime.pilot_spend import pilot_providers
 from runtime.projects import Project
 from runtime.providers import ProviderError
@@ -205,7 +206,7 @@ class Gates:
             {"type": "required_status_checks", "ruleset_id": 1, "parameters": {
                 "required_status_checks": [{"context": "tests", "integration_id": 15368}]}},
         ]
-        self.ruleset = {"enforcement": "active", "bypass_actors": []}
+        self.ruleset = {"enforcement": "active", "current_user_can_bypass": "never"}
         self.environment = {"can_admins_bypass": False, "protection_rules": [
             {"type": "required_reviewers", "prevent_self_review": True, "reviewers": [{"id": AUTHOR}]}]}
 
@@ -225,8 +226,8 @@ def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     with pytest.raises(AppAuthError, match="two independent"):
         verify_github_gates(unsafe, PROJECT)
     unsafe = Gates()
-    unsafe.ruleset.pop("bypass_actors")
-    with pytest.raises(AppAuthError, match="bypass actors"):
+    unsafe.ruleset["bypass_actors"] = [{"actor_type": "Integration", "actor_id": 42}]
+    with pytest.raises(AppAuthError, match="declares bypass actors"):
         verify_github_gates(unsafe, PROJECT)
     unsafe = Gates()
     unsafe.rules[1]["parameters"]["required_status_checks"][0]["integration_id"] = None
@@ -236,6 +237,46 @@ def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     unsafe.environment["protection_rules"][0]["prevent_self_review"] = False
     with pytest.raises(AppAuthError, match="environment approval"):
         verify_github_gates(unsafe, PROJECT)
+
+
+@pytest.mark.parametrize("reported", ["always", "pull_requests_only", "exempt", None])
+def test_ruleset_refuses_bypass_or_missing_caller_evidence(reported):
+    gh = Gates()
+    if reported is None:
+        gh.ruleset.pop("current_user_can_bypass")
+    else:
+        gh.ruleset["current_user_can_bypass"] = reported
+    with pytest.raises(AppAuthError, match="pilot App has no ruleset bypass"):
+        verify_github_gates(gh, PROJECT)
+
+
+def test_inactive_ruleset_is_refused_even_when_caller_cannot_bypass():
+    gh = Gates()
+    gh.ruleset["enforcement"] = "evaluate"
+    with pytest.raises(AppAuthError, match="pilot App has no ruleset bypass"):
+        verify_github_gates(gh, PROJECT)
+
+
+def test_pilot_app_can_access_only_ledger_and_has_no_extra_permissions():
+    class App:
+        def readonly_token(self, installation):
+            return self
+
+        def get(self, path):
+            assert path == "/installation/repositories?per_page=100"
+            return data
+
+    install = {"repository_selection": "selected", "permissions": dict(PILOT_PERMISSIONS)}
+    data = {"total_count": 1, "repositories": [{"full_name": REPO}]}
+    verify_pilot_installation(App(), install, REPO)
+    with pytest.raises(AppAuthError, match="selected repositories"):
+        verify_pilot_installation(App(), {**install, "repository_selection": "all"}, REPO)
+    with pytest.raises(AppAuthError, match="permissions exceed"):
+        verify_pilot_installation(App(), {**install, "permissions": {
+            **PILOT_PERMISSIONS, "administration": "write"}}, REPO)
+    data["total_count"] = 2
+    with pytest.raises(AppAuthError, match="only the approved repository"):
+        verify_pilot_installation(App(), install, REPO)
 
 
 @pytest.mark.parametrize("unsafe", [{"limit": None}, {"limit": 99}, {"limit_reset": "monthly"},
