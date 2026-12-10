@@ -275,8 +275,8 @@ def cmd_dispatch(args) -> int:
         if not args.preflight:
             verify_workflow_context(os.environ, project.repository)
         policy = BudgetPolicy.from_env()
-        if not policy or not policy.total_usd or not math.isfinite(policy.total_usd) or policy.total_usd <= 0:
-            raise ValueError("project dispatch requires a positive total_usd budget")
+        if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
+            raise ValueError("project dispatch requires a positive weekly_usd budget")
         raw_authors = os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", "")
         if not re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", raw_authors):
             raise ValueError("configure explicit trusted issue author IDs for the paid pilot")
@@ -303,9 +303,12 @@ def cmd_dispatch(args) -> int:
             if open_flag(gh, "team:stop"):
                 raise AppAuthError("pilot task stopped, held or lease expired")
             store = Store()
-            pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            weekly_remaining_usd = round(checked[0].verify_cap(), 4)
             _emit({"verified_repository_gates": True, "verified_pilot_installation": True,
                    "verified_billing_cap": True,
+                   "weekly_cap_usd": policy.weekly_cap,
+                   "weekly_remaining_usd": weekly_remaining_usd,
                    "approved_task": True, "model_calls": 0})
             return 0
         if args.state == ":memory:":
@@ -317,13 +320,34 @@ def cmd_dispatch(args) -> int:
             raise ValueError("another dispatch pass owns this ledger") from None
         store = Store(args.state, lease_ttl=3600)
         budget = Budget(store, policy, prices={})
-        def load_providers():
-            if budget.spent() >= policy.total_usd:
-                raise ValueError("total budget exhausted")
-            return pilot_providers(os.environ, budget)
+        loaded, billing = [], {}
 
-        report = advance_pilot(gh, load_providers, store, login, project, args.issue,
-                               args.approved_digest, authors, secret, args.max_steps, args.ci_timeout)
+        def weekly_usage():
+            data = loaded[0].metadata("/api/v1/key")
+            byok = 0 if data.get("include_byok_in_limit") is True else data.get("byok_usage_weekly", 0)
+            return round(float(data["usage_weekly"]) + float(byok), 6)
+
+        def load_providers():
+            if budget.spent() >= policy.weekly_cap:
+                raise ValueError("weekly budget exhausted")
+            loaded[:] = pilot_providers(os.environ, budget)
+            billing["provider_weekly_usage_before_usd"] = weekly_usage()
+            return loaded
+
+        try:
+            report = advance_pilot(gh, load_providers, store, login, project, args.issue,
+                                   args.approved_digest, authors, secret, args.max_steps,
+                                   args.ci_timeout)
+        finally:
+            if loaded:
+                try:
+                    billing["provider_weekly_usage_after_usd"] = weekly_usage()
+                except (KeyError, TypeError, ValueError, ProviderError):
+                    billing["provider_weekly_usage_after_usd"] = None
+        # Provider-reported charges (aggregate for the key, so concurrent use of
+        # the same key elsewhere is included) next to the runtime's own estimate.
+        report["billing"] = {**billing, "weekly_cap_usd": policy.weekly_cap,
+                             "runtime_estimated_usd": round(budget.spent(), 6)}
         _emit(report)
         return 2 if report.get("stage_failed") else 0
     except (AppAuthError, ValueError, ProviderError) as exc:

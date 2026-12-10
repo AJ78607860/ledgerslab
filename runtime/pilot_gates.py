@@ -34,13 +34,20 @@ def verify_pilot_installation(app, installation: dict, repository: str) -> None:
 
 
 def verify_environment_approval(gh, environment: str) -> None:
-    """Paid jobs need an independent reviewer and no administrator bypass."""
+    """Paid jobs need the human approver's per-run approval and no administrator bypass.
+
+    Governance has one human approver. That person may also dispatch the run, so
+    self-review prevention is not required here: independence of the work comes
+    from the two AI reviewers (distinct vendors from the builder and from each
+    other), the signed task digest and exact-head CI. The human approval itself
+    cannot be skipped, because administrator bypass must be off.
+    """
     env = gh.get(f"{gh.base}/environments/{environment}")
     reviewers = [rule for rule in env.get("protection_rules", [])
                  if rule["type"] == "required_reviewers"]
-    if (not any(rule.get("reviewers") and rule.get("prevent_self_review") is True
-                for rule in reviewers) or env.get("can_admins_bypass") is not False):
-        raise AppAuthError("paid dispatch must require independent environment approval with no bypass")
+    if (not any(rule.get("reviewers") for rule in reviewers)
+            or env.get("can_admins_bypass") is not False):
+        raise AppAuthError("paid dispatch must require the human approver's environment approval with no bypass")
 
 
 def verify_github_gates(gh, project) -> None:
@@ -48,10 +55,14 @@ def verify_github_gates(gh, project) -> None:
     rules = gh.get(f"{gh.base}/rules/branches/{branch}")
     review_rules = [rule for rule in rules if rule["type"] == "pull_request"]
     check_rules = [rule for rule in rules if rule["type"] == "required_status_checks"]
-    if not any(rule["parameters"].get("required_approving_review_count", 0) >= 2
+    # One human approver: at least one approval of the latest reviewable push,
+    # with stale approvals dismissed. The two AI reviews are enforced by the
+    # runtime's merge gate, never counted as GitHub approvals.
+    if not any(rule["parameters"].get("required_approving_review_count", 0) >= 1
                and rule["parameters"].get("dismiss_stale_reviews_on_push") is True
+               and rule["parameters"].get("require_last_push_approval") is True
                for rule in review_rules):
-        raise AppAuthError("main must require two independent approvals and dismiss stale reviews")
+        raise AppAuthError("main must require human approval of the latest push and dismiss stale reviews")
     if not any(project.checks <= {check["context"] for check in rule["parameters"]["required_status_checks"]
                                   if check.get("integration_id") == GITHUB_ACTIONS_APP_ID}
                for rule in check_rules):

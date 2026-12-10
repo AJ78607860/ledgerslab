@@ -72,7 +72,7 @@ class PilotRunner(TaskRunner):
         path = f"/issues/{task.pr['number']}/comments"
         body = (f"Signed independent QA and required CI passed at `{head}`. "
                 "A maintainer can review the evidence, mark the draft ready, and obtain "
-                f"human approvals before merge. See the pilot journal on issue #{task.issue}.")
+                f"the human approver's approval before merge. See the pilot journal on issue #{task.issue}.")
         comments = self.gh.get(f"{self.gh.base}{path}?per_page=100")
         if not any((comment.get("user") or {}).get("login") == self.app_login
                    and comment.get("body") == body for comment in comments):
@@ -119,9 +119,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 if branch_head(gh, task.branch) != handoff.head:
                     raise AppAuthError("branch changed during CI")
                 gate = merge_gate(gh, store, key, task, project)
-                out["ready_for_cto"] = gate["ready_for_cto"] and gate["checks"]["head_matches_verified_commit"]
+                out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
-                if out["ready_for_cto"]:
+                if out["ready_for_human_approver"]:
                     runner.handoff_to_human(task, handoff.head)
             return out
         if not providers:

@@ -203,11 +203,11 @@ def run(api, store, remote, **kw):
                    str(remote), allow_local=True, ci_grace=0, sleep=lambda s: None, **kw)
 
 
-def test_one_task_built_reviewed_and_handed_to_cto(remote):
+def test_one_task_built_reviewed_and_handed_to_human_approver(remote):
     api = FakeRepoAPI(remote)
     out = run(api, Store(), remote)
     assert out["pr_opened"] and out["stage_at_end"] == MERGE_READY
-    assert out["ready_for_cto"]
+    assert out["ready_for_human_approver"]
     assert [e["stage"] for e in out["agent_events"]] == ["ready", "review:1", "review:2"]
     assert len({e["vendor"] for e in out["agent_events"]}) == 3
     pr = next(iter(api.prs.values()))
@@ -217,14 +217,14 @@ def test_one_task_built_reviewed_and_handed_to_cto(remote):
     assert "a + b" in git("show", f"{pr['head']['ref']}:calc.py", cwd=str(remote))
     assert ("PUT", f"/pulls/{pr['number']}/merge") not in api.writes
 
-    # After a human approval the CTO still owns the merge. A fresh run
+    # After a human approval the human approver still owns the merge. A fresh run
     # reconstructs readiness without calling models or merging.
     head = api.sha(pr["head"]["ref"])
     api.reviews[pr["number"]].append({"user": {"login": "maintainer", "type": "User"},
                                       "state": "APPROVED", "commit_id": head, "body": "",
                                       "submitted_at": "2026-12-10T01:00:00Z"})
     out2 = run(api, Store(), remote)
-    assert out2["stage_at_start"] == MERGE_READY and out2["ready_for_cto"]
+    assert out2["stage_at_start"] == MERGE_READY and out2["ready_for_human_approver"]
     assert "agent_events" not in out2
     assert ("PUT", f"/pulls/{pr['number']}/merge") not in api.writes
 
@@ -244,10 +244,10 @@ def test_required_database_ci_blocks_handoff(remote, conclusion, expected):
     api = FakeRepoAPI(remote)
     api.checks[0]["conclusion"] = conclusion
     out = run(api, Store(), remote)
-    assert out["ci"] == expected and not out.get("ready_for_cto")
+    assert out["ci"] == expected and not out.get("ready_for_human_approver")
     api.checks[0]["conclusion"] = "success"
     out = run(api, Store(), remote)
-    assert out["ready_for_cto"] and "agent_events" not in out
+    assert out["ready_for_human_approver"] and "agent_events" not in out
 
 
 def test_rejection_does_not_merge(remote):
