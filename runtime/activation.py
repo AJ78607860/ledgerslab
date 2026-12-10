@@ -16,11 +16,18 @@ from .pilot_gates import verify_environment_approval
 
 CALIBER_ENVIRONMENT = "ledgerslab-caliber-dispatch"
 FLAG = "LEDGERSLAB_CALIBER_DISPATCH_ENABLED"
+HOSTED_WORKFLOWS = frozenset({"caliber-agent", "caliber-readonly"})
+
+
+def hosted_caliber_job(env) -> bool:
+    """Repository CI also sets GITHUB_ACTIONS. Only the Caliber workflows pay."""
+    return (env.get("GITHUB_ACTIONS") == "true"
+            and env.get("GITHUB_WORKFLOW") in HOSTED_WORKFLOWS)
 
 
 def assert_caliber_activation(env) -> None:
-    """GitHub Actions must opt in. Local runs stay on the paid-call flag."""
-    if env.get("GITHUB_ACTIONS") != "true":
+    """Caliber workflows must opt in. Other Actions jobs keep the paid-call flag."""
+    if not hosted_caliber_job(env):
         return
     if env.get(FLAG) != "true":
         raise AppAuthError("Caliber paid dispatch is disabled")
@@ -33,8 +40,8 @@ def assert_caliber_activation(env) -> None:
 
 
 def verify_hosted_caliber_environment(env) -> None:
-    """On GitHub Actions, require an independent reviewer and no admin bypass."""
-    if env.get("GITHUB_ACTIONS") != "true":
+    """On a Caliber workflow, require an independent reviewer and no admin bypass."""
+    if not hosted_caliber_job(env):
         return
     repo = (env.get("CALIBER_REPOSITORY") or "").strip()
     if not repo:

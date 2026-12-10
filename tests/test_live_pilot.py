@@ -347,7 +347,9 @@ def test_pilot_preflight_queue_matches_the_paid_hold_rule():
 
 def test_caliber_paid_dispatch_stays_off_until_activation():
     assert_caliber_activation({})
-    hosted = {"GITHUB_ACTIONS": "true", "GITHUB_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
+    assert_caliber_activation({"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "ci"})
+    hosted = {"GITHUB_ACTIONS": "true", "GITHUB_WORKFLOW": "caliber-agent",
+              "GITHUB_ENVIRONMENT": "ledgerslab-caliber-dispatch"}
     with pytest.raises(AppAuthError, match="disabled"):
         assert_caliber_activation(hosted)
     with pytest.raises(AppAuthError, match="protected environment"):

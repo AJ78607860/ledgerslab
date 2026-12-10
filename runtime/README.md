@@ -148,10 +148,11 @@ for a task the advance would hold.
 
 ### Caliber stays inactive
 
-Paid Caliber workflows stay skipped, and on GitHub Actions the `agent`,
-`smoke` and `pilot --review` commands refuse to run, until an administrator
-sets `LEDGERSLAB_CALIBER_DISPATCH_ENABLED` to exactly `true`. Local runs keep
-the existing `LEDGERSLAB_PAID_CALLS` gate. Do that only after
+Paid Caliber workflows stay skipped, and inside `caliber-agent` and
+`caliber-readonly` the `agent`, `smoke` and `pilot --review` commands refuse
+to run, until an administrator sets `LEDGERSLAB_CALIBER_DISPATCH_ENABLED` to
+exactly `true`. Repository CI and local runs keep the existing
+`LEDGERSLAB_PAID_CALLS` gate. Do that only after
 this pilot's preflight has passed and a human has reviewed activation. Those
 jobs use the `ledgerslab-caliber-dispatch` environment. Before the variable
 is turned on, that environment must require an independent reviewer, prevent
