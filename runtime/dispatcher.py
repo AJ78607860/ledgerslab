@@ -1,0 +1,207 @@
+"""Event-driven dispatcher for a flat team of interchangeable peers.
+
+Peers sleep on an asyncio event and wake when new work arrives, a retry
+becomes due or a lease expires; there is no fixed polling interval. The
+dispatcher never merges or deploys: tasks stop at ``merge:ready`` for a human.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Protocol
+
+from .store import ERROR, PASS, REJECT, Claim, StaleLease, Store
+
+log = logging.getLogger("ledgerslab.dispatcher")
+
+
+@dataclass(frozen=True)
+class Job:
+    key: str
+    stage: str
+    head_sha: str | None
+    fence: int
+
+
+@dataclass(frozen=True)
+class Result:
+    outcome: str  # PASS, REJECT or ERROR
+    sha: str | None = None
+    summary: str = ""
+    cost_usd: float = 0.0
+
+
+class Worker(Protocol):
+    def __call__(self, job: Job) -> Awaitable[Result]: ...
+
+
+@dataclass(frozen=True)
+class Peer:
+    id: str
+    vendor: str  # underlying model vendor, used for independence checks
+    worker: Callable[[Job], Awaitable[Result]]
+
+
+@dataclass
+class Metrics:
+    started: float = field(default_factory=time.monotonic)
+    dispatched: int = 0
+    completed: int = 0
+    errors: int = 0
+    stale: int = 0
+    busy_seconds: float = 0.0
+    latencies: list = field(default_factory=list)
+
+
+class Dispatcher:
+    def __init__(self, store: Store, peers: list[Peer], concurrency: int | None = None,
+                 job_timeout: float | None = None, idle_exit: bool = True):
+        if len({p.id for p in peers}) != len(peers):
+            raise ValueError("peer ids must be unique")
+        self.store = store
+        self.peers = peers
+        self.concurrency = concurrency or len(peers)
+        self.job_timeout = job_timeout or store.lease_ttl * 0.8
+        self.idle_exit = idle_exit
+        self.metrics = Metrics()
+        self._events = {p.id: asyncio.Event() for p in peers}
+        self._slots = asyncio.Semaphore(self.concurrency)
+        self._submitted: dict[str, float] = {}
+        self._active = 0
+        self._closing = False
+
+    # Called by the webhook receiver (thread-safe via call_soon_threadsafe).
+    def wake(self, key: str | None = None) -> None:
+        if key is not None:
+            self._submitted.setdefault(key, time.monotonic())
+        for ev in self._events.values():
+            ev.set()
+
+    def close(self) -> None:
+        self._closing = True
+        self.wake()
+
+    async def _run_one(self, peer: Peer) -> bool:
+        if self.store.stopped("peer:" + peer.id, "vendor:" + peer.vendor):
+            return False
+        claim = self.store.claim(peer.id, peer.vendor)
+        if claim is None:
+            return False
+        self.metrics.dispatched += 1
+        t0 = self._submitted.pop(claim.key, None)
+        if t0 is not None:
+            self.metrics.latencies.append(time.monotonic() - t0)
+        job = Job(claim.key, claim.stage, claim.head_sha, claim.fence)
+        begin = time.monotonic()
+        try:
+            result = await asyncio.wait_for(peer.worker(job), self.job_timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # worker failure: retry with backoff
+            log.warning("worker %s failed on %s: %s", peer.id, claim.key, type(exc).__name__)
+            result = Result(ERROR, summary=type(exc).__name__)
+        finally:
+            self.metrics.busy_seconds += time.monotonic() - begin
+        return self._finish(claim, result)
+
+    def _finish(self, claim: Claim, result: Result) -> bool:
+        if result.outcome not in (PASS, REJECT, ERROR):
+            result = Result(ERROR, summary="invalid outcome")
+        try:
+            self.store.complete(claim, result.outcome, result.sha, result.summary,
+                                result.cost_usd)
+        except StaleLease:
+            self.metrics.stale += 1
+            return True
+        except ValueError as exc:
+            self.store.complete(claim, ERROR, summary=str(exc))
+            self.metrics.errors += 1
+            return True
+        if result.outcome == ERROR:
+            self.metrics.errors += 1
+        else:
+            self.metrics.completed += 1
+        self.wake()  # a completed stage may unlock the next one
+        return True
+
+    async def _peer_loop(self, peer: Peer) -> None:
+        ev = self._events[peer.id]
+        while not self._closing:
+            ev.clear()  # cleared before looking, so no wake-up can be lost
+            async with self._slots:
+                self._active += 1
+                try:
+                    worked = await self._run_one(peer)
+                finally:
+                    self._active -= 1
+            if worked:
+                continue
+            nxt = self.store.next_wakeup()
+            timeout = None if nxt is None else max(0.0, nxt - self.store.clock())
+            try:
+                await asyncio.wait_for(ev.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run(self) -> Metrics:
+        """Run peers until closed (or, with idle_exit, until nothing is
+        eligible and nothing is running)."""
+        tasks = [asyncio.create_task(self._peer_loop(p)) for p in self.peers]
+        try:
+            if self.idle_exit:
+                while True:
+                    await asyncio.sleep(0)
+                    if self._quiescent():
+                        break
+                    await asyncio.sleep(0.005)
+                self.close()
+            await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+        return self.metrics
+
+    def _quiescent(self) -> bool:
+        if self._active:
+            return False
+        if self.store.stopped():
+            return True
+        # Eligible work for any peer?
+        for p in self.peers:
+            if self.store.stopped("peer:" + p.id, "vendor:" + p.vendor):
+                continue
+            if self._has_eligible(p):
+                return False
+        return True
+
+    def _has_eligible(self, peer: Peer) -> bool:
+        # Claiming then immediately releasing would mutate fences; instead
+        # check eligibility via a read-only query mirroring Store.claim.
+        db = self.store.db
+        with self.store._lock:
+            now = self.store.clock()
+            rows = db.execute(
+                "SELECT key, depends_on FROM tasks WHERE stage IN ('ready','review:1','review:2')"
+                " AND held=0 AND needs_human=0 AND next_attempt_at<=?"
+                " AND (lease_owner IS NULL OR lease_expires<=?)"
+                " AND key NOT IN (SELECT key FROM touches WHERE peer=? OR vendor=?)",
+                (now, now, peer.id, peer.vendor)).fetchall()
+            done = {r[0] for r in db.execute("SELECT key FROM tasks WHERE stage='done'")}
+        return any(set(json.loads(r[1])) <= done for r in rows)
+
+
+def blocked_tasks(store: Store, peers: list[Peer]) -> list[str]:
+    """Active tasks that no configured peer may take (independence would be
+    violated). These need a human rather than a silent policy relaxation."""
+    vendors = {p.vendor for p in peers}
+    blocked = []
+    for t in store.tasks():
+        if t.stage not in ("ready", "review:1", "review:2") or t.held or t.needs_human:
+            continue
+        touched = {v for _, v, _ in store.touches(t.key)}
+        if not vendors - touched:
+            blocked.append(t.key)
+    return blocked

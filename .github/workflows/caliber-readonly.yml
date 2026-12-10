@@ -1,0 +1,136 @@
+name: caliber-readonly
+
+# Read-only Caliber checks through the GitHub App.
+# - verify:  App authentication and read-only token check (free). Also runs on
+#            pushes to the implementation branch so the result is visible on the PR.
+# - metrics: aggregate PR backlog numbers (free, read-only).
+# - smoke / review: paid model calls. Only run when a human dispatches them,
+#            in the "paid-pilot" environment (which can require approval).
+#            Spend is capped by each provider's hard limit; LEDGERSLAB_BUDGET
+#            (repository variable) adds optional application limits.
+# Output is booleans, counts and costs only: this repository is public.
+
+on:
+  push:
+    branches: ["claude/project-thread-463wp4"]
+    paths: ["runtime/github_app.py", ".github/workflows/caliber-readonly.yml"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: verify, metrics, smoke or review
+        required: true
+        default: verify
+        type: choice
+        options: [verify, metrics, smoke, review]
+      review_prs:
+        description: Number of PRs to review (review mode)
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: caliber-readonly
+  cancel-in-progress: false
+
+jobs:
+  free:
+    if: github.event_name == 'push' || inputs.mode == 'verify' || inputs.mode == 'metrics'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
+      CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
+      CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}
+      LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Configuration present (booleans only)
+        run: |
+          python - <<'PY'
+          import os
+          for k in ("CALIBER_APP_ID", "CALIBER_APP_PRIVATE_KEY", "CALIBER_INSTALLATION_ID", "CALIBER_REPOSITORY"):
+              print(f"::notice title=config::{k} configured={bool(os.environ.get(k))}")
+          PY
+      - name: Verify read-only access
+        if: github.event_name == 'push' || inputs.mode == 'verify'
+        run: |
+          rc=0
+          python -m runtime --state :memory: verify-caliber > report.json || rc=$?
+          python -m runtime.annotate report.json
+          exit $rc
+      - name: Backlog metrics
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'metrics'
+        run: |
+          rc=0
+          python -m runtime --state :memory: pilot > report.json || rc=$?
+          python -m runtime.annotate report.json
+          exit $rc
+
+  paid:
+    if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'smoke' || inputs.mode == 'review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: paid-pilot
+    env:
+      CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
+      CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
+      CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      LEDGERSLAB_BUDGET: ${{ vars.LEDGERSLAB_BUDGET }}
+      LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+      LEDGERSLAB_PAID_CALLS: enabled
+      REVIEW_PRS: ${{ inputs.review_prs }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      # The usage ledger persists between runs for cumulative usage reports
+      # (and any optional limits). Caches are not readable outside this
+      # repo's workflows and hold only provider, model, token and cost figures.
+      - name: Restore spend ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}
+          restore-keys: ledger-
+      - name: Smoke test (one bounded call per provider)
+        if: inputs.mode == 'smoke'
+        run: |
+          rc=0
+          python -m runtime --state ledger.db smoke --max-tokens 256 > report.json || rc=$?
+          python -m runtime.annotate report.json
+          exit $rc
+      - name: Read-only review pilot
+        if: inputs.mode == 'review'
+        run: |
+          rc=0
+          python -m runtime --state ledger.db pilot --review "$REVIEW_PRS" > report.json || rc=$?
+          python -m runtime.annotate report.json
+          exit $rc
+      - name: Cumulative usage report
+        if: always()
+        run: |
+          python -m runtime --state ledger.db usage > usage.json || true
+          python -m runtime.annotate usage.json
+      - name: Save spend ledger
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}
