@@ -1,0 +1,139 @@
+"""Authenticated, durable handoff records for the paid Ledger's Lab pilot."""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import re
+
+from .github_app import AppAuthError
+from .store import AWAITING_CI, READY, REVIEW1, REVIEW2
+
+STAGES = (READY, REVIEW1, REVIEW2)
+SHA = re.compile(r"[0-9a-f]{40}")
+AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
+ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
+MAX_ATTEMPTS = 3
+PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
+
+
+def canonical(data: dict) -> bytes:
+    return json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+
+
+def task_digest(repository: str, issue: dict) -> str:
+    """Approval binds the exact title and body, author, issue and repository."""
+    identity = {"repo": repository.lower(), "number": issue["number"], "id": issue["id"],
+                "author": issue["user"]["id"], "title": issue["title"],
+                "body": issue.get("body") or ""}
+    return hashlib.sha256(canonical(identity)).hexdigest()
+
+
+def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
+    issue = gh.get(f"{gh.base}/issues/{number}")
+    user = issue.get("user") or {}
+    if (number == 8 or issue.get("number") != number or issue.get("state") != "open"
+            or "pull_request" in issue or issue.get("author_association") not in AUTHORS
+            or user.get("type") != "User" or user.get("id") not in authors
+            or len(issue.get("body") or "") > 8000):
+        raise AppAuthError("issue is ineligible for the Ledger’s Lab pilot")
+    if not hmac.compare_digest(task_digest(gh.repo, issue), digest):
+        raise AppAuthError("issue instructions differ from the approved digest")
+    return issue
+
+
+class Journal:
+    def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes):
+        if len(secret) < 32:
+            raise ValueError("pilot handover signing secret must be at least 32 bytes")
+        self.gh, self.login, self.secret = gh, login, secret
+        self.context = {"repo": gh.repo.lower(), "issue": issue, "digest": digest}
+        self.path = f"/issues/{issue}/comments"
+
+    def _mac(self, payload: bytes) -> str:
+        return hmac.new(self.secret, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
+
+    def write(self, record: dict) -> None:
+        payload = canonical({**record, **self.context})
+        encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+        marker = f"<!-- ll-pilot-v1 {encoded} {self._mac(payload)} -->"
+        self.gh.write("POST", self.path, {"body": marker})
+
+    def read(self) -> list[dict]:
+        records = []
+        for page in range(1, 11):
+            comments = self.gh.get(f"{self.gh.base}{self.path}?per_page=100&page={page}")
+            for comment in comments:
+                if (comment.get("user") or {}).get("login") != self.login:
+                    continue
+                body = comment.get("body") or ""
+                match = ENVELOPE.fullmatch(body)
+                if not match:
+                    continue
+                encoded, signature = match.groups()
+                try:
+                    payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+                except binascii.Error:
+                    continue
+                if not hmac.compare_digest(signature, self._mac(payload)):
+                    continue
+                data = json.loads(payload)
+                if any(data.get(key) != value for key, value in self.context.items()):
+                    continue
+                records.append(data)
+            if len(comments) < 100:
+                return records
+        raise AppAuthError("pilot journal exceeds safe pagination limit")
+
+
+class Handover:
+    """Replay attempts and handoffs. Unattributed branch changes stop the pilot."""
+
+    def __init__(self, records: list[dict]):
+        self.stage = READY
+        self.head = None
+        self.touches = []
+        self.attempts: dict[str, list[dict]] = {stage: [] for stage in STAGES}
+        self.rejected = False
+
+        for event in records:
+            stage = event["stage"]
+            if stage != self.stage or self.rejected or stage not in self.attempts:
+                raise AppAuthError("pilot journal contains an unexpected stage")
+            attempts = self.attempts[stage]
+            if event["action"] == "start":
+                if (len(attempts) >= MAX_ATTEMPTS or event["attempt"] != len(attempts) + 1
+                        or event["head"] != self.head
+                        or not event["vendor"] or not event["peer"]
+                        or (attempts and event["vendor"] != attempts[-1]["vendor"])
+                        or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
+                    raise AppAuthError("pilot journal violates reviewer independence")
+                attempts.append(event)
+            elif (not attempts or any(attempts[-1][key] != event[key] for key in
+                                      ("attempt", "vendor", "peer", "head"))):
+                raise AppAuthError("pilot handoff has no matching stage intent")
+            elif event["action"] == "rejected":
+                self.rejected = True
+            elif event["action"] == "passed":
+                result = event["result"]
+                if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
+                        or (stage == REVIEW2 and result != self.head)):
+                    raise AppAuthError("pilot handoff lacks exact-head test evidence")
+                self.head = result
+                self.touches.append((event["peer"], event["vendor"], stage))
+                index = STAGES.index(stage) + 1
+                self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
+            else:
+                raise AppAuthError("pilot journal contains an unexpected event")
+
+    def next_intent(self, vendor: str, peer: str) -> dict:
+        attempts = self.attempts[self.stage]
+        if self.rejected or len(attempts) >= MAX_ATTEMPTS:
+            raise AppAuthError("pilot requires human intervention after rejection or retry limit")
+        assigned = attempts[-1]["vendor"] if attempts else None
+        if (assigned and vendor != assigned) or vendor in {v for _, v, _ in self.touches}:
+            raise AppAuthError("pilot cannot reassign a review to an involved vendor")
+        return {"action": "start", "stage": self.stage, "head": self.head,
+                "attempt": len(attempts) + 1, "vendor": vendor, "peer": peer}

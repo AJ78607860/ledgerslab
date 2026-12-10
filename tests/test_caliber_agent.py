@@ -6,7 +6,7 @@ stands in for the GitHub API; models are fake transports replaying a script.
 import json
 import subprocess
 import sys
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
 
@@ -14,6 +14,7 @@ from runtime.agent import Agent, parse_action
 from runtime.budget import Budget
 from runtime.caliber import REQUIRED_CHECKS, advance, markers
 from runtime.github_app import AppAuthError, GitHubApp, write_client
+from runtime.projects import dispatch_project
 from runtime.providers import AnthropicProvider, OpenAIProvider, OpenRouterProvider
 from runtime.store import MERGE_READY, Store
 from runtime.workspace import Workspace, WorkspaceError
@@ -87,11 +88,15 @@ class FakeRepoAPI:
         if rel == "":
             return 200, json.dumps({"default_branch": "main"}).encode()
         if rel == "/issues" and method == "GET":
-            want = q.get("labels", [""])[0]
+            want = set(q.get("labels", [""])[0].split(","))
             return 200, json.dumps([i for i in self.issues.values()
-                                    if want in {lbl["name"] for lbl in i["labels"]}]).encode()
+                                    if want <= {lbl["name"] for lbl in i["labels"]}]).encode()
         if rel.startswith("/issues/") and rel.count("/") == 2 and method == "GET":
             return 200, json.dumps(self.issues[int(rel.split("/")[2])]).encode()
+        if rel.startswith("/git/matching-refs/heads/"):
+            ref = "refs/heads/" + unquote(rel.split("/heads/", 1)[1])
+            sha = git("for-each-ref", "--format=%(objectname)", ref, cwd=self.bare)
+            return 200, json.dumps([{"ref": ref, "object": {"sha": sha}}] if sha else []).encode()
         if rel == "/pulls" and method == "GET":
             head = q.get("head", [""])[0].split(":")[-1]
             return 200, json.dumps([self._pr(p) for p in self.prs.values()
@@ -99,8 +104,8 @@ class FakeRepoAPI:
         if rel == "/pulls" and method == "POST":
             n = 100 + len(self.prs)
             self.prs[n] = {"number": n, "state": "open", "merged_at": None,
-                           "base": {"ref": data["base"]}, "labels": [],
-                           "head": {"ref": data["head"]}}
+                           "base": {"ref": data["base"]}, "labels": [], "user": {"login": LOGIN},
+                           "head": {"ref": data["head"]}, "draft": data.get("draft", False)}
             return 201, json.dumps(self._pr(self.prs[n])).encode()
         parts = rel.split("/")
         if rel.startswith("/pulls/") and len(parts) == 3:
@@ -172,6 +177,7 @@ class ScriptedModel:
         else:
             data = {"content": [{"type": "text", "text": text}], "stop_reason": "end_turn",
                     "usage": {"input_tokens": usage[0], "output_tokens": usage[1]}}
+        data["model"] = "fixture-immutable-model"
         return 200, json.dumps(data).encode()
 
 
@@ -350,3 +356,22 @@ def test_parse_action_variants():
     assert parse_action('Sure! {"action":"read","path":"a{b}.py"} done') == {
         "action": "read", "path": "a{b}.py"}
     assert parse_action("nothing here") is None
+
+
+def test_project_scope_requires_explicit_arena_authorisation():
+    env = {"ARENA_REPOSITORY": "synthetic-org/arena", "ARENA_BASE_BRANCH": "main",
+           "ARENA_REQUIRED_CHECKS": "tests, security", "ARENA_TEST_IMAGE": "sha256:" + "a" * 64}
+    with pytest.raises(ValueError, match="repository access"):
+        dispatch_project("arena", env)
+    project = dispatch_project("arena", {**env, "ARENA_AUTHORISED": "true"})
+    assert project.key(8) == "synthetic-org/arena#8"
+    assert project.checks == {"tests", "security"}
+
+
+def test_targeted_claim_respects_stage_then_project_priority():
+    store = Store()
+    for key in ("test/lab#1", "test/lab#8", "test/other#8"):
+        store.upsert_task(key)
+    claim = store.claim("peer-1", "vendor", {"test/lab#1": 0, "test/lab#8": 1})
+    assert claim.key == "test/lab#8"
+    assert store.claim("peer-2", "vendor", {"test/lab#1": 0}).key == "test/lab#1"

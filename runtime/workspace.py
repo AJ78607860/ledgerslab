@@ -29,6 +29,8 @@ class Workspace:
         self.root = Path(root).resolve()
         self.secrets = [s for s in (secrets or []) if s]
         self.auth_header = auth_header
+        self.test_image: str | None = None
+        self.pilot_docs_only = False
 
     # -- process helpers --------------------------------------------------
     def mask(self, text: str) -> str:
@@ -73,13 +75,23 @@ class Workspace:
     # -- sandboxed file access ---------------------------------------------
     def _path(self, rel: str, write: bool = False) -> Path:
         rel = (rel or ".").strip().lstrip("/")
+        if rel.split("/", 1)[0] == ".git":
+            raise WorkspaceError("path is protected")
         p = (self.root / rel).resolve()
         if p != self.root and self.root not in p.parents:
             raise WorkspaceError("path escapes the workspace")
         relp = p.relative_to(self.root).as_posix() + ("/" if p.is_dir() else "")
+        if relp == ".git" or relp.startswith(".git/"):
+            raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
+        if write and self.pilot_docs_only and not self._pilot_path(relp):
+            raise WorkspaceError("pilot writes are restricted to Markdown under docs/")
         return p
+
+    @staticmethod
+    def _pilot_path(path: str) -> bool:
+        return path.startswith("docs/") and path.endswith(".md")
 
     def list(self, rel: str = ".") -> str:
         p = self._path(rel)
@@ -131,6 +143,8 @@ class Workspace:
         env = {k: v for k, v in os.environ.items()
                if not any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
         env["CI"] = "true"
+        if self.test_image:
+            return self._run_isolated(command, env, timeout)
         try:
             p = subprocess.run(command, shell=True, cwd=self.root, capture_output=True,
                                text=True, env=env, timeout=timeout)
@@ -139,6 +153,35 @@ class Workspace:
         except subprocess.TimeoutExpired:
             return 124, "test command timed out"
 
+    def _run_isolated(self, command: str, env: dict, timeout: int) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory(prefix="ll-test-") as tmp:
+            cidfile = Path(tmp) / "container"
+            source = Path(tmp) / "source"
+            shutil.copytree(self.root, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            source.chmod(0o755)
+            for path in source.rglob("*"):
+                if not path.is_symlink():
+                    mode = path.stat().st_mode
+                    path.chmod(0o755 if path.is_dir() or mode & 0o111 else 0o644)
+            args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile),
+                    "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                    "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
+                    "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,size=512m",
+                    "-e", "CI=true", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                    "--mount", f"type=bind,source={source},target=/src,readonly",
+                    "--workdir", "/src", "--entrypoint", "/bin/sh", self.test_image,
+                    "-c", command]
+            try:
+                run = subprocess.run(args, env=env, capture_output=True, text=True,
+                                     timeout=timeout)
+                return run.returncode, self.mask(run.stdout + run.stderr)[-MAX_OUTPUT:]
+            except subprocess.TimeoutExpired:
+                return 124, "isolated test command timed out"
+            finally:
+                if cidfile.is_file():
+                    subprocess.run(["docker", "rm", "-f", cidfile.read_text().strip()],
+                                   env=env, capture_output=True, timeout=30, check=False)
+
     def diff(self, base: str = "HEAD") -> str:
         self._git("add", "-A")
         return self._git("diff", "--cached", base)
@@ -146,13 +189,26 @@ class Workspace:
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())
 
-    def commit_and_push(self, branch: str, message: str, force: bool = False) -> str:
+    def commit_and_push(self, branch: str, message: str, force: bool = False, *,
+                        expected_head: str | None = None, before_push=None) -> str:
         self._git("checkout", "-B", branch)
         self._git("add", "-A")
-        staged = self._git("diff", "--cached", "--name-only").split()
+        staged = self._git("diff", "--cached", "--name-only", "-z").split("\0")
+        staged = [path for path in staged if path]
         if any(f.startswith(PROTECTED_PREFIXES) for f in staged):
             raise WorkspaceError("refusing to commit protected paths")
+        if self.pilot_docs_only and any(not self._pilot_path(path) for path in staged):
+            raise WorkspaceError("refusing to commit outside approved pilot paths")
+        if expected_head and self.head() != expected_head:
+            raise WorkspaceError("local checkout is not based on the approved head")
         self._git("commit", "-q", "-m", message)
+        if before_push:
+            before_push()
+        if expected_head is not None:
+            ref = f"refs/heads/{branch}"
+            self._git("push", "-q", f"--force-with-lease={ref}:{expected_head}", "origin",
+                      f"HEAD:{ref}", auth=True)
+            return self.head()
         ref = f"{'+' if force else ''}HEAD:refs/heads/{branch}"
         self._git("push", "-q", "origin", ref, auth=True)
         return self._git("rev-parse", "HEAD").strip()

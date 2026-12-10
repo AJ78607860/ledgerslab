@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Control Tower · Ledger’s Lab</title>
+  <link rel="stylesheet" href="/tower.css">
+  <script src="/tower.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to workspace</a>
+  <aside class="rail" aria-label="Workspace navigation">
+    <a class="brand" href="#"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Ledger’s Lab<small>ENGINEERING</small></span></a>
+    <nav aria-label="Dashboard sections">
+      <a href="#workspace" class="selected"><span aria-hidden="true">◫</span> Overview</a>
+      <a href="#work"><span aria-hidden="true">⌘</span> Task graph</a>
+      <a href="#agents"><span aria-hidden="true">◎</span> Agents</a>
+      <a href="#usage"><span aria-hidden="true">◷</span> Usage</a>
+      <a href="#events"><span aria-hidden="true">≡</span> Activity</a>
+    </nav>
+    <div class="rail-bottom"><span class="quiet-dot"></span> Read-only workspace</div>
+  </aside>
+  <main id="workspace">
+    <header class="top">
+      <div class="breadcrumbs">Engineering <span>/</span> Operations</div>
+      <div class="controls"><span id="refresh-label" role="status">Connecting to sources…</span><button id="refresh" type="button" title="Refresh data"><span aria-hidden="true">↻</span> Refresh</button></div>
+    </header>
+    <section class="hero" aria-labelledby="dashboard-title">
+      <div>
+        <p class="kicker"><span class="signal"></span> ENGINEERING OPERATIONS</p>
+        <h1 id="dashboard-title">Control Tower</h1>
+        <p class="hero-description">Track engineering work, agent activity and the evidence behind every handoff.</p>
+      </div>
+      <div class="hero-sources">
+        <div class="hero-source"><span id="github-signal" class="source-dot"></span><div><strong>GitHub</strong><small id="github-source">Connecting</small></div></div>
+        <div class="hero-source"><span id="ledger-signal" class="source-dot"></span><div><strong>Runtime ledger</strong><small id="ledger-source">Connecting</small></div></div>
+      </div>
+    </section>
+    <p id="load-error" class="load-error" hidden>Dashboard data is unavailable. Refresh to retry.</p>
+    <section class="overview" aria-label="Engineering overview">
+      <article class="stat"><p><span class="stat-icon violet" aria-hidden="true">◫</span> Tracked work</p><strong id="stat-tasks">—</strong><small id="stat-tasks-note">Open across observed projects</small></article>
+      <article class="stat"><p><span class="stat-icon mint" aria-hidden="true">◎</span> Active agents</p><strong id="stat-agents">—</strong><small id="stat-agents-note">Fresh runtime heartbeats</small></article>
+      <article class="stat"><p><span class="stat-icon amber" aria-hidden="true">◇</span> Review queue</p><strong id="stat-reviews">—</strong><small id="stat-reviews-note">Linked open pull requests</small></article>
+      <article class="stat"><p><span class="stat-icon sky" aria-hidden="true">◷</span> Reported spend</p><strong id="stat-cost">—</strong><small id="stat-cost-note">Estimated USD from recorded calls</small></article>
+    </section>
+    <section class="work-section" id="work" aria-labelledby="work-title">
+      <div class="section-head">
+        <div><h2 id="work-title">Project task graph</h2><p>Issue dependencies and delivery status</p></div>
+        <span id="task-count" class="section-count"></span>
+      </div>
+      <div class="graph-grid">
+        <div class="panel tasks-panel">
+          <div class="filters">
+            <div class="project-filters" id="projects" aria-label="Filter by project"></div>
+            <div class="field-filters">
+              <label><span class="sr-only">Search tasks</span><input type="search" id="search" placeholder="Search issues…"></label>
+              <label><span class="sr-only">Filter by status</span><select id="status"><option value="">All statuses</option></select></label>
+            </div>
+          </div>
+          <div class="table-scroll"><table>
+            <thead><tr><th scope="col">Issue</th><th scope="col">Status</th><th scope="col">Depends on</th><th scope="col">Pull request</th></tr></thead>
+            <tbody id="tasks"><tr><td colspan="4" class="empty">Connecting to GitHub…</td></tr></tbody>
+          </table></div>
+          <div class="table-footer"><span id="range"></span><button type="button" id="more" hidden>Show more</button></div>
+        </div>
+        <aside class="panel task-detail" id="detail" aria-labelledby="detail-title">
+          <div class="detail-head"><span class="eyebrow">ISSUE EVIDENCE</span><h3 id="detail-title">Task details</h3></div>
+          <div class="detail-content" id="detail-content"><p class="empty-detail">Select an issue to inspect its pull request, checks, blockers and runtime history.</p></div>
+        </aside>
+      </div>
+    </section>
+    <section class="lower-section" id="agents" aria-labelledby="agents-title">
+      <div class="section-head"><div><h2 id="agents-title">Agent fleet</h2><p>Functions, exact reported models and last observed availability</p></div></div>
+      <div class="panel table-scroll fleet"><table>
+        <thead><tr><th scope="col">Agent</th><th scope="col">Availability</th><th scope="col">Function</th><th scope="col">Provider / model</th><th scope="col">Current or last task</th><th scope="col">Execution</th><th scope="col">Heartbeat</th></tr></thead>
+        <tbody id="workers"><tr><td colspan="7" class="empty">Waiting for runtime data…</td></tr></tbody>
+      </table></div>
+    </section>
+    <section class="lower-section" id="usage" aria-labelledby="usage-title">
+      <div class="section-head"><div><h2 id="usage-title">Usage &amp; performance</h2><p>Recorded invocations, coverage and delivery timings</p></div></div>
+      <div id="metrics" class="metric-grid"></div>
+      <div class="panel coverage" id="coverage"></div>
+    </section>
+    <section class="lower-section" id="events" aria-labelledby="events-title">
+      <div class="section-head"><div><h2 id="events-title">Activity timeline</h2><p>GitHub issue updates and runtime audit events</p></div></div>
+      <div class="panel"><ol class="timeline" id="timeline"></ol></div>
+    </section>
+    <footer>Ledger’s Lab Engineering <span>·</span> Read-only telemetry</footer>
+  </main>
+</body>
+</html>

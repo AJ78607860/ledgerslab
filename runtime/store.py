@@ -59,6 +59,20 @@ CREATE TABLE IF NOT EXISTS spend (
   reserved_usd REAL, actual_usd REAL, input_tokens INTEGER, output_tokens INTEGER,
   status TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worker_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task TEXT NOT NULL, agent_id TEXT NOT NULL, function TEXT NOT NULL,
+  provider TEXT NOT NULL, vendor TEXT NOT NULL, model TEXT NOT NULL, runner TEXT,
+  started_at REAL NOT NULL, finished_at REAL, heartbeat_at REAL NOT NULL,
+  outcome TEXT, steps INTEGER, tests_passed INTEGER, tool_calls INTEGER, prompt_version TEXT
+);
+CREATE TABLE IF NOT EXISTS invocations (
+  spend_id INTEGER PRIMARY KEY REFERENCES spend(id),
+  worker_run_id INTEGER REFERENCES worker_runs(id),
+  response_model TEXT, duration_seconds REAL, status TEXT NOT NULL,
+  cached_input_tokens INTEGER, reasoning_output_tokens INTEGER,
+  provider_usage TEXT NOT NULL, pricing_version TEXT
+);
 """
 
 
@@ -229,7 +243,7 @@ class Store:
             return self.db.execute(q, scopes).fetchone() is not None
 
     # -- claims -----------------------------------------------------------
-    def claim(self, peer: str, vendor: str) -> Claim | None:
+    def claim(self, peer: str, vendor: str, keys: dict[str, int] | None = None) -> Claim | None:
         """Atomically lease the highest-priority eligible task for this peer."""
         def fn(db):
             if db.execute("SELECT 1 FROM stops WHERE scope IN ('global',?,?)",
@@ -242,10 +256,11 @@ class Store:
                 " AND key NOT IN (SELECT key FROM touches WHERE peer=? OR vendor=?)",
                 (*ACTIVE_STAGES, now, now, peer, vendor)).fetchall()
             done = {r["key"] for r in db.execute("SELECT key FROM tasks WHERE stage=?", (DONE,))}
-            eligible = [r for r in rows if set(json.loads(r["depends_on"])) <= done]
+            eligible = [r for r in rows if (keys is None or r["key"] in keys)
+                        and set(json.loads(r["depends_on"])) <= done]
             if not eligible:
                 return None
-            row = max(eligible, key=lambda r: (PRIORITY[r["stage"]], -r["created_at"]))
+            row = max(eligible, key=lambda r: (PRIORITY[r["stage"]], (keys or {}).get(r["key"], 0), -r["created_at"]))
             fence = row["fence"] + 1
             expires = now + self.lease_ttl
             db.execute("UPDATE tasks SET lease_owner=?, lease_expires=?, fence=?, updated_at=?"
@@ -254,6 +269,12 @@ class Store:
                         vendor=vendor)
             return Claim(row["key"], row["stage"], row["head_sha"], fence, peer, vendor, expires)
         return self._tx(fn)
+
+    def owns_lease(self, key: str, peer: str | None, fence: int) -> bool:
+        with self._lock:
+            return self.db.execute(
+                "SELECT 1 FROM tasks WHERE key=? AND lease_owner=? AND fence=? AND lease_expires>?",
+                (key, peer, fence, self.clock())).fetchone() is not None
 
     def renew(self, claim: Claim) -> Claim:
         def fn(db):

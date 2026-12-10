@@ -17,6 +17,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import os
 import sys
 
@@ -27,7 +28,10 @@ from .store import Store
 
 SECRET_ENVS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY",
                "CALIBER_APP_PRIVATE_KEY", "CALIBER_APP_ID", "CALIBER_INSTALLATION_ID",
-               "CALIBER_REPOSITORY", "LEDGERSLAB_WEBHOOK_SECRET")
+               "CALIBER_REPOSITORY", "LEDGERSLAB_WEBHOOK_SECRET", "LEDGERSLAB_TOWER_TOKEN",
+               "LEDGERSLAB_APP_PRIVATE_KEY", "ARENA_APP_PRIVATE_KEY",
+               "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
+               "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY")
 
 
 def _setup_logging():
@@ -221,6 +225,132 @@ def cmd_agent(args) -> int:
     return 0 if out.get("stage_at_end") not in (None,) else 2
 
 
+def cmd_dispatch(args) -> int:
+    import fcntl
+    import re
+
+    from .github_app import select_installation, write_client
+    from .handover import approved_issue
+    from .live_pilot import advance_pilot
+    from .pilot_gates import verify_github_gates, verify_workflow_context
+    from .pilot_spend import pilot_providers
+    from .projects import dispatch_project
+
+    if _env_stop():
+        _emit({"stopped": True})
+        return 3
+    if not args.preflight and (os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled"
+                               or os.environ.get("LEDGERSLAB_DISPATCH_ENABLED") != "true"):
+        _emit({"error": "paid pilot disabled"})
+        return 2
+    store = lock = None
+    try:
+        if args.issue <= 0 or not re.fullmatch(r"[a-f0-9]{64}", args.approved_digest):
+            raise ValueError("the pilot requires an issue number and approved SHA-256 task digest")
+        if args.issue == 8:
+            raise ValueError("issue #8 is excluded from paid dispatch")
+        if not 1 <= args.max_steps <= 30 or not 1 <= args.ci_timeout <= 1200:
+            raise ValueError("pilot step or CI wait limit out of range")
+        project = dispatch_project("ledgerslab")
+        if project.repository.lower() != "aj78607860/ledgerslab":
+            raise ValueError("the paid pilot is restricted to Ledger’s Lab")
+        if not args.preflight:
+            verify_workflow_context(os.environ, project.repository)
+        policy = BudgetPolicy.from_env()
+        if not policy or not policy.total_usd or not math.isfinite(policy.total_usd) or policy.total_usd <= 0:
+            raise ValueError("project dispatch requires a positive total_usd budget")
+        raw_authors = os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", "")
+        if not re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", raw_authors):
+            raise ValueError("configure explicit trusted issue author IDs for the paid pilot")
+        authors = {int(value) for value in raw_authors.split(",")}
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("configure a dedicated pilot handover signing secret")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation_id = os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID")
+        if not installation_id:
+            raise ValueError("configure the dedicated pilot App installation")
+        installation = select_installation(app, installation_id)
+        gh = write_client(app, installation, project.repository)
+        logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
+        login = app.app()["slug"] + "[bot]"
+        verify_github_gates(gh, project)
+        if args.preflight:
+            approved_issue(gh, args.issue, args.approved_digest, authors)
+            store = Store()
+            pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            _emit({"verified_repository_gates": True, "verified_billing_cap": True,
+                   "approved_task": True, "model_calls": 0})
+            return 0
+        if args.state == ":memory:":
+            raise ValueError("paid pilot requires a filesystem ledger lock")
+        lock = open(os.path.realpath(args.state) + ".dispatch.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another dispatch pass owns this ledger") from None
+        store = Store(args.state, lease_ttl=3600)
+        budget = Budget(store, policy, prices={})
+        def load_providers():
+            if budget.spent() >= policy.total_usd:
+                raise ValueError("total budget exhausted")
+            return pilot_providers(os.environ, budget)
+
+        report = advance_pilot(gh, load_providers, store, login, project, args.issue,
+                               args.approved_digest, authors, secret, args.max_steps, args.ci_timeout)
+        _emit(report)
+        return 2 if report.get("stage_failed") else 0
+    except (AppAuthError, ValueError, ProviderError) as exc:
+        _emit({"error": str(exc)})
+        return 2
+    except OSError as exc:
+        _emit({"error": type(exc).__name__})
+        return 2
+    finally:
+        if store:
+            store.db.close()
+        if lock:
+            lock.close()
+
+
+def cmd_tower(args) -> int:
+    from .github_app import InstallationClient
+    from .pilot_telemetry import caliber_pilot_usage
+    from .projects import CALIBER_CHECKS, configured_projects
+    from .providers import urllib_transport
+    from .tower import Tower, serve_tower
+
+    token = os.environ.get("LEDGERSLAB_TOWER_TOKEN", "")
+    focus, history = {}, {}
+    try:
+        projects = configured_projects()
+        policy = BudgetPolicy.from_env()
+        for name, prefix in (("Ledger’s Lab", "LEDGERSLAB"), ("Caliber", "CALIBER"), ("Arena", "ARENA")):
+            raw = os.environ.get(f"{prefix}_TOWER_FOCUS", "")
+            if raw and projects[name]:
+                focus[name] = tuple(int(number) for number in raw.split(","))
+    except ValueError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    reader = InstallationClient(token, {}, urllib_transport) if token else None
+    pilot_run = os.environ.get("LEDGERSLAB_PILOT_RUN", "")
+    if reader and pilot_run and projects["Ledger’s Lab"] and projects["Caliber"]:
+        history["Caliber"] = caliber_pilot_usage(reader, projects["Ledger’s Lab"], pilot_run)
+    checks = {"Ledger’s Lab": {"tests"}, "Caliber": CALIBER_CHECKS,
+              "Arena": {part.strip() for part in os.environ.get(
+                  "ARENA_REQUIRED_CHECKS", "").split(",") if part.strip()}}
+    try:
+        serve_tower(Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
+                          budget_policy=policy, historical_usage=history), args.host, args.port)
+    except KeyboardInterrupt:
+        pass
+    except ValueError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    return 0
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -263,6 +393,17 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_agent)
+    s = sub.add_parser("dispatch", help="advance one approved Ledger’s Lab pilot task")
+    s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
+    s.add_argument("--approved-digest", required=True, metavar="SHA256")
+    s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
+    s.add_argument("--max-steps", type=int, default=12)
+    s.add_argument("--ci-timeout", type=int, default=1200)
+    s.set_defaults(fn=cmd_dispatch)
+    s = sub.add_parser("tower", help="read-only engineering dashboard")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=3000)
+    s.set_defaults(fn=cmd_tower)
     sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
     sub.add_parser("provider-limits",
                    help="check provider hard spending limits").set_defaults(fn=cmd_limits)
