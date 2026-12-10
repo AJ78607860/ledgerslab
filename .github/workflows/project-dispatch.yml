@@ -59,10 +59,15 @@ jobs:
             printf 'id=%s\n' "$(docker image inspect "$ref" --format '{{.Id}}')" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          docker build --iidfile "$RUNNER_TEMP/test-image" -f - . <<'EOF'
-          FROM python:3.12-slim
+          context="$RUNNER_TEMP/test-image-context"
+          mkdir -p "$context/wheels"
+          python -m pip download --only-binary=:all: -r requirements.txt -d "$context/wheels"
+          cp requirements.txt "$context/"
+          docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
+          FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
           COPY requirements.txt /tmp/requirements.txt
-          RUN python -m pip install --no-cache-dir -r /tmp/requirements.txt
+          COPY wheels /tmp/wheels/
+          RUN python -m pip install --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
           EOF
           printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
       - name: Advance the authorised queue

@@ -152,6 +152,10 @@ class Workspace:
             source = Path(tmp) / "source"
             shutil.copytree(self.root, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
             source.chmod(0o755)
+            for path in source.rglob("*"):
+                if not path.is_symlink():
+                    mode = path.stat().st_mode
+                    path.chmod(0o755 if path.is_dir() or mode & 0o111 else 0o644)
             args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile),
                     "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
