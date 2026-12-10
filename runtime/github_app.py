@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from urllib.parse import quote
@@ -47,15 +48,58 @@ def app_jwt(app_id: str, private_key_pem: str, now: float | None = None) -> str:
     return f"{header}.{claims}.{_b64(sig)}"
 
 
+def normalise_private_key(raw: str) -> tuple[str, str]:
+    """Accept the App key as stored in common secret formats and return
+    (PEM, format). Formats: PEM; PEM with literal "\\n"; base64 of a PEM;
+    the bare base64 body of a PKCS#1 or PKCS#8 key. The key is validated by
+    loading it; errors never include key material."""
+    text = (raw or "").strip().strip('"').strip("'")
+    if not text:
+        raise AppAuthError("App private key not configured")
+    candidates = []
+    if "-----BEGIN" in text:
+        fmt = "pem"
+        if "\\n" in text:
+            text, fmt = text.replace("\\r", "").replace("\\n", "\n"), "pem-escaped-newlines"
+        candidates.append((text, fmt))
+        # PEM flattened onto one line (newlines turned into spaces) or with
+        # stray whitespace: rebuild it from its label and base64 body.
+        m = re.search(r"-----BEGIN ([A-Z ]+)-----(.*?)-----END \1-----", text, re.S)
+        if m:
+            body = "".join(m.group(2).split())
+            body = "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+            candidates.append((f"-----BEGIN {m.group(1)}-----\n{body}\n-----END {m.group(1)}-----\n",
+                               "pem-reflowed"))
+    else:
+        compact = "".join(text.split())
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+        except ValueError:
+            raise AppAuthError("App private key is not PEM or base64") from None
+        if b"-----BEGIN" in decoded:
+            candidates.append((decoded.decode("utf-8", "replace").strip(), "base64-pem"))
+        else:
+            body = "\n".join(compact[i:i + 64] for i in range(0, len(compact), 64))
+            for label in ("RSA PRIVATE KEY", "PRIVATE KEY"):
+                candidates.append((f"-----BEGIN {label}-----\n{body}\n-----END {label}-----\n",
+                                   "bare-base64-body"))
+    for pem, fmt in candidates:
+        try:
+            key = serialization.load_pem_private_key(pem.encode(), password=None)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(key, rsa.RSAPrivateKey):
+            return pem, fmt
+    raise AppAuthError("App private key could not be parsed as an RSA key")
+
+
 class GitHubApp:
     def __init__(self, app_id: str, private_key_pem: str,
                  transport: Transport = urllib_transport, clock=time.time):
         if not app_id or not str(app_id).strip():
             raise AppAuthError("App ID not configured")
-        if not private_key_pem or "PRIVATE KEY" not in private_key_pem:
-            raise AppAuthError("App private key not configured")
+        self._pem, self.key_format = normalise_private_key(private_key_pem)
         self._app_id = str(app_id).strip()
-        self._pem = private_key_pem
         self.transport = transport
         self.clock = clock
 
@@ -139,6 +183,7 @@ class InstallationClient:
 
 @dataclass
 class Verification:
+    private_key_format: str | None = None
     app_authenticated: bool = False
     installations_visible: int = 0
     installation_id_configured: bool = False
@@ -176,7 +221,8 @@ def verify_readonly(app: GitHubApp, installation_id: str | None = None,
     down-scoped to read, and no write request is ever made.
     """
     v = Verification(installation_id_configured=bool(installation_id),
-                     target_repository_configured=bool(repository))
+                     target_repository_configured=bool(repository),
+                     private_key_format=getattr(app, "key_format", None))
     client = None
     try:
         app.app()

@@ -89,3 +89,36 @@ def test_http_errors_reported_without_detail():
         return 401, b'{"message": "Bad credentials"}'
     report, _ = verify_readonly(GitHubApp(APP_ID, PEM, transport=denied))
     assert not report.app_authenticated and "401" in report.error
+
+
+def _variants():
+    from cryptography.hazmat.primitives import serialization as ser
+    pkcs1 = KEY.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.TraditionalOpenSSL,
+                              ser.NoEncryption()).decode()
+    body = "".join(pkcs1.strip().splitlines()[1:-1])
+    return {
+        "pem": pkcs1,
+        "pem-escaped-newlines": pkcs1.replace("\n", "\\n"),
+        "pem-reflowed": pkcs1.replace("\n", " "),
+        "base64-pem": base64.b64encode(pkcs1.encode()).decode(),
+        "bare-base64-body": body,
+    }
+
+
+@pytest.mark.parametrize("fmt", list(_variants()))
+def test_private_key_accepted_in_common_secret_formats(fmt):
+    from runtime.github_app import normalise_private_key
+    raw = _variants()[fmt]
+    pem, detected = normalise_private_key(raw)
+    assert detected == fmt or (fmt == "pem-reflowed" and detected == "pem")
+    app = GitHubApp(APP_ID, raw, transport=FakeGitHub())
+    report, _ = verify_readonly(app)
+    assert report.read_only_verified and report.private_key_format == detected
+
+
+@pytest.mark.parametrize("raw,msg", [("", "not configured"), ("not a key!", "not PEM"),
+                                     (base64.b64encode(b"junk").decode(), "could not be parsed")])
+def test_bad_private_keys_fail_without_leaking(raw, msg):
+    with pytest.raises(AppAuthError, match=msg) as exc:
+        GitHubApp(APP_ID, raw)
+    assert raw not in str(exc.value) or not raw
