@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Protocol
 
+from .control import ControlBlocked
 from .store import ERROR, PASS, REJECT, Claim, StaleLease, Store
 
 log = logging.getLogger("ledgerslab.dispatcher")
@@ -46,6 +47,13 @@ class Peer:
     worker: Callable[[Job], Awaitable[Result]]
 
 
+_FROM_ENV = object()
+CONTROL_RECHECK_SECONDS = 30.0
+# Refusals specific to the refused peer's model, provider or identity.
+PEER_SCOPES = ("model:", "agent:", "budget:model:", "budget:provider:", "budget:agent:",
+               "limit:request")
+
+
 @dataclass
 class Metrics:
     started: float = field(default_factory=time.monotonic)
@@ -53,6 +61,7 @@ class Metrics:
     completed: int = 0
     errors: int = 0
     stale: int = 0
+    control_releases: int = 0
     busy_seconds: float = 0.0
     latencies: list = field(default_factory=list)
 
@@ -60,7 +69,7 @@ class Metrics:
 class Dispatcher:
     def __init__(self, store: Store, peers: list[Peer], concurrency: int | None = None,
                  job_timeout: float | None = None, idle_exit: bool = True,
-                 keys: dict[str, int] | None = None):
+                 keys: dict[str, int] | None = None, control=_FROM_ENV):
         if len({p.id for p in peers}) != len(peers):
             raise ValueError("peer ids must be unique")
         self.store = store
@@ -69,6 +78,18 @@ class Dispatcher:
         self.job_timeout = job_timeout or store.lease_ttl * 0.8
         self.idle_exit = idle_exit
         self.keys = keys
+        if control is _FROM_ENV:
+            from .control import gate_from_env
+            control = gate_from_env()
+        # Administrator controls: master stop, project and agent pauses.
+        self.control = control
+        # Tasks released by a request-level control (all-LLM switch, disabled
+        # model, budget): not claimed again before this time, so the
+        # dispatcher can go quiescent or recheck instead of spinning or hanging.
+        # Keyed by (task, peer id); peer None means the hold applies to every
+        # peer (task-wide switches and budgets).
+        self._held: dict[tuple[str, str | None], float] = {}
+        self.control_recheck = CONTROL_RECHECK_SECONDS
         self.metrics = Metrics()
         self._events = {p.id: asyncio.Event() for p in peers}
         self._slots = asyncio.Semaphore(self.concurrency)
@@ -87,10 +108,34 @@ class Dispatcher:
         self._closing = True
         self.wake()
 
+    def _agent_blocked(self, peer: Peer) -> bool:
+        return self.control is not None and self.control.execution_block(agent=peer.id) is not None
+
+    def _task_blocked(self, key: str, peer_id: str | None = None) -> bool:
+        now = self.store.clock()
+        for scope in ((key, None), (key, peer_id)):
+            held = self._held.get(scope)
+            if held is not None:
+                if now < held:
+                    return True
+                del self._held[scope]
+        return self.control is not None and self.control.task_blocked(key)
+
+    def _next_recheck(self) -> float | None:
+        # Expired holds are dropped here too: a task may have left the claim
+        # stages, so _task_blocked would never see (and clear) them.
+        now = self.store.clock()
+        for scope in [s for s, until in self._held.items() if until <= now]:
+            del self._held[scope]
+        return min(self._held.values(), default=None)
+
     async def _run_one(self, peer: Peer) -> bool:
         if self.store.stopped("peer:" + peer.id, "vendor:" + peer.vendor):
             return False
-        claim = self.store.claim(peer.id, peer.vendor, self.keys)
+        if self._agent_blocked(peer):
+            return False
+        claim = self.store.claim(peer.id, peer.vendor, self.keys,
+                                 lambda key: self._task_blocked(key, peer.id))
         if claim is None:
             return False
         self.metrics.dispatched += 1
@@ -103,12 +148,29 @@ class Dispatcher:
             result = await asyncio.wait_for(peer.worker(job), self.job_timeout)
         except asyncio.CancelledError:
             raise
+        except ControlBlocked as exc:
+            # An administrator switch, not a failure: give the lease back
+            # without consuming a retry, and acknowledge the cancellation.
+            self.store.release(claim, exc.reason)
+            # A refusal tied to this peer's model or identity must not stop
+            # other authorised peers from taking the task.
+            holder = peer.id if exc.scope.startswith(PEER_SCOPES) else None
+            self._held[(claim.key, holder)] = self.store.clock() + self.control_recheck
+            self.metrics.control_releases += 1
+            self._acknowledge(exc.scope, peer.id)
+            return False
         except Exception as exc:  # worker failure: retry with backoff
             log.warning("worker %s failed on %s: %s", peer.id, claim.key, type(exc).__name__)
             result = Result(ERROR, summary=type(exc).__name__)
         finally:
             self.metrics.busy_seconds += time.monotonic() - begin
         return self._finish(claim, result)
+
+    def _acknowledge(self, scope: str, actor: str) -> None:
+        source = getattr(self.control, "source", None)
+        if hasattr(source, "acknowledge"):
+            source.acknowledge(lambda s: s == scope or scope in ("master", "llm")
+                               or s in ("master", "llm"), actor)
 
     def _finish(self, claim: Claim, result: Result) -> bool:
         if result.outcome not in (PASS, REJECT, ERROR):
@@ -142,8 +204,15 @@ class Dispatcher:
                     self._active -= 1
             if worked:
                 continue
-            nxt = self.store.next_wakeup()
+            candidates = [t for t in (self.store.next_wakeup(), self._next_recheck())
+                          if t is not None]
+            nxt = min(candidates, default=None)
             timeout = None if nxt is None else max(0.0, nxt - self.store.clock())
+            if self.control is not None:
+                # Control changes are not delivered as events: recheck at a
+                # bounded interval so a cleared pause resumes on its own.
+                timeout = self.control_recheck if timeout is None else min(
+                    timeout, self.control_recheck)
             try:
                 await asyncio.wait_for(ev.wait(), timeout)
             except asyncio.TimeoutError:
@@ -193,8 +262,11 @@ class Dispatcher:
                 " AND key NOT IN (SELECT key FROM touches WHERE peer=? OR vendor=?)",
                 (now, now, peer.id, peer.vendor)).fetchall()
             done = {r[0] for r in db.execute("SELECT key FROM tasks WHERE stage='done'")}
+        if self._agent_blocked(peer):
+            return False
         return any((self.keys is None or r[0] in self.keys)
-                   and set(json.loads(r[1])) <= done for r in rows)
+                   and set(json.loads(r[1])) <= done
+                   and not self._task_blocked(r[0], peer.id) for r in rows)
 
 
 def blocked_tasks(store: Store, peers: list[Peer]) -> list[str]:

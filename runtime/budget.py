@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -31,6 +32,16 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
 }
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
+WEEK_SECONDS = 7 * 24 * 3600
+
+
+# Agent and function for calls made outside a recorded worker run (for
+# example read-only reviews), so administrator controls still apply.
+CALL_ATTRIBUTION: ContextVar[tuple[str | None, str | None] | None] = ContextVar(
+    "call_attribution", default=None)
+
+_FUNCTION = {"build": "build", "improve": "improve", "verify": "verify",
+             "ready": "build", "review:1": "improve", "review:2": "verify"}
 
 
 class BudgetRefused(Exception):
@@ -45,6 +56,21 @@ class BudgetPolicy:
     per_provider_daily_usd: dict = field(default_factory=dict)
     per_task_usd: float | None = None
     max_output_tokens: int | None = None
+    weekly_usd: float | None = None
+
+    def __post_init__(self):
+        for name in ("total_usd", "weekly_usd"):
+            value = getattr(self, name)
+            # No hard-coded amount: the administrator configures limits and
+            # the provider key's own limit remains the outer bound.
+            if value is not None and not (0 < value < float("inf")):
+                raise ValueError(f"{name} must be a positive, finite amount in USD")
+
+    @property
+    def weekly_cap(self) -> float | None:
+        """The weekly limit the runtime enforces (falls back to total_usd)."""
+        caps = [v for v in (self.weekly_usd, self.total_usd) if v is not None]
+        return min(caps) if caps else None
 
     @classmethod
     def from_env(cls, env=os.environ) -> "BudgetPolicy | None":
@@ -62,7 +88,7 @@ class BudgetPolicy:
                 return None if data.get(k) is None else conv(data[k])
             return cls(num("total_usd"),
                        {k: float(v) for k, v in data.get("per_provider_daily_usd", {}).items()},
-                       num("per_task_usd"), num("max_output_tokens", int))
+                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"))
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("LEDGERSLAB_BUDGET is not valid JSON limits") from exc
 
@@ -90,8 +116,19 @@ _SUM = ("COALESCE(SUM(CASE WHEN status='settled' THEN COALESCE(actual_usd,0)"
 
 class Budget:
     def __init__(self, store: Store, policy: BudgetPolicy | None = None, prices=None,
-                 enabled: bool | None = None, env=os.environ):
+                 enabled: bool | None = None, env=os.environ, control=None):
         self.store = store
+        if control is None:
+            from .control import gate_from_env
+            control = gate_from_env(env)
+        # Administrator controls (kill switches, model registry, budgets);
+        # None only when no control source is configured or required.
+        self.control = control
+        if control is not None:
+            # Attribute reservations to agent and function as they are made,
+            # so in-flight spend counts towards agent and function budgets.
+            store.db.execute("CREATE TABLE IF NOT EXISTS spend_attribution ("
+                             "spend_id INTEGER PRIMARY KEY, agent TEXT, function TEXT)")
         self.policy = policy
         self.prices = dict(DEFAULT_PRICES if prices is None else prices)
         self.pricing_version = "2026-12-10" if prices is None else None
@@ -109,9 +146,12 @@ class Budget:
         return self.prices.get((provider, model))
 
     def spent(self, provider: str | None = None, day: str | None = None,
-              task: str | None = None) -> float:
+              task: str | None = None, since: float | None = None) -> float:
         """Estimated spend from known prices (unpriced calls count as 0)."""
         q, args = f"SELECT {_SUM} FROM spend WHERE 1=1", []
+        if since is not None:
+            q += " AND ts>?"
+            args.append(since)
         for col, val in (("provider", provider), ("day", day), ("task", task)):
             if val is not None:
                 q += f" AND {col}=?"
@@ -133,6 +173,7 @@ class Budget:
             if policy.max_output_tokens is not None and max_output_tokens > policy.max_output_tokens:
                 raise BudgetRefused("max_output_tokens exceeds policy")
             limited = (policy.total_usd is not None or policy.per_task_usd is not None
+                       or policy.weekly_usd is not None
                        or provider in policy.per_provider_daily_usd)
             if limited and worst is None:
                 raise BudgetRefused(f"no price for {provider}/{model}; cannot apply limits")
@@ -141,11 +182,28 @@ class Budget:
             def total(where, args):
                 return float(db.execute(f"SELECT {_SUM} FROM spend WHERE " + where,
                                         args).fetchone()[0])
+            if self.control is not None:
+                # Same write transaction as the reservation: concurrent agents
+                # cannot jointly exceed an administrator budget.
+                agent, function = CALL_ATTRIBUTION.get() or (None, None)
+                function = _FUNCTION.get(function, function)
+                run_id = WORKER_RUN_ID.get()
+                if run_id is not None:
+                    row = db.execute("SELECT agent_id, function FROM worker_runs WHERE id=?",
+                                     (run_id,)).fetchone()
+                    if row is not None:
+                        agent, function = row[0], _FUNCTION.get(row[1], row[1])
+                self.control.check_request(db, provider, model, task, worst, agent, function,
+                                           self.store.clock())
             if policy is not None and worst is not None:
                 # Read inside the write transaction so concurrent reservations
                 # cannot jointly exceed an optional limit.
                 if policy.total_usd is not None and total("1=1", ()) + worst > policy.total_usd:
                     raise BudgetRefused("total budget exhausted")
+                if (policy.weekly_usd is not None
+                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + worst
+                        > policy.weekly_usd):
+                    raise BudgetRefused("weekly budget exhausted")
                 limit = policy.per_provider_daily_usd.get(provider)
                 if limit is not None and total("provider=? AND day=?",
                                                (provider, day)) + worst > limit:
@@ -156,6 +214,9 @@ class Budget:
             cur = db.execute("INSERT INTO spend(ts,day,provider,model,task,reserved_usd,status)"
                              " VALUES (?,?,?,?,?,?,'reserved')",
                              (self.store.clock(), day, provider, model, task, worst))
+            if self.control is not None and (agent or function):
+                db.execute("INSERT INTO spend_attribution VALUES (?,?,?)",
+                           (cur.lastrowid, agent, function))
             self.store._audit(db, task, provider, "reserve", model=model,
                               reserved_usd=None if worst is None else round(worst, 6))
             return Reservation(cur.lastrowid, provider, model, worst)
@@ -217,6 +278,7 @@ class Budget:
         return {"source_of_truth": "provider hard spending limits",
                 "application_limits": None if self.policy is None else {
                     "total_usd": self.policy.total_usd,
+                    "weekly_usd": self.policy.weekly_usd,
                     "per_provider_daily_usd": self.policy.per_provider_daily_usd,
                     "per_task_usd": self.policy.per_task_usd},
                 "models": models,

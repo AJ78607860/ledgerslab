@@ -2,17 +2,21 @@ name: caliber-agent
 
 # Advances the single Caliber issue labelled `agent-task`: build, independent
 # improvement, final verification (three different model vendors), CI wait,
-# then handoff to the CTO for merge. Each run is one bounded pass.
+# then handoff to a human for merge. Each run is one bounded pass.
 # Logs contain stages, vendors, booleans, counts and costs only.
+#
+# Stays skipped until a human sets LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true
+# after the Ledger's Lab pilot preflight has passed. The job uses
+# ledgerslab-caliber-dispatch, which must require an independent reviewer,
+# prevent self-review and disable administrator bypass before that variable
+# is turned on. The runtime never approves or merges.
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["claude/project-thread-463wp4"]
-    paths: [".github/agent-run"]
 
 permissions:
   contents: read
+  issues: read  # administrator control records (kill switches, budgets)
 
 defaults:
   run:
@@ -24,11 +28,20 @@ concurrency:
 
 jobs:
   advance:
+    if: vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    environment: paid-pilot
+    environment: ledgerslab-caliber-dispatch
+    permissions:
+      contents: read
+      actions: read  # read the protected environment's rules
     env:
       CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
+      LEDGERSLAB_CALIBER_DISPATCH_ENABLED: ${{ vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED }}
+      # Must match this job's `environment:`; the runtime also verifies its protection.
+      LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch
+      LEDGERSLAB_ENVIRONMENT_READ_TOKEN: ${{ github.token }}
       CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
       CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
       CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}
@@ -37,6 +50,11 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
       LEDGERSLAB_BUDGET: ${{ vars.LEDGERSLAB_BUDGET }}
+      LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+      LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+      LEDGERSLAB_CONTROL_REQUIRED: ${{ vars.LEDGERSLAB_CONTROL_REQUIRED }}
+      LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+      GITHUB_TOKEN: ${{ github.token }}
       LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
       LEDGERSLAB_PAID_CALLS: enabled
     steps:

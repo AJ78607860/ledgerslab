@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, task_held, task_ref,
                       wait_for_ci)
+from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
 from .handover import Handover, Journal, approved_issue
@@ -72,7 +73,7 @@ class PilotRunner(TaskRunner):
         path = f"/issues/{task.pr['number']}/comments"
         body = (f"Signed independent QA and required CI passed at `{head}`. "
                 "A maintainer can review the evidence, mark the draft ready, and obtain "
-                f"human approvals before merge. See the pilot journal on issue #{task.issue}.")
+                f"the human approver's approval before merge. See the pilot journal on issue #{task.issue}.")
         comments = self.gh.get(f"{self.gh.base}{path}?per_page=100")
         if not any((comment.get("user") or {}).get("login") == self.app_login
                    and comment.get("body") == body for comment in comments):
@@ -119,9 +120,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 if branch_head(gh, task.branch) != handoff.head:
                     raise AppAuthError("branch changed during CI")
                 gate = merge_gate(gh, store, key, task, project)
-                out["ready_for_cto"] = gate["ready_for_cto"] and gate["checks"]["head_matches_verified_commit"]
+                out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
-                if out["ready_for_cto"]:
+                if out["ready_for_human_approver"]:
                     runner.handoff_to_human(task, handoff.head)
             return out
         if not providers:
@@ -138,6 +139,15 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         if pair is None:
             raise AppAuthError("the assigned independent vendor is unavailable")
         peer, provider = pair
+        gate = getattr(getattr(provider, "budget", None), "control", None)
+        if gate is not None:
+            reason = (gate.execution_block(project_of(key, gate.repos), peer.id)
+                      or gate.request_block(provider.name, provider.model,
+                                            FUNCTION_OF_STAGE.get(handoff.stage), key, peer.id))
+            if reason:
+                # Checked before any intent is journaled: no attempt is used.
+                out["paused_by_control"] = reason
+                return out
         runner.intent = handoff.next_intent(peer.vendor, peer.id)
         claim = store.claim(peer.id, peer.vendor, {key: 0})
         if claim is None:
@@ -147,6 +157,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         try:
             result = runner._run_stage(provider, task, Job(
                 claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer))
+        except ControlBlocked as exc:
+            # Refused at a model request, before anything was pushed: return
+            # the attempt so the task resumes once the administrator clears it.
+            runner.journal.write({**runner.intent, "action": "released"})
+            store.release(claim, exc.reason)
+            out["paused_by_control"] = exc.reason
+            return out
         except Exception as exc:
             runner.events.append({"stage": claim.stage, "status": "error", "failure": type(exc).__name__})
             result = Result(ERROR, summary=type(exc).__name__)

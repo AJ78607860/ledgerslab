@@ -3,7 +3,7 @@
 GitHub is the source of truth. Each run reconstructs the task's state from
 handover markers that only this App writes, lets the flat team of peers take
 whatever stage is next (build, improve, finish-check) under the dispatcher's
-independence rules, and waits a bounded time for CI before handing off to the CTO.
+independence rules, and waits a bounded time for CI before handing off to the human approver.
 
 Public output (workflow logs) is limited to stages, vendors, booleans, counts
 and costs. Task text, code and identifiers stay in the private repository.
@@ -53,12 +53,17 @@ def open_flag(gh: WriteClient, label: str) -> bool:
     return any("pull_request" not in item for item in items)
 
 
+def issue_queue_blocked(issue: dict) -> bool:
+    """True when an issue is not an open, unheld agent-task that is ready."""
+    labels = {label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)}
+    if issue.get("state") != "open" or not {TASK_LABEL, "ready"} <= labels:
+        return True
+    return bool(labels & BLOCKED_LABELS)
+
+
 def task_held(gh: WriteClient, task: TaskRef) -> bool:
     issue = gh.get(f"{gh.base}/issues/{task.issue}")
-    labels = {label["name"] for label in issue["labels"]}
-    if issue["state"] != "open" or not {TASK_LABEL, "ready"} <= labels:
-        return True
-    if labels & BLOCKED_LABELS:
+    if issue_queue_blocked(issue):
         return True
     if task.pr:
         pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
@@ -151,8 +156,8 @@ def handover(stage: str, peer: Peer, sha: str, outcome: str, o: AgentOutcome,
                          "sha": sha, "outcome": outcome,
                          "tests": "passed" if o.tests_passed else "failed"
                          if o.tests_passed is False else "not run"})
-    role = {"build": "Builder", "improve": "Independent improver",
-            "verify": "Final verifier"}[MODE[stage]]
+    role = {"build": "Builder", "improve": "Independent AI reviewer",
+            "verify": "Independent QA verifier"}[MODE[stage]]
     return (f"**{role}** · `{peer.id}` ({peer.vendor}) · outcome **{outcome}** · "
             f"commit `{sha[:12]}`\n\n{safe_model_text(o.summary) or '(no summary)'}\n\n"
             f"**Uncertainty:** {safe_model_text(o.uncertainty) or 'none stated'}\n\n"
@@ -356,8 +361,15 @@ def wait_for_ci(gh: WriteClient, store: Store, sha: str, timeout: float = 1200,
         sleep(poll)
 
 
+def _independent_reviewers(touches) -> int:
+    """Distinct vendors that reviewed (improve, verify) without having built."""
+    builders = {vendor for _, vendor, stage in touches if stage == READY}
+    return len({vendor for _, vendor, stage in touches
+                if stage in (REVIEW1, REVIEW2)} - builders)
+
+
 def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef, project: Project | None = None) -> dict:
-    """Check whether the verified PR is ready for the CTO to merge."""
+    """Check whether the verified PR is ready for the human approver to merge."""
     pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")
     sha = pr["head"]["sha"]
     t = store.task(key)
@@ -373,6 +385,7 @@ def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef, project: 
         "stage_merge_ready": t.stage == MERGE_READY,
         "head_matches_verified_commit": t.head_sha == sha,
         "three_independent_vendors": len(vendors) >= 3,
+        "two_independent_ai_reviewers": _independent_reviewers(store.touches(key)) >= 2,
         "repository_checks_green": checks_green,
         "runtime_tests_passed_at_head": store._ci_state(store.db, sha) == "success",
         "mergeable": pr.get("mergeable") is True,
@@ -380,7 +393,7 @@ def merge_gate(gh: WriteClient, store: Store, key: str, task: TaskRef, project: 
         "trunk_green": not open_flag(gh, "trunk:red"),
         "task_released": not task_held(gh, task),
     }
-    return {"checks": checks, "ready_for_cto": all(checks.values())}
+    return {"checks": checks, "ready_for_human_approver": all(checks.values())}
 
 
 def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str,
@@ -415,6 +428,6 @@ def advance(gh: WriteClient, providers: list[Provider], store: Store, login: str
             return out
     if store.task(key).stage == MERGE_READY and task.pr:
         gate = merge_gate(gh, store, key, task)
-        out.update({"merge_checks": gate["checks"], "ready_for_cto": gate["ready_for_cto"]})
+        out.update({"merge_checks": gate["checks"], "ready_for_human_approver": gate["ready_for_human_approver"]})
     out["stage_at_end"] = store.task(key).stage
     return out
