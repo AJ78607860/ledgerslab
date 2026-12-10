@@ -4,7 +4,7 @@ import pytest
 
 from runtime.dispatcher import Dispatcher, Peer, Result, blocked_tasks
 from runtime.sim import fake_worker, simulate, team
-from runtime.store import AWAITING_CI, ERROR, PASS, READY, REVIEW1, Store
+from runtime.store import AWAITING_CI, PASS, READY, REVIEW1, Store
 
 
 def run(coro):

@@ -1,0 +1,68 @@
+name: caliber-agent
+
+# Advances the single Caliber issue labelled `agent-task`: build, independent
+# improvement, final verification (three different model vendors), CI wait,
+# then the merge gate. Each run is one bounded pass; nothing runs on a timer.
+# Merging needs a human approving review on the exact head commit unless the
+# repository variable LEDGERSLAB_AUTO_MERGE is "true".
+# Logs contain stages, vendors, booleans, counts and costs only.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/project-thread-463wp4"]
+    paths: [".github/agent-run"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: caliber-agent
+  cancel-in-progress: false
+
+jobs:
+  advance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: paid-pilot
+    env:
+      CALIBER_APP_ID: ${{ secrets.CALIBER_APP_ID || vars.CALIBER_APP_ID }}
+      CALIBER_INSTALLATION_ID: ${{ secrets.CALIBER_INSTALLATION_ID || vars.CALIBER_INSTALLATION_ID }}
+      CALIBER_REPOSITORY: ${{ secrets.CALIBER_REPOSITORY }}
+      CALIBER_APP_PRIVATE_KEY: ${{ secrets.CALIBER_APP_PRIVATE_KEY }}
+      CALIBER_TEST_COMMAND: ${{ vars.CALIBER_TEST_COMMAND }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      LEDGERSLAB_BUDGET: ${{ vars.LEDGERSLAB_BUDGET }}
+      LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+      LEDGERSLAB_AUTO_MERGE: ${{ vars.LEDGERSLAB_AUTO_MERGE }}
+      LEDGERSLAB_PAID_CALLS: enabled
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Restore usage ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}
+          restore-keys: ledger-
+      - name: Advance the agent task
+        run: |
+          rc=0
+          python -m runtime --state ledger.db agent > report.json || rc=$?
+          python -m runtime.annotate report.json
+          exit $rc
+      - name: Save usage ledger
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ledger.db
+          key: ledger-${{ github.run_id }}

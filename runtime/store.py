@@ -190,6 +190,24 @@ class Store:
             self._audit(db, key, actor, "stage", stage=stage)
         self._tx(fn)
 
+    def restore(self, key: str, stage: str, head_sha: str | None,
+                touches: list[tuple[str, str, str]], actor: str = "reconcile") -> None:
+        """Rebuild a task from an external source of truth (handover markers
+        on GitHub), replacing any local view of it."""
+        def fn(db):
+            now = self.clock()
+            db.execute("DELETE FROM touches WHERE key=?", (key,))
+            db.execute("INSERT OR IGNORE INTO tasks(key,stage,created_at,updated_at)"
+                       " VALUES (?,?,?,?)", (key, stage, now, now))
+            db.execute("UPDATE tasks SET stage=?, head_sha=?, fence=fence+1, lease_owner=NULL,"
+                       " lease_expires=0, updated_at=? WHERE key=?", (stage, head_sha, now, key))
+            for peer, vendor, st in touches:
+                db.execute("INSERT INTO touches(key,peer,vendor,stage,ts) VALUES (?,?,?,?,?)",
+                           (key, peer, vendor, st, now))
+            self._audit(db, key, actor, "restored", stage=stage, sha=head_sha,
+                        touches=len(touches))
+        self._tx(fn)
+
     # -- stops ------------------------------------------------------------
     def stop(self, scope: str = "global", reason: str = "", actor: str = "human") -> None:
         def fn(db):
