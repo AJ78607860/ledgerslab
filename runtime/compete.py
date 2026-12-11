@@ -305,7 +305,10 @@ def run(gh, runner, store, project, task, key: str, providers: list, task_usd: f
                 f"Only the winner, `{winning.vendor}` at `{winning.head}`, goes forward on "
                 f"`{task.branch}`. It still needs two independent reviews and exact-head CI "
                 f"before it merges into `{runner.base_branch}`; the other entrant is never "
-                f"merged. The competition cost ${spent:.2f} of the task's ${task_usd:.2f} "
+                f"merged. With three vendors those reviews come from the losing builder "
+                f"and from `{judge.vendor}`, which already judged this exact head, so they "
+                "are not fresh opinions; the human approver should weigh them accordingly. "
+                f"The competition cost ${spent:.2f} of the task's ${task_usd:.2f} "
                 "budget.")})
             out["competition_winner"] = winning.vendor
             return out

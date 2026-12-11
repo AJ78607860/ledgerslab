@@ -215,6 +215,9 @@ def test_two_vendors_compete_the_scores_are_recorded_and_only_the_winner_merges(
     # Scores are signed in the journal and posted on the issue.
     comments = [c["body"] for c in api.comments[7]]
     assert any("Competing implementations" in c and "(winner)" in c for c in comments)
+    # The human is told the later reviews are not fresh opinions.
+    assert any("not fresh" in c and "Competing implementations" in c for c in comments)
+    assert any(c.startswith("Merged into") and "won a competition" in c for c in comments)
     record = Handover(Journal(writer(api), 7, task_digest(REPO, api.issues[7]), LOGIN,
                               SECRET).read()).competition
     assert record["vendor"] == "google" and len(record["scores"]) == 2

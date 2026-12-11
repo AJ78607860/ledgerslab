@@ -152,7 +152,10 @@ class PilotRunner(TaskRunner):
         self.check_live(task)
         self.gh.write("PUT", f"/pulls/{number}/merge", {
             "sha": head, "merge_method": "squash", "commit_title": f"{task.title[:200]} (#{number})"})
-        rounds = (f" It took {self.rounds} rounds: independent reviewers rejected "
+        rounds = (" It won a competition against another vendor's build; its later reviews "
+                  "came from the losing builder and the competition's judge, not fresh reviewers."
+                  if getattr(self, "competition", None) else "")
+        rounds += (f" It took {self.rounds} rounds: independent reviewers rejected "
                   f"{self.rounds - 1} earlier version(s) and the builder corrected them; see the "
                   "rejection comments on the PR." if self.rounds > 1 else "")
         self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
@@ -317,6 +320,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
+        runner.competition = handoff.competition
         current = branch_head(gh, task.branch)
         if (handoff.discarded and current == handoff.discarded and autonomous
                 and runner.staging and not handoff.touches):
