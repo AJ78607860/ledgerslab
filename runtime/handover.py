@@ -263,6 +263,7 @@ class Handover:
         self._builder = event["vendor"]
         self.head = event["result"]
         self.touches.append((event["peer"], event["vendor"], READY))
+        self.builders.add(event["vendor"])  # the winner wrote this head: never its reviewer
         self.stage = STAGES[STAGES.index(READY) + 1]
 
     @property

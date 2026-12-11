@@ -120,6 +120,7 @@ def test_the_winner_enters_the_cycle_as_builder_and_the_competition_is_charged()
     h = Handover([decision])
     assert (h.head, h.stage, h.builder, h.touches) == (B, REVIEW1, "y", [("peer-y", "y", READY)])
     assert h.charged_usd == 2.5
+    assert "y" in h.builders
     r1 = {"action": "start", "stage": REVIEW1, "head": B, "attempt": 1, "vendor": "x",
           "peer": "peer-x"}
     h = Handover([decision, r1, {**r1, "action": "passed", "result": C, "tests_passed": True,
