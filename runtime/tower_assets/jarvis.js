@@ -112,6 +112,16 @@
       li.append(el("b", `#${t.number} ${t.title}`), el("small", t.attention.reason));
       li.addEventListener("click", () => focusNode(t.id)); att.append(li);
     }
+    const sig = $("signals"); sig.replaceChildren();
+    const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
+    if (!signals.length) sig.append(el("li", "No stalls, failed runs, bottlenecks or repeated rejections.", "empty"));
+    for (const x of signals.slice(0, 6)) {
+      const li = el("li", null, "lvl-" + x.level);
+      li.append(el("b", x.text));
+      if (x.evidence && x.evidence.length) li.append(el("small", "Evidence: " + x.evidence.slice(0, 3).join(" · ")));
+      if (x.task) li.addEventListener("click", () => focusNode(x.task));
+      sig.append(li);
+    }
     const live = $("live"); live.replaceChildren();
     const busy = state.agents.filter((a) => a.availability === "working" && inProject(a));
     if (!busy.length) live.append(el("li", "No agent is mid-stage right now.", "empty"));
@@ -407,6 +417,7 @@
       case "job.completed": return `Run ${e.conclusion || "finished"}: ${e.name}`;
       case "pr.merged": return `PR #${e.pr} merged${t}`;
       case "task.status": return `${t.trim()} ${e.from} → ${e.to}`;
+      case "signal.raised": return `Noticed: ${e.text}`;
       case "runtime.audit": return `${e.actor}: ${e.action}${t}`;
       default: return e.kind.startsWith("command.") ? `JARVIS ${e.kind.slice(8)}${t}: ${e.outcome}` : e.kind;
     }
@@ -790,5 +801,13 @@
     const s = state && state.summary;
     const hello = s ? `Good to see you. ${s.agents_working ? s.agents_working + " agent" + (s.agents_working === 1 ? " is" : "s are") + " working" : "No agent is mid-stage"}, and ${s.needs_you ? s.needs_you + (s.needs_you === 1 ? " item needs" : " items need") : "nothing needs"} you. Ask me anything, or say “brief me”.` : "Connecting to the workforce…";
     say("jarvis", hello);
+    const daily = $("daily-brief");
+    daily.checked = localStorage.getItem("jarvis.dailyBrief") === "on";
+    daily.addEventListener("change", () => localStorage.setItem("jarvis.dailyBrief", daily.checked ? "on" : "off"));
+    const today = new Date().toISOString().slice(0, 10);
+    if (daily.checked && localStorage.getItem("jarvis.briefedOn") !== today) {
+      localStorage.setItem("jarvis.briefedOn", today);
+      setTimeout(() => ask("brief me"), 1500);
+    }
   })();
 })();
