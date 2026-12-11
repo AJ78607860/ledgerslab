@@ -321,6 +321,7 @@ class WriteClient(InstallationClient):
         ("PUT", re.compile(r"^/pulls/\d+/merge$")),
         ("PATCH", re.compile(r"^/issues/\d+$")),
         ("POST", re.compile(r"^/git/refs$")),
+        ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
@@ -343,8 +344,12 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or (pr.get("base") or {}).get("ref") != self.merge_base
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may merge only verified heads into staging")
-        if method == "PATCH" and (set(body) != {"state", "state_reason"}
-                                  or body["state"] != "closed"):
+        if method == "PATCH" and rel.startswith("/git/refs/"):
+            if (not self.merge_base or set(body) != {"sha", "force"}
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
+                raise AppAuthError("agents may only restore an agent branch to a verified commit")
+        elif method == "PATCH" and (set(body) != {"state", "state_reason"}
+                                    or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
         if rel == "/git/refs" and (not self.merge_base
                                    or body.get("ref") != f"refs/heads/{self.merge_base}"):
