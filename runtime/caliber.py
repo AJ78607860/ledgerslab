@@ -30,6 +30,7 @@ from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REJECT, 
 from .telemetry import WORKER_RUN_ID
 from .workspace import Workspace, WorkspaceError, default_test_command
 
+SAFE_FAILURES = frozenset({"step limit reached"})
 TASK_LABEL = "agent-task"
 CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
@@ -258,8 +259,12 @@ class TaskRunner:
                                 "status": o.status, "steps": o.steps, "edits": o.edits,
                                 "tests_passed": o.tests_passed,
                                 "estimated_usd": round(o.cost_usd, 4),
-                                "failure": ("agent reported a failure" if self.project and o.failure
-                                            else o.failure)})
+                                # Fixed runtime strings are safe to show; anything
+                                # else may carry model text, so it stays masked.
+                                "failure": (o.failure if o.failure in SAFE_FAILURES
+                                            else "agent reported a failure"
+                                            if self.project and o.failure else o.failure),
+                                "actions": agent.action_counts(o)})
             result = self._publish(task, job, provider, ws, o)
             outcome = result.outcome
             return result

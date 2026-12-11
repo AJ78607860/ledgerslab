@@ -499,7 +499,7 @@ def main(argv=None) -> int:
     s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
     s.add_argument("--approved-digest", required=True, metavar="SHA256")
     s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
-    s.add_argument("--max-steps", type=int, default=12)
+    s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_dispatch)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
