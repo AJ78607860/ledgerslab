@@ -9,7 +9,7 @@ import json
 import re
 
 from .github_app import AppAuthError
-from .redteam import NOT_BROKEN, valid_attack
+from .redteam import INCONCLUSIVE, valid_attack
 from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
 
 # Build, independent review, red team, final verification. The red team adds
@@ -144,6 +144,7 @@ class Handover:
         self.attacks: list[dict] = []  # red-team tests that broke a version, oldest first
         self.redteam_head = None  # the head the red team last failed to break
         self.verified_head = None  # the head the final verifier last passed
+        self.inconclusive = False  # red-team evidence could not be established
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
@@ -197,13 +198,23 @@ class Handover:
                     self.stage = READY
                     self.touches = []
                     self.attempts = {s: [] for s in STAGES}
+            elif event["action"] == "inconclusive":
+                # The red team's run was flaky or could not be collected (or an
+                # earlier break could not be re-checked). Neither a pass nor a
+                # break: the task stops here for a human, with nothing resolved.
+                if (stage != REDTEAM or event.get("redteam") not in INCONCLUSIVE
+                        or not valid_attack(event.get("attack"))):
+                    raise AppAuthError("pilot journal records an unexpected inconclusive result")
+                self.spent_usd += _usd(event)
+                self._settled += 1
+                self.rejected = self.inconclusive = True
             elif event["action"] == "passed":
                 self.spent_usd += _usd(event)
                 self._settled += 1
                 result = event["result"]
                 if (not SHA.fullmatch(result or "")
-                        or (event.get("redteam") not in NOT_BROKEN if stage == REDTEAM
-                            else event["tests_passed"] is not True)
+                        or event["tests_passed"] is not True
+                        or (stage == REDTEAM and event.get("redteam") != "held")
                         or (stage == REVIEW2 and result != self.head)):
                     raise AppAuthError("pilot handoff lacks exact-head test evidence")
                 if stage == REDTEAM and result != self.head:
@@ -284,6 +295,8 @@ class Handover:
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]
+        if self.inconclusive:
+            raise AppAuthError("red-team evidence was inconclusive; a human must review it")
         if self.rejected or len(attempts) >= MAX_ATTEMPTS:
             raise AppAuthError("pilot requires human intervention after rejection or retry limit")
         assigned = attempts[-1]["vendor"] if attempts else None

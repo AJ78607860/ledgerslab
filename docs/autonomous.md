@@ -65,8 +65,13 @@ runs. Then:
   revised head, without a model call. If one still fails, the merge stays
   blocked. Only when all pass does a fresh red-team attack follow.
 
-Tests that pass, fail on only one run (flaky), or cannot be collected are not
-a break; the PR comment says which. The final verifier then checks the same
+Only tests that pass cleanly on both runs let the task proceed. Tests that
+fail on only one run (flaky) or cannot be collected are **inconclusive**:
+neither a pass nor a break. The result is signed as inconclusive, the merge
+stays blocked, nothing is counted as resolved, and the task gets `needs-human`
+for a maintainer to review the evidence on the PR. The same applies when an
+earlier break cannot be re-checked at the revised head: it stays unresolved
+until it passes cleanly. The final verifier then checks the same
 head the red team attacked, and the merge gate separately requires a red-team
 pass recorded at that exact head (`red_team_could_not_break_head`). A task
 already past review when this stage was added still gets its red team before

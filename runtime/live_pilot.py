@@ -112,6 +112,10 @@ class PilotRunner(TaskRunner):
                 self.events.append({"stage": REDTEAM, "status": "replay", "redteam": verdict})
                 if verdict == "broken":
                     return self._break(task, job, provider, attack, output, "", 0.0, replay=True)
+                if verdict != "held":
+                    # Not shown fixed: the earlier break stays unresolved.
+                    return self._inconclusive(task, job, provider, attack, verdict, 0.0,
+                                              replay=True)
             return None
         except WorkspaceError as exc:
             self.events.append({"stage": REDTEAM, "status": "error", "error": type(exc).__name__})
@@ -136,6 +140,25 @@ class PilotRunner(TaskRunner):
                 f"pass.\n\n```\n{findings[-MAX_FINDINGS:].replace('```', '` ` `')}\n```")})
         return Result(ERROR, summary="the red team broke the change")
 
+    def _inconclusive(self, task, job, provider, attack, verdict, cost, replay=False):
+        """Flaky or uncollectable red-team evidence proves neither a break nor
+        a pass: signed as inconclusive, the merge stays blocked and the task
+        goes to a human. Nothing is counted as resolved."""
+        self.check_live(task, job)
+        self.journal.write({**self.intent, "action": "inconclusive", "redteam": verdict,
+                            "attack": attack, "tests_passed": False,
+                            "usd": round(cost or 0.0, 6)})
+        what = ("failed on only one of two runs" if verdict == "flaky"
+                else "could not be collected or run")
+        if task.pr:
+            self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
+                f"{'An earlier red-team break' if replay else 'The red team'} "
+                f"(`{provider.vendor}`) {what} at `{job.head_sha}` ("
+                + ", ".join(f"`{p}`" for p in sorted(attack)) + "). That is neither a pass "
+                "nor a break, so the merge stays blocked and a human needs to review this "
+                "evidence.")})
+        return Result(ERROR, summary="red-team evidence was inconclusive")
+
     def _publish_redteam(self, task, job, provider, ws, outcome):
         try:
             attack = redteam.collect(ws)
@@ -150,17 +173,18 @@ class PilotRunner(TaskRunner):
             return self._break(task, job, provider, attack, output,
                                "\n".join(p for p in (outcome.summary, outcome.uncertainty) if p),
                                outcome.cost_usd)
+        if verdict != "held":
+            return self._inconclusive(task, job, provider, attack, verdict, outcome.cost_usd)
         self.check_live(task, job)
         self.journal.write({**self.intent, "action": "passed", "result": job.head_sha,
-                            "tests_passed": verdict == "held", "redteam": verdict,
+                            "tests_passed": True, "redteam": "held",
                             "usd": round(outcome.cost_usd or 0.0, 6)})
-        what = {"held": "passed", "flaky": "failed on only one of two runs, so no break is counted",
-                "invalid": "could not be collected or run, so no break is counted"}[verdict]
         if task.pr:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
                 "event": "COMMENT", "commit_id": job.head_sha,
                 "body": f"Red team `{provider.vendor}` could not break `{job.head_sha}`: its "
-                        f"{len(attack)} attack test file(s) {what}. Final verification is next."})
+                        f"{len(attack)} attack test file(s) passed on both runs. Final "
+                        "verification is next."})
         return Result(PASS, sha=job.head_sha, cost_usd=outcome.cost_usd)
 
     def _publish(self, task, job, provider, ws, outcome):

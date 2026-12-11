@@ -435,8 +435,13 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
         try:
             gh.write("POST", f"/issues/{issue}/labels", {"labels": ["needs-human"]})
             exhausted = "rejection or retry limit" in str(exc)
+            inconclusive = "inconclusive" in str(exc)
             gh.write("POST", f"/issues/{issue}/comments", {"body": (
                 f"Ledger's Lab paused this task: {exc}. " + (
+                    "The red team's tests were flaky or could not run, so nothing was counted "
+                    "as passed or resolved and removing `needs-human` alone will not restart "
+                    "it. A maintainer can read the red-team evidence on the PR, then close the "
+                    "PR to start afresh, or narrow the issue." if inconclusive else
                     "Every review round (and any recruited builder) has been used, so removing "
                     "`needs-human` alone will not restart it. A maintainer can read the "
                     "rejection findings on the PR, then close the PR to start afresh, or narrow "

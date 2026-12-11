@@ -137,6 +137,42 @@ def test_a_claimed_break_that_does_not_reproduce_is_not_a_break(remote, notes): 
     assert any("could not break" in r["body"] for r in api.reviews[100])
 
 
+def test_an_inconclusive_red_team_run_blocks_the_merge_for_a_human(remote, notes):  # noqa: F811
+    scripts = {"anthropic": build(2), "google": [TESTS, PASSED],
+               "openai": attack("def test_broken_syntax(:\n", "broken")}
+    api, advance, _ = setup(remote, scripts)
+    out = advance()
+    assert out["stage_failed"] == "redteam" and "merged_to_staging" not in out, out
+    assert "neither a pass nor a break" in api.comments[100][-1]["body"]
+    records = journal(api)
+    assert records[-1]["action"] == "inconclusive" and records[-1]["redteam"] == "invalid"
+    assert not any(r.get("stage") == "redteam" and r["action"] == "passed" for r in records)
+    with pytest.raises(AppAuthError, match="inconclusive; a human must review"):
+        advance()  # nothing proceeds until a human has looked
+    assert not api.prs[100]["merged_at"]
+
+
+def test_an_earlier_break_that_cannot_be_rechecked_stays_unresolved(remote, notes):  # noqa: F811
+    # The revision renames the value, so the earlier test no longer collects:
+    # the break is not shown fixed, so nothing proceeds and a human decides.
+    rename = [{"action": "write", "path": "runtime/notes.py", "content": "Y = 2\n"}, TESTS,
+              {"action": "finish", "summary": "Renamed"}]
+    scripts = {"anthropic": build(1) + rename, "google": [TESTS, PASSED] * 2,
+               "openai": attack("from runtime.notes import X\n\n\ndef test_x():\n"
+                                "    assert X == 2\n", "broken")}
+    api, advance, seen = setup(remote, scripts)
+    assert advance()["stage_failed"] == "redteam"
+    calls = sum(vendor == "openai" for vendor, _ in seen)
+    out = advance()
+    assert out["stage_failed"] == "redteam", out
+    assert sum(vendor == "openai" for vendor, _ in seen) == calls  # no fresh attack
+    assert "An earlier red-team break" in api.comments[100][-1]["body"]
+    assert journal(api)[-1]["action"] == "inconclusive"
+    with pytest.raises(AppAuthError, match="inconclusive"):
+        advance()
+    assert all(not queue for queue in scripts.values())
+
+
 # -- the runtime's reproduction ------------------------------------------------
 
 @pytest.fixture
@@ -217,6 +253,18 @@ def test_the_red_team_cannot_change_the_head_or_break_without_its_tests():
     with pytest.raises(AppAuthError, match="test evidence"):
         Handover(_through_review() + [_start("redteam", "c", B),
                                       _pass("redteam", "c", B, B, redteam="broken")])
+    for verdict in ("flaky", "invalid"):  # inconclusive evidence is never a pass
+        with pytest.raises(AppAuthError, match="test evidence"):
+            Handover(_through_review() + [_start("redteam", "c", B),
+                                          _pass("redteam", "c", B, B, redteam=verdict)])
+    unsure = {**_start("redteam", "c", B), "action": "inconclusive", "redteam": "flaky",
+              "attack": ATTACK, "tests_passed": False, "usd": 0.3}
+    h = Handover(_through_review() + [_start("redteam", "c", B), unsure])
+    assert h.rejected and h.inconclusive and not h.can_recruit() and h.redteam_head is None
+    with pytest.raises(AppAuthError, match="a human must review"):
+        h.next_intent("c", "peer-c")
+    with pytest.raises(AppAuthError, match="inconclusive"):
+        Handover(_through_review() + [_start("redteam", "c", B), {**unsure, "redteam": "held"}])
     broke = {**_start("redteam", "c", B), "action": "rejected", "findings": "x", "usd": 0.4}
     with pytest.raises(AppAuthError, match="lacks its tests"):
         Handover(_through_review() + [_start("redteam", "c", B), broke])

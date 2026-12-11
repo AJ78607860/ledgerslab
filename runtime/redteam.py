@@ -11,8 +11,10 @@ stage, and counts a break only when they are collected cleanly and fail on
 two separate runs. A reproduced break is signed as a rejection: the merge is
 blocked, and the change goes back to its builder with the failing tests,
 which every later red-team stage re-runs against the revised head first. A
-break that does not reproduce, or a run that cannot collect the tests, is
-reported and is not a break.
+run that passes cleanly twice lets the task proceed. A run that is flaky or
+cannot collect the tests is inconclusive: not a break, but not a pass either,
+so the merge stays blocked and a human reviews the evidence. An earlier break
+stays unresolved until it passes cleanly.
 """
 from __future__ import annotations
 
@@ -32,7 +34,10 @@ MAX_ATTACKS_KEPT = 6  # earlier breaks replayed against a revision
 PYTEST = ("PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX=/tmp/ll-redteam-nopyc "
           "python -m pytest -q -p no:cacheprovider -o addopts= -rfE")
 AGENT_COMMAND = f"{PYTEST} {ATTACK_DIR}"
-NOT_BROKEN = ("held", "flaky", "invalid")
+# Only a clean pass on both runs lets the task proceed. A flaky or invalid run
+# proves nothing either way, so it is inconclusive: the merge stays blocked
+# and a human reviews the evidence.
+INCONCLUSIVE = ("flaky", "invalid")
 FAILED = 1  # pytest: tests were collected and some failed
 PASSED = 0
 
