@@ -26,7 +26,11 @@ ATTACK_PATH = re.compile(r"tests/redteam/test_[A-Za-z0-9_]{1,60}\.py")
 MAX_ATTACK_FILES = 5
 MAX_ATTACK_CHARS = 8_000  # all attack files together: they travel in the signed journal
 MAX_ATTACKS_KEPT = 6  # earlier breaks replayed against a revision
-PYTEST = "PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider -o addopts= -rfE"
+# Bytecode is neither written nor read from the checkout: a committed or stale
+# __pycache__ whose recorded source mtime and size happen to match (a same-size
+# edit within the same second) would otherwise run old code instead of the head.
+PYTEST = ("PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX=/tmp/ll-redteam-nopyc "
+          "python -m pytest -q -p no:cacheprovider -o addopts= -rfE")
 AGENT_COMMAND = f"{PYTEST} {ATTACK_DIR}"
 NOT_BROKEN = ("held", "flaky", "invalid")
 FAILED = 1  # pytest: tests were collected and some failed
