@@ -358,3 +358,24 @@ def test_polling_does_not_lock_out_the_administrator(server):
               {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})
     login = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
     assert _call(base, "/login", "POST", json.dumps({"token": PASSWORD}).encode(), login)[0] == 200
+
+
+def test_proactive_signals_cite_evidence(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    reader.journal = JOURNAL[:5] + [
+        record("rejected", "review:2", "peer-openai", "openai", 5, findings="The diff adds no tests for the change"),
+        record("start", "ready", "peer-anthropic", "anthropic", 6),
+        record("passed", "ready", "peer-anthropic", "anthropic", 7, result=HEAD, tests_passed=True),
+        record("start", "review:1", "peer-google", "google", 8),
+        record("rejected", "review:1", "peer-google", "google", 9, findings="Still adds no tests for the change"),
+    ]
+    reader.issue["labels"].append({"name": "needs-human"})
+    reader.issue["updated_at"] = "2027-01-15T08:10:00Z"
+    original = reader.get
+    reader.get = lambda p: {"workflow_runs": []} if "/actions/runs?" in p else original(p)
+    state = j.poll()
+    kinds = {x["kind"]: x for x in state["signals"]}
+    assert "repeated_rejection" in kinds and len(kinds["repeated_rejection"]["evidence"]) == 2
+    assert "idle_held" in kinds
+    assert "tests" in respond(j, "anything I should know?")["reply"]
+    assert any(e["kind"] == "signal.raised" for e in j.events.after(0))

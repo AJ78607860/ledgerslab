@@ -560,6 +560,7 @@ class Jarvis:
         return {
             "observed_at": now, "projects": projects, "tasks": tasks, "agents": agent_list,
             "prs": list(prs.values()), "edges": edges, "attention": attention[:20],
+            "signals": self._signals(tasks, agent_list, jobs, now),
             "summary": self._summary(tasks, agent_list, now),
             "performance": self._performance(agent_list),
             "sources": self._sources(snapshot, journals, jobs),
@@ -626,6 +627,90 @@ class Jarvis:
         if task["agent_task"] and "ready" not in task["labels"]:
             return {"level": "info", "reason": "Labelled agent-task but not ready"}
         return None
+
+    def _signals(self, tasks, agents, jobs, now):
+        """Proactive observations, each backed by the records it cites.
+        Nothing here is predicted; every signal names its evidence."""
+        out = []
+
+        def add(kind, level, text, task=None, evidence=None):
+            out.append({"id": f"{kind}:{task['id'] if task else '-'}", "kind": kind, "level": level,
+                        "text": text, "task": task["id"] if task else None,
+                        "number": task["number"] if task else None,
+                        "project": task["project"] if task else None, "evidence": evidence or []})
+
+        live = [t for t in tasks if t["status"] not in ("merged", "closed")]
+        for t in live:
+            ph = t["phase"]
+            if ph["state"] == "stalled":
+                add("stalled", "critical", f"#{t['number']} has a {ph['function']} stage with no outcome and "
+                    "no active run.", t, [f"stage started {int((now - (ph['since'] or now)) // 60)} min ago"])
+            if ph["state"] == "verified" and t["status"] not in ("merged",):
+                hours = (now - (ph["since"] or now)) / 3600
+                if hours >= 1:
+                    add("review_bottleneck", "warning", f"#{t['number']} passed independent verification "
+                        f"{hours:.0f} h ago and is still not merged.", t, [f"verified at {ph['since']}"])
+        for project, project_jobs in jobs.items():
+            failed = [j for j in project_jobs or [] if j["issue"] and j["conclusion"] == "failure"
+                      and (j["completed"] or 0) >= now - 86400]
+            for j in failed:
+                t = next((x for x in live if x["project"] == project and x["number"] == j["issue"]), None)
+                if t and not any(r["ts"] and r["ts"] > j["completed"] for r in t["journal"]):
+                    add("run_failed", "warning", f"The run for #{j['issue']} failed and nothing has run since.",
+                        t, [j["url"]])
+        # Repeated mistakes: the same rejection reason more than once.
+        reasons = defaultdict(list)
+        for t in tasks:
+            for r in t["journal"]:
+                if r["action"] == "rejected" and r.get("findings"):
+                    words = frozenset(w for w in re.findall(r"[a-z]{4,}", r["findings"].lower())[:40])
+                    reasons[words].append((t, r))
+        groups = []
+        for words, hits in reasons.items():
+            merged = next((g for g in groups if len(g[0] & words) >= 0.5 * max(1, min(len(g[0]), len(words)))), None)
+            if merged:
+                merged[1].extend(hits)
+            else:
+                groups.append([words, list(hits)])
+        for _, hits in groups:
+            if len(hits) >= 2:
+                t, r = hits[-1]
+                numbers = sorted({f"#{x['number']}" for x, _ in hits})
+                add("repeated_rejection", "warning", f"The same rejection reason has come up {len(hits)} times "
+                    f"({', '.join(numbers)}): “{r['findings'][:140]}”", t,
+                    [f"{x['peer']} at {x['ts']}" for _, x in hits])
+        working = sum(a["availability"] == "working" for a in agents)
+        queued = [t for t in live if t["agent_task"] and "ready" in t["labels"] and t["phase"]["state"]
+                  in ("not started",) and not set(t["labels"]) & set(HOLD_LABELS) and t["status"] != "blocked"]
+        held = [t for t in live if t["agent_task"] and set(t["labels"]) & set(HOLD_LABELS)]
+        if agents and not working:
+            if queued:
+                add("idle_with_queue", "warning", f"No agent is working, yet {len(queued)} ready task(s) are "
+                    "queued. The autonomous queue may be switched off or waiting for its hourly wake.",
+                    queued[0], [f"#{t['number']}" for t in queued])
+            elif held:
+                add("idle_held", "info", f"The workforce is idle; {len(held)} task(s) are held for a human.",
+                    held[0], [f"#{t['number']}" for t in held])
+            else:
+                add("idle_empty", "info", "The workforce is idle and the queue is empty: give it a task.")
+        if len(queued) >= 2 and working <= 1:
+            numbers = {t["number"] for t in queued}
+            independent = [t for t in queued if not set(t["dependencies"]) & numbers]
+            if len(independent) >= 2:
+                add("parallel", "info", f"{len(independent)} independent ready tasks could run in parallel; "
+                    "raise `parallel` in the LEDGERSLAB variable if capacity allows.", independent[0],
+                    [f"#{t['number']}" for t in independent])
+        by_number = {(t["project"], t["number"]): t for t in tasks}
+        for t in live:
+            for dep in t["dependencies"]:
+                d = by_number.get((t["project"], dep))
+                if d and d["status"] not in ("merged", "closed") and (
+                        set(d["labels"]) & set(HOLD_LABELS) or d["phase"]["state"] in ("halted", "rejected")):
+                    add("blocked_chain", "warning", f"#{t['number']} waits on #{dep}, which is itself waiting "
+                        "for a human.", t, [f"#{dep}: {', '.join(sorted(set(d['labels']) & set(HOLD_LABELS))) or d['phase']['state']}"])
+        rank = {"critical": 0, "warning": 1, "info": 2}
+        out.sort(key=lambda x: rank[x["level"]])
+        return out
 
     def _summary(self, tasks, agents, now):
         day = now - 86400
@@ -711,6 +796,11 @@ class Jarvis:
                     add(f"job:{job['id']}:done", job["completed"], "job.completed",
                         {"name": job["name"], "conclusion": job["conclusion"], "url": job["url"]},
                         project, job["issue"])
+        for sig in state.get("signals", []):
+            if sig["level"] != "info":
+                add(f"signal:{sig['id']}:{int(state['observed_at'] // 86400)}", state["observed_at"],
+                    "signal.raised", {"text": sig["text"], "level": sig["level"], "signal": sig["kind"]},
+                    sig["project"], sig["number"])
         previous = self.events.get("task_status", {})
         current = {}
         for t in state["tasks"]:

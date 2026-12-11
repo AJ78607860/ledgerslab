@@ -85,6 +85,12 @@ def _subject(jarvis, state, text, context):
     return None, None
 
 
+def project_filter(signal, text, context, state):
+    """True when the signal is outside the project the operator is asking about."""
+    project = _project(text, context, state)
+    return bool(project and signal.get("project") and signal["project"] != project)
+
+
 def describe_task(task, now):
     phase = task["phase"]
     parts = [f"#{task['number']}, “{task['title']}”, in {task['project']}, is {task['status']}."]
@@ -215,6 +221,9 @@ def briefing(state, name=None):
             f"#{t['number']} ({t['attention']['reason']})" for t in att[:4]) + ".")
     else:
         parts.append("Nothing is waiting on you.")
+    signals = [x for x in state.get("signals", []) if x["kind"] not in ("stalled",)]
+    if signals:
+        parts.append("I've also noticed: " + " ".join(x["text"] for x in signals[:3]))
     parts.append("Recommended next: " + recommend(state))
     parts.append("Validated lessons are not yet recorded; collective memory arrives in a later phase.")
     return " ".join(parts)
@@ -432,6 +441,14 @@ def respond(jarvis, text, context=None, can_write=False, name=None):
     if kind == "agent":
         ui("select", id=subject["id"])
         out["reply"] = describe_agent(subject, now)
+        return out
+    if re.search(r"\b(anything (i should|to) know|worry|noticed|signals?|risks?|bottlenecks?|"
+                 r"what should i (look at|know))\b", low):
+        sig = [x for x in state.get("signals", []) if not project_filter(x, text, context, state)]
+        out["reply"] = ("Nothing unusual: no stalls, failed runs, bottlenecks or repeated rejections." if not sig
+                        else " ".join(x["text"] for x in sig[:4]))
+        if sig and sig[0]["task"]:
+            ui("select", id=sig[0]["task"])
         return out
     if re.search(r"\b(attention|needs me|need me|waiting on me|blocked|stuck|problems?)\b", low):
         att = state["attention"]
