@@ -630,9 +630,11 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     # Budget first: with nothing spendable, nobody is recruited and a human decides.
     with pytest.raises(AppAuthError, match="human intervention"):
         advance(False)
-    assert reserved == [5.0] and not any("recruited" in c["body"] for c in api.comments[7])
+    # A small task ($5) recruits only while 40% of its budget ($2) is unspent.
+    assert reserved == [2.0] and not any("recruited" in c["body"] for c in api.comments[7])
     out = advance(True)
     assert out["recruited"] == "openai" and out["merged_to_staging"] is True, out
+    assert out["task_budget_usd"] == 5.0 and 0 < out["task_spent_usd"] < 5.0
     assert any("recruited `openai`" in c["body"] for c in api.comments[7])
     assert all(not queue for queue in scripts.values())
     brief = [body for vendor, body in seen if vendor == "openai" and "REVISION" in body]
@@ -642,15 +644,45 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
 
 def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
     from runtime.workforce import MAX_TEAMS, plan
-    assert plan(0, 250)["agents"] == 0                        # idle: nobody runs
-    assert plan(1, 250)["agents"] == 3
-    assert plan(10, 25000)["agents"] == 30
-    assert plan(100, 25000)["agents"] == MAX_TEAMS * 3 == 48
-    assert plan(100, 25000, ceiling=4)["teams"] == 4
-    limited = plan(100, 35)
-    assert limited["teams"] == 3 and limited["budget_limited"] and limited["reserved_usd"] <= 35
-    assert plan(5, 9)["teams"] == 0                           # cannot reserve one team
-    assert plan(5, None)["teams"] == 5
+    assert plan([], 250)["agents"] == 0                       # idle: nobody runs
+    assert plan([5.0], 250)["agents"] == 3
+    assert plan([15.0] * 10, 25000)["agents"] == 30
+    assert plan([15.0] * 100, 25000)["agents"] == MAX_TEAMS * 3 == 48
+    assert plan([15.0] * 100, 25000, ceiling=4)["teams"] == 4
+    limited = plan([5.0, 15.0, 40.0, 5.0], 35)                # queue order is kept
+    assert limited["teams"] == 2 and limited["budget_limited"] and limited["reserved_usd"] == 20
+    assert plan([40.0], 30)["teams"] == 0                     # cannot reserve its budget
+    assert plan([5.0] * 5, None)["teams"] == 5
+
+
+def test_each_task_gets_a_budget_sized_to_it():
+    from runtime.workforce import MAX_TASK_USD, task_budget
+    small = {"body": "Fix the typo in the README."}
+    medium = {"body": "Add an overview API.\n" + "- criterion\n" * 6 + "x" * 900}
+    large = {"body": "- item\n" * 20}
+    assert [task_budget(i) for i in (small, medium, large)] == [5.0, 15.0, 40.0]
+    assert task_budget({"body": "short", "labels": [{"name": "size:large"}]}) == 40.0
+    assert task_budget({"body": "Do it.\nBudget: $120\n"}) == 120.0
+    assert task_budget({"body": "Budget: 99999"}) == MAX_TASK_USD
+
+
+def test_task_spend_is_signed_and_carried_across_runs():
+    from runtime.budget import Budget
+    from runtime.handover import Handover
+    from runtime.live_pilot import _limit_task
+    records = _exhausted_records(2)
+    for record in records:
+        if record["action"] in ("passed", "rejected"):
+            record["usd"] = 0.5
+    handoff = Handover(records)
+    assert handoff.spent_usd == 3.0                            # six signed stage outcomes
+    with pytest.raises(AppAuthError, match="invalid cost"):
+        Handover(records[:-1] + [{**records[-1], "usd": -1}])
+    budget = Budget(Store(), None, enabled=True, env={})
+    _limit_task(budget, "ledger/core#7", 5.0, handoff.spent_usd)
+    assert budget.policy.per_task_usd == 2.0                   # $3 already spent elsewhere
+    with pytest.raises(AppAuthError, match="budget is spent"):
+        _limit_task(budget, "ledger/core#7", 3.0, handoff.spent_usd)
 
 
 def test_recruit_is_a_critic_never_the_stuck_builder():
@@ -672,5 +704,6 @@ def test_simulated_elastic_workforce_outperforms_the_fixed_three_agent_pipeline(
     assert best["usd_per_merged_task"] < fixed["usd_per_merged_task"]
     assert all(r["max_rounds_used"] <= r["round_bound"] for r in (fixed, *runs.values()))
     assert simulate(60, elastic=False) == fixed                # reproducible
+    assert all(r["tasks_over_their_budget"] == 0 for r in (fixed, *runs.values()))
     tight = simulate(60, weekly_usd=40)
     assert tight["within_budget"] and tight["deferred_for_budget"] > 0

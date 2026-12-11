@@ -31,7 +31,7 @@ import re
 
 from .caliber import BLOCKED_LABELS, TASK_LABEL
 from .handover import AUTHORS
-from .workforce import MAX_TEAMS
+from .workforce import MAX_TEAMS, task_budget
 
 EXCLUDED_ISSUES = frozenset({8})
 MAX_PARALLEL = MAX_TEAMS
@@ -183,7 +183,7 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             closed[number] = dep.get("state") == "closed" and dep.get("state_reason") == "completed"
         return closed[number]
 
-    tasks, skipped = [], {}
+    tasks, skipped, budgets = [], {}, {}
     for issue in sorted(issues, key=lambda i: ("priority" not in _labels(i), i["number"])):
         number = issue["number"]
         reason = why_ineligible(issue, trusted)
@@ -195,6 +195,7 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             reason = agent_pr_state(gh, number)
         if reason is None:
             tasks.append(number)
+            budgets[str(number)] = task_budget(issue)
         elif reason != "pull request":
             skipped[str(number)] = reason
-    return {"tasks": tasks, "skipped": skipped, "stopped": False}
+    return {"tasks": tasks, "skipped": skipped, "budgets": budgets, "stopped": False}

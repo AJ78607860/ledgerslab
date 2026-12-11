@@ -461,7 +461,8 @@ def cmd_run(args) -> int:
                 # Elastic: as many teams as the queue needs, within the ceiling
                 # and what the weekly budget can reserve. Nothing runs when idle.
                 from .workforce import plan
-                out["workforce"] = plan(len(out["tasks"]), control["weekly_usd"], control["parallel"])
+                out["workforce"] = plan([out["budgets"][str(n)] for n in out["tasks"]],
+                                        control["weekly_usd"], control["parallel"])
                 out["parallel"] = max(1, out["workforce"]["teams"])
                 if out["tasks"] and not out["workforce"]["teams"]:
                     out["deferred_for_budget"], out["tasks"] = out["tasks"], []

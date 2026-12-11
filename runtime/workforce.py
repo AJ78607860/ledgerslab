@@ -6,11 +6,14 @@ improver and an independent verifier). The workforce grows and shrinks with
 the queue: one task runs 3 agents, ten tasks 30, up to ``MAX_TEAMS`` teams
 (48 agents). Nothing runs permanently; with an empty queue nothing runs.
 
-Budget comes first. A team starts only when its worst-case cost
-(``TASK_RESERVE_USD``) fits in what is left of the weekly budget after every
-other running team's reservation, and a recruit is taken on only when
-``RECRUIT_RESERVE_USD`` is still spendable. The OpenRouter key's own limit
-stays the hard outer cap, checked before every model call.
+Spending is task-based. Every task gets its own budget, sized to the task
+(``task_budget``): small, medium or large by its ``size:`` label or by how
+much the issue asks for, or an explicit ``Budget: $N`` line. Every model call
+for the task is charged against it, across runs (each signed stage outcome
+records its cost), and a builder is recruited only while a share of it is
+still unspent. The weekly figure is only an outer safety ceiling: a team
+starts only when its task budget fits under it next to the other running
+teams'. The OpenRouter key's own limit stays the hard cap on every call.
 
 Recruitment: when a team has used every round (each a rejection with
 findings), the runtime may recruit one fresh builder for ``RECRUIT_ROUNDS``
@@ -25,27 +28,67 @@ from __future__ import annotations
 import hashlib
 import math
 import random
+import re
 
 from .handover import MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
 from .store import AWAITING_CI, READY
 
 AGENTS_PER_TEAM = 3
 MAX_TEAMS = 16            # 48 agents; GitHub's concurrent-job limit is the outer bound
-TASK_RESERVE_USD = 10.0   # a team's worst case: three rounds of three stages
-RECRUIT_RESERVE_USD = 5.0  # two more rounds by a recruited builder and fresh reviewers
+# Spending is per task. Each task's budget follows its size: enough for every
+# review round and one recruited builder. Live reference: a small docs task
+# cost about $0.30; a three-round API task about $5.40.
+TASK_BUDGETS = {"small": 5.0, "medium": 15.0, "large": 40.0}
+MAX_TASK_USD = 1000.0     # an explicit "Budget: $N" line in the issue is capped here
+RECRUIT_SHARE = 0.4       # a recruit needs this share of the task budget still unspent
+TASK_RESERVE_USD = TASK_BUDGETS["medium"]  # simulation default
+RECRUIT_RESERVE_USD = TASK_RESERVE_USD * RECRUIT_SHARE
+_BUDGET_LINE = re.compile(r"^\s*budget:\s*\$?\s*(\d+(?:\.\d+)?)\s*$", re.I | re.M)
+_ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+", re.M)
 
 
-def plan(queue: int, weekly_usd: float | None, ceiling: int = MAX_TEAMS,
-         spent_usd: float = 0.0, reserve_usd: float = TASK_RESERVE_USD) -> dict:
-    """Teams to run now: no more than the queue, the ceiling, or the budget
-    can cover at a full reservation each."""
+def task_size(issue: dict) -> str:
+    """small, medium or large: a ``size:`` label if present, otherwise from
+    how much the issue asks for (length and number of listed items)."""
+    labels = {str((label or {}).get("name", "")).lower() for label in issue.get("labels") or []
+              if isinstance(label, dict)}
+    for size in TASK_BUDGETS:
+        if f"size:{size}" in labels:
+            return size
+    body = issue.get("body") or ""
+    items = len(_ITEM.findall(body))
+    if len(body) < 800 and items <= 3:
+        return "small"
+    if len(body) < 3000 and items <= 10:
+        return "medium"
+    return "large"
+
+
+def task_budget(issue: dict) -> float:
+    """The task's own budget in USD. A ``Budget: $N`` line in the (trusted,
+    digest-approved) issue body overrides the size estimate, up to the cap."""
+    match = _BUDGET_LINE.search(issue.get("body") or "")
+    if match:
+        return min(float(match.group(1)), MAX_TASK_USD) or TASK_BUDGETS["small"]
+    return TASK_BUDGETS[task_size(issue)]
+
+
+def plan(budgets: list[float] | int, weekly_usd: float | None, ceiling: int = MAX_TEAMS,
+         spent_usd: float = 0.0) -> dict:
+    """Teams to start now, in queue order: no more than the ceiling, and only
+    while every started task's own budget fits under the weekly ceiling."""
+    if isinstance(budgets, int):
+        budgets = [TASK_RESERVE_USD] * budgets
     ceiling = max(1, min(int(ceiling), MAX_TEAMS))
-    affordable = (ceiling if weekly_usd is None
-                  else max(0, math.floor((weekly_usd - spent_usd) / reserve_usd)))
-    teams = max(0, min(queue, ceiling, affordable))
+    room = None if weekly_usd is None else weekly_usd - spent_usd
+    teams, reserved = 0, 0.0
+    for usd in budgets[:ceiling]:
+        if room is not None and reserved + usd > room:
+            break
+        teams, reserved = teams + 1, reserved + usd
     return {"teams": teams, "agents": teams * AGENTS_PER_TEAM,
-            "reserved_usd": round(teams * reserve_usd, 2), "queued": queue,
-            "budget_limited": affordable < min(queue, ceiling)}
+            "reserved_usd": round(reserved, 2), "queued": len(budgets),
+            "budget_limited": teams < min(len(budgets), ceiling)}
 
 
 def choose_recruit(history: list[dict], builder: str | None, scores: dict | None = None) -> str | None:
@@ -79,14 +122,25 @@ def _sha(*parts) -> str:
 
 def synthetic_tasks(n: int, seed: int = 7) -> list[dict]:
     rng = random.Random(seed)
-    return [{"id": i + 1, "domain": rng.choice(DOMAINS), "defects": rng.choice((1, 1, 2, 3, 4))}
-            for i in range(n)]
+    tasks = []
+    for i in range(n):
+        defects = rng.choice((1, 1, 2, 3, 4))
+        size = "small" if defects == 1 else "medium" if defects < 4 else "large"
+        tasks.append({"id": i + 1, "domain": rng.choice(DOMAINS), "defects": defects,
+                      "budget": TASK_BUDGETS[size]})
+    return tasks
 
 
 def synthetic_skill(seed: int = 7) -> dict:
     """Each vendor is strong in some areas and weak in others."""
     rng = random.Random(seed * 31)
     return {(v, d): rng.choice((0.15, 0.35, 0.6, 0.85)) for v in VENDORS for d in DOMAINS}
+
+
+def vendor_next(h, team, first):
+    builder = h.builder or first
+    used = {v for _, v, _ in h.touches}
+    return next(v for v in [builder] + [v for v in team if v != builder] if v not in used)
 
 
 def _run_task(task, team, skill, cost, elastic, rng, budget) -> dict:
@@ -100,15 +154,15 @@ def _run_task(task, team, skill, cost, elastic, rng, budget) -> dict:
         if h.rejected:
             if elastic and h.can_recruit():
                 vendor = choose_recruit(h.history, h.builder or first)
-                if vendor and budget.reserve(RECRUIT_RESERVE_USD):
+                if vendor and task["budget"] - spent >= RECRUIT_SHARE * task["budget"]:
                     records.append(h.recruit_intent(vendor))
                     continue
             return {"merged": False, "rounds": h.round + 1, "recruited": len(h.recruits),
                     "usd": spent, "minutes": minutes, "independent": True}
-        builder = h.builder or first
-        order = [builder] + [v for v in team if v != builder]
-        used = {v for _, v, _ in h.touches}
-        vendor = next(v for v in order if v not in used)
+        if spent + cost[vendor_next(h, team, first)] > task["budget"]:
+            return {"merged": False, "rounds": h.round + 1, "recruited": len(h.recruits),
+                    "usd": spent, "minutes": minutes, "independent": True}
+        vendor = vendor_next(h, team, first)
         intent = h.next_intent(vendor, f"peer-{vendor}")
         records.append(intent)
         spent += cost[vendor]
@@ -138,7 +192,7 @@ class _Budget:
         self.reserved += usd
         return True
 
-    def charge(self, usd):
+    def charge(self, usd):  # spend comes out of the task's reservation
         self.spent += usd
         self.reserved = max(0.0, self.reserved - usd)
 
@@ -155,20 +209,21 @@ def simulate(tasks: int = 60, *, elastic: bool = True, ceiling: int = MAX_TEAMS,
     cost = {"openai": 0.45, "anthropic": 0.40, "google": 0.30}
     budget = _Budget(weekly_usd)
     queue = synthetic_tasks(tasks, seed)
-    width = plan(len(queue), weekly_usd, ceiling)["teams"] if elastic else 1
+    width = max(1, plan([t["budget"] for t in queue], weekly_usd, ceiling)["teams"]) if elastic else 1
     lanes = [0] * max(1, width)  # minutes of work per concurrently running team
-    outcomes, deferred, peak = [], 0, 0
+    outcomes, deferred, peak, over = [], 0, 0, 0
     for task in queue:
-        if not budget.reserve(TASK_RESERVE_USD):
+        if not budget.reserve(task["budget"]):
             deferred += 1
             continue
         shift = task["id"] % 3  # flat team: roles rotate with the task
         team = list(VENDORS[shift:] + VENDORS[:shift])
         result = _run_task(task, team, skill, cost, elastic, rng, budget)
-        budget.release(TASK_RESERVE_USD)
+        budget.release(task["budget"] - result["usd"])
         lane = lanes.index(min(lanes))
         lanes[lane] += result["minutes"]
         outcomes.append(result)
+        over += result["usd"] > task["budget"] + 1e-9
         peak = max(peak, min(len(lanes), len(outcomes)) * AGENTS_PER_TEAM)
     merged = [o for o in outcomes if o["merged"]]
     spent = sum(o["usd"] for o in outcomes)
@@ -185,6 +240,7 @@ def simulate(tasks: int = 60, *, elastic: bool = True, ceiling: int = MAX_TEAMS,
         "usd": round(spent, 2),
         "usd_per_merged_task": round(spent / len(merged), 2) if merged else None,
         "within_budget": weekly_usd is None or budget.spent <= weekly_usd + 1e-9,
+        "tasks_over_their_budget": over,
     }
 
 

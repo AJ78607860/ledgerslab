@@ -64,7 +64,7 @@ Actions → Variables), holds JSON:
 | --- | --- | --- |
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
-| `weekly_usd` | Weekly budget for model calls | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
+| `weekly_usd` | Outer weekly safety ceiling; set once (spending is per task, see below) | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
 | `parallel` | Most agent teams (three agents each) at once, 1–16 | 16 |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
@@ -80,29 +80,50 @@ Unknown keys or malformed values stop all work rather than being ignored.
 There are no standing bots. Each eligible task gets a team of three agents
 (builder, independent improver, independent verifier) for as long as the task
 runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
-and the ceiling is 16 teams (48 agents). Discovery reserves a worst-case
-$10 per team against `weekly_usd` before starting it, so the weekly figure
-also limits how many teams start; tasks that cannot be reserved wait. With
-nothing to do, nothing runs. GitHub's concurrent-job limit for the account is
-the outer bound (20 jobs on the free plan).
+and the ceiling is 16 teams (48 agents). With nothing to do, nothing runs.
+GitHub's concurrent-job limit for the account is the outer bound (20 jobs on
+the free plan).
+
+**Spending is per task.** Each task gets its own budget, sized to the task:
+
+| Size | Budget | How it is decided |
+| --- | --- | --- |
+| small | $5 | short issue, up to three listed items |
+| medium | $15 | up to about 3,000 characters and ten items |
+| large | $40 | anything bigger |
+
+A `size:small`, `size:medium` or `size:large` label overrides the estimate,
+and a line `Budget: $N` in the issue sets an exact figure (capped at $1,000).
+Every model call for the task is charged against its budget, across runs:
+each signed stage result in the task's journal records its cost. When the
+budget is spent, the task stops and a human decides. For reference, a small
+docs task cost about $0.30 live and a three-round API task about $5.40.
+
+`weekly_usd` is only an outer safety ceiling, set once: a team starts only
+when its task's budget fits under it next to the other teams starting with
+it, and tasks that do not fit wait. The OpenRouter key's own limit stays the
+hard cap on every call. Not yet counted against a task: a stage that fails
+without a signed result (for example a crashed run); the weekly ceiling and
+key limit still cover it.
 
 **Recruitment when stuck.** A team gets three review rounds. If reviewers
 reject all three, the runtime may recruit one fresh builder: a reviewer who
 found the defects (by track record where there is one, otherwise the most
 recent critic), never the stuck builder. The recruit gets the whole review
 history from every round, which is how agents pass knowledge to each other,
-and has two more rounds. The runtime first confirms that $5 is still
-spendable this week, by its own ledger and by the OpenRouter key's limit;
-otherwise nobody is recruited. Recruitment is a signed journal record, at
+and has two more rounds. A recruit is taken on only while at least 40% of the
+task's budget is unspent and that amount is still spendable under the weekly
+ceiling and the OpenRouter key's limit; otherwise nobody is recruited. Recruitment is a signed journal record, at
 most once per task. Every recruited round still needs two fresh independent
 passes from the other vendors and exact-head CI, and the recruit can never
 review its own work. After that a human decides.
 
 **Evidence.** `python -m runtime.workforce` runs a reproducible simulation
 (synthetic tasks, fake models, the real round and recruitment state machine).
-Against 60 synthetic tasks, the fixed three-agent pipeline merged 47 in 51.5
-simulated hours. The elastic workforce at 48 agents merged 59 in 4.8 hours,
-13 of them rescued by a recruit, at a lower cost per merged task. A tight
+Against 60 synthetic tasks with task budgets, the fixed three-agent pipeline
+merged 43 in 49.8 simulated hours. The elastic workforce at 48 agents merged
+59 in 4.5 hours, 16 of them rescued by a recruit, at a lower cost per merged
+task, and no task went over its own budget. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
 

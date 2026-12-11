@@ -98,6 +98,13 @@ class Journal:
         raise AppAuthError("pilot journal exceeds safe pagination limit")
 
 
+def _usd(event: dict) -> float:
+    usd = event.get("usd", 0.0)
+    if type(usd) not in (int, float) or not 0 <= usd < 1e6:
+        raise AppAuthError("pilot journal records an invalid cost")
+    return float(usd)
+
+
 def consolidated(history: list[dict]) -> str:
     """Every earlier review, oldest first, for a recruited builder: the team's
     shared record of what was tried and what was wrong."""
@@ -128,6 +135,7 @@ class Handover:
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
         self.exhausted = False  # rejected because every allowed round was used
+        self.spent_usd = 0.0  # signed stage costs so far, across every run
 
         for event in records:
             stage = event["stage"]
@@ -154,6 +162,7 @@ class Handover:
                 # change was pushed: the attempt is returned, not consumed.
                 attempts.pop()
             elif event["action"] == "rejected":
+                self.spent_usd += _usd(event)
                 findings = str(event.get("findings") or "")[:MAX_FINDINGS]
                 self.history.append({"stage": stage, "vendor": event["vendor"],
                                      "findings": findings})
@@ -167,6 +176,7 @@ class Handover:
                     self.touches = []
                     self.attempts = {s: [] for s in STAGES}
             elif event["action"] == "passed":
+                self.spent_usd += _usd(event)
                 result = event["result"]
                 if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
                         or (stage == REVIEW2 and result != self.head)):
