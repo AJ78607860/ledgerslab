@@ -121,3 +121,21 @@ administrators cannot bypass it.
 Once required reviewers are removed, the manual `project-dispatch` workflow
 refuses to run, because it still requires per-run approval. That is intended:
 the autonomous workflow replaces it.
+
+## Collective memory
+
+The team keeps lessons that real outcomes have confirmed. When an independent
+reviewer rejects a change, the builder corrects it, and a later independent
+review, exact-head CI and the staging merge all pass, each of the reviewer's
+findings becomes a **validated lesson**. The lesson records its source issue
+and PR, the merged commit, who raised it, how many rounds it took, the files
+involved and a confidence score. Before building a new task, the builder is
+given up to five validated lessons that share vocabulary with the task, as
+advisory context below the binding engineering rules.
+
+Lessons live as HMAC-signed comments by the runtime's App on one issue labelled
+`ll-memory`, which the runtime opens the first time it learns something.
+Unsigned, edited or third-party comments on that issue are ignored, findings
+that never led to a passing change are never shown to agents, and lessons
+cannot change rules, permissions or budgets. To retire a lesson, lock or close
+the issue and start a new one, or ask for a removal record (not yet built).

@@ -322,6 +322,7 @@ class WriteClient(InstallationClient):
         ("PATCH", re.compile(r"^/issues/\d+$")),
         ("POST", re.compile(r"^/git/refs$")),
         ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
+        ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
@@ -351,6 +352,9 @@ class WriteClient(InstallationClient):
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
+        if rel == "/issues" and (body.get("labels") != ["ll-memory"]
+                                 or body.get("title") != "Ledger's Lab collective memory"):
+            raise AppAuthError("agents may only open the collective-memory issue")
         if rel == "/git/refs" and (not self.merge_base
                                    or body.get("ref") != f"refs/heads/{self.merge_base}"):
             raise AppAuthError("agents may only create the staging branch")

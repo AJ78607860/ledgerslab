@@ -50,6 +50,8 @@ class PilotRunner(TaskRunner):
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
     rounds: int = 1
+    memory = None             # collective memory (autonomous mode)
+    history: list = []        # signed rejections of this task so far
     sleep = staticmethod(time.sleep)
     revision_branch: str | None = None
 
@@ -75,6 +77,15 @@ class PilotRunner(TaskRunner):
                           "Fix every valid finding on this branch, stay within the task's scope, "
                           "run the tests, then finish." if mode == "build" else
                           "Check that these findings are resolved, as well as the task itself."))
+        if self.memory is not None and mode == "build":
+            try:
+                from .memory import brief as lessons_brief
+                lessons = lessons_brief(self.memory.relevant(f"{task.title}\n{task.body}"))
+                if lessons:
+                    brief += "\n\n" + model_text(lessons)
+                    self.lessons_used = True
+            except (AppAuthError, ValueError, KeyError):
+                pass  # memory is advisory: never block work on it
         if (ws.root / BIBLE).is_file():
             brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
                       "Read the relevant part if the task touches product direction.")
@@ -156,6 +167,24 @@ class PilotRunner(TaskRunner):
         self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
                                                          "state_reason": "completed"})
         ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
+        self.learn(task, head, number)
+
+    def learn(self, task, head, number):
+        """Corrections that passed independent review and CI become validated lessons."""
+        if self.memory is None or not self.history:
+            return
+        from .memory import lessons_from_corrections
+        try:
+            files = [f["filename"] for f in self.gh.get(
+                f"{self.gh.base}/pulls/{number}/files?per_page=100")]
+            for lesson in lessons_from_corrections(
+                    self.history, issue=task.issue, pr=number, title=task.title, merged=head,
+                    files=files, rounds=self.rounds):
+                self.memory.record(lesson)
+                self.events.append({"stage": "learn", "status": "lesson recorded",
+                                    "vendor": lesson.evidence.get("rejected_by")})
+        except (AppAuthError, KeyError, TypeError):
+            self.events.append({"stage": "learn", "status": "error"})
 
     def handoff_to_human(self, task, head):
         path = f"/issues/{task.pr['number']}/comments"
@@ -228,6 +257,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
         runner.staging = project.base_branch == STAGING
+        if runner.staging:
+            from .memory import Memory
+            runner.memory = Memory(gh, login, secret)
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
@@ -237,6 +269,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
+        runner.history = handoff.history
         current = branch_head(gh, task.branch)
         if (current != handoff.head and autonomous and runner.staging and handoff.head
                 and handoff.interrupted and current is not None):
