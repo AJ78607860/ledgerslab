@@ -145,6 +145,7 @@ def test_hosted_pages_require_sign_in(server):
     assert status == 303 and headers["Location"] == "/login"
     assert _call(base, "/admin")[0] == 303
     assert _call(base, "/api/control")[0] == 401
+    assert _call(base, "/api/overview")[0] == 401
 
 
 def test_sign_in_then_dashboard_and_controls(server):
@@ -160,6 +161,8 @@ def test_sign_in_then_dashboard_and_controls(server):
     session = {"Cookie": cookie.split(";")[0]}
     assert _call(base, "/", headers=session)[0] == 200
     assert _call(base, "/api/control", headers=session)[0] == 200
+    status, _, raw = _call(base, "/api/overview", headers=session)
+    assert status == 200 and set(json.loads(raw)) == {"active_agents", "tasks", "blockers", "spend"}
 
 
 def test_ingest_requires_signature_then_records_spend(server):

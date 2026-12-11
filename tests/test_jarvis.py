@@ -1,0 +1,521 @@
+"""JARVIS: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
+import base64
+import hashlib
+import hmac
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+from runtime.control import LocalControlStore
+from runtime.control_centre import AdminAuth, ControlCentre
+from runtime.hosting import SessionAuth
+from runtime.jarvis import EventLog, IssueWriter, Jarvis, PublicReader, decode_journal, task_phase
+from runtime.jarvis_commands import respond
+from runtime.jarvis_voice import Voice, speakable
+from runtime.store import Store
+from runtime.tower import Tower, make_handler
+
+REPO = "example/lab"
+PROJECT = "Ledger’s Lab"
+KEY = b"k" * 32
+HEAD = "a" * 40
+PASSWORD = "correct horse battery"
+HOST = "jarvis.example.test"
+NOW = 1_800_000_000.0
+
+
+def record(action, stage, peer, vendor, n=0, key=KEY, **extra):
+    data = {"action": action, "stage": stage, "peer": peer, "vendor": vendor, "attempt": 1,
+            "issue": 34, "head": None, "repo": REPO, "digest": "d", **extra}
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    mac = hmac.new(key, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
+    return {"id": 1000 + n, "user": {"login": "lab-pilot[bot]", "type": "Bot"},
+            "created_at": f"2027-01-15T08:{n:02d}:00Z",
+            "body": f"<!-- ll-pilot-v1 {encoded} {mac} -->"}
+
+
+JOURNAL = [
+    record("start", "ready", "peer-anthropic", "anthropic", 0),
+    record("passed", "ready", "peer-anthropic", "anthropic", 1, result=HEAD, tests_passed=True),
+    record("start", "review:1", "peer-google", "google", 2),
+    record("passed", "review:1", "peer-google", "google", 3, result=HEAD, tests_passed=True),
+    record("start", "review:2", "peer-openai", "openai", 4),
+    record("rejected", "review:2", "peer-openai", "openai", 5, findings="No tests added"),
+    record("start", "ready", "peer-anthropic", "anthropic", 6),
+]
+
+
+class Reader:
+    def __init__(self):
+        self.journal = list(JOURNAL)
+        self.issue = {"number": 34, "title": "Explain tasks", "state": "open",
+                      "labels": [{"name": "agent-task"}, {"name": "ready"}],
+                      "updated_at": "2027-01-15T08:06:00Z", "created_at": "2027-01-15T07:00:00Z",
+                      "body": "Depends on #33"}
+
+    def get(self, path):
+        prefix = f"/repos/{REPO}"
+        rel = path[len(prefix):]
+        if rel.startswith("/issues?"):
+            return [self.issue, {"number": 33, "title": "Earlier", "state": "closed", "labels": [],
+                                 "updated_at": "2027-01-14T00:00:00Z"}]
+        if rel.startswith("/pulls?"):
+            return [{"number": 36, "title": "Explain tasks", "state": "open", "draft": False,
+                     "head": {"ref": "agent/issue-34", "sha": HEAD, "repo": {"full_name": REPO}},
+                     "body": "", "user": {"login": "bot"}, "created_at": "2027-01-15T08:01:00Z"}]
+        if rel.startswith("/issues/34/comments"):
+            return self.journal + [{"id": 1, "user": {"login": "mallory", "type": "User"},
+                                    "body": JOURNAL[1]["body"], "created_at": "2027-01-15T08:09:00Z"}]
+        if rel.startswith("/actions/runs?"):
+            return {"workflow_runs": [{"id": 9, "name": "ledgerslab", "status": "in_progress",
+                                       "updated_at": "2027-01-15T08:06:00Z", "event": "issues"}]}
+        if rel.startswith("/actions/runs/9/jobs"):
+            return {"jobs": [{"id": 77, "name": "work (34)", "status": "in_progress",
+                              "started_at": "2027-01-15T08:06:00Z", "html_url": "https://github.com/x"}]}
+        raise LookupError(rel)
+
+
+class Writer:
+    """Records writes; read-back reflects them unless told to lie."""
+    repository = REPO
+
+    def __init__(self, honest=True):
+        self.calls, self.labels, self.honest = [], {"agent-task", "ready"}, honest
+
+    def create(self, title, body, labels):
+        self.calls.append(("create", title, tuple(labels)))
+        self.labels = set(labels)
+        return {"number": 50}
+
+    def issue(self, number):
+        return {"number": number, "html_url": f"https://github.com/{REPO}/issues/{number}",
+                "labels": [{"name": n} for n in (self.labels if self.honest else set())]}
+
+    def add_label(self, number, label):
+        self.calls.append(("add", number, label)); self.labels.add(label)
+
+    def remove_label(self, number, label):
+        self.calls.append(("remove", number, label)); self.labels.discard(label)
+
+    def comment(self, number, body):
+        self.calls.append(("comment", number))
+
+
+def make_jarvis(tmp_path, writer=None, centre=None, key=KEY):
+    reader = Reader()
+    tower = Tower(str(tmp_path / "none.db"), {PROJECT: REPO, "Caliber": None}, reader,
+                  clock=lambda: NOW)
+    j = Jarvis(tower, EventLog(str(tmp_path / "events.db"), clock=lambda: NOW), reader=reader,
+               writer=writer, centre=centre, handover_key=key, clock=lambda: NOW,
+               configured_models=["openai/gpt-x", "anthropic/claude-y", "google/gemini-z"],
+               reader_kind="token")
+    return j, reader
+
+
+def test_journal_signature_and_author():
+    assert len(decode_journal(JOURNAL, KEY)) == 7
+    assert decode_journal(JOURNAL, b"x" * 32) == []          # forged or other key: dropped
+    unsigned = decode_journal(JOURNAL)
+    assert len(unsigned) == 7 and unsigned[0]["verified"] is None
+    human = [{**JOURNAL[0], "user": {"login": "mallory", "type": "User"}}]
+    assert decode_journal(human, KEY) == []                   # only bot comments count
+
+
+def test_phase_tracks_rejection_and_return_for_correction():
+    phase = task_phase(decode_journal(JOURNAL, KEY))
+    assert phase["state"] == "working" and phase["function"] == "build"
+    assert phase["rounds"] == 1 and phase["rejections"] == 1
+    done = task_phase(decode_journal(JOURNAL[:4] + [
+        record("start", "review:2", "peer-openai", "openai", 7),
+        record("passed", "review:2", "peer-openai", "openai", 8, result=HEAD, tests_passed=True)], KEY))
+    assert done["state"] == "verified"
+
+
+def test_world_model_agents_edges_and_events(tmp_path):
+    j, _ = make_jarvis(tmp_path)
+    state = j.poll()
+    agents = {a["peer"]: a for a in state["agents"]}
+    assert set(agents) == {"peer-anthropic", "peer-google", "peer-openai"}
+    assert agents["peer-anthropic"]["availability"] == "working"
+    assert agents["peer-anthropic"]["current"]["number"] == 34
+    assert agents["peer-anthropic"]["models"] == []           # nothing observed: not invented
+    assert agents["peer-anthropic"]["configured_model"] == "anthropic/claude-y"
+    assert agents["peer-openai"]["rejected"] == 1
+    task = j.find_task(state, PROJECT, 34)
+    assert task["job"]["id"] == 77 and task["dependencies"] == [33]
+    kinds = {(e["kind"], e.get("active")) for e in state["edges"] if e["target"] == task["id"]}
+    assert ("works", True) in kinds and ("depends", None) in kinds
+    events = j.events.after(0)
+    assert sum(e["kind"] == "stage.rejected" for e in events) == 1
+    assert any(e["kind"] == "job.started" for e in events)
+    count = len(events)
+    j.poll()
+    assert len(j.events.after(0)) == count                   # deduplicated
+
+
+def test_unknown_stays_unknown_without_github(tmp_path):
+    tower = Tower(str(tmp_path / "none.db"), {PROJECT: REPO}, None, clock=lambda: NOW)
+    j = Jarvis(tower, EventLog(), reader=None, clock=lambda: NOW)
+    state = j.state()
+    assert state["agents"] == [] and state["stale"] is True
+    assert state["projects"][0]["status"] == "unavailable"
+    assert "can't see" in respond(j, "what's happening with ledger's lab?")["reply"]
+
+
+def test_questions_are_grounded(tmp_path):
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    r = respond(j, "Jarvis, what's happening?")
+    assert "peer-anthropic is building #34" in r["reply"]
+    r = respond(j, "why has this stopped?", {"selected": f"task:{PROJECT}#34"})
+    assert "#34" in r["reply"] and r["ui"] == [{"do": "select", "id": f"task:{PROJECT}#34"}]
+    assert "correction 1 time" in r["reply"]
+    assert respond(j, "show me the dependency graph")["ui"] == [{"do": "view", "view": "dependencies"}]
+    assert "openai" in respond(j, "compare the performance of these models")["reply"].lower()
+    assert "Here is the verified picture" in respond(j, "brief me")["reply"]
+    assert "can't change it" in respond(j, "increase the workforce on this project")["reply"]
+
+
+def test_actions_need_operator_and_confirmation(tmp_path):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, "pause #34", can_write=False)
+    assert r["proposal"] is None and "administrator" in r["reply"] and writer.calls == []
+    r = respond(j, "pause #34", can_write=True)
+    assert r["proposal"] and writer.calls == []               # nothing happens before confirmation
+    done = j.execute(r["proposal"]["token"])
+    assert writer.calls == [("add", 34, "hold")] and "Verified on GitHub" in done["message"]
+    with pytest.raises(PermissionError):
+        j.execute(r["proposal"]["token"])                     # one use only
+
+
+def test_create_task_and_unverified_writes_are_not_reported_done(tmp_path):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, "Jarvis, create a task: document the JARVIS voice commands", can_write=True)
+    done = j.execute(r["proposal"]["token"])
+    assert writer.calls[0][0] == "create" and writer.calls[0][2] == ("agent-task", "ready")
+    assert done["number"] == 50
+    liar = Writer(honest=False)
+    (tmp_path / "b").mkdir()
+    j2, _ = make_jarvis(tmp_path / "b", writer=liar)
+    j2.poll()
+    r = respond(j2, "prioritise #34", can_write=True)
+    with pytest.raises(RuntimeError):
+        j2.execute(r["proposal"]["token"])
+
+
+def test_kill_switch_through_control_centre(tmp_path):
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    j.poll()
+    r = respond(j, "emergency stop", can_write=True)
+    result = j.execute(r["proposal"]["token"], "test stop")
+    assert centre.view()["control"]["state"]["master_stop"] is True
+    assert "NOT published" in result["message"]               # honest about reach
+
+
+def test_issue_writer_allow_list():
+    sent = []
+    w = IssueWriter("secret-token", REPO, lambda *a: (sent.append(a) or (200, b"{}")))
+    w.add_label(3, "hold")
+    with pytest.raises(PermissionError):
+        w.add_label(3, "merge:ready")
+    with pytest.raises(PermissionError):
+        w._call("PUT", "/pulls/3/merge", {})
+    with pytest.raises(PermissionError):
+        w._call("PATCH", "/issues/3", {"state": "closed"})
+    assert len(sent) == 1 and "secret-token" not in repr(w)
+
+
+def test_public_reader_uses_etag():
+    calls = []
+
+    def opener(url, headers):
+        calls.append(headers.get("If-None-Match"))
+        if headers.get("If-None-Match") == '"v1"':
+            return 304, {"X-RateLimit-Remaining": "50"}, b""
+        return 200, {"ETag": '"v1"', "X-RateLimit-Remaining": "51"}, b'[{"n":1}]'
+
+    reader = PublicReader(opener)
+    assert reader.get("/repos/a/b/issues") == [{"n": 1}]
+    assert reader.get("/repos/a/b/issues") == [{"n": 1}]
+    assert calls == [None, '"v1"'] and reader.remaining == 50
+
+
+def test_voice_keeps_key_server_side():
+    assert speakable("See **#34** at https://x.test") == "See number 34 at"
+    off = Voice(lambda *a: (500, b""), env={})
+    assert off.status()["provider"] == "browser"
+    sent = {}
+
+    def transport(method, url, headers, body, timeout):
+        sent.update(url=url, headers=headers, body=body)
+        return (200, b"MP3") if "text-to-speech" in url else (200, b'{"text":"what is (noise) this"}')
+
+    voice = Voice(transport, env={"ELEVENLABS_API_KEY": "secret-key"})
+    assert voice.speak("Hello") == b"MP3" and sent["headers"]["xi-api-key"] == "secret-key"
+    assert "JBFqnCBsd6RMkjVDRZzb" in sent["url"]
+    assert voice.transcribe("audio/webm", b"x" * 2000) == "what is this"
+    assert b'name="file"; filename="command.webm"' in sent["body"]
+
+
+# ---- HTTP ---------------------------------------------------------------
+
+@pytest.fixture
+def server(tmp_path):
+    state = str(tmp_path / "dash.db")
+    Store(state).db.close()
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), state,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    session = SessionAuth()
+    hosting = {"session": session, "auth": centre.auth, "secure": False, "importer": None,
+               "ingest_secret": b""}
+    j, _ = make_jarvis(tmp_path, writer=Writer(), centre=centre)
+    j.poll()
+    handler = make_handler(j.tower, {"127.0.0.1", HOST}, centre, hosting, j,
+                           Voice(lambda *a: (500, b""), env={}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", {"Cookie": "ll_session=" + session.issue()}
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _call(base, path, method="GET", body=None, headers=None, timeout=10):
+    req = urllib.request.Request(base + path, data=body, method=method, headers={"Host": HOST, **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def test_http_requires_session_and_origin(server):
+    base, cookie = server
+    assert _call(base, "/api/jarvis/state")[0] == 401
+    status, raw = _call(base, "/api/jarvis/state", headers=cookie)
+    assert status == 200 and json.loads(raw)["operator"] is True
+    assert b"JARVIS" in _call(base, "/", headers=cookie)[1]
+    body = json.dumps({"text": "pause #34"}).encode()
+    json_h = {"Content-Type": "application/json"}
+    assert _call(base, "/api/jarvis/command", "POST", body, {**cookie, **json_h})[0] == 403
+    full = {**cookie, **json_h, "X-Requested-With": "ledgerslab-admin"}
+    assert _call(base, "/api/jarvis/command", "POST", body, {**json_h, "X-Requested-With": "ledgerslab-admin"})[0] == 401
+    status, raw = _call(base, "/api/jarvis/command", "POST", body, full)
+    token = json.loads(raw)["proposal"]["token"]
+    status, raw = _call(base, "/api/jarvis/confirm", "POST", json.dumps({"token": token}).encode(), full)
+    assert status == 200 and json.loads(raw)["ok"] is True
+    assert _call(base, "/api/jarvis/voice/speak", "POST", b'{"text":"hi"}', full)[0] == 409
+
+
+def test_event_stream_resumes(server):
+    base, cookie = server
+    req = urllib.request.Request(base + "/api/jarvis/stream", headers={"Host": HOST, "Last-Event-ID": "2", **cookie})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        assert r.headers["Content-Type"].startswith("text/event-stream")
+        chunk = r.read1(65536).decode() if hasattr(r, "read1") else r.read(2048).decode()
+        while "id: " not in chunk:
+            chunk += r.read1(65536).decode()
+    first = int(chunk.split("id: ", 1)[1].split("\n", 1)[0])
+    assert first == 3
+
+
+def test_journal_bound_to_its_issue_and_bot():
+    assert decode_journal(JOURNAL, KEY, issue=34, repo=REPO)
+    assert decode_journal(JOURNAL, KEY, issue=35) == []            # copied onto another issue
+    assert decode_journal(JOURNAL, KEY, repo="other/repo") == []
+    assert decode_journal(JOURNAL, None, bot="someone-else[bot]") == []
+
+
+def test_finished_run_without_outcome_is_not_shown_working(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    original = reader.get
+
+    def get(path):
+        if "/actions/runs/9/jobs" in path:
+            return {"jobs": [{"id": 77, "name": "work (34)", "status": "completed", "conclusion": "failure",
+                              "started_at": "2027-01-15T08:06:00Z", "completed_at": "2027-01-15T08:20:00Z"}]}
+        return original(path)
+    reader.get = get
+    state = j.poll()
+    task = j.find_task(state, PROJECT, 34)
+    assert task["phase"]["state"] == "stalled" and state["summary"]["agents_working"] == 0
+
+
+def test_polling_does_not_lock_out_the_administrator(server):
+    base, _ = server
+    for _ in range(12):
+        _call(base, "/api/jarvis/command", "POST", b'{"text":"status"}',
+              {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})
+    login = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    assert _call(base, "/login", "POST", json.dumps({"token": PASSWORD}).encode(), login)[0] == 200
+
+
+def test_proactive_signals_cite_evidence(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    reader.journal = JOURNAL[:5] + [
+        record("rejected", "review:2", "peer-openai", "openai", 5, findings="The diff adds no tests for the change"),
+        record("start", "ready", "peer-anthropic", "anthropic", 6),
+        record("passed", "ready", "peer-anthropic", "anthropic", 7, result=HEAD, tests_passed=True),
+        record("start", "review:1", "peer-google", "google", 8),
+        record("rejected", "review:1", "peer-google", "google", 9, findings="Still adds no tests for the change"),
+    ]
+    reader.issue["labels"].append({"name": "needs-human"})
+    reader.issue["updated_at"] = "2027-01-15T08:10:00Z"
+    original = reader.get
+    reader.get = lambda p: {"workflow_runs": []} if "/actions/runs?" in p else original(p)
+    state = j.poll()
+    kinds = {x["kind"]: x for x in state["signals"]}
+    assert "repeated_rejection" in kinds and len(kinds["repeated_rejection"]["evidence"]) == 2
+    assert "idle_held" in kinds
+    assert "tests" in respond(j, "anything I should know?")["reply"]
+    assert any(e["kind"] == "signal.raised" for e in j.events.after(0))
+
+
+def test_confirmation_belongs_to_the_session_that_asked(tmp_path):
+    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j.poll()
+    r = respond(j, "pause #34", can_write=True, owner="session-a")
+    with pytest.raises(PermissionError):
+        j.execute(r["proposal"]["token"], owner="session-b")
+    assert j.execute(r["proposal"]["token"], owner="session-a")["ok"]
+
+
+def test_hosted_without_password_serves_setup_page_only():
+    import socket
+    import time as _time
+    from runtime.tower import serve_setup
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    threading.Thread(target=serve_setup, args=(port, ["LEDGERSLAB_ADMIN_TOKEN"]), daemon=True).start()
+    _time.sleep(0.3)
+    base = f"http://127.0.0.1:{port}"
+    status, raw = _call(base, "/api/jarvis/state", headers={"Host": "localhost"})
+    assert status == 503 and b"LEDGERSLAB_ADMIN_TOKEN" in raw and b"agent" not in raw
+    status, raw = _call(base, "/healthz", headers={"Host": "localhost"})
+    assert status == 200 and json.loads(raw)["setup_needed"] == ["LEDGERSLAB_ADMIN_TOKEN"]
+
+
+# ---- missions -----------------------------------------------------------
+
+from runtime.jarvis_missions import Missions, MissionsError  # noqa: E402
+from runtime.missions import MissionStore  # noqa: E402
+from runtime.tenancy import TenantError, TenantRegistry, tenant_paths  # noqa: E402
+
+
+class FakeApp:
+    def __init__(self):
+        self.tokens = []
+
+    def all_installations(self):
+        return [{"id": 7, "account": {"login": "acme", "type": "Organization"},
+                 "permissions": {"contents": "read"}}]
+
+    def installation_repositories(self, inst):
+        return [{"full_name": "acme/app"}]
+
+    def readonly_token(self, inst, repository=None):
+        self.tokens.append(repository)
+        return object()
+
+
+def fake_submit(client, registry, iid, repository, text, actor, state_root, max_tasks):
+    plan = {"repository": repository, "intents": ["clear_backlog"], "idle": False,
+            "writes_allowed": False, "clarifications": [],
+            "tasks": [{"id": "t1", "kind": "improve", "ref": 12, "phase": "clear_backlog",
+                       "depends_on": [], "reason": "secret backlog detail"}]}
+    mid = MissionStore(tenant_paths(state_root, iid)["missions"]).submit(repository, text, actor, plan)
+    return {"mission": mid, "plan": plan}
+
+
+def make_missions(tmp_path, app=True, slug=None):
+    registry = TenantRegistry(":memory:")
+    events = EventLog(str(tmp_path / "mevents.db"), clock=lambda: NOW)
+    m = Missions(registry, str(tmp_path / "tenants"), app=FakeApp() if app else None,
+                 events=events, app_slug=slug, clock=lambda: NOW, submit=fake_submit)
+    return m, registry, events
+
+
+def test_missions_without_app_say_so_and_plan_nothing(tmp_path):
+    m, _, events = make_missions(tmp_path, app=False, slug="Bad slug!")
+    s = m.status()
+    assert s["app"] == "not configured" and s["install_url"] is None and s["tenants"] == []
+    with pytest.raises(MissionsError):
+        m.plan(None, "acme/app", "clear the backlog", "op")
+    assert events.after(0) == []
+    (tmp_path / "x").mkdir()
+    m2, _, _ = make_missions(tmp_path / "x", app=False, slug="ledgers-lab")
+    assert m2.status()["install_url"] == "https://github.com/apps/ledgers-lab/installations/new"
+
+
+def test_mission_planned_only_for_authorised_repository(tmp_path):
+    m, registry, events = make_missions(tmp_path)
+    with pytest.raises(TenantError):
+        m.plan(None, "acme/app", "clear the backlog", "op")     # nothing connected yet
+    assert m.sync("op") == {"installations": 1, "repositories": 1, "revoked": 0}
+    with pytest.raises(TenantError):
+        m.plan(7, "acme/other", "clear the backlog", "op")      # not authorised by the customer
+    out = m.plan(None, "acme/app", "clear the backlog", "op")
+    assert out["installation"] == 7 and out["plan"]["tasks"][0]["ref"] == 12
+    assert "does not yet run missions" in out["execution"]
+    assert m.app.tokens == ["acme/app"]
+    s = m.status()
+    assert s["tenants"][0]["repositories"] == ["acme/app"] and s["missions"][0]["id"] == out["mission"]
+    assert m.get(7, out["mission"])["text"] == "clear the backlog"
+    assert m.get(7, "../../etc") is None and m.get(99, out["mission"]) is None
+    logged = json.dumps(events.after(0))
+    assert "acme" not in logged and "secret backlog" not in logged    # counts only in the shared stream
+    registry.disconnect(7)
+    with pytest.raises(TenantError):
+        m.plan(7, "acme/app", "clear the backlog", "op")
+
+
+def test_emergency_stop_also_stops_missions(tmp_path):
+    m, _, _ = make_missions(tmp_path)
+    m.sync("op")
+    out = m.plan(None, "acme/app", "clear the backlog", "op")
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    j.missions = m
+    j.poll()
+    r = respond(j, "emergency stop", can_write=True)
+    result = j.execute(r["proposal"]["token"], "test stop")
+    assert "1 planned mission stopped" in result["message"]
+    assert m.get(7, out["mission"])["state"] == "stopped"
+
+
+def test_mission_voice_command(tmp_path):
+    m, _, _ = make_missions(tmp_path)
+    m.sync("op")
+    j, _ = make_jarvis(tmp_path)
+    j.missions = m
+    j.poll()
+    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=False)
+    assert "administrator" in r["reply"] and m.status()["missions"] == []
+    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=True)
+    assert "1 task" in r["reply"] and r["proposal"] is None
+    assert {"do": "section", "section": "missions"} in r["ui"]
+    r = respond(j, "plan a mission on acme/nope: clear the backlog", can_write=True)
+    assert "couldn't plan" in r["reply"]
+
+
+def test_missions_http_is_operator_only(server, tmp_path):
+    base, cookie = server
+    assert _call(base, "/api/jarvis/missions")[0] == 401
+    status, raw = _call(base, "/api/jarvis/missions", headers=cookie)
+    assert status == 404                                      # not attached in this fixture: says so
+    full = {**cookie, "Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}',
+                 {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})[0] == 401
+    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}', full)[0] == 404
