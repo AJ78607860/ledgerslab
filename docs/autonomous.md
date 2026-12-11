@@ -57,7 +57,12 @@ twice, and hermetically: no `conftest.py`, ini option or plugin from the head
 is loaded, and the checkout cannot shadow `pytest` or any installed module, so
 nothing a builder commits can skip, xfail or deselect an attack. Every
 collected attack test must actually run: a skip, xfail or xpass is never a
-clean pass. A **break** means the tests were collected cleanly and failed on both
+clean pass. Known limit: the attack has to import the head's code, which then
+runs inside the same test process, so deliberately malicious production code
+(for example code that exits early or patches pytest when it detects a test
+run) could still fake a pass. That would be plainly visible in the diff to the
+final verifier and the human promotion review; reading positive evidence from
+a report written outside the checkout is a possible follow-up. A **break** means the tests were collected cleanly and failed on both
 runs. Then:
 
 - the merge is blocked: the break is signed in the task's journal as a
