@@ -122,3 +122,11 @@ def test_bad_private_keys_fail_without_leaking(raw, msg):
     with pytest.raises(AppAuthError, match=msg) as exc:
         GitHubApp(APP_ID, raw)
     assert raw not in str(exc.value) or not raw
+
+
+def test_without_a_configured_target_every_authorised_repository_is_read():
+    gh = FakeGitHub(repos=("synthetic-org/one", "synthetic-org/two"))
+    report, _ = verify_readonly(GitHubApp(APP_ID, PEM, transport=gh), "424242")
+    assert report.read_only_verified and report.repositories_visible == 2
+    read = {p for m, p, _ in gh.calls if p.startswith("/repos/")}
+    assert read == {"/repos/synthetic-org/one", "/repos/synthetic-org/two"}

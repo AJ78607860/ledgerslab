@@ -319,8 +319,14 @@ def verify_readonly(app: GitHubApp, installation_id: str | None = None,
         if target and (not repository or v.target_repository_visible):
             client.get(client.repo_path(target))
             v.repository_read_ok = True
+        elif not repository and repos:
+            # Multi-tenant: no single target is configured, so prove read
+            # access on every repository the installation authorised.
+            for r in repos:
+                client.get(client.repo_path(r["full_name"]))
+            v.repository_read_ok = True
         elif not target:
-            raise AppAuthError("several repositories visible; set CALIBER_REPOSITORY")
+            raise AppAuthError("no repositories visible")
     except AppAuthError as exc:
         v.error = str(exc)
     except Exception as exc:  # report type only; messages may echo data
