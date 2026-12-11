@@ -1,5 +1,7 @@
 # Proposed architecture
 
+Strategic context: [Founding Bible](AGENTIC_PLATFORM_VISION.md#7-platform-architecture-and-observability).
+
 Status: design proposal, not implemented.
 
 ## Layers
