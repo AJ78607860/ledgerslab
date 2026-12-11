@@ -327,3 +327,34 @@ def test_event_stream_resumes(server):
             chunk += r.read1(65536).decode()
     first = int(chunk.split("id: ", 1)[1].split("\n", 1)[0])
     assert first == 3
+
+
+def test_journal_bound_to_its_issue_and_bot():
+    assert decode_journal(JOURNAL, KEY, issue=34, repo=REPO)
+    assert decode_journal(JOURNAL, KEY, issue=35) == []            # copied onto another issue
+    assert decode_journal(JOURNAL, KEY, repo="other/repo") == []
+    assert decode_journal(JOURNAL, None, bot="someone-else[bot]") == []
+
+
+def test_finished_run_without_outcome_is_not_shown_working(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    original = reader.get
+
+    def get(path):
+        if "/actions/runs/9/jobs" in path:
+            return {"jobs": [{"id": 77, "name": "work (34)", "status": "completed", "conclusion": "failure",
+                              "started_at": "2027-01-15T08:06:00Z", "completed_at": "2027-01-15T08:20:00Z"}]}
+        return original(path)
+    reader.get = get
+    state = j.poll()
+    task = j.find_task(state, PROJECT, 34)
+    assert task["phase"]["state"] == "stalled" and state["summary"]["agents_working"] == 0
+
+
+def test_polling_does_not_lock_out_the_administrator(server):
+    base, _ = server
+    for _ in range(12):
+        _call(base, "/api/jarvis/command", "POST", b'{"text":"status"}',
+              {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})
+    login = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    assert _call(base, "/login", "POST", json.dumps({"token": PASSWORD}).encode(), login)[0] == 200

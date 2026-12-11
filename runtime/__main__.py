@@ -529,7 +529,8 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
                     centre=centre, handover_key=key if key and len(key) >= 32 else None,
                     configured_models=configured_models(), reader_kind=reader_kind,
                     poll_seconds=20 if has_token else 75,
-                    assistant=Assistant.from_env(urllib_transport))
+                    assistant=Assistant.from_env(urllib_transport),
+                    bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
     jarvis.start()
     return jarvis, Voice(urllib_transport)
 

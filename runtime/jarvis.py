@@ -191,14 +191,20 @@ class IssueWriter:
 # Journal records
 # --------------------------------------------------------------------------
 
-def decode_journal(comments, key: bytes | None = None):
+def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
+                   repo: str | None = None, bot: str | None = None):
     """Signed ``ll-pilot-v1`` records from issue comments written by a bot.
     With the hand-over key the signature is checked and failures are dropped;
-    without it records are kept and marked unverified."""
+    without it records are kept and marked unverified. A record must name the
+    issue (and repository) it was read from, so a copy on another issue is
+    ignored; ``bot`` restricts records to the runtime's own App login."""
     records = []
     for comment in comments or []:
         user = comment.get("user") or {}
-        if user.get("type") != "Bot" and not str(user.get("login", "")).endswith("[bot]"):
+        login = str(user.get("login", ""))
+        if user.get("type") != "Bot" and not login.endswith("[bot]"):
+            continue
+        if bot and login != bot:
             continue
         match = ENVELOPE.fullmatch((comment.get("body") or "").strip())
         if not match:
@@ -211,6 +217,10 @@ def decode_journal(comments, key: bytes | None = None):
             continue
         if not isinstance(data, dict) or data.get("stage") not in FUNCTIONS:
             continue
+        if issue is not None and data.get("issue") != issue:
+            continue
+        if repo and str(data.get("repo") or "").lower() != repo.lower():
+            continue
         verified = None
         if key:
             mac = hmac.new(key, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
@@ -218,7 +228,7 @@ def decode_journal(comments, key: bytes | None = None):
                 continue
             verified = True
         records.append({
-            "comment": comment.get("id"), "ts": _iso(comment.get("created_at")),
+            "comment": comment.get("id") or "h" + hashlib.sha256(payload).hexdigest()[:16], "ts": _iso(comment.get("created_at")),
             "action": _safe(data.get("action"), 20), "stage": data["stage"],
             "function": FUNCTIONS[data["stage"]], "peer": _safe(data.get("peer"), 60),
             "vendor": _safe(data.get("vendor"), 40), "attempt": data.get("attempt"),
@@ -329,12 +339,14 @@ class Jarvis:
     def __init__(self, tower, events: EventLog, *, reader=None, writer: IssueWriter | None = None,
                  centre=None, handover_key: bytes | None = None, configured_models=(),
                  clock=time.time, poll_seconds=20, journal_limit=25, assistant=None,
-                 reader_kind="unavailable"):
+                 reader_kind="unavailable", bot_login=None):
         self.tower, self.events, self.reader, self.writer = tower, events, reader, writer
         self.centre, self.key, self.clock = centre, handover_key, clock
         self.poll_seconds, self.journal_limit = poll_seconds, journal_limit
         self.assistant = assistant
         self.reader_kind = reader_kind
+        self.bot = bot_login
+        self._pending_lock = threading.Lock()
         self.configured = {}
         for model in configured_models:
             vendor = model.split("/")[0].lower() if "/" in model else None
@@ -386,12 +398,13 @@ class Jarvis:
                 continue
             try:
                 comments = []
-                for page in range(1, 4):
+                for page in range(1, 11):
                     batch = self._repo_get(project, f"/issues/{task['number']}/comments?per_page=100&page={page}")
                     comments += batch or []
                     if len(batch or []) < 100:
                         break
-                records = decode_journal(comments, self.key)
+                records = decode_journal(comments, self.key, task["number"],
+                                         self.tower.projects.get(project), self.bot)
                 self._journal_cache[key] = (task.get("updated_at"), records)
                 out[task["number"]] = records
             except Exception:
@@ -467,6 +480,10 @@ class Jarvis:
             project_jobs = jobs.get(name)
             running_jobs = {j["issue"]: j for j in (project_jobs or []) if j["status"] in
                             ("in_progress", "queued") and j["issue"]}
+            finished_jobs = defaultdict(list)
+            for j in project_jobs or []:
+                if j["issue"] and j["completed"]:
+                    finished_jobs[j["issue"]].append(j["completed"])
             projects.append({
                 "id": f"project:{name}", "name": name, "repository": view.get("repository"),
                 "status": view.get("status"), "fetched_at": view.get("fetched_at"),
@@ -480,6 +497,10 @@ class Jarvis:
                 working = phase["state"] == "working" and phase["since"] and now - phase["since"] < ACTIVE_WINDOW
                 if phase["state"] == "working" and "needs-human" in t["labels"] and not job:
                     phase["state"], working = "halted", False
+                if (working and project_jobs is not None and not job and
+                        any(c >= (phase["since"] or 0) for c in finished_jobs.get(t["number"], []))):
+                    # The run that owned this stage has ended without an outcome record.
+                    phase["state"], working = "stalled", False
                 if phase["state"] == "working" and not working:
                     phase["state"] = "stalled"
                 node = {
@@ -595,7 +616,7 @@ class Jarvis:
                    if phase["rejections"] else "Runtime asked for a human")
             return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
         if phase["state"] == "stalled":
-            return {"level": "critical", "reason": "Stage started over 55 minutes ago with no outcome"}
+            return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
         if task["status"] == "failed":
             return {"level": "critical", "reason": "Retry limit reached"}
         if task["status"] == "awaiting approval":
@@ -732,12 +753,14 @@ class Jarvis:
     # -- actions -----------------------------------------------------------------
     def propose(self, action, summary):
         token = secrets.token_urlsafe(18)
-        self._pending = {k: v for k, v in self._pending.items() if v["expires"] > self.clock()}
-        self._pending[token] = {"action": action, "expires": self.clock() + 300, "summary": summary}
+        with self._pending_lock:
+            self._pending = {k: v for k, v in self._pending.items() if v["expires"] > self.clock()}
+            self._pending[token] = {"action": action, "expires": self.clock() + 300, "summary": summary}
         return {"token": token, "summary": summary, "kind": action["kind"]}
 
     def execute(self, token, reason=""):
-        pending = self._pending.pop(token or "", None)
+        with self._pending_lock:
+            pending = self._pending.pop(token or "", None)
         if not pending or pending["expires"] < self.clock():
             raise PermissionError("That confirmation has expired. Ask again.")
         action = pending["action"]
@@ -762,10 +785,18 @@ class Jarvis:
         if kind == "create_task":
             issue = self.writer.create(action["title"], action["body"], action["labels"])
             number = issue.get("number")
-            check = self.writer.issue(number)
-            labels = {l.get("name") for l in check.get("labels", [])}
+            try:
+                check = self.writer.issue(number)
+                labels = {l.get("name") for l in check.get("labels", [])}
+            except Exception:
+                check, labels = {}, set()
             if not set(action["labels"]) <= labels:
-                raise RuntimeError("The issue was created but its labels did not read back")
+                # Never invite a retry that would open a duplicate issue.
+                self._log_action(action, "created, labels unverified", number)
+                return {"ok": False, "number": number, "url": issue.get("html_url"),
+                        "message": f"Issue #{number} was created, but I could not confirm its labels "
+                                   "(agent-task, ready), so the queue may not pick it up. Check it on "
+                                   "GitHub rather than asking me again."}
             self._log_action(action, "done", number)
             return {"ok": True, "number": number, "url": check.get("html_url"),
                     "message": f"Created task #{number}, labelled {', '.join(sorted(labels))}. "

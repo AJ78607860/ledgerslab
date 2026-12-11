@@ -31,6 +31,7 @@ HOLD = {"hold", "needs-aj", "needs-human", "design:needed"}
 TASK_LABELS = {"agent-task", "ready", "building", "hold", "design:needed"}
 GOOD_CHECKS = {"success", "neutral", "skipped"}
 HEARTBEAT_TTL = 90
+STREAMS = threading.BoundedSemaphore(8)  # concurrent JARVIS event streams
 TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})"
@@ -660,7 +661,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 return False
             if self._signed_in():
                 return True
-            return centre.auth.check(self.headers.get("X-Admin-Token")) == "ok"
+            token = self.headers.get("X-Admin-Token")
+            # Only a presented token counts as an attempt, so polling cannot
+            # lock the administrator out of the control centre.
+            return bool(token) and centre.auth.check(token) == "ok"
 
         def _jarvis_get(self, parsed):
             if jarvis is None:
@@ -686,6 +690,14 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             return self._json(404, {"error": "not found"})
 
         def _stream(self):
+            if not STREAMS.acquire(blocking=False):
+                return self._json(503, {"error": "too many live streams"})
+            try:
+                return self._stream_events()
+            finally:
+                STREAMS.release()
+
+        def _stream_events(self):
             """Server-sent events: resumes after Last-Event-ID, closes after
             about a minute (the browser reconnects), heartbeats every 15 s."""
             try:
@@ -743,7 +755,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 body = json.loads(self._body(65536))
                 if not isinstance(body, dict):
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):
                 return self._json(400, {"error": "malformed request"})
             if path == "/api/jarvis/voice/speak":
                 if voice is None:
