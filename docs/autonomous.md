@@ -174,9 +174,12 @@ task's journal on the issue:
 - **Builder failover.** When the builder uses all 3 build attempts without a
   result, the build goes to a vendor that has not failed this task, at most
   twice per task (`MAX_FAILOVERS`). Before that, 30% of the task budget must
-  still be unspent and spendable this week. The new builder starts from the
-  same signed head, is told the signed reasons the earlier builders failed, and
-  the two other vendors still review it independently.
+  still be unspent and spendable this week. Before any signed build, the new
+  builder starts from the same empty head. After one (a revision round), it
+  starts afresh from `staging`, as a recruit does, so the stuck builder never
+  reviews its own commits. Either way it is told the signed reasons the earlier
+  builders failed, and no vendor whose signed build is in the head may review
+  it.
 - **Retired PRs.** When a recruited builder starts afresh, the branch is reset
   to `staging` and GitHub closes the old PR. That PR is retired, not a
   maintainer's decision: it no longer blocks the task, and the recruit opens a
