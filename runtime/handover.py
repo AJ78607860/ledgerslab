@@ -271,7 +271,8 @@ class Handover:
         self.failovers.append(event["vendor"])
         self._builder = event["vendor"]
         self.attempts[READY] = []
-        self.interrupted = False
+        # interrupted stays as it was: an unsigned push by the failed builder
+        # is still discarded by the interrupted-stage recovery.
 
     def can_recruit(self) -> bool:
         return self.exhausted and len(self.recruits) < MAX_RECRUITS

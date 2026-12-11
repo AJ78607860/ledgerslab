@@ -16,33 +16,31 @@ import tempfile
 from pathlib import Path
 
 PROTECTED_PREFIXES = (".git/", ".github/")
-# Ledger's Lab's own safeguards. Autonomous agents working on this repository
-# may change product features, but never the code that runs or tests the
-# runtime itself: an allow-list, so anything new or unlisted is protected.
-# Everything under runtime/ and tests/ is a safeguard except the feature files
-# below; so are test configuration, conftest.py anywhere, the rules and the
-# dependency lists. (Opt-in per workspace; other tenants' repositories differ.)
+# Ledger's Lab's own safeguards. In this repository autonomous agents may
+# write only what is listed here; every other path, including anything new or
+# unlisted, is a safeguard that only humans change. That covers all code that
+# runs with privileges: the runtime, the JARVIS and Tower servers and every
+# script or page served to the admin session (HTML can carry inline scripts),
+# test configuration, dependency lists and any Python file outside runtime/
+# and tests/, which could shadow a standard-library module such as hmac.
+# (Opt-in per workspace; other tenants' repositories differ.)
 AGENT_WRITABLE = (
-    re.compile(r"runtime/tower_assets/.+"), re.compile(r"runtime/overview\.py"),
-    re.compile(r"runtime/jarvis[\w-]*(\.\w+|/.+)"),
-    re.compile(r"tests/test_(tower|overview|jarvis)\w*\.py"),
+    re.compile(r"runtime/overview\.py"),                  # the read-only overview API
+    re.compile(r"runtime/tower_assets/[\w.-]+\.(css|png)"),  # styles and bitmaps (SVG can script)
+    re.compile(r"tests/test_(tower|overview)\w*\.py"),
+    re.compile(r"(?:[\w.-]+/)*[\w.-]+\.md"),               # documentation
 )
-GOVERNANCE_FILES = frozenset({
-    "AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md", "pytest.ini", "setup.cfg", "tox.ini",
-    "pyproject.toml", "sitecustomize.py", "usercustomize.py",
-})
+GOVERNANCE_FILES = frozenset({"AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md"})
 
 
 def is_safeguard(path: str) -> bool:
     """True for a path autonomous agents may not change in this repository."""
     path = path.strip("/")
-    name = path.rsplit("/", 1)[-1]
-    if (path in GOVERNANCE_FILES or name == "conftest.py" or name.endswith(".pth")
-            or (name.startswith("requirements") and name.endswith(".txt"))):
+    if path in GOVERNANCE_FILES or path.startswith(".") or "/." in path:
         return True
-    if path.startswith(("runtime/", "tests/")) or path in ("runtime", "tests"):
-        return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
-    return False
+    return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
+
+
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
 

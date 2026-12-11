@@ -194,18 +194,33 @@ task's journal on the issue:
 
 ## Safeguards agents cannot change
 
-Autonomous agents may change product features, but never the code that runs
-or tests the runtime itself. It is an allow-list: everything under `runtime/`
-and `tests/` is protected except the feature files listed in
-`AGENT_WRITABLE` in `runtime/workspace.py` (the Control Tower page assets,
-the overview module, JARVIS files and their tests), so anything new or
-unlisted, such as a new runtime module, is protected by default. Also
-protected anywhere: `conftest.py`, test configuration, `requirements*.txt`,
-`AGENTS.md` and the Founding Bible, as well as `.github/`. Writes to those
-paths are refused, and so is any commit that touches them, including renames
-away from them and files changed by test code. A test walks everything the
-paid runtime can import and fails if any of it is agent-writable. These files
-change only through human-authored pull requests.
+In this repository autonomous agents may write only what `AGENT_WRITABLE` in
+`runtime/workspace.py` lists:
+
+- Markdown documentation, except `AGENTS.md` and the Founding Bible;
+- the read-only overview API, `runtime/overview.py`;
+- Control Tower styles and bitmaps (`runtime/tower_assets/*.css`, `*.png`);
+- the tests for those (`tests/test_tower*.py`, `tests/test_overview*.py`).
+
+Everything else is protected, including anything new or unlisted:
+
+- the runtime;
+- the JARVIS and Tower servers;
+- every script, HTML page or SVG served to the admin session, since HTML and
+  SVG can carry scripts;
+- test configuration, `conftest.py` and dependency lists;
+- any Python file outside `runtime/` and `tests/`. A root `hmac.py` or
+  `json.py` would otherwise shadow the standard library.
+
+Writes to protected paths are refused, and so is any commit that touches
+them, including a rename away from one and a file changed by test code. The
+runtime also refuses to start when a file beside it shadows a
+standard-library module. A test walks everything the paid runtime imports and
+every file under `runtime/`, and fails if any of it is agent-writable beyond
+that list.
+
+Tasks that need protected files, such as a new script on `/tower`, need a
+human-authored pull request. Protected files change only that way.
 
 ## Stopping
 

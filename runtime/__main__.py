@@ -323,6 +323,10 @@ def cmd_dispatch(args) -> int:
             ensure_staging(gh, project.base_branch)
             project = dataclasses.replace(project, base_branch=STAGING)
             from .autonomous import finalise, why_ineligible
+            if _env_stop() or open_flag(gh, "team:stop"):
+                # A stop means no writes at all, not even bookkeeping.
+                _emit({"stopped": True})
+                return 0
             current = gh.get(f"{gh.base}/issues/{args.issue}")
             merged = finalise(gh, current, authors)
             if merged:

@@ -212,8 +212,16 @@ def merged_agent_pr(gh, issue: dict, trusted: set[int]) -> dict | None:
     owner = gh.repo.split("/")[0]
     prs = gh.get(f"{gh.base}/pulls?state=closed&head={owner}:agent/issue-{issue['number']}"
                   "&per_page=10")
-    return next((p for p in prs if p.get("merged_at")
-                 and (p.get("base") or {}).get("ref") in ("staging", "main")), None)
+    merged = [p for p in prs if p.get("merged_at")
+              and (p.get("base") or {}).get("ref") in ("staging", "main")]
+    if not merged:
+        return None
+    # A person reopening the task after the merge (say the change was reverted
+    # or found wrong) is a decision: never close it again over their head.
+    reopened = [e.get("created_at") or "" for e in _pages(gh, f"/issues/{issue['number']}/events")
+                if e.get("event") == "reopened"]
+    latest = max(merged, key=lambda p: p["merged_at"])
+    return None if reopened and max(reopened) >= latest["merged_at"] else latest
 
 
 def finalise(gh, issue: dict, trusted: set[int]) -> int | None:

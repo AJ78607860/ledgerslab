@@ -487,7 +487,7 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
         def __call__(self, method, url, headers, body, timeout):
             if "independent reviewer and improver" in body.decode() and self.turn == 0:
                 self.turn = -1  # write first, then the usual review script
-                text = json.dumps({"action": "write", "path": "runtime/tower_assets/extra.js", "content": "var y = 1;\n"})
+                text = json.dumps({"action": "write", "path": "runtime/tower_assets/extra.css", "content": "a { color: red; }\n"})
                 data = {"model": self.vendor + "/test-model",
                         "choices": [{"message": {"content": text}}],
                         "usage": {"prompt_tokens": 100, "completion_tokens": 30}}
@@ -795,11 +795,22 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      "runtime/tower.py",
                      "runtime/store.py", "runtime/new_module.py", "AGENTS.md",
                      "tests/test_autonomous.py", "tests/conftest.py", "docs/conftest.py",
-                     "requirements-dev.txt", "pytest.ini"):
+                     "requirements-dev.txt", "pytest.ini",
+                     # B1: anything that could shadow the standard library
+                     "hmac.py", "json.py", "subprocess/__init__.py", "newpkg/x.py", "x.pth",
+                     "docs/tool.py", "setup.cfg", "pyproject.toml", "sitecustomize.py",
+                     # B2: the JARVIS control plane and everything run in the admin session
+                     "runtime/jarvis.py", "runtime/jarvis_commands.py",
+                     "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
+                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/tower.js",
+                     "runtime/tower_assets/admin.html", "runtime/tower_assets/index.html",
+                     "runtime/tower_assets/jarvis-mark.svg",
+                     "tests/test_jarvis.py", ".env", "docs/.hidden.md"):
             with pytest.raises(WorkspaceError, match="safeguard"):
                 ws._path(path, write=True)
-        for path in ("runtime/tower_assets/app.js", "runtime/overview.py",
-                     "runtime/jarvis.html", "tests/test_overview.py", "docs/guide.md"):
+        for path in ("runtime/overview.py", "runtime/tower_assets/tower.css",
+                     "runtime/tower_assets/mark.png", "tests/test_overview.py",
+                     "docs/guide.md", "README.md"):
             ws._path(path, write=True)                      # product features stay writable
         # A file changed some other way (for example by test code) is refused at commit...
         (ws.root / "runtime").mkdir(exist_ok=True)
@@ -814,6 +825,25 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
         assert other.governance is None
     finally:
         other.remove()
+
+
+def test_the_runtime_refuses_to_run_beside_a_standard_library_shadow(tmp_path):
+    """B1: a root hmac.py would be imported by `python -m runtime` ahead of the
+    real module and defeat every signature check. The runtime refuses to start."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    shutil.copytree(Path("runtime"), tmp_path / "runtime",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / "hmac.py").write_text("print('SHADOW-HMAC-LOADED')\n"
+                                      "compare_digest = lambda a, b: True\n")
+    out = subprocess.run([sys.executable, "-B", "-m", "runtime", "--help"], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert out.returncode != 0 and "shadow the Python standard library: hmac.py" in out.stderr
+    (tmp_path / "hmac.py").unlink()
+    out = subprocess.run([sys.executable, "-B", "-m", "runtime", "--help"], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
 
 
 def test_a_move_away_from_a_safeguard_is_refused(remote):  # noqa: F811
@@ -872,6 +902,14 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
         todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
+    # The Tower and JARVIS servers and everything served to the admin session:
+    # of the runtime, only the overview API and static styles and images are
+    # agent-writable, and the paid runtime never imports the overview API.
+    writable = sorted(str(p) for p in root.rglob("*") if p.is_file()
+                      and "__pycache__" not in p.parts and not is_safeguard(str(p)))
+    assert all(p == "runtime/overview.py" or p.endswith((".css", ".png", ".md"))
+               for p in writable), writable
+    assert "overview" not in seen
 
 
 class Finishing(Queue):
@@ -909,6 +947,14 @@ def test_a_merged_agent_pr_closes_its_issue_whoever_merged_it():
                        ({**task(45), "labels": [{"name": "ready"}]}, {"45": merged})):
         other = Finishing([issue], prs=prs)
         assert finalise(other, issue, {TRUSTED}) is None and other.writes == []
+    # A person who reopens the task after the merge is never overruled...
+    reopened = Finishing([task(43, "needs-human")], prs={"43": merged}, events={43: [
+        {"event": "reopened", "created_at": "2026-12-11T09:00:00Z"}]})
+    assert finalise(reopened, reopened.issues[43], {TRUSTED}) is None and reopened.writes == []
+    # ...but a reopen before a later merge does not stop the later merge closing it.
+    earlier = Finishing([task(43)], prs={"43": merged}, events={43: [
+        {"event": "reopened", "created_at": "2026-12-11T08:00:00Z"}]})
+    assert finalise(earlier, earlier.issues[43], {TRUSTED}) == 46
 
 
 def test_the_runtime_may_only_clear_the_needs_human_label(remote):  # noqa: F811
