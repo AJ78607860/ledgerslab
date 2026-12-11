@@ -742,6 +742,8 @@ def test_the_queue_keeps_moving_without_relying_on_the_schedule():
     assert "  push:\n    branches: [main]" in text
     requeue = text.split("\n  requeue:\n", 1)[1]
     assert "needs.work.result == 'failure'" in requeue and "< 12" in requeue
+    assert "!cancelled()" in requeue and "'cancelled'" not in requeue  # cancel means stop
+    assert "group: ledgerslab-requeue\n      cancel-in-progress: true" in requeue
     assert "permissions:\n      actions: write" in requeue
     assert "secrets." not in requeue and "contents: write" not in requeue
     assert "gh workflow run ledgerslab.yml" in requeue and "--ref main" in requeue

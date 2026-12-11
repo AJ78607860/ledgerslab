@@ -177,17 +177,22 @@ jobs:
         run: python -m runtime --state "$RUNNER_TEMP/ledger.db" ledger-push
 
   # Retry without waiting for GitHub's best-effort schedule: when work did not
-  # all succeed (a gate refused, a stage failed within its bound, a run was
-  # cancelled) or work was deferred, sweep again after a pause. Bounded by the
+  # all succeed (a gate refused, a stage failed within its bound, a timeout)
+  # or work was deferred, sweep again after a pause. Bounded by the
   # chain count; idle or held queues are not requeued. Each sweep re-checks
   # every gate, stop switch and budget from scratch.
   requeue:
     needs: [discover, work]
+    # Not after a cancellation: cancelling a run is a stop, never a retry.
     if: >-
-      always() && needs.discover.result == 'success' &&
-      (needs.work.result == 'failure' || needs.work.result == 'cancelled' ||
+      !cancelled() && needs.discover.result == 'success' &&
+      (needs.work.result == 'failure' ||
        (needs.discover.outputs.deferred != '' && needs.discover.outputs.deferred != '0')) &&
       fromJSON(github.event.inputs.chain || '0') < 12
+    # At most one requeue is ever pending, however many runs ask for one.
+    concurrency:
+      group: ledgerslab-requeue
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
