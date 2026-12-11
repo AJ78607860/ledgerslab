@@ -58,6 +58,7 @@ def pending(handoff) -> bool:
     decide who builds, never replace work already in the cycle."""
     return (handoff.competition is None and handoff.head is None and not handoff.round
             and not handoff.recruits and not handoff.rejected
+            and not handoff.failovers and not handoff.failures
             and not any(handoff.attempts.values()))
 
 
