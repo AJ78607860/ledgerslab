@@ -182,8 +182,16 @@ def cmd_serve(args) -> int:
         _emit({"error": "LEDGERSLAB_WEBHOOK_SECRET not configured"})
         return 2
     store = _store(args)
+    tenants = stores = None
+    if args.multi_tenant:
+        from .tenancy import TenantStores, registry_from_env
+        if args.peers != "none":
+            _emit({"error": "--multi-tenant queues events per tenant; use --peers none"})
+            return 2
+        tenants, stores = registry_from_env(), TenantStores(_tenant_root())
     disp = Dispatcher(store, team(args.peers_count)) if args.peers == "simulated" else None
-    server = WebhookServer(store, disp, secret, args.host, args.port)
+    server = WebhookServer(store, disp, secret, args.host, args.port, tenants=tenants,
+                           store_for=stores.get if stores else None)
     logging.getLogger("ledgerslab").info("listening on %s:%s (peers=%s)", args.host,
                                          server.port, args.peers)
     try:
@@ -712,6 +720,9 @@ def main(argv=None) -> int:
     s.add_argument("--peers", choices=("none", "simulated"), default="none",
                    help="none queues events only; simulated uses fake workers")
     s.add_argument("--peers-count", type=int, default=5)
+    s.add_argument("--multi-tenant", action="store_true",
+                   default=os.environ.get("LEDGERSLAB_MULTI_TENANT", "").lower() == "true",
+                   help="GitHub App installations as isolated tenants (LEDGERSLAB_TENANT_ROOT)")
     s.set_defaults(fn=cmd_serve)
     sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
         fn=cmd_recon)

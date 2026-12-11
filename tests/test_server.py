@@ -75,3 +75,33 @@ def test_malformed_and_unknown_requests():
             assert e.code == 404
     finally:
         server.stop()
+
+
+def test_multi_tenant_server_routes_installations_and_isolates_events(tmp_path):
+    import pytest
+    from runtime.tenancy import TenantRegistry, TenantStores
+    reg, stores = TenantRegistry(), TenantStores(str(tmp_path))
+    with pytest.raises(ValueError):
+        WebhookServer(Store(), Dispatcher(Store(), team(1)), SECRET, port=0, tenants=reg,
+                      store_for=stores.get)
+    server = WebhookServer(Store(), None, SECRET, port=0, tenants=reg, store_for=stores.get)
+    server.start()
+    try:
+        port = server.port
+        assert post(port, "i1", "installation", {
+            "action": "created", "repositories": [{"full_name": "home-org/app"}],
+            "installation": {"id": 7, "account": {"login": "home-org",
+                                                  "type": "Organization"}}}) == 202
+        assert reg.tenant(7).repositories == ("home-org/app",)
+        issue = {"number": 3, "labels": [{"name": "ready"}], "body": ""}
+        assert post(port, "e1", "issues", {"action": "opened", "installation": {"id": 8},
+                                           "repository": {"full_name": "home-org/app"},
+                                           "issue": issue}) == 200
+        assert post(port, "e2", "issues", {"action": "opened", "installation": {"id": 7},
+                                           "repository": {"full_name": "home-org/app"},
+                                           "issue": issue}) == 202
+        assert stores.get(7, "home-org/app").task("issue#3").stage == "ready"
+        assert server.store.tasks() == []
+    finally:
+        server.httpd.shutdown()
+        server.httpd.server_close()

@@ -65,14 +65,21 @@ def make_handler(receiver: EventReceiver, store: Store):
 
 class WebhookServer:
     def __init__(self, store: Store, dispatcher: Dispatcher | None, secret: bytes,
-                 host: str = "127.0.0.1", port: int = 8080):
+                 host: str = "127.0.0.1", port: int = 8080, tenants=None, store_for=None):
+        """With ``tenants`` (a ``TenantRegistry``) the server is multi-tenant:
+        installation webhooks connect, change and revoke customers, and each
+        repository event goes only to that tenant's own store via
+        ``store_for``. ``store`` then only deduplicates deliveries."""
+        if tenants is not None and dispatcher is not None:
+            raise ValueError("multi-tenant mode queues events only; run no shared dispatcher")
         self.store, self.dispatcher = store, dispatcher
         self.loop: asyncio.AbstractEventLoop | None = None
 
         def wake():
             if self.dispatcher is not None and self.loop is not None:
                 self.loop.call_soon_threadsafe(self.dispatcher.wake)
-        self.receiver = EventReceiver(store, secret, wake=wake)
+        self.receiver = EventReceiver(store, secret, wake=wake, tenants=tenants,
+                                      store_for=store_for)
         self.httpd = ThreadingHTTPServer((host, port), make_handler(self.receiver, store))
         self.thread: threading.Thread | None = None
 
