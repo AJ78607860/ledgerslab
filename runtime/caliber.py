@@ -92,11 +92,14 @@ class Conventions:
     ``claim`` marks work Ledger's Lab has taken so the repository's other
     peers leave it alone; ``handoff`` is the label that hands verified work
     to the repository's own merger; ``peer`` names Ledger's Lab in step
-    comments; ``template`` is the repository's pull request template."""
+    comments; ``template`` is the repository's pull request template;
+    ``human_gate`` are labels added with the hand-off that stop the
+    repository's merger until a named person approves."""
     claim: str = "working:ledgerslab"
     handoff: str = "cto:final"
     peer: str = "ledgerslab"
     template: str | None = None
+    human_gate: tuple[str, ...] = ()
 
 
 DEPENDS_LINE = re.compile(r"^\W*depends(?:\s+also)?\s+on\b(.*)$", re.I | re.M)
@@ -532,8 +535,11 @@ def handoff(gh: WriteClient, task: TaskRef, conv: Conventions) -> None:
         "Did: built, independently improved and independently verified by three different "
         "model vendors; repository CI is green on this exact commit.\n"
         "Unsure of: see the reviewers' notes above.\n"
-        f"Next: `{conv.handoff}` for the merger. Ledger's Lab never merges here.")})
-    gh.write("POST", f"/issues/{pr}/labels", {"labels": [conv.handoff]})
+        f"Next: `{conv.handoff}` for the merger"
+        + (f", held by {', '.join(f'`{g}`' for g in conv.human_gate)} until the repository "
+           "owner approves it" if conv.human_gate else "")
+        + ". Ledger's Lab never merges here.")})
+    gh.write("POST", f"/issues/{pr}/labels", {"labels": [conv.handoff, *conv.human_gate]})
     if conv.claim in labels:
         gh.write("DELETE", f"/issues/{pr}/labels/{quote(conv.claim, safe='')}", {})
 

@@ -276,7 +276,9 @@ def cmd_agent(args) -> int:
                                "application/vnd.github.raw+json")
     except AppAuthError:
         template = None
-    conv = Conventions(template=template)
+    # AJ, 11 Dec 2026: Ledger's Lab work for Caliber waits for AJ's own
+    # approval; `needs-aj` stops Caliber's merger until AJ clears it.
+    conv = Conventions(template=template, human_gate=("needs-aj",))
     if args.issue is not None:
         mine = [args.issue]
         out["queue"] = {"tasks": 1}
@@ -810,7 +812,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
     s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
-    s.add_argument("--issue", type=int, help="advance this agent-task issue only")
+    s.add_argument("--issue", type=int, help="advance this agent-task issue only (a person picked it, so discovery's trusted-author and claim checks are skipped)")
     s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
     s.add_argument("--slot", type=int, default=0, help="queue mode: this slot (0-based)")
     s.add_argument("--time-budget", type=int, default=4200,

@@ -124,6 +124,11 @@ def test_handoff_labels_final_stage_and_releases_only_our_claim():
     assert repo.writes[1][2] == {"labels": ["cto:final"]}
     assert repo.writes[0][2]["body"].startswith("**ledgerslab, step: finish check**")
     repo.writes.clear()
+    repo.labels_on[9] = ["working:ledgerslab"]
+    handoff(repo, task, Conventions(human_gate=("needs-aj",)))
+    assert repo.writes[1][2] == {"labels": ["cto:final", "needs-aj"]}
+    assert "held by `needs-aj`" in repo.writes[0][2]["body"]
+    repo.writes.clear()
     repo.labels_on[9] = ["cto:final"]
     handoff(repo, task, Conventions())
     assert repo.writes == []
@@ -143,3 +148,10 @@ def test_write_client_may_delete_only_its_own_claim_label():
             gh.write("DELETE", rel, {})
     assert len(sent) == 1
     assert json.dumps(sent)  # nothing else was sent
+
+
+def test_caliber_runs_hand_off_behind_aj_approval():
+    # AJ, 11 Dec 2026: nothing Ledger's Lab builds for Caliber merges until AJ approves.
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "runtime/__main__.py").read_text()
+    assert 'Conventions(template=template, human_gate=("needs-aj",))' in src
