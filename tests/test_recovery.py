@@ -103,7 +103,7 @@ def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, mon
     give_up = {"action": "abandon", "reason": "cannot"}
     scripts = {  # issue 7: anthropic builds first, and gives up every time
         "anthropic": [give_up] * MAX_ATTEMPTS + [tests, passed],
-        "google": [{"action": "write", "path": "runtime/overview.py", "content": "X = 5\n"},
+        "google": [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
                    tests, {"action": "finish", "summary": "Done"}],
         "openai": [tests, passed],
     }
@@ -112,7 +112,7 @@ def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, mon
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     reserved = []
 
     def advance(budget_ok=True):
@@ -133,7 +133,7 @@ def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, mon
     assert any("handed the build to `google`" in c["body"] and "abandoned" in c["body"]
                for c in api.comments[7])
     # The failed builder may review the replacement's work; it wrote none of it.
-    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 5"
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 5"
     assert all(not queue for queue in scripts.values())
     # The replacement is told, from the signed journal, why the first builder failed.
     briefs = [body for vendor, body in seen if vendor == "google" and "EARLIER BUILDERS" in body]

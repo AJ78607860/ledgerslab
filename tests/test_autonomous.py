@@ -211,7 +211,7 @@ class Model:
         building = "You are the builder" in body.decode()
         if self.turn == 0:
             self.roles.append((self.vendor, "build" if building else "review"))
-        actions = ([{"action": "write", "path": "runtime/overview.py", "content": "X = 1\n"},
+        actions = ([{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"},
                     {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
                    if building else
                    [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
@@ -288,7 +288,7 @@ def cycle(api, remote, monkeypatch, project, gh=None):  # noqa: F811
     for provider in providers:
         provider.transport = Model(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     out = advance_pilot(gh or writer(api), lambda: providers, store, LOGIN, project, 7,
                         task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
@@ -410,9 +410,9 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
     tests = {"action": "run_tests"}
     passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
     scripts = {  # issue 7: anthropic builds, google improves, openai verifies
-        "anthropic": [{"action": "write", "path": "runtime/overview.py", "content": "X = 1\n"}, tests,
+        "anthropic": [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"}, tests,
                       {"action": "finish", "summary": "Done"},
-                      {"action": "write", "path": "runtime/overview.py", "content": "X = 2\n"}, tests,
+                      {"action": "write", "path": "docs/notes.md", "content": "X = 2\n"}, tests,
                       {"action": "finish", "summary": "Fixed the value"}],
         "google": [tests, passed, tests, passed],
         "openai": [tests, {"action": "verdict", "verdict": "reject",
@@ -423,7 +423,7 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
                         7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
@@ -438,7 +438,7 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
     assert all(not queue for queue in scripts.values())  # every scripted step was used
     revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
     assert revision and "X must be 2, not 1" in revision[0]
-    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 2"
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 2"
 
 
 def test_rounds_are_bounded_and_never_skip_a_failed_review():
@@ -502,7 +502,7 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
         cls = Improver if provider.vendor == "google" else Model
         provider.transport = cls(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     project = replace(PROJECT, base_branch=STAGING)
     run = lambda: advance_pilot(gh, lambda: providers, store, LOGIN, project, 7,  # noqa: E731
                                 task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
@@ -641,7 +641,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     reject = {"action": "verdict", "verdict": "reject", "summary": "X must be 2"}
 
     def build(value):
-        return [{"action": "write", "path": "runtime/overview.py", "content": f"X = {value}\n"},
+        return [{"action": "write", "path": "docs/notes.md", "content": f"X = {value}\n"},
                 tests, {"action": "finish", "summary": "Done"}]
     scripts = {  # issue 7: anthropic builds, google improves, openai verifies and rejects
         "anthropic": build(1) + build(3) + build(4) + [tests, passed],
@@ -653,7 +653,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     reserved = []
 
     def advance(budget_ok):
@@ -677,7 +677,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     assert all(not queue for queue in scripts.values())
     brief = [body for vendor, body in seen if vendor == "openai" and "REVISION" in body]
     assert any("Round 3: review:2 by openai: X must be 2" in body for body in brief)
-    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 2"
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 2"
     # The recruit started afresh from the base: none of the stuck builder's
     # rejected code is on the branch that anthropic (now a reviewer) passed.
     history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
@@ -805,10 +805,12 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      "runtime/tower_assets/jarvis.js", "runtime/tower_assets/tower.js",
                      "runtime/tower_assets/admin.html", "runtime/tower_assets/index.html",
                      "runtime/tower_assets/jarvis-mark.svg",
-                     "tests/test_jarvis.py", ".env", "docs/.hidden.md"):
+                     "tests/test_jarvis.py", ".env", "docs/.hidden.md",
+                     # B3: the overview API runs inside the Tower server process
+                     "runtime/overview.py", "CLAUDE.md", "CONTRIBUTING.md"):
             with pytest.raises(WorkspaceError, match="safeguard"):
                 ws._path(path, write=True)
-        for path in ("runtime/overview.py", "runtime/tower_assets/tower.css",
+        for path in ("runtime/tower_assets/tower.css",
                      "runtime/tower_assets/mark.png", "tests/test_overview.py",
                      "docs/guide.md", "README.md"):
             ws._path(path, write=True)                      # product features stay writable
@@ -907,9 +909,7 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
     # agent-writable, and the paid runtime never imports the overview API.
     writable = sorted(str(p) for p in root.rglob("*") if p.is_file()
                       and "__pycache__" not in p.parts and not is_safeguard(str(p)))
-    assert all(p == "runtime/overview.py" or p.endswith((".css", ".png", ".md"))
-               for p in writable), writable
-    assert "overview" not in seen
+    assert all(p.endswith((".css", ".png", ".md")) for p in writable), writable
 
 
 class Finishing(Queue):

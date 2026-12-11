@@ -25,12 +25,13 @@ PROTECTED_PREFIXES = (".git/", ".github/")
 # and tests/, which could shadow a standard-library module such as hmac.
 # (Opt-in per workspace; other tenants' repositories differ.)
 AGENT_WRITABLE = (
-    re.compile(r"runtime/overview\.py"),                  # the read-only overview API
     re.compile(r"runtime/tower_assets/[\w.-]+\.(css|png)"),  # styles and bitmaps (SVG can script)
     re.compile(r"tests/test_(tower|overview)\w*\.py"),
     re.compile(r"(?:[\w.-]+/)*[\w.-]+\.md"),               # documentation
 )
-GOVERNANCE_FILES = frozenset({"AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md"})
+# Rules and instruction files that agents or tools read as guidance.
+GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md",
+                              "docs/AGENTIC_PLATFORM_VISION.md"})
 
 
 def is_safeguard(path: str) -> bool:

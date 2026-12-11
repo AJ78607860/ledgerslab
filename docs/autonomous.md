@@ -197,14 +197,15 @@ task's journal on the issue:
 In this repository autonomous agents may write only what `AGENT_WRITABLE` in
 `runtime/workspace.py` lists:
 
-- Markdown documentation, except `AGENTS.md` and the Founding Bible;
-- the read-only overview API, `runtime/overview.py`;
+- Markdown documentation, except instruction files (`AGENTS.md`, `CLAUDE.md`,
+  `GEMINI.md`, `CONTRIBUTING.md`) and the Founding Bible;
 - Control Tower styles and bitmaps (`runtime/tower_assets/*.css`, `*.png`);
 - the tests for those (`tests/test_tower*.py`, `tests/test_overview*.py`).
 
 Everything else is protected, including anything new or unlisted:
 
-- the runtime;
+- the runtime, including `runtime/overview.py`, which runs inside the Tower
+  server process;
 - the JARVIS and Tower servers;
 - every script, HTML page or SVG served to the admin session, since HTML and
   SVG can carry scripts;
@@ -219,8 +220,9 @@ standard-library module. A test walks everything the paid runtime imports and
 every file under `runtime/`, and fails if any of it is agent-writable beyond
 that list.
 
-Tasks that need protected files, such as a new script on `/tower`, need a
-human-authored pull request. Protected files change only that way.
+Tasks that need protected files, such as a change to the overview API or a
+new script on `/tower`, need a human-authored pull request. `README.md` stays
+writable but is given to agents as untrusted text. Protected files change only that way.
 
 ## Stopping
 
