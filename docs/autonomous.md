@@ -150,14 +150,18 @@ checks these properties.
 
 ## Safeguards agents cannot change
 
-Autonomous agents may change any code in this repository except
-`.github/` and Ledger's Lab's own safeguards: `AGENTS.md`, the Founding Bible,
-`requirements.txt`, the runtime modules that hold the gates, budgets, journal,
-write allow-list, recruitment, memory and kill switches, and the tests that pin
-them (the list is `GOVERNANCE_PATHS` in `runtime/workspace.py`). Writes to
-those paths are refused, and a commit containing them is refused even if a
-file was changed some other way. They change only through human-authored pull
-requests.
+Autonomous agents may change product features, but never the code that runs
+or tests the runtime itself. It is an allow-list: everything under `runtime/`
+and `tests/` is protected except the feature files listed in
+`AGENT_WRITABLE` in `runtime/workspace.py` (the Control Tower page assets,
+the overview module, JARVIS files and their tests), so anything new or
+unlisted, such as a new runtime module, is protected by default. Also
+protected anywhere: `conftest.py`, test configuration, `requirements*.txt`,
+`AGENTS.md` and the Founding Bible, as well as `.github/`. Writes to those
+paths are refused, and so is any commit that touches them, including renames
+away from them and files changed by test code. A test walks everything the
+paid runtime can import and fails if any of it is agent-writable. These files
+change only through human-authored pull requests.
 
 ## Stopping
 

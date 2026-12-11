@@ -203,6 +203,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHAIN: ${{ github.event.inputs.chain || '0' }}
         run: |
+          [[ "$CHAIN" =~ ^[0-9]{1,2}$ ]] || { echo "invalid chain"; exit 1; }
           NEXT=$((CHAIN + 1))
           sleep 1200
           gh workflow run ledgerslab.yml --repo "$GITHUB_REPOSITORY" --ref main -f chain="$NEXT"

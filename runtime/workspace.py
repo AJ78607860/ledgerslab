@@ -8,6 +8,7 @@ or the remote URL, and command output is masked before it is returned.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -16,20 +17,32 @@ from pathlib import Path
 
 PROTECTED_PREFIXES = (".git/", ".github/")
 # Ledger's Lab's own safeguards. Autonomous agents working on this repository
-# may not change them: the rules, gates, budgets, journal, write allow-list,
-# kill switches and the tests that pin them change only through human-authored
-# pull requests. (Opt-in per workspace; other tenants' repositories differ.)
-GOVERNANCE_PATHS = (
-    "AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md", "requirements.txt",
-    "runtime/agent.py", "runtime/autonomous.py", "runtime/budget.py", "runtime/control.py",
-    "runtime/github_app.py", "runtime/handover.py", "runtime/live_pilot.py",
-    "runtime/memory.py", "runtime/pilot_gates.py", "runtime/pilot_spend.py",
-    "runtime/providers.py", "runtime/tenancy.py", "runtime/workforce.py",
-    "runtime/workspace.py", "runtime/caliber.py",
-    "tests/test_autonomous.py", "tests/test_live_pilot.py", "tests/test_pilot.py",
-    "tests/test_caliber_agent.py", "tests/test_control.py", "tests/test_github_app.py",
-    "tests/test_hygiene.py", "tests/test_providers.py", "tests/test_tenancy.py",
+# may change product features, but never the code that runs or tests the
+# runtime itself: an allow-list, so anything new or unlisted is protected.
+# Everything under runtime/ and tests/ is a safeguard except the feature files
+# below; so are test configuration, conftest.py anywhere, the rules and the
+# dependency lists. (Opt-in per workspace; other tenants' repositories differ.)
+AGENT_WRITABLE = (
+    re.compile(r"runtime/tower_assets/.+"), re.compile(r"runtime/overview\.py"),
+    re.compile(r"runtime/jarvis[\w-]*(\.\w+|/.+)"),
+    re.compile(r"tests/test_(tower|overview|jarvis)\w*\.py"),
 )
+GOVERNANCE_FILES = frozenset({
+    "AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md", "pytest.ini", "setup.cfg", "tox.ini",
+    "pyproject.toml", "sitecustomize.py", "usercustomize.py",
+})
+
+
+def is_safeguard(path: str) -> bool:
+    """True for a path autonomous agents may not change in this repository."""
+    path = path.strip("/")
+    name = path.rsplit("/", 1)[-1]
+    if (path in GOVERNANCE_FILES or name == "conftest.py" or name.endswith(".pth")
+            or (name.startswith("requirements") and name.endswith(".txt"))):
+        return True
+    if path.startswith(("runtime/", "tests/")) or path in ("runtime", "tests"):
+        return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
+    return False
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
 
@@ -46,7 +59,7 @@ class Workspace:
         self.auth_header = auth_header
         self.test_image: str | None = None
         self.pilot_docs_only = False
-        self.governance: tuple = ()  # paths agents may read but never change
+        self.governance = None  # predicate: paths agents may read but never change
 
     # -- process helpers --------------------------------------------------
     def mask(self, text: str) -> str:
@@ -101,7 +114,7 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
-        if write and relp.rstrip("/") in self.governance:
+        if write and self.governance and self.governance(relp.rstrip("/")):
             raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it")
         if write and self.pilot_docs_only and not self._pilot_path(relp):
             raise WorkspaceError("pilot writes are restricted to Markdown under docs/")
@@ -211,12 +224,15 @@ class Workspace:
                         expected_head: str | None = None, before_push=None) -> str:
         self._git("checkout", "-B", branch)
         self._git("add", "-A")
-        staged = self._git("diff", "--cached", "--name-only", "-z").split("\0")
+        # --no-renames: a move away from a protected path shows both paths.
+        staged = self._git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
         staged = [path for path in staged if path]
         if any(f.startswith(PROTECTED_PREFIXES) for f in staged):
             raise WorkspaceError("refusing to commit protected paths")
-        if any(path in self.governance for path in staged):
-            raise WorkspaceError("refusing to commit a Ledger's Lab safeguard")
+        blocked = [path for path in staged if self.governance and self.governance(path)]
+        if blocked:
+            raise WorkspaceError("refusing to commit a Ledger's Lab safeguard: "
+                                 + ", ".join(blocked[:5]))
         if self.pilot_docs_only and any(not self._pilot_path(path) for path in staged):
             raise WorkspaceError("refusing to commit outside approved pilot paths")
         if expected_head and self.head() != expected_head:
