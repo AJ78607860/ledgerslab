@@ -114,7 +114,8 @@ class FakeRepoAPI:
             n = int(parts[2])
             if method == "POST":
                 self.comments.setdefault(n, []).append(
-                    {"user": {"login": LOGIN, "type": "Bot"}, "body": data["body"],
+                    {"id": 9000 + sum(map(len, self.comments.values())),
+                     "user": {"login": LOGIN, "type": "Bot"}, "body": data["body"],
                      "created_at": self.ts()})
                 return 201, b"{}"
             return 200, json.dumps(self.comments.get(n, [])).encode()

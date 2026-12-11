@@ -58,6 +58,8 @@ class PilotRunner(TaskRunner):
     revision: str | None = None  # findings when a rejected change is being revised
     rounds: int = 1
     attacks: list = []  # red-team tests that broke earlier versions (signed)
+    memory = None             # collective memory (autonomous mode)
+    history: list = []        # signed rejections of this task so far
     sleep = staticmethod(time.sleep)
     revision_branch: str | None = None
 
@@ -88,6 +90,16 @@ class PilotRunner(TaskRunner):
                           "Check that these findings are resolved, as well as the task itself."))
             if mode == "build" and self.attacks:
                 brief += "\n\n" + model_text(redteam.brief(self.attacks))
+        if self.memory is not None and mode == "build":
+            try:
+                from .memory import brief as lessons_brief
+                used = self.memory.relevant(f"{task.title}\n{task.body}")
+                if used:
+                    brief += "\n\n" + model_text(lessons_brief(used))
+                    self.lessons_used = sorted({*getattr(self, "lessons_used", []),
+                                                *(f"#{x.evidence.get('issue')}" for x in used)})
+            except (AppAuthError, ValueError, KeyError):
+                pass  # memory is advisory: never block work on it
         if self.earlier_failures and mode == "build":
             # Runtime codes from the signed journal, never model text.
             brief += ("\n\nEARLIER BUILDERS: other models could not finish this build. "
@@ -232,8 +244,11 @@ class PilotRunner(TaskRunner):
                                      before_push=lambda: self.check_live(task, job))
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
-        self.journal.write({**self.intent, "action": "passed", "result": sha, "tests_passed": True,
-                            "usd": round(outcome.cost_usd or 0.0, 6)})
+        record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
+                  "usd": round(outcome.cost_usd or 0.0, 6)}
+        if job.stage == READY and getattr(self, "lessons_used", None):
+            record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
+        self.journal.write(record)
         if task.pr and job.stage != READY:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
                 "event": "COMMENT", "commit_id": sha,
@@ -272,11 +287,36 @@ class PilotRunner(TaskRunner):
                   "rejection comments on the PR." if self.rounds > 1 else "")
         self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
             f"Merged into `{self.base_branch}` in #{number} after an independent build, review, "
-            f"verification and CI at `{head}`.{rounds} It reaches production when a maintainer "
-            "merges the staging promotion PR.")})
+            f"verification and CI at `{head}`.{rounds}{self._lessons_note()} It reaches "
+            "production when a maintainer merges the staging promotion PR.")})
         self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
                                                          "state_reason": "completed"})
         ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
+        self.learn(task, head, number)
+
+    def _lessons_note(self) -> str:
+        used = getattr(self, "lessons_used", None)
+        return (" The builder was given confirmed lessons from " + ", ".join(used) + "."
+                if used else "")
+
+    def learn(self, task, head, number):
+        """Corrections that passed independent review and CI become candidate lessons;
+        only a trusted person's thumbs-up validates one."""
+        if self.memory is None or not self.history:
+            return
+        from .memory import lessons_from_corrections
+        try:
+            files = [f["filename"] for f in self.gh.get(
+                f"{self.gh.base}/pulls/{number}/files?per_page=100")]
+            for lesson in lessons_from_corrections(
+                    self.history, issue=task.issue, pr=number, title=task.title, merged=head,
+                    files=files, rounds=self.rounds):
+                recorded = self.memory.record(lesson)
+                self.events.append({"stage": "learn",
+                                    "status": "candidate recorded" if recorded else "not recorded",
+                                    "vendor": lesson.evidence.get("rejected_by")})
+        except (AppAuthError, KeyError, TypeError):
+            self.events.append({"stage": "learn", "status": "error"})
 
     def handoff_to_human(self, task, head):
         path = f"/issues/{task.pr['number']}/comments"
@@ -489,6 +529,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
         runner.staging = project.base_branch == STAGING
+        if runner.staging:
+            from .memory import Memory
+            runner.memory = Memory(gh, login, secret, trusted=authors)
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
@@ -564,6 +607,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
         runner.attacks = handoff.attacks
+        runner.history = handoff.history
         current = branch_head(gh, task.branch)
         if (handoff.discarded and current == handoff.discarded and autonomous
                 and runner.staging and not handoff.touches):
