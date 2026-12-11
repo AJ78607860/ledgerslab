@@ -33,7 +33,14 @@ PROTOCOL = """Reply with exactly ONE JSON object per turn and nothing else. Acti
 {"action":"search","pattern":"regex","path":"dir"}
 {"action":"run_tests"}
 %s
-The runtime replies with the result. Keep files small per write."""
+The runtime replies with the result. Keep files small per write.
+You have at most %d turns in total and every reply uses one. Read only what the task
+needs, write the change early, and finish (or abandon) before the turns run out: work
+that is not written when the turns run out is lost."""
+
+DOCS_ONLY = """Write scope for this task (enforced by the runtime): only Markdown files under docs/
+can be written. Do not add tests or change code; the runtime still runs the existing test
+suite before accepting a finish."""
 
 WRITE_ACTIONS = """{"action":"write","path":"file","content":"full new content"}
 {"action":"replace","path":"file","old":"exact unique text","new":"replacement"}"""
@@ -133,7 +140,9 @@ class Agent:
 
     def system(self, mode: str) -> str:
         actions = (WRITE_ACTIONS + "\n" if mode != "verify" else "") + FINISH[mode]
-        return f"{ROLE[mode]}\n\n{RULES}\n\n{PROTOCOL % actions}"
+        scope = (f"\n\n{DOCS_ONLY}" if mode != "verify"
+                 and getattr(self.ws, "pilot_docs_only", False) else "")
+        return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
 
     def _run_tests(self) -> tuple[bool, str]:
         code, out = self.ws.run(self.test_command)

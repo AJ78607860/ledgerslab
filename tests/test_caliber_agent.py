@@ -430,3 +430,23 @@ def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
         assert agent.action_counts(o) == {"list": 1, "invalid": 4}
     finally:
         ws.remove()
+
+
+class _NoModel:
+    name, vendor, model = "fake", "fake", "fake"
+
+
+def test_system_prompt_states_the_turn_budget_and_docs_only_scope(remote):
+    """Advance run 48678705961 explored for all its turns: the builder was not
+    told its turn limit, nor that the pilot may only write Markdown under docs/
+    while the rules asked it to add tests."""
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        build = Agent(_NoModel(), ws, "true", max_steps=12).system("build")
+        assert "at most 12 turns" in build and "docs/" not in build
+        ws.pilot_docs_only = True
+        build = Agent(_NoModel(), ws, "true", max_steps=12).system("build")
+        assert "only Markdown files under docs/" in build and "Do not add tests" in build
+        assert "docs/" not in Agent(_NoModel(), ws, "true").system("verify")
+    finally:
+        ws.remove()
