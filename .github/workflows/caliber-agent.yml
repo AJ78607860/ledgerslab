@@ -1,8 +1,12 @@
 name: caliber-agent
 
-# Advances the single Caliber issue labelled `agent-task`: build, independent
-# improvement, final verification (three different model vendors), CI wait,
-# then handoff to a human for merge. Each run is one bounded pass.
+# Works through every eligible Caliber issue labelled `agent-task` and `ready`
+# (trusted author, not held, claimed by Ledger's Lab or nobody, dependencies
+# merged): build, independent improvement, final verification (three
+# different model vendors), CI wait. Verified work is handed to Caliber's own
+# merger with `cto:final`; Ledger's Lab never merges into ledger/core.
+# Tasks are worked one after another in a single job, so every spend
+# reservation sees the same usage ledger and caps hold; each run is bounded.
 # Logs contain stages, vendors, booleans, counts and costs only.
 #
 # Stays skipped until a human sets LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true
@@ -56,6 +60,8 @@ jobs:
       LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
       GITHUB_TOKEN: ${{ github.token }}
       LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+      LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+      LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
       LEDGERSLAB_PAID_CALLS: enabled
     steps:
       - uses: actions/checkout@v5
@@ -72,7 +78,7 @@ jobs:
       - name: Advance the agent task
         run: |
           rc=0
-          python -m runtime --state ledger.db agent > report.json || rc=$?
+          python -m runtime --state ledger.db agent --slots 1 > report.json || rc=$?
           python -m runtime.annotate report.json
           exit $rc
       # Send the usage ledger to the hosted Control Tower (rows already

@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import time
+from urllib.parse import quote
 
 from .budget import Budget, BudgetPolicy, BudgetRefused
 from .github_app import AppAuthError, GitHubApp, verify_readonly
@@ -246,16 +247,66 @@ def cmd_agent(args) -> int:
         if p.name == "anthropic":
             p.effort = "medium"
     out["provider_limits"], _ = _limit_guard(providers)
-    try:
-        out.update(advance(gh, providers, store, login, f"https://github.com/{repo}.git",
-                           max_steps=args.max_steps, ci_timeout=args.ci_timeout))
-    except AppAuthError as exc:
-        out["error"] = str(exc)
-        _emit({**out, "usage": budget.usage_report()})
+    if args.slots is not None and args.slots != 1:
+        # Spend reservations live in this job's own ledger.db, so parallel
+        # jobs could each reserve against the whole cap. Serial until the
+        # ledger is shared.
+        _emit({**out, "error": "parallel slots are disabled: the spend ledger is per job"})
         return 2
-    out["usage"] = budget.usage_report()
+    if args.slots is None and args.issue is None:
+        # Original single-task mode: exactly one open agent-task issue.
+        try:
+            out.update(advance(gh, providers, store, login, f"https://github.com/{repo}.git",
+                               max_steps=args.max_steps, ci_timeout=args.ci_timeout))
+        except AppAuthError as exc:
+            out["error"] = str(exc)
+            _emit({**out, "usage": budget.usage_report()})
+            return 2
+        out["usage"] = budget.usage_report()
+        _emit(out)
+        return 0 if out.get("stage_at_end") not in (None,) else 2
+    # Queue mode: every eligible agent-task issue, worked one after another
+    # in this job (one spend ledger), following the repository's own review conventions. Logs hold
+    # counts and stages only.
+    from .autonomous import settings
+    from .caliber import CALIBER_BASE_BRANCH, Conventions, discover_tasks
+    try:
+        template = gh.get_text(f"{gh.base}/contents/.github/pull_request_template.md"
+                               f"?ref={quote(CALIBER_BASE_BRANCH, safe='')}",
+                               "application/vnd.github.raw+json")
+    except AppAuthError:
+        template = None
+    # AJ, 11 Dec 2026: Ledger's Lab work for Caliber waits for AJ's own
+    # approval; `needs-aj` stops Caliber's merger until AJ clears it.
+    conv = Conventions(template=template, human_gate=("needs-aj",))
+    if args.issue is not None:
+        mine = [args.issue]
+        out["queue"] = {"tasks": 1}
+    else:
+        trusted = set(settings()["trusted_ids"])
+        q = discover_tasks(gh, trusted, conv)
+        if q["stopped"]:
+            _emit({**out, "stopped": True})
+            return 3
+        mine = q["tasks"][args.slot::args.slots]
+        out["queue"] = {"eligible": len(q["tasks"]), "waiting_or_skipped": len(q["skipped"]),
+                        "this_slot": len(mine)}
+    deadline, results = time.monotonic() + args.time_budget, []
+    for number in mine:
+        if time.monotonic() > deadline:
+            results.append({"deferred": True})
+            continue
+        try:
+            r = advance(gh, providers, store, login, f"https://github.com/{repo}.git",
+                        max_steps=args.max_steps, ci_timeout=args.ci_timeout,
+                        issue=number, conventions=conv)
+            results.append({k: r.get(k) for k in ("stage_at_start", "stage_at_end", "pr_opened",
+                                                    "ci", "handed_off", "held", "stopped")})
+        except AppAuthError as exc:
+            results.append({"error": str(exc)[:120]})
+    out["results"], out["usage"] = results, budget.usage_report()
     _emit(out)
-    return 0 if out.get("stage_at_end") not in (None,) else 2
+    return 2 if any("error" in r for r in results) else 0
 
 
 def cmd_dispatch(args) -> int:
@@ -876,6 +927,11 @@ def main(argv=None) -> int:
     s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
     s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
+    s.add_argument("--issue", type=int, help="advance this agent-task issue only (a person picked it, so discovery's trusted-author and claim checks are skipped)")
+    s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
+    s.add_argument("--slot", type=int, default=0, help="queue mode: this slot (0-based)")
+    s.add_argument("--time-budget", type=int, default=4200,
+                   help="queue mode: seconds before remaining tasks wait for the next run")
     s.set_defaults(fn=cmd_agent)
     s = sub.add_parser("dispatch", help="advance one approved Ledger’s Lab pilot task")
     s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
