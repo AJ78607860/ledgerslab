@@ -484,8 +484,16 @@ def cmd_tower(args) -> int:
         if args.hosted:
             from .hosting import LedgerImporter, SessionAuth
             if centre is None or not centre.auth.configured:
-                raise ValueError("hosted mode needs LEDGERSLAB_CONTROL_DB and an administrator "
-                                 "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters)")
+                missing = [name for name, ok in (
+                    ("LEDGERSLAB_CONTROL_DB", centre is not None),
+                    ("LEDGERSLAB_ADMIN_TOKEN", centre is not None and centre.auth.configured)) if not ok]
+                _emit({"error": "hosted mode needs LEDGERSLAB_CONTROL_DB and an administrator "
+                                "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters); serving the "
+                                "setup page only", "missing": missing})
+                from .tower import serve_setup
+                serve_setup(int(os.environ.get("PORT", args.port)), missing,
+                            os.environ.get("LEDGERSLAB_TOWER_HOST") or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+                return 2
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
             hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,

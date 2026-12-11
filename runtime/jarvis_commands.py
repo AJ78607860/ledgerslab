@@ -261,7 +261,7 @@ HELP = ("I can tell you what the workforce is doing, explain a task or agent, sh
         "“Create a task: document the JARVIS voice commands”.")
 
 
-def respond(jarvis, text, context=None, can_write=False, name=None):
+def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
     context = context or {}
     raw = (text or "").strip()[:500]
     text = WAKE.sub("", raw).strip()
@@ -278,7 +278,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None):
             out["reply"] = "I'm afraid you need to be signed in as the administrator for me to do that."
             return out
         action["summary_text"] = summary
-        out["proposal"] = jarvis.propose(action, summary)
+        out["proposal"] = jarvis.propose(action, summary, owner)
         out["reply"] = summary + " Shall I proceed?"
         return out
 

@@ -379,3 +379,28 @@ def test_proactive_signals_cite_evidence(tmp_path):
     assert "idle_held" in kinds
     assert "tests" in respond(j, "anything I should know?")["reply"]
     assert any(e["kind"] == "signal.raised" for e in j.events.after(0))
+
+
+def test_confirmation_belongs_to_the_session_that_asked(tmp_path):
+    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j.poll()
+    r = respond(j, "pause #34", can_write=True, owner="session-a")
+    with pytest.raises(PermissionError):
+        j.execute(r["proposal"]["token"], owner="session-b")
+    assert j.execute(r["proposal"]["token"], owner="session-a")["ok"]
+
+
+def test_hosted_without_password_serves_setup_page_only():
+    import socket
+    import time as _time
+    from runtime.tower import serve_setup
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    threading.Thread(target=serve_setup, args=(port, ["LEDGERSLAB_ADMIN_TOKEN"]), daemon=True).start()
+    _time.sleep(0.3)
+    base = f"http://127.0.0.1:{port}"
+    status, raw = _call(base, "/api/jarvis/state", headers={"Host": "localhost"})
+    assert status == 503 and b"LEDGERSLAB_ADMIN_TOKEN" in raw and b"agent" not in raw
+    status, raw = _call(base, "/healthz", headers={"Host": "localhost"})
+    assert status == 200 and json.loads(raw)["setup_needed"] == ["LEDGERSLAB_ADMIN_TOKEN"]

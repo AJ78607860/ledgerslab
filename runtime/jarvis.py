@@ -841,18 +841,23 @@ class Jarvis:
         return None
 
     # -- actions -----------------------------------------------------------------
-    def propose(self, action, summary):
+    def propose(self, action, summary, owner=None):
         token = secrets.token_urlsafe(18)
         with self._pending_lock:
             self._pending = {k: v for k, v in self._pending.items() if v["expires"] > self.clock()}
-            self._pending[token] = {"action": action, "expires": self.clock() + 300, "summary": summary}
+            self._pending[token] = {"action": action, "expires": self.clock() + 300, "summary": summary,
+                                    "owner": owner}
         return {"token": token, "summary": summary, "kind": action["kind"]}
 
-    def execute(self, token, reason=""):
+    def execute(self, token, reason="", owner=None):
         with self._pending_lock:
-            pending = self._pending.pop(token or "", None)
+            pending = self._pending.get(token or "")
+            if pending and pending.get("owner") is not None and pending["owner"] != owner:
+                pending = None  # another session's confirmation: refuse, leave it in place
+            else:
+                self._pending.pop(token or "", None)
         if not pending or pending["expires"] < self.clock():
-            raise PermissionError("That confirmation has expired. Ask again.")
+            raise PermissionError("That confirmation has expired or belongs to another session. Ask again.")
         action = pending["action"]
         kind = action["kind"]
         if kind == "master_stop":
