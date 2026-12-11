@@ -23,8 +23,8 @@ A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 ATTACK = {"tests/redteam/test_edge.py": "def test_edge():\n    assert False\n"}
 TESTS = {"action": "run_tests"}
 PASSED = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
-BREAKS = "import runtime.notes as n\n\n\ndef test_value_is_two():\n    assert n.X == 2\n"
-HOLDS = "import runtime.notes as n\n\n\ndef test_value_is_int():\n    assert isinstance(n.X, int)\n"
+BREAKS = "import runtime.overview as n\n\n\ndef test_value_is_two():\n    assert n.X == 2\n"
+HOLDS = "import runtime.overview as n\n\n\ndef test_value_is_int():\n    assert isinstance(n.X, int)\n"
 
 
 class Scripted:
@@ -39,7 +39,7 @@ class Scripted:
 
 
 def build(value):
-    return [{"action": "write", "path": "runtime/notes.py", "content": f"X = {value}\n"},
+    return [{"action": "write", "path": "runtime/overview.py", "content": f"X = {value}\n"},
             TESTS, {"action": "finish", "summary": "Done"}]
 
 
@@ -76,7 +76,7 @@ def journal(api):
 @pytest.fixture
 def notes(monkeypatch):
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
 
 
 def test_a_reproduced_break_blocks_the_merge_until_the_builder_fixes_it(remote, notes):  # noqa: F811
@@ -107,7 +107,7 @@ def test_a_reproduced_break_blocks_the_merge_until_the_builder_fixes_it(remote, 
     assert revision and "RED-TEAM TESTS" in revision[0] and "test_value_is_two" in revision[0]
     replays = [e for e in out["agent_events"] if e.get("status") == "replay"]
     assert replays == [{"stage": "redteam", "status": "replay", "redteam": "held"}]
-    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 2"
 
 
 def test_an_earlier_break_is_replayed_first_and_blocks_without_a_model_call(remote, notes):  # noqa: F811
@@ -155,10 +155,10 @@ def test_an_inconclusive_red_team_run_blocks_the_merge_for_a_human(remote, notes
 def test_an_earlier_break_that_cannot_be_rechecked_stays_unresolved(remote, notes):  # noqa: F811
     # The revision renames the value, so the earlier test no longer collects:
     # the break is not shown fixed, so nothing proceeds and a human decides.
-    rename = [{"action": "write", "path": "runtime/notes.py", "content": "Y = 2\n"}, TESTS,
+    rename = [{"action": "write", "path": "runtime/overview.py", "content": "Y = 2\n"}, TESTS,
               {"action": "finish", "summary": "Renamed"}]
     scripts = {"anthropic": build(1) + rename, "google": [TESTS, PASSED] * 2,
-               "openai": attack("from runtime.notes import X\n\n\ndef test_x():\n"
+               "openai": attack("from runtime.overview import X\n\n\ndef test_x():\n"
                                 "    assert X == 2\n", "broken")}
     api, advance, seen = setup(remote, scripts)
     assert advance()["stage_failed"] == "redteam"
