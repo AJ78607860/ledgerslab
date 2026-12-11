@@ -169,6 +169,17 @@ def test_a_human_disconnect_is_not_undone_by_sync_or_github(gh, registry):
     assert registry.tenant(101).status == ACTIVE
 
 
+def test_an_explicit_human_reconnect_rereads_repositories_and_is_audited(gh, registry):
+    app = GitHubApp("1", PEM, transport=gh)
+    registry.disconnect(101)
+    gh.installs[101]["repos"] = ["alpha-org/books"]
+    tenant = registry.reconnect(app, 101, actor="admin")
+    assert tenant.active and tenant.repositories == ("alpha-org/books",)
+    assert registry.audit(101)[-1]["action"] == "reconnect"
+    with pytest.raises(TenantError):
+        registry.reconnect(app, 999)
+
+
 def test_github_suspension_is_lifted_by_github(registry):
     registry.apply_webhook("installation", {"action": "suspend", "installation": {"id": 101}})
     assert registry.tenant(101).status == SUSPENDED

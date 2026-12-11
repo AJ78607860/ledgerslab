@@ -660,6 +660,12 @@ def cmd_tenants(args) -> int:
     registry = registry_from_env()
     if args.action == "sync":
         _emit(registry.sync(_tenant_app()))
+    elif args.action == "reconnect":
+        if not args.installation:
+            _emit({"error": "--installation required"})
+            return 2
+        tenant = registry.reconnect(_tenant_app(), args.installation, actor="cli")
+        _emit({"reconnected": tenant.active, "repositories": len(tenant.repositories)})
     elif args.action == "list":
         _emit({"tenants": [{"installation": t.installation_id, "account_type": t.account_type,
                             "status": t.status, "repositories": len(t.repositories)}
@@ -762,7 +768,7 @@ def main(argv=None) -> int:
     s.add_argument("--expected-version", type=int, default=None)
     s.set_defaults(fn=cmd_control)
     s = sub.add_parser("tenants", help="multi-tenant GitHub App installations")
-    s.add_argument("action", choices=("sync", "list", "disconnect"))
+    s.add_argument("action", choices=("sync", "list", "disconnect", "reconnect"))
     s.add_argument("--installation", type=int)
     s.add_argument("--purge", action="store_true", help="also delete the tenant's private state")
     s.set_defaults(fn=cmd_tenants)

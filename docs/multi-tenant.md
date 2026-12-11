@@ -19,7 +19,7 @@ Status: implemented and tested (read-only onboarding and mission planning). Exec
 | State | `tenant_paths()` gives each tenant its own directory (ledger, collective memory, missions, profiles), named by installation id only. |
 | Events | Repository webhooks are applied only when the delivering installation authorised that repository, and only to that tenant's own store for that repository (`TenantStores`), so equal issue numbers or commits in two tenants never meet. |
 | Audit | Tenant and mission histories are append-only (database triggers refuse updates and deletes). |
-| Disconnect | `tenants disconnect --installation N [--purge]` revokes the tenant; `--purge` deletes only that tenant's state and keeps its audit trail. A person's disconnect is never undone by `tenants sync` or an `unsuspend` webhook: only the customer installing the App again, or an explicit human reconnect, lifts it. |
+| Disconnect | `tenants disconnect --installation N [--purge]` revokes the tenant; `--purge` deletes only that tenant's state and keeps its audit trail. A person's disconnect is never undone by `tenants sync` or an `unsuspend` webhook: only the customer installing the App again, or an explicit human reconnect (`tenants reconnect --installation N`, which re-reads the authorised repositories from GitHub), lifts it. |
 | Public logs | The `onboard` workflow mode is manual, needs `CALIBER_REPOSITORY`, and logs booleans only: no backlog, gaps or security posture of any customer. |
 
 ## Repository understanding

@@ -314,6 +314,18 @@ class TenantRegistry:
             return f"installation_repositories.{action}"
         return None
 
+    def reconnect(self, app: GitHubApp, installation_id, actor: str = "human") -> Tenant:
+        """A person's explicit decision to lift their own disconnect. The
+        repositories are re-read from GitHub, never restored from the past."""
+        iid = _iid(installation_id)
+        inst = next((i for i in app.all_installations() if int(i.get("id", 0)) == iid), None)
+        if inst is None or inst.get("suspended_at"):
+            raise TenantError("installation is not available on GitHub")
+        account = inst.get("account") or {}
+        names = [r["full_name"] for r in app.installation_repositories(inst)]
+        return self.connect(iid, account.get("login"), account.get("type"), names,
+                            actor=actor, reconnect=True)
+
     def sync(self, app: GitHubApp) -> dict:
         """Reconcile with GitHub: discover every installation and the
         repositories each customer authorised. Installations that disappeared
