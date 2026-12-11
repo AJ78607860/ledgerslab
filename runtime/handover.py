@@ -148,6 +148,7 @@ class Handover:
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self.competition: dict | None = None  # the signed result of a competition, if any
         self.compete_usd = 0.0  # what both competing entrants and their judge cost
+        self._builder: str | None = None  # a recruit or a competition's winner
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
         for event in records:
@@ -232,6 +233,7 @@ class Handover:
             raise AppAuthError("pilot journal contains an unexpected competition result")
         self.compete_usd = _usd(event)
         self.competition = event
+        self._builder = event["vendor"]
         self.head = event["result"]
         self.touches.append((event["peer"], event["vendor"], READY))
         self.stage = STAGES[STAGES.index(READY) + 1]
@@ -256,6 +258,7 @@ class Handover:
                 or event.get("vendor") not in {h["vendor"] for h in self.history}):
             raise AppAuthError("pilot journal contains an unexpected recruitment")
         self.recruits.append(event["vendor"])
+        self._builder = event["vendor"]
         self.discarded = self.head  # the stuck builder's last signed head
         self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
@@ -267,11 +270,8 @@ class Handover:
 
     @property
     def builder(self) -> str | None:
-        """The recruited builder's vendor, else a competition's winner, or None
-        for the team's usual builder."""
-        if self.recruits:
-            return self.recruits[-1]
-        return self.competition["vendor"] if self.competition else None
+        """The recruited builder's vendor, or None for the team's usual builder."""
+        return self._builder
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]
