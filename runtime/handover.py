@@ -148,6 +148,9 @@ class Handover:
         self.failed_builders: list[str] = []  # vendors that used every build attempt
         self._builder: str | None = None
         self.failures: list[dict] = []  # attempts that ended without a result
+        # Vendors whose signed builds make up the current head since the last
+        # fresh start. None of them may review it.
+        self.builders: set[str] = set()
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
@@ -168,7 +171,8 @@ class Handover:
                         or event["head"] != self.head
                         or not event["vendor"] or not event["peer"]
                         or (attempts and event["vendor"] != attempts[-1]["vendor"])
-                        or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
+                        or any(event["vendor"] == vendor for _, vendor, _ in self.touches)
+                        or (stage != READY and event["vendor"] in self.builders)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
                 self._starts += 1
@@ -212,6 +216,8 @@ class Handover:
                     raise AppAuthError("pilot handoff lacks exact-head test evidence")
                 self.head = result
                 self.touches.append((event["peer"], event["vendor"], stage))
+                if stage == READY:
+                    self.builders.add(event["vendor"])
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
             else:
@@ -249,28 +255,51 @@ class Handover:
     def can_failover(self) -> bool:
         return self.stalled and len(self.failovers) < MAX_FAILOVERS
 
-    def failover_intent(self, vendor: str) -> dict:
-        """Give the build to ``vendor``, which has not failed this task.
-        Nothing was pushed by the failed builder (only a signed pass moves the
-        head), so the replacement starts from the same signed head."""
+    @property
+    def needs_fresh_base(self) -> bool:
+        """A failover after a signed build must start afresh: otherwise the
+        replacement would build on the stuck builder's commits, and that
+        builder, now free to review, would review mostly its own code."""
+        return self.head is not None and not self.fresh_start
+
+    def failover_intent(self, vendor: str, base: str | None = None) -> dict:
+        """Give the build to ``vendor``, which has not failed this task. Before
+        any signed build it starts from the same (empty) head; after one it
+        starts afresh from ``base``, like a recruit, and the signed commits so
+        far are set aside."""
         failed = self.failed_vendor
         if (not self.can_failover() or not vendor or vendor == failed
-                or vendor in self.failed_builders):
+                or vendor in self.failed_builders
+                or (self.needs_fresh_base and not SHA.fullmatch(base or ""))
+                or (not self.needs_fresh_base and base is not None)):
             raise AppAuthError("pilot cannot fail over this task")
-        return {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
-                "head": self.head, "round": self.round}
+        event = {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
+                 "head": self.head, "round": self.round}
+        if base is not None:
+            event["base"] = base
+        return event
 
     def _failover(self, event: dict) -> None:
         failed = self.failed_vendor
+        base = event.get("base")
         if (not self.can_failover() or event.get("stage") != READY
                 or event.get("head") != self.head or event.get("from") != failed
                 or event.get("round") != self.round or not event.get("vendor")
-                or event["vendor"] == failed or event["vendor"] in self.failed_builders):
+                or event["vendor"] == failed or event["vendor"] in self.failed_builders
+                or (self.needs_fresh_base != (base is not None))
+                or (base is not None and not SHA.fullmatch(base))):
             raise AppAuthError("pilot journal contains an unexpected failover")
         self.failed_builders.append(failed)
         self.failovers.append(event["vendor"])
         self._builder = event["vendor"]
         self.attempts[READY] = []
+        if base is not None:
+            self.discarded = self.head
+            self.head = base
+            self.recruit_bases.append(base)
+            self.builders = set()
+            if self.history:
+                self.findings = consolidated(self.history)
         # interrupted stays as it was: an unsigned push by the failed builder
         # is still discarded by the interrupted-stage recovery.
 
@@ -296,6 +325,7 @@ class Handover:
         self.recruits.append(event["vendor"])
         self._builder = event["vendor"]
         self.recruit_bases.append(event["base"])
+        self.builders = set()
         self.discarded = self.head  # the stuck builder's last signed head
         self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
@@ -321,7 +351,8 @@ class Handover:
         if self.rejected or len(attempts) >= MAX_ATTEMPTS:
             raise AppAuthError("pilot requires human intervention after rejection or retry limit")
         assigned = attempts[-1]["vendor"] if attempts else None
-        if (assigned and vendor != assigned) or vendor in {v for _, v, _ in self.touches}:
+        if ((assigned and vendor != assigned) or vendor in {v for _, v, _ in self.touches}
+                or (self.stage != READY and vendor in self.builders)):
             raise AppAuthError("pilot cannot reassign a review to an involved vendor")
         return {"action": "start", "stage": self.stage, "head": self.head,
                 "attempt": len(attempts) + 1, "vendor": vendor, "peer": peer}

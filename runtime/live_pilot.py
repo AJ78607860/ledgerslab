@@ -429,13 +429,23 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             left = round(task_usd - handoff.charged_usd, 2)
             if (handoff.can_failover() and vendor and left >= needed
                     and reserve is not None and reserve(needed)):
-                runner.journal.write(handoff.failover_intent(vendor))
+                fresh = handoff.needs_fresh_base
+                base = branch_head(gh, project.base_branch) if fresh else None
+                runner.journal.write(handoff.failover_intent(vendor, base))
+                if fresh:
+                    # Start afresh, as a recruit does: GitHub retires the old PR
+                    # and no one reviews code they built.
+                    gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
+                    task.pr = None
                 gh.write("POST", f"/issues/{number}/comments", {"body": (
                     f"`{failed}` could not finish the build in {MAX_ATTEMPTS} attempts "
                     f"({handoff.failure_reasons(failed)}), so Ledger's Lab handed the "
-                    f"build to `{vendor}`, with the task's review history. Nothing "
-                    f"`{failed}` wrote was kept, and the two other vendors still review "
-                    f"independently. The task has ${left:.2f} of its ${task_usd:.2f} budget "
+                    f"build to `{vendor}`, with the task's review history. " + (
+                        f"It starts afresh from `{project.base_branch}`: the signed commits so "
+                        "far were set aside, so no one reviews code they built. " if fresh else
+                        f"No unsigned work by `{failed}` is used. ") +
+                    "Its work still needs two independent reviews by vendors that did not "
+                    f"build it, and CI. The task has ${left:.2f} of its ${task_usd:.2f} budget "
                     f"left, and ${needed:.2f} was confirmed spendable first.")})
                 out.setdefault("failovers", []).append({"from": failed, "to": vendor})
                 continue
@@ -502,6 +512,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         if not providers:
             providers = _team(load_providers, runner, task, number if autonomous else None)
         used = {vendor for _, vendor, _ in handoff.touches}
+        if handoff.stage != READY:
+            used |= handoff.builders  # nobody reviews a head they built
         attempts = handoff.attempts[handoff.stage]
         assigned = attempts[-1]["vendor"] if attempts else None
         # A recruited builder builds first; the others review, as before.
