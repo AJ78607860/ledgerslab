@@ -13,6 +13,7 @@ Ledger's Lab is a public, model-independent project for individuals, communities
 Caliber is the intended first proving ground, not a dependency or a commitment to publish its proprietary code or data. Independent accounting assurance is a potential separate capability: deterministic verification with AI explaining exceptions.
 
 ## Start here
+- [Founding Bible](docs/AGENTIC_PLATFORM_VISION.md): the canonical strategic reference
 - [Engineering rules](AGENTS.md)
 - [Proposed architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

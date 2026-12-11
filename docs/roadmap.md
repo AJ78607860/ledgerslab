@@ -1,5 +1,7 @@
 # Initial roadmap
 
+Strategic milestones and their status are defined in the [Founding Bible](AGENTIC_PLATFORM_VISION.md#9-engineering-milestones); this roadmap must stay consistent with it.
+
 Milestones are proposed and have no committed dates.
 
 1. Foundation: approve charter, contribution policy, threat model, architecture decisions and CI quality gates.
