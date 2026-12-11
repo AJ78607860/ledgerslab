@@ -16,6 +16,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ATTEMPTS = 3
+# A rejected change goes back to its builder with the reviewer's findings and
+# is reviewed again from scratch. Rounds are bounded; then a human decides.
+MAX_ROUNDS = 3
+MAX_FINDINGS = 2000
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
 
@@ -89,7 +93,12 @@ class Journal:
 
 
 class Handover:
-    """Replay attempts and handoffs. Unattributed branch changes stop the pilot."""
+    """Replay attempts and handoffs. Unattributed branch changes stop the pilot.
+
+    A rejection starts a new round on the same branch: the stage returns to
+    build (a revision of the current head), independence is checked afresh
+    within the round, and the reviewer's signed findings go to the builder.
+    """
 
     def __init__(self, records: list[dict]):
         self.stage = READY
@@ -97,6 +106,9 @@ class Handover:
         self.touches = []
         self.attempts: dict[str, list[dict]] = {stage: [] for stage in STAGES}
         self.rejected = False
+        self.round = 0
+        self.findings: str | None = None  # None: first round, no review yet
+        self.history: list[dict] = []  # rejections: stage, vendor, findings
 
         for event in records:
             stage = event["stage"]
@@ -119,7 +131,17 @@ class Handover:
                 # change was pushed: the attempt is returned, not consumed.
                 attempts.pop()
             elif event["action"] == "rejected":
-                self.rejected = True
+                findings = str(event.get("findings") or "")[:MAX_FINDINGS]
+                self.history.append({"stage": stage, "vendor": event["vendor"],
+                                     "findings": findings})
+                if stage == READY or self.round + 1 >= MAX_ROUNDS:
+                    self.rejected = True
+                else:
+                    self.round += 1
+                    self.findings = findings
+                    self.stage = READY
+                    self.touches = []
+                    self.attempts = {s: [] for s in STAGES}
             elif event["action"] == "passed":
                 result = event["result"]
                 if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True

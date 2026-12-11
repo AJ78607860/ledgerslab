@@ -31,9 +31,16 @@ the work without anyone dispatching that task.
    sweep all wake the queue. With nothing eligible only the free discovery
    job runs.
 
-A failed stage is retried, up to three attempts, with the same model. If it
-still fails, if a reviewer rejects the change, or if someone pushes to or edits
-the task mid-flight, the issue gets `needs-human` and a comment saying why.
+A failed stage is retried, up to three attempts, with the same model.
+
+When an independent reviewer rejects a change, the rejection and its findings
+are recorded (signed on the issue, and as a comment on the PR). The change goes
+back to its builder, who revises the same branch with those findings and
+reruns the tests. The revision is then reviewed and verified again from
+scratch by the other two vendors, and CI must pass on the new commit. A failed
+review is never skipped. After three rounds without a pass, if the stage still
+fails after its retries, or if someone pushes to or edits the task mid-flight,
+the issue gets `needs-human` and a comment saying why.
 
 ## The control
 

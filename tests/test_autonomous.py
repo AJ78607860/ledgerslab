@@ -343,3 +343,86 @@ def test_failed_stages_retry_within_bound_then_hand_to_a_human():
     assert out["needs_human"] is True
     assert gh.writes[0] == ("/issues/7/labels", {"labels": ["needs-human"]})
     assert "retry limit" in gh.writes[1][1]["body"]
+
+
+class Scripted:
+    """Replays a fixed queue of actions per vendor across agent sessions."""
+
+    def __init__(self, vendor, openai_style, actions, seen):
+        self.vendor, self.style, self.actions, self.seen = vendor, openai_style, actions, seen
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.seen.append((self.vendor, body.decode()))
+        text = json.dumps(self.actions.pop(0))
+        data = {"model": self.vendor + "/test-model"}
+        if self.style:
+            data.update(choices=[{"message": {"content": text}}],
+                        usage={"prompt_tokens": 100, "completion_tokens": 30})
+        else:
+            data.update(content=[{"type": "text", "text": text}],
+                        usage={"input_tokens": 100, "output_tokens": 30})
+        return 200, json.dumps(data).encode()
+
+
+def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    scripts = {  # issue 7: anthropic builds, google improves, openai verifies
+        "anthropic": [{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"}, tests,
+                      {"action": "finish", "summary": "Done"},
+                      {"action": "write", "path": "runtime/notes.py", "content": "X = 2\n"}, tests,
+                      {"action": "finish", "summary": "Fixed the value"}],
+        "google": [tests, passed, tests, passed],
+        "openai": [tests, {"action": "verdict", "verdict": "reject",
+                           "summary": "X must be 2, not 1"}, tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+    out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
+                        7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                        allow_local=True, clone_url=str(remote), autonomous=True,
+                        sleep=lambda _: None)
+    assert out["stage_failed"] == "review:2" and not api.prs[100]["merged_at"]
+    assert "X must be 2, not 1" in api.comments[100][-1]["body"]
+    out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
+                        7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                        allow_local=True, clone_url=str(remote), autonomous=True,
+                        sleep=lambda _: None)
+    assert out["merged_to_staging"] is True and out["round"] == 2, out
+    assert all(not queue for queue in scripts.values())  # every scripted step was used
+    revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
+    assert revision and "X must be 2, not 1" in revision[0]
+    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+
+
+def test_rounds_are_bounded_and_never_skip_a_failed_review():
+    from runtime.handover import MAX_ROUNDS, Handover
+    records, head = [], None
+    for n in range(MAX_ROUNDS):
+        for stage, vendor in (("ready", "a"), ("review:1", "b"), ("review:2", "c")):
+            start = {"action": "start", "stage": stage, "head": head, "attempt": 1,
+                     "vendor": vendor, "peer": f"peer-{vendor}"}
+            records.append(start)
+            if stage == "review:2":
+                records.append({**start, "action": "rejected", "findings": f"round {n}"})
+            else:
+                head = ("%x" % (n + 1)) * 40 if stage == "ready" else head
+                records.append({**start, "action": "passed", "result": head, "tests_passed": True})
+        handoff = Handover(records)
+        if n + 1 < MAX_ROUNDS:
+            assert handoff.stage == "ready" and handoff.findings == f"round {n}"
+            assert handoff.head == head and handoff.round == n + 1
+    with pytest.raises(AppAuthError, match="human intervention"):
+        handoff.next_intent("a", "peer-a")
+    assert len(handoff.history) == MAX_ROUNDS

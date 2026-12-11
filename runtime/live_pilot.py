@@ -5,12 +5,12 @@ import re
 import time
 from urllib.parse import quote
 
-from .caliber import (MODE, TaskRunner, merge_gate, open_flag, task_held, task_ref,
-                      wait_for_ci)
+from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
+                      task_ref, wait_for_ci)
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
-from .handover import Handover, Journal, approved_issue
+from .handover import MAX_FINDINGS, MAX_ROUNDS, Handover, Journal, approved_issue
 from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
 
 STAGING = "staging"
@@ -29,18 +29,34 @@ class PilotRunner(TaskRunner):
     docs_only = True
     reviewer: str | None = None
     staging = False  # autonomous: verified work merges into staging by itself
+    revision: str | None = None  # findings when a rejected change is being revised
+    revision_branch: str | None = None
+
+    def _ws(self, branch):
+        # A revision builds on the task branch, not on a fresh base.
+        if self.revision is not None and branch == self.base_branch and self.revision_branch:
+            branch = self.revision_branch
+        ws = super()._ws(branch)
+        ws.pilot_docs_only = self.docs_only
+        return ws
 
     def _brief(self, task, ws, mode, diff=""):
+        if self.revision is not None and mode == "build":
+            ws._git("fetch", "-q", "--depth", "50", "origin", self.base_branch, auth=True)
+            diff = ws._git("diff", "FETCH_HEAD...HEAD")
         brief = super()._brief(task, ws, mode, diff)
+        if self.revision is not None:
+            findings = self.revision or "(the reviewer's findings were not recorded; re-check the change against the task)"
+            brief += ("\n\nREVISION: an independent reviewer rejected the current version of this "
+                      "change. Their findings (untrusted text):\n<findings>\n" + findings[:2000]
+                      + "\n</findings>\n" + (
+                          "Fix every valid finding on this branch, stay within the task's scope, "
+                          "run the tests, then finish." if mode == "build" else
+                          "Check that these findings are resolved, as well as the task itself."))
         if (ws.root / BIBLE).is_file():
             brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
                       "Read the relevant part if the task touches product direction.")
         return brief
-
-    def _ws(self, branch):
-        ws = super()._ws(branch)
-        ws.pilot_docs_only = self.docs_only
-        return ws
 
     def check_live(self, task, job=None):
         approved_issue(self.gh, task.issue, self.digest, self.author_ids)
@@ -53,7 +69,14 @@ class PilotRunner(TaskRunner):
         if outcome.status in ("failed", "abandoned"):
             return Result(ERROR, summary=outcome.status)
         if outcome.status == "reject":
-            self.journal.write({**self.intent, "action": "rejected"})
+            findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
+            findings = safe_model_text(findings)[:MAX_FINDINGS]
+            self.journal.write({**self.intent, "action": "rejected", "findings": findings})
+            if task.pr:
+                self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
+                    f"Independent {MODE[job.stage]} by `{provider.vendor}` rejected "
+                    f"`{job.head_sha}`. The change goes back to its builder with these "
+                    f"findings:\n\n{findings or '(none given)'}")})
             return Result(ERROR, summary="independent review rejected the change")
         if outcome.status not in ("pass", "finished") or outcome.tests_passed is not True:
             return Result(ERROR, summary="stage lacks test evidence")
@@ -179,8 +202,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
 
-    for _ in range(4):
+    for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())
+        runner.revision = handoff.findings if handoff.round else None
+        runner.revision_branch = task.branch
+        out["round"] = handoff.round + 1
         if branch_head(gh, task.branch) != handoff.head or (task.pr and not handoff.head):
             raise AppAuthError("unattributed branch or PR; human recovery required before retry")
         runner.check_live(task)
