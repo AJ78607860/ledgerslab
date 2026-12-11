@@ -605,6 +605,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 return self._reply(200, kind, (ASSETS / file).read_bytes())
             if parsed.path.startswith("/api/jarvis/"):
                 return self._jarvis_get(parsed)
+            if parsed.path == "/api/overview":
+                from .overview import build_overview
+                cap = getattr(tower.budget_policy, "total_usd", None)
+                return self._json(200, build_overview(tower.snapshot(), cap))
             if parsed.path == "/api/snapshot":
                 return self._json(200, tower.snapshot())
             if parsed.path == "/api/task":
