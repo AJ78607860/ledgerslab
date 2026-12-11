@@ -9,7 +9,7 @@ import pytest
 from runtime.budget import Budget
 from runtime.compete import COMPETE_SHARE, Entrant, lane_branch, score
 from runtime.github_app import AppAuthError
-from runtime.handover import Handover, Journal, task_digest
+from runtime.handover import STAGES, Handover, Journal, task_digest
 from runtime.live_pilot import STAGING, PilotRunner, advance_pilot, ensure_staging
 from runtime.store import READY, REVIEW1, REVIEW2, Store
 from tests.test_autonomous import CI_GREEN, Scripted, StagingAPI
@@ -124,7 +124,7 @@ def test_the_winner_enters_the_cycle_as_builder_and_the_competition_is_charged()
           "peer": "peer-x"}
     h = Handover([decision, r1, {**r1, "action": "passed", "result": C, "tests_passed": True,
                                  "usd": 1.0}])
-    assert h.stage == REVIEW2 and h.charged_usd == 3.5
+    assert h.stage == STAGES[STAGES.index(REVIEW1) + 1] and h.charged_usd == 3.5
     # The winner cannot review itself, and a competition can only start a task.
     with pytest.raises(AppAuthError):
         Handover([decision, {**r1, "vendor": "y"}])
