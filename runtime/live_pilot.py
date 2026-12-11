@@ -1,16 +1,18 @@
 """Run one authorised Ledger's Lab task with independent commit-specific review."""
 from __future__ import annotations
 
+import dataclasses
 import re
 import time
 from urllib.parse import quote
 
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
                       task_ref, wait_for_ci)
+from .budget import BudgetPolicy
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
-from .handover import MAX_FINDINGS, MAX_ROUNDS, Handover, Journal, approved_issue
+from .handover import MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal, approved_issue
 from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
 
 STAGING = "staging"
@@ -39,7 +41,7 @@ def model_text(text: str) -> str:
     """Model output going into public comments or another model's context:
     no HTML comments, no @-mentions, no closing of the wrapping tag."""
     text = safe_model_text(text or "").replace("@", "@\u200b")
-    return text.replace("</findings>", "</ findings>")
+    return re.sub(r"<\s*/\s*findings\s*>", "</ findings>", text, flags=re.I)
 
 
 class PilotRunner(TaskRunner):
@@ -105,7 +107,8 @@ class PilotRunner(TaskRunner):
         if outcome.status == "reject":
             findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
             findings = model_text(findings)[:MAX_FINDINGS]
-            self.journal.write({**self.intent, "action": "rejected", "findings": findings})
+            self.journal.write({**self.intent, "action": "rejected", "findings": findings,
+                                "usd": round(outcome.cost_usd or 0.0, 6)})
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
                     f"Independent {MODE[job.stage]} by `{provider.vendor}` rejected "
@@ -124,7 +127,8 @@ class PilotRunner(TaskRunner):
                                      before_push=lambda: self.check_live(task, job))
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
-        record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True}
+        record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
+                  "usd": round(outcome.cost_usd or 0.0, 6)}
         if job.stage == READY and getattr(self, "lessons_used", None):
             record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
         self.journal.write(record)
@@ -241,9 +245,37 @@ def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None)
             pass
 
 
+def _limit_task(budget, key: str, task_usd: float, signed_usd: float) -> None:
+    """Charge every call for this task against the task's own budget,
+    including what earlier runs spent (from the signed journal)."""
+    if budget is None:
+        return
+    carried = max(0.0, signed_usd - budget.spent(task=key))
+    if task_usd - carried <= 0:
+        raise AppAuthError("the task's budget is spent")
+    budget.policy = dataclasses.replace(budget.policy or BudgetPolicy(),
+                                        per_task_usd=task_usd - carried)
+
+
+def _team(load_providers, runner, task, rotate: int | None):
+    providers = load_providers()
+    if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
+        raise AppAuthError("pilot requires three distinct underlying model vendors")
+    if rotate is not None:
+        # Flat team: which model builds, improves or verifies rotates
+        # with the task rather than being a fixed assignment.
+        shift = rotate % len(providers)
+        providers = providers[shift:] + providers[:shift]
+    runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
+                    for p in providers]
+    return providers
+
+
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
-                  autonomous=False):
+                  autonomous=False, reserve=None, scores=None):
+    """``reserve(usd)`` says whether that much weekly budget is still
+    spendable; without it no builder is ever recruited."""
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -273,14 +305,51 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
+    task_usd = None
+    if autonomous:
+        from .workforce import task_budget
+        task_usd = out["task_budget_usd"] = task_budget(issue)
 
     for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())
+        if handoff.rejected and autonomous and runner.staging and handoff.can_recruit():
+            from .workforce import RECRUIT_SHARE, choose_recruit
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            # The team's builder (first after rotation) is the one that is stuck.
+            vendor = choose_recruit(handoff.history, handoff.builder or providers[0].vendor,
+                                    scores)
+            needed = round(RECRUIT_SHARE * task_usd, 2)
+            left = round(task_usd - handoff.charged_usd, 2)
+            if vendor and left >= needed and reserve is not None and reserve(needed):
+                base = branch_head(gh, project.base_branch)
+                runner.journal.write(handoff.recruit_intent(vendor, base))
+                # Start afresh: the stuck builder's rejected commits leave the branch.
+                gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
+                gh.write("POST", f"/issues/{number}/comments", {"body": (
+                    f"Every review round was used, so Ledger's Lab recruited `{vendor}`, one of "
+                    f"the reviewers who found the defects, as a fresh builder for up to "
+                    f"{RECRUIT_ROUNDS} more rounds with the full review history. It starts "
+                    f"afresh from `{project.base_branch}`: the rejected commits were set aside, so "
+                    "no reviewer reviews code they wrote. The task has "
+                    f"${left:.2f} of its ${task_usd:.2f} budget left, and ${needed:.2f} was "
+                    "confirmed spendable first. Its work still needs two fresh independent "
+                    "reviews and CI.")})
+                out["recruited"] = vendor
+                continue
+            out["recruit_declined"] = ("no eligible recruit" if not vendor else
+                                       "task budget too low" if left < needed else
+                                       "weekly ceiling reached")
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
         runner.history = handoff.history
         current = branch_head(gh, task.branch)
+        if (handoff.discarded and current == handoff.discarded and autonomous
+                and runner.staging and not handoff.touches):
+            # A recruitment was signed but the branch was not yet reset.
+            gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": handoff.head, "force": True})
+            current = published_head(gh, task.branch, handoff.head, sleep or time.sleep)
         if (current != handoff.head and autonomous and runner.staging and handoff.head
                 and handoff.interrupted and current is not None):
             # A stage died after pushing but before signing its result. Its
@@ -325,20 +394,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     raise AppAuthError("the verified change conflicts with staging")
             return out
         if not providers:
-            providers = load_providers()
-            if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
-                raise AppAuthError("pilot requires three distinct underlying model vendors")
-            if autonomous:
-                # Flat team: which model builds, improves or verifies rotates
-                # with the task rather than being a fixed assignment.
-                shift = number % len(providers)
-                providers = providers[shift:] + providers[:shift]
-            runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
-                            for p in providers]
+            providers = _team(load_providers, runner, task, number if autonomous else None)
         used = {vendor for _, vendor, _ in handoff.touches}
         attempts = handoff.attempts[handoff.stage]
         assigned = attempts[-1]["vendor"] if attempts else None
-        pair = next(((p, model) for p, model in zip(runner.peers, providers)
+        # A recruited builder builds first; the others review, as before.
+        team = sorted(zip(runner.peers, providers), key=lambda pair: pair[0].vendor != handoff.builder)
+        pair = next(((p, model) for p, model in team
                      if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
         if pair is None:
             raise AppAuthError("the assigned independent vendor is unavailable")
@@ -352,6 +414,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 # Checked before any intent is journaled: no attempt is used.
                 out["paused_by_control"] = reason
                 return out
+        if task_usd is not None:
+            out["task_spent_usd"] = round(handoff.charged_usd, 4)
+            _limit_task(getattr(provider, "budget", None), key, task_usd, handoff.charged_usd)
         runner.intent = handoff.next_intent(peer.vendor, peer.id)
         claim = store.claim(peer.id, peer.vendor, {key: 0})
         if claim is None:

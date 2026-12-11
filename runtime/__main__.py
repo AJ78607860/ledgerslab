@@ -356,12 +356,23 @@ def cmd_dispatch(args) -> int:
             billing["provider_weekly_usage_before_usd"] = weekly_usage()
             return loaded
 
+        def reserve(usd):
+            """Budget first: recruit only while ``usd`` is still spendable this
+            week, by the runtime's ledger and by the provider key's own limit."""
+            if not loaded or budget.spent(since=store.clock() - WEEK_SECONDS) + usd > policy.weekly_cap:
+                return False
+            try:
+                return loaded[0].verify_cap() >= usd
+            except ProviderError:
+                return False
+
         try:
             if autonomous:
                 report = _advance_autonomously(
                     gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                               args.approved_digest, authors, secret, args.max_steps,
-                                              args.ci_timeout, autonomous=True), args.issue)
+                                              args.ci_timeout, autonomous=True,
+                                              reserve=reserve), args.issue)
             else:
                 report = advance_pilot(gh, load_providers, store, login, project, args.issue,
                                        args.approved_digest, authors, secret, args.max_steps,
@@ -398,10 +409,10 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_ROUNDS
+    from .handover import MAX_ATTEMPTS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
     report: dict = {}
     try:
-        for _ in range(MAX_ATTEMPTS * MAX_ROUNDS):
+        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS) + MAX_RECRUITS):
             report = advance()
             if not report.get("stage_failed"):
                 break
@@ -413,9 +424,15 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
         report["needs_human"] = True
         try:
             gh.write("POST", f"/issues/{issue}/labels", {"labels": ["needs-human"]})
+            exhausted = "rejection or retry limit" in str(exc)
             gh.write("POST", f"/issues/{issue}/comments", {"body": (
-                f"Ledger's Lab paused this task: {exc}. A maintainer can review the branch and "
-                "PR, then remove `needs-human` (or close the PR) to let it continue.")})
+                f"Ledger's Lab paused this task: {exc}. " + (
+                    "Every review round (and any recruited builder) has been used, so removing "
+                    "`needs-human` alone will not restart it. A maintainer can read the "
+                    "rejection findings on the PR, then close the PR to start afresh, or narrow "
+                    "the issue." if exhausted else
+                    "A maintainer can review the branch and PR, then remove `needs-human` "
+                    "(or close the PR) to let it continue."))})
         except AppAuthError:
             report["needs_human_label_failed"] = True
     return report
@@ -441,6 +458,14 @@ def cmd_run(args) -> int:
             reader.repo, reader.base = repo, reader.repo_path(repo)
             try:
                 out.update(discover(reader, set(control["trusted_ids"]), stopped=_env_stop()))
+                # Elastic: as many teams as the queue needs, within the ceiling
+                # and what the weekly budget can reserve. Nothing runs when idle.
+                from .workforce import plan
+                out["workforce"] = plan([out["budgets"][str(n)] for n in out["tasks"]],
+                                        control["weekly_usd"], control["parallel"])
+                out["parallel"] = max(1, out["workforce"]["teams"])
+                if out["tasks"] and not out["workforce"]["teams"]:
+                    out["deferred_for_budget"], out["tasks"] = out["tasks"], []
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
                 _emit({**out, "error": str(exc)[:120]})
                 return 2
