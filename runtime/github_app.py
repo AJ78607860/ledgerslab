@@ -354,6 +354,8 @@ class WriteClient(InstallationClient):
         ("POST", re.compile(r"^/git/refs$")),
         ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
         ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
+        # Clearing the hold once a task's agent PR has been merged.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None

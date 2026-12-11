@@ -15,9 +15,12 @@ Caliber is the intended first proving ground, not a dependency or a commitment t
 ## Start here
 - [Founding Bible](docs/AGENTIC_PLATFORM_VISION.md): the canonical strategic reference
 - [Engineering rules](AGENTS.md)
+- [Autonomous execution](docs/autonomous.md)
+- [JARVIS command centre](docs/jarvis.md)
 - [Proposed architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)
 
 Status: founding stage; capabilities described above are goals, not shipped features.
 
 Licensed under Apache 2.0. © 2026 Ledger's Lab.
+Maintained with LedgersLab agent dispatch.

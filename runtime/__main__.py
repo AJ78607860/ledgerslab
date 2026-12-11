@@ -25,6 +25,7 @@ import math
 import os
 import re
 import sys
+import time
 
 from .budget import Budget, BudgetPolicy, BudgetRefused
 from .github_app import AppAuthError, GitHubApp, verify_readonly
@@ -321,8 +322,20 @@ def cmd_dispatch(args) -> int:
             gh.merge_base = STAGING
             ensure_staging(gh, project.base_branch)
             project = dataclasses.replace(project, base_branch=STAGING)
-            from .autonomous import why_ineligible
+            from .autonomous import finalise, why_ineligible
+            if _env_stop() or open_flag(gh, "team:stop"):
+                # A stop means no writes at all, not even bookkeeping.
+                _emit({"stopped": True})
+                return 0
             current = gh.get(f"{gh.base}/issues/{args.issue}")
+            merged = finalise(gh, current, authors)
+            if merged:
+                # Someone merged the agent PR: the task is done, whatever its labels.
+                _emit({"finalised": args.issue, "merged_pr": merged})
+                return 0
+            from .live_pilot import resume_if_recoverable
+            if resume_if_recoverable(gh, current, task_digest(gh.repo, current), login, secret):
+                current = gh.get(f"{gh.base}/issues/{args.issue}")
             reason = why_ineligible(current, authors)
             if reason:
                 # Completed, held or relabelled since discovery: nothing to do.
@@ -413,16 +426,45 @@ def cmd_dispatch(args) -> int:
             lock.close()
 
 
+def pause_class(report: dict) -> str:
+    """A fixed code for why a task stopped, for people and the Control Tower."""
+    error = str(report.get("error") or "")
+    if error.startswith("no builder could finish"):
+        return "builders-exhausted"
+    if "retry limit" in error:
+        return "reviews-exhausted"
+    if "PR" in error or "branch" in error:
+        return "pr-mismatch"
+    if "budget" in error:
+        return "budget"
+    return "runtime-error"
+
+
+def pause_advice(report: dict) -> str:
+    kind = pause_class(report)
+    if kind == "builders-exhausted":
+        return ("A maintainer can narrow or split the issue, or raise its budget with a "
+                "`Budget: $N` line, then remove `needs-human`.")
+    if kind == "reviews-exhausted":
+        return ("Every review round and any recruited builder has been used, so removing "
+                "`needs-human` alone will not restart it. A maintainer can read the "
+                "rejection findings on the PR, then close the PR to start afresh, or narrow "
+                "the issue.")
+    return ("A maintainer can review the branch and PR, then remove `needs-human` "
+            "(or close the PR) to let it continue.")
+
+
 def _advance_autonomously(gh, advance, issue: int) -> dict:
     """Retry a failed stage within the journal's attempt bound, then hand the
     task to a human with a visible label instead of retrying forever."""
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
+    from .handover import MAX_ATTEMPTS, MAX_FAILOVERS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
     report: dict = {}
     try:
-        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS) + MAX_RECRUITS):
+        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS + MAX_FAILOVERS)
+                       + MAX_RECRUITS + MAX_FAILOVERS):
             report = advance()
             if not report.get("stage_failed"):
                 break
@@ -434,18 +476,32 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
         report["needs_human"] = True
         try:
             gh.write("POST", f"/issues/{issue}/labels", {"labels": ["needs-human"]})
-            exhausted = "rejection or retry limit" in str(exc)
             gh.write("POST", f"/issues/{issue}/comments", {"body": (
-                f"Ledger's Lab paused this task: {exc}. " + (
-                    "Every review round (and any recruited builder) has been used, so removing "
-                    "`needs-human` alone will not restart it. A maintainer can read the "
-                    "rejection findings on the PR, then close the PR to start afresh, or narrow "
-                    "the issue." if exhausted else
-                    "A maintainer can review the branch and PR, then remove `needs-human` "
-                    "(or close the PR) to let it continue."))})
+                f"Ledger's Lab paused this task: {exc}. {pause_advice(report)}\n\n"
+                f"<!-- ll-pause {pause_class(report)} -->")})
         except AppAuthError:
             report["needs_human_label_failed"] = True
     return report
+
+
+def transient(exc: BaseException) -> bool:
+    """A GitHub outage or rate limit, or a network failure: worth retrying."""
+    import re
+
+    return isinstance(exc, OSError) or bool(
+        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)))
+
+
+def discover_with_retry(find, sleep=None, waits=(5, 20)):
+    """Discovery is read-only and free, so a transient failure is retried in
+    the run a bounded number of times before it is reported."""
+    for wait in (*waits, None):
+        try:
+            return find()
+        except Exception as exc:
+            if wait is None or not transient(exc):
+                raise
+            (sleep or time.sleep)(wait)
 
 
 def cmd_run(args) -> int:
@@ -467,7 +523,8 @@ def cmd_run(args) -> int:
             reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
             reader.repo, reader.base = repo, reader.repo_path(repo)
             try:
-                out.update(discover(reader, set(control["trusted_ids"]), stopped=_env_stop()))
+                out.update(discover_with_retry(
+                    lambda: discover(reader, set(control["trusted_ids"]), stopped=_env_stop())))
                 # Elastic: as many teams as the queue needs, within the ceiling
                 # and what the weekly budget can reserve. Nothing runs when idle.
                 from .workforce import plan
@@ -477,8 +534,16 @@ def cmd_run(args) -> int:
                 if out["tasks"] and not out["workforce"]["teams"]:
                     out["deferred_for_budget"], out["tasks"] = out["tasks"], []
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
+                if transient(exc):
+                    # Still failing after the in-run retries: say so, so the
+                    # workflow schedules one bounded requeue instead of stalling.
+                    _emit({**out, "error": str(exc)[:120], "transient": True})
+                    return 3
                 _emit({**out, "error": str(exc)[:120]})
                 return 2
+            except OSError as exc:  # a network failure reaching GitHub
+                _emit({**out, "error": type(exc).__name__, "transient": True})
+                return 3
             except Exception as exc:  # report the type only
                 _emit({**out, "error": type(exc).__name__})
                 return 2
@@ -511,7 +576,9 @@ def cmd_tower(args) -> int:
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
-    reader = InstallationClient(token, {}, urllib_transport) if token else None
+    from .jarvis import PublicReader
+    reader_kind = "token" if token else "anonymous (public repositories only, rate-limited)"
+    reader = InstallationClient(token, {}, urllib_transport) if token else PublicReader()
     pilot_run = os.environ.get("LEDGERSLAB_PILOT_RUN", "")
     if reader and pilot_run and projects["Ledger’s Lab"] and projects["Caliber"]:
         history["Caliber"] = caliber_pilot_usage(reader, projects["Ledger’s Lab"], pilot_run)
@@ -524,8 +591,16 @@ def cmd_tower(args) -> int:
         if args.hosted:
             from .hosting import LedgerImporter, SessionAuth
             if centre is None or not centre.auth.configured:
-                raise ValueError("hosted mode needs LEDGERSLAB_CONTROL_DB and an administrator "
-                                 "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters)")
+                missing = [name for name, ok in (
+                    ("LEDGERSLAB_CONTROL_DB", centre is not None),
+                    ("LEDGERSLAB_ADMIN_TOKEN", centre is not None and centre.auth.configured)) if not ok]
+                _emit({"error": "hosted mode needs LEDGERSLAB_CONTROL_DB and an administrator "
+                                "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters); serving the "
+                                "setup page only", "missing": missing})
+                from .tower import serve_setup
+                serve_setup(int(os.environ.get("PORT", args.port)), missing,
+                            os.environ.get("LEDGERSLAB_TOWER_HOST") or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+                return 2
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
             hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
@@ -535,15 +610,49 @@ def cmd_tower(args) -> int:
                            or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
             if not public_host:
                 raise ValueError("hosted mode needs LEDGERSLAB_TOWER_HOST or RENDER_EXTERNAL_HOSTNAME")
-        serve_tower(Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
-                          budget_policy=policy, historical_usage=history), host, port,
-                    centre, hosting, public_host)
+        tower = Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
+                      budget_policy=policy, historical_usage=history,
+                      refresh_seconds=45 if token else 90)
+        jarvis, voice = _jarvis(args.state, tower, reader, reader_kind, centre, bool(token))
+        serve_tower(tower, host, port, centre, hosting, public_host, jarvis, voice)
     except KeyboardInterrupt:
         pass
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
     return 0
+
+
+def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
+    """JARVIS over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
+    control publish token): a fine-grained token with Issues read and write
+    on Ledger's Lab only. Voice needs ELEVENLABS_API_KEY. All optional."""
+    if os.environ.get("JARVIS", "on").lower() in ("off", "0", "false"):
+        return None, None
+    from .jarvis import EventLog, IssueWriter, Jarvis, configured_models, default_event_path
+    from .jarvis_commands import Assistant
+    from .jarvis_voice import Voice
+    from .providers import urllib_transport
+    writer = None
+    write_token = (os.environ.get("LEDGERSLAB_JARVIS_TOKEN")
+                   or os.environ.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN") or "")
+    repository = tower.projects.get("Ledger’s Lab")
+    if write_token and repository:
+        writer = IssueWriter(write_token, repository, urllib_transport)
+    key = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode() or None
+    jarvis = Jarvis(tower, EventLog(default_event_path(state_path)), reader=reader, writer=writer,
+                    centre=centre, handover_key=key if key and len(key) >= 32 else None,
+                    configured_models=configured_models(), reader_kind=reader_kind,
+                    poll_seconds=20 if has_token else 75,
+                    assistant=Assistant.from_env(urllib_transport),
+                    bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
+    from .jarvis_missions import from_env as missions_from_env
+    try:
+        jarvis.missions = missions_from_env(jarvis.events)
+    except Exception as exc:  # missions are optional; JARVIS still runs
+        _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
+    jarvis.start()
+    return jarvis, Voice(urllib_transport)
 
 
 def _control_centre(state_path):
