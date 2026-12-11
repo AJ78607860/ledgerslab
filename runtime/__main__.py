@@ -428,6 +428,9 @@ def cmd_run(args) -> int:
             reader.repo, reader.base = repo, reader.repo_path(repo)
             try:
                 out.update(discover(reader, set(control["trusted_ids"]), stopped=_env_stop()))
+            except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
+                _emit({**out, "error": str(exc)[:120]})
+                return 2
             except Exception as exc:  # report the type only
                 _emit({**out, "error": type(exc).__name__})
                 return 2
