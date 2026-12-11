@@ -10,7 +10,7 @@ GITHUB_ACTIONS_APP_ID = 15368
 PILOT_PERMISSIONS = {key: level for key, level in WRITE_SCOPES.items() if key != "statuses"}
 
 
-AUTONOMOUS_EVENTS = frozenset({"workflow_dispatch", "schedule", "issues", "workflow_run"})
+AUTONOMOUS_EVENTS = frozenset({"workflow_dispatch", "schedule", "issues", "workflow_run", "push"})
 
 
 def verify_workflow_context(env, repository: str, autonomous: bool = False) -> None:

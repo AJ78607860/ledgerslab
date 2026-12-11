@@ -18,6 +18,9 @@ the work without anyone dispatching that task.
    `needs-aj`, `needs-human`, `design:needed`), with every `depends on #N`
    closed as completed. Issues labelled `priority` go first, then the oldest.
    Work already handed to a human, merged or closed by a maintainer is left alone.
+   When a task's agent PR has been merged into `staging` or `main` by anyone,
+   the runtime closes the issue as completed and removes `needs-human`, with a
+   comment naming the PR; no model is called.
 2. **Work.** Each eligible issue gets its own job; independent issues run in
    parallel. A job runs the existing three-vendor cycle: one model builds on
    `agent/issue-N` and opens a draft PR, a second model from a different vendor
@@ -35,9 +38,16 @@ the work without anyone dispatching that task.
    refuses any other merge, and every run checks that `main` still requires a
    human approval with no bypass.
 5. **Next.** When the job ends, the next queued issue starts. New or relabelled
-   issues, finished CI on an agent branch, a closed dependency and an hourly
-   sweep all wake the queue. With nothing eligible only the free discovery
-   job runs.
+   issues, a closed issue (a finished task wakes the next one, including any
+   that depended on it), finished CI on an agent branch, a merge to `main`
+   and an hourly sweep all wake the queue. GitHub's schedule is best effort
+   (for this workflow it has not fired at all), so a run whose work did not
+   all succeed, or that deferred work for budget, sweeps again itself after
+   20 minutes, at most 12 times in a row, with only one requeue pending at a
+   time; cancelling a run never requeues it. Every sweep re-checks every gate,
+   stop switch and budget. With nothing eligible only the free discovery job
+   runs and nothing is requeued. Every skipped issue and its reason is listed
+   in the run summary.
 
 A failed stage is retried, up to three attempts, with the same model.
 
@@ -145,6 +155,74 @@ synthetic: this shows the state machine is bounded and the mechanism helps,
 not real-world throughput, which needs live evidence. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
+
+## Recovering without a person
+
+A stuck task should not wait for a person unless only a person can decide.
+The runtime recovers by itself in these bounded ways, all signed in the
+task's journal on the issue:
+
+- **Unreadable replies.** A model reply is read even when it wraps the action in
+  prose or in several fenced blocks, or leaves regex and code escapes such as
+  `\d` unescaped. Each reply that still cannot be read is counted by a fixed
+  reason (`empty`, `no_json`, `unparsable`, `unclosed`, `no_action`,
+  `truncated`) in the run's `agent_events`, never with the reply's text.
+- **Failed attempts are signed.** When a stage attempt ends without a result
+  (step limit, abandonment, failing tests, a runtime error), a `failed` record
+  with fixed reason codes and its cost is signed. A runner that is killed
+  leaves only its `start`; it still counts against the attempt bound.
+- **Builder failover.** When the builder uses all 3 build attempts without a
+  result, the build goes to a vendor that has not failed this task, at most
+  twice per task (`MAX_FAILOVERS`). Before that, 30% of the task budget must
+  still be unspent and spendable this week. The new builder starts from the
+  same signed head, is told the signed reasons the earlier builders failed, and
+  the two other vendors still review it independently.
+- **Retired PRs.** When a recruited builder starts afresh, the branch is reset
+  to `staging` and GitHub closes the old PR. That PR is retired, not a
+  maintainer's decision: it no longer blocks the task, and the recruit opens a
+  new PR once it has a change. A PR that a person closed still stops the task.
+- **Classified pauses.** When no bounded path is left, the task is labelled
+  `needs-human` with the exact reason and a fixed class in a hidden marker
+  (`builders-exhausted`, `reviews-exhausted`, `pr-mismatch`, `budget`,
+  `runtime-error`), so people and the Control Tower see why.
+- **Earlier pauses.** A task the runtime paused before this recovery existed
+  is checked once against its signed journal. If a bounded path exists
+  (failover, or a recruit's fresh start), the runtime removes its own
+  `needs-human` label, says why, and continues. Otherwise it says the task stays
+  with a person and never checks it again. A `needs-human` label a person
+  applied, or any other hold, is never removed.
+
+## Safeguards agents cannot change
+
+In this repository autonomous agents may write only what `AGENT_WRITABLE` in
+`runtime/workspace.py` lists:
+
+- Markdown documentation, except instruction files (`AGENTS.md`, `CLAUDE.md`,
+  `GEMINI.md`, `CONTRIBUTING.md`) and the Founding Bible;
+- Control Tower styles and bitmaps (`runtime/tower_assets/*.css`, `*.png`);
+- the tests for those (`tests/test_tower*.py`, `tests/test_overview*.py`).
+
+Everything else is protected, including anything new or unlisted:
+
+- the runtime, including `runtime/overview.py`, which runs inside the Tower
+  server process;
+- the JARVIS and Tower servers;
+- every script, HTML page or SVG served to the admin session, since HTML and
+  SVG can carry scripts;
+- test configuration, `conftest.py` and dependency lists;
+- any Python file outside `runtime/` and `tests/`. A root `hmac.py` or
+  `json.py` would otherwise shadow the standard library.
+
+Writes to protected paths are refused, and so is any commit that touches
+them, including a rename away from one and a file changed by test code. The
+runtime also refuses to start when a file beside it shadows a
+standard-library module. A test walks everything the paid runtime imports and
+every file under `runtime/`, and fails if any of it is agent-writable beyond
+that list.
+
+Tasks that need protected files, such as a change to the overview API or a
+new script on `/tower`, need a human-authored pull request. `README.md` stays
+writable but is given to agents as untrusted text. Protected files change only that way.
 
 ## Stopping
 
