@@ -356,6 +356,8 @@ class WriteClient(InstallationClient):
         # Release Ledger's Lab's own claim label on a repository it joins as
         # a peer, and nothing else.
         ("DELETE", re.compile(r"^/issues/\d+/labels/working%3Aledgerslab$")),
+        # Clearing the hold once a task's agent PR has been merged.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
