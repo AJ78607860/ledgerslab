@@ -51,6 +51,28 @@ particular agent (the runtime rotates vendors so nobody reviews their own work),
 change workforce size (the `parallel` value in the `LEDGERSLAB` repository
 variable), or act on Caliber or Arena.
 
+## Missions on connected repositories
+
+The **Missions** section, and the voice command “Plan a mission on
+owner/repo: clear the pull request backlog, then build the next feature”, use
+the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
+`runtime/missions.py`):
+
+- **Connections** lists the GitHub App installations recorded on this host and
+  the repositories each customer chose. *Refresh connections* re-reads them
+  from GitHub. *Connect a repository on GitHub* opens the App’s install page;
+  installing and choosing repositories happens on GitHub, never in JARVIS.
+- **New mission** reads the chosen repository through a read-only installation
+  token, builds its profile and backlog, and stores a bounded plan in that
+  customer’s private mission store. The plan shows the tasks, their order,
+  questions that block writes, and the merge policy.
+- Planning is all that works today. Running a plan on a connected repository
+  needs write access there, and `CredentialBroker.writer` stays switched off
+  until the reviewed execution path is built. JARVIS says so on every plan.
+- The emergency stop also stops every planned or active mission.
+- Repository names and plans are shown only to the signed-in administrator;
+  the shared event stream records counts only.
+
 ## Configuration (host environment)
 
 | Name | Kind | Purpose |
@@ -63,14 +85,18 @@ variable), or act on Caliber or Arena.
 | `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act |
 | `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
 | `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
+| `LEDGERSLAB_APP_ID`, `LEDGERSLAB_APP_PRIVATE_KEY` | setting, secret | The Ledger’s Lab GitHub App, for Missions. Without them the Missions section says the App is not configured |
+| `LEDGERSLAB_APP_SLUG` | setting | Optional. The App’s URL name, for the *Connect a repository* link |
+| `LEDGERSLAB_TENANT_ROOT` | setting | Where connections and missions are stored (default `.ledgerslab`). On Render’s free plan use `/tmp/tenants`; it is lost on redeploy |
+| `JARVIS_MISSIONS=off` | setting | Hide Missions |
 | `JARVIS=off` | setting | Serve the classic Tower instead |
 
 The classic tables remain at `/tower`; the Control Centre stays at `/admin`.
 
 ## Limitations (Phase 1)
 
-- Mission decomposition, memory, simulation and research missions are not built;
-  the “Next” section says so.
+- Missions are planned, not run, on connected repositories. Memory, simulation
+  and research missions are not built; the “Next” section says so.
 - On Render’s free plan the event history lives in `/tmp` and is lost on
   redeploy. Journal, job and merge events are re-read from GitHub, so the map
   and recent history recover; older audit rows do not.

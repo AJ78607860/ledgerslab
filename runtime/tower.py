@@ -698,6 +698,20 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                     return self._json(400, {"error": "bad cursor"})
             if parsed.path == "/api/jarvis/stream":
                 return self._stream()
+            if parsed.path in ("/api/jarvis/missions", "/api/jarvis/mission"):
+                if not self._operator():
+                    return self._json(401, {"error": "administrator sign-in required"})
+                missions = jarvis.missions
+                if missions is None:
+                    return self._json(404, {"error": "missions are switched off on this host"})
+                if parsed.path.endswith("missions"):
+                    return self._json(200, missions.status())
+                try:
+                    found = missions.get(int((query.get("installation") or ["0"])[0]),
+                                         (query.get("id") or [""])[0])
+                except ValueError:
+                    found = None
+                return self._json(200, found) if found else self._json(404, {"error": "no such mission"})
             return self._json(404, {"error": "not found"})
 
         def _stream(self):
@@ -741,6 +755,30 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             self.close_connection = True
             return None
 
+        def _missions_post(self, path, body):
+            from .jarvis_missions import MissionsError, TenantError
+            if not self._operator():
+                return self._json(401, {"error": "administrator sign-in required"})
+            missions = jarvis.missions
+            if missions is None:
+                return self._json(404, {"error": "missions are switched off on this host"})
+            try:
+                if path.endswith("sync"):
+                    return self._json(200, missions.sync("administrator via JARVIS"))
+                inst = body.get("installation")
+                return self._json(200, missions.plan(int(inst) if inst else None,
+                                                     str(body.get("repository") or ""),
+                                                     str(body.get("text") or ""),
+                                                     "administrator via JARVIS"))
+            except MissionsError as exc:
+                return self._json(exc.status, {"error": str(exc)})
+            except TenantError as exc:
+                return self._json(403, {"error": str(exc)})
+            except (ValueError, TypeError):
+                return self._json(400, {"error": "installation and repository required"})
+            except Exception as exc:
+                return self._json(502, {"error": "GitHub read failed: " + type(exc).__name__})
+
         def _jarvis_post(self, path):
             if jarvis is None:
                 return self._json(404, {"error": "JARVIS not configured"})
@@ -776,6 +814,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 except Exception as exc:
                     return self._json(getattr(exc, "status", 502), {"error": str(exc)[:200]})
                 return self._reply(200, "audio/mpeg", audio)
+            if path in ("/api/jarvis/missions/plan", "/api/jarvis/missions/sync"):
+                return self._missions_post(path, body)
             if path == "/api/jarvis/command":
                 from .jarvis_commands import respond
                 context = body.get("context") if isinstance(body.get("context"), dict) else {}

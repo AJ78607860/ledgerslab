@@ -581,6 +581,11 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
                     poll_seconds=20 if has_token else 75,
                     assistant=Assistant.from_env(urllib_transport),
                     bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
+    from .jarvis_missions import from_env as missions_from_env
+    try:
+        jarvis.missions = missions_from_env(jarvis.events)
+    except Exception as exc:  # missions are optional; JARVIS still runs
+        _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
     jarvis.start()
     return jarvis, Voice(urllib_transport)
 
