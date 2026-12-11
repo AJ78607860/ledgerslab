@@ -6,9 +6,9 @@ the work without anyone dispatching that task.
 ## Giving it a task
 
 - Open an issue with a clear title, the change you want and the acceptance criteria.
-- Label it `agent-task` and `ready` so that it is picked up.
-- Add `priority` to put it at the front of the queue.
-- Write `depends on #N` in the issue to order work; it starts only once #N is closed as completed.
+- Label it `agent-task` and `ready`.
+- Add `priority` to put it first.
+- Write `depends on #N` in the issue to order work; the task waits until #N is closed as completed.
 - Add `hold` to pause it.
 
 ## What happens
