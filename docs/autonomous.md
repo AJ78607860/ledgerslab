@@ -75,6 +75,43 @@ and stays the hard ceiling across every run, so changing the figure here can
 make spending stricter but can never raise what the provider will charge.
 Unknown keys or malformed values stop all work rather than being ignored.
 
+## Competing implementations
+
+Label a task `compete` to have two vendors build it separately and merge only
+the better one (`runtime/compete.py`). Duplicate work is intentional here, as
+the engineering rules allow.
+
+1. **Two separate builds.** Two of the three vendors each build the task from
+   `staging` on their own branch (`agent/issue-N-compete-<vendor>-<attempt>`).
+   Neither sees the other's work. Tests run in the offline container as usual.
+2. **Blind judging.** The third vendor verifies each entrant read-only, one at
+   a time, without being told that it is a competition.
+3. **Scores.** The runtime scores each entrant out of 100:
+
+   | Criterion | Points |
+   | --- | --- |
+   | Tests | 40 if the builder's and the judge's test runs both pass; otherwise disqualified |
+   | Review findings | 40 if the judge passes it; a rejection scores 30 less 10 per finding |
+   | Diff size | 20 for the smallest qualifying diff, otherwise 20 × smallest ÷ its size; an empty diff is disqualified |
+
+   The higher total wins. Ties go to the smaller diff, then fewer findings.
+4. **Recorded.** Every input and score is signed in the task's journal and
+   posted as a table on the issue. The run report includes it too.
+5. **Only the winner goes forward.** It is placed on `agent/issue-N` as the
+   task's builder and goes through the normal cycle: two independent reviews by
+   the other vendors, exact-head CI, merge into `staging`, and a human merge to
+   `main`. The losing branch never gets a PR and is never merged. It is kept
+   for audit. If neither entrant qualifies, nothing goes forward and the task
+   gets `needs-human`.
+
+**Budget.** The competition is charged to the task's own budget: both builds,
+both judgings and any failed attempt. It may use at most 60% of that budget,
+so the winner still has money for review rounds and a possible recruit. If
+the share runs out, unfinished entrants forfeit. Stops, holds, administrator
+controls and the OpenRouter key's limit apply to every competition stage. A
+competition only ever starts a task: it never replaces work already in the
+cycle. Consider a larger `size:` label or `Budget: $N` for compete tasks.
+
 ## Elastic workforce
 
 There are no standing bots. Each eligible task gets a team of three agents
@@ -137,43 +174,6 @@ synthetic: this shows the state machine is bounded and the mechanism helps,
 not real-world throughput, which needs live evidence. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
-
-## Competing implementations
-
-Label a task `compete` to have two vendors build it separately and merge only
-the better one (`runtime/compete.py`). Duplicate work is intentional here, as
-the engineering rules allow.
-
-1. **Two separate builds.** Two of the three vendors each build the task from
-   `staging` on their own branch (`agent/issue-N-compete-<vendor>-<attempt>`).
-   Neither sees the other's work. Tests run in the offline container as usual.
-2. **Blind judging.** The third vendor verifies each entrant read-only, one at
-   a time, without being told that it is a competition.
-3. **Scores.** The runtime scores each entrant out of 100:
-
-   | Criterion | Points |
-   | --- | --- |
-   | Tests | 40 if the builder's and the judge's test runs both pass; otherwise disqualified |
-   | Review findings | 40 if the judge passes it; a rejection scores 30 less 10 per finding |
-   | Diff size | 20 for the smallest qualifying diff, otherwise 20 × smallest ÷ its size; an empty diff is disqualified |
-
-   The higher total wins. Ties go to the smaller diff, then fewer findings.
-4. **Recorded.** Every input and score is signed in the task's journal and
-   posted as a table on the issue. The run report includes it too.
-5. **Only the winner goes forward.** It is placed on `agent/issue-N` as the
-   task's builder and goes through the normal cycle: two independent reviews by
-   the other vendors, exact-head CI, merge into `staging`, and a human merge to
-   `main`. The losing branch never gets a PR and is never merged. It is kept
-   for audit. If neither entrant qualifies, nothing goes forward and the task
-   gets `needs-human`.
-
-**Budget.** The competition is charged to the task's own budget: both builds,
-both judgings and any failed attempt. It may use at most 60% of that budget,
-so the winner still has money for review rounds and a possible recruit. If
-the share runs out, unfinished entrants forfeit. Stops, holds, administrator
-controls and the OpenRouter key's limit apply to every competition stage. A
-competition only ever starts a task: it never replaces work already in the
-cycle. Consider a larger `size:` label or `Budget: $N` for compete tasks.
 
 ## Stopping
 
