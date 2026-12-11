@@ -84,6 +84,35 @@
       <div class="section-head"><div><h2 id="usage-title">Usage &amp; performance</h2><p>Recorded invocations, coverage and delivery timings</p></div></div>
       <div id="metrics" class="metric-grid"></div>
       <div class="panel coverage" id="coverage"></div>
+      <details class="panel coverage" id="metric-methodology">
+        <summary>How these numbers are computed</summary>
+        <dl>
+          <dt><strong>Tracked work</strong></dt>
+          <dd>Counts tracked tasks not marked merged or closed in the selected project view. It is a count, not a percentage of all GitHub issues; the card notes when GitHub coverage is unknown.</dd>
+          <dt><strong>Active agents</strong></dt>
+          <dd>Counts observed unfinished agent runs with a heartbeat in the last 90 seconds. It is a count, not a share of the fleet; the card notes when live availability is unknown.</dd>
+          <dt><strong>Review queue</strong></dt>
+          <dd>Counts distinct open, non-draft pull requests linked to tracked tasks in the selected project view, not all pull requests on GitHub. No coverage ratio is shown; the count is unavailable without a GitHub connection.</dd>
+          <dt><strong>Input tokens, output tokens, cached input and reasoning output</strong></dt>
+          <dd>Each total adds only calls that reported that field. For each field, “4/7 reported” means four of seven recorded calls contributed to the sum. Cached input and reasoning output are subsets, not extra tokens added to the totals.</dd>
+          <dt><strong>Estimated spend and Reported spend</strong></dt>
+          <dd>Both sum the runtime’s USD estimates from published prices, not the provider’s bill. “4/7 calls priced” means four of seven recorded calls could be priced; the rest are not counted as free.</dd>
+          <dt><strong>Time to merge</strong></dt>
+          <dd>Average elapsed time from opening to merge for distinct linked merged pull requests with both timestamps available. The displayed merged PR count is the number used in the average, not a coverage fraction.</dd>
+          <dt><strong>Invocation latency</strong></dt>
+          <dd>For one project, recorded call durations are sorted from shortest to longest. Each percentile takes the duration at its percentage rank, rounded up: 50%, 95% or 99% of timed calls. “Calls timed” gives the sample size; calls without a duration are excluded.</dd>
+          <dt><strong>Invocation errors</strong></dt>
+          <dd>Shows calls marked as errors out of calls with a recorded outcome. Calls with no known outcome are not in the denominator.</dd>
+          <dt><strong>Ledger coverage and application total budget</strong></dt>
+          <dd>The ledger status describes data availability. Usage covers up to the displayed limit of recent settled calls; the legacy unscoped call count shows calls excluded because they are not assigned to a project. The application total budget is the configured USD limit for the whole application, not spend or a per-call value.</dd>
+          <dt><strong>Daily usage history</strong></dt>
+          <dd>Each row counts recorded calls for one project on one UTC day within the sampled ledger window. Input and output totals use only calls reporting each field, and estimated USD uses only priced calls. The call count is the total for that row; the table does not show separate reporting or pricing counts.</dd>
+          <dt><strong>Historical pilot</strong></dt>
+          <dd>Separate cumulative figures from the linked pilot run: recorded calls, reported input and output tokens, estimated USD, and elapsed time for the whole job (not average call latency). The requested model and outcome describe the run; no per-field coverage fractions are shown. Pilot totals are not added to the live sample.</dd>
+          <dt><strong>Unavailable measures</strong></dt>
+          <dd>The panel does not report deployment, first-pass acceptance, accepted-task cost or defect-rate figures; it shows no sample or denominator for them.</dd>
+        </dl>
+      </details>
     </section>
     <section class="lower-section" id="events" aria-labelledby="events-title">
       <div class="section-head"><div><h2 id="events-title">Activity timeline</h2><p>GitHub issue updates and runtime audit events</p></div></div>
