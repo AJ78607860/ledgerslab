@@ -311,7 +311,14 @@ def cmd_dispatch(args) -> int:
             gh.merge_base = STAGING
             ensure_staging(gh, project.base_branch)
             project = dataclasses.replace(project, base_branch=STAGING)
-            args.approved_digest = task_digest(gh.repo, gh.get(f"{gh.base}/issues/{args.issue}"))
+            from .autonomous import why_ineligible
+            current = gh.get(f"{gh.base}/issues/{args.issue}")
+            reason = why_ineligible(current, authors)
+            if reason:
+                # Completed, held or relabelled since discovery: nothing to do.
+                _emit({"skipped": reason})
+                return 0
+            args.approved_digest = task_digest(gh.repo, current)
         if args.preflight:
             issue = approved_issue(gh, args.issue, args.approved_digest, authors)
             if issue_queue_blocked(issue):
@@ -391,10 +398,10 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS
+    from .handover import MAX_ATTEMPTS, MAX_ROUNDS
     report: dict = {}
     try:
-        for _ in range(MAX_ATTEMPTS):
+        for _ in range(MAX_ATTEMPTS * MAX_ROUNDS):
             report = advance()
             if not report.get("stage_failed"):
                 break
