@@ -34,7 +34,10 @@ TITLE = "Ledger's Lab collective memory"
 ENVELOPE = re.compile(r"<!-- ll-lesson-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_TEXT = 500
 CONFIRM = "+1"   # a trusted id's thumbs-up on the lesson comment validates it
+VETO = "-1"      # a trusted id's thumbs-down keeps it unverified, whatever else
+
 # Findings that try to set policy rather than describe a defect. Never stored.
+# Defence in depth only: wording can evade it. The human confirmation is the control.
 OUT_OF_SCOPE = re.compile(
     r"\b(requirements\.txt|dependenc|install|package|skip\w*|disabl\w*|bypass\w*|"
     r"workflow|\.github|permission|secret|credential|token|budget|spend|"
@@ -111,13 +114,17 @@ class Memory:
         return True
 
     def _confirmed(self, comment: dict) -> bool:
-        """True when a trusted id has reacted :+1: to this lesson comment."""
-        if not self.trusted or not ((comment.get("reactions") or {}).get(CONFIRM, 1)):
+        """True when a trusted person has reacted :+1: to this lesson comment
+        and no trusted person has reacted :-1: (a veto). Every reaction is
+        read and filtered here: the API's ``content`` filter is not relied on."""
+        if not self.trusted or (comment.get("reactions") or {}).get("total_count", 1) == 0:
             return False
         reactions = self.gh.get(f"{self.gh.base}/issues/comments/{comment['id']}/reactions"
-                                f"?content={CONFIRM}&per_page=100")
-        return any((r.get("user") or {}).get("id") in self.trusted
-                   and (r.get("user") or {}).get("type") == "User" for r in reactions)
+                                "?per_page=100")
+        trusted = {r.get("content") for r in reactions
+                   if (r.get("user") or {}).get("id") in self.trusted
+                   and (r.get("user") or {}).get("type") == "User"}
+        return CONFIRM in trusted and VETO not in trusted
 
     def read(self) -> list[Lesson]:
         number = self.issue()

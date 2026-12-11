@@ -244,6 +244,7 @@ class StagingAPI(FakeRepoAPI):
             self.writes.append((method, path))
             return 201, json.dumps(self.issues[number]).encode()
         if method == "GET" and path.startswith("/issues/comments/") and path.endswith("/reactions"):
+            # Like the real API, return every reaction: callers filter content.
             return 200, json.dumps(getattr(self, "reactions", {}).get(
                 int(path.split("/")[3]), [])).encode()
         if method == "GET" and path.startswith("/pulls/") and path.endswith("/files"):
@@ -593,7 +594,17 @@ def test_memory_ignores_forged_edited_or_unverified_lessons(remote):  # noqa: F8
         second["id"]: [{"content": "+1", "user": {"id": AUTHOR, "type": "User"}}],
     }
     assert [x.status for x in memory.read()] == ["unverified", "validated"]
+    # A maintainer's other reaction never counts as a confirmation, and their
+    # thumbs-down vetoes the lesson even next to someone else's thumbs-up.
+    for content in ("-1", "eyes", "heart"):
+        api.reactions[first["id"]] = [{"content": "+1", "user": {"id": 999, "type": "User"}},
+                                      {"content": content, "user": {"id": AUTHOR, "type": "User"}}]
+        assert memory.read()[0].status == "unverified", content
     api.reactions[first["id"]].append({"content": "+1", "user": {"id": AUTHOR, "type": "User"}})
+    assert memory.read()[0].status == "validated"             # heart + thumbs-up: fine...
+    api.reactions[first["id"]].append({"content": "-1", "user": {"id": AUTHOR, "type": "User"}})
+    assert memory.read()[0].status == "unverified"            # ...but any trusted veto wins
+    api.reactions[first["id"]] = [{"content": "+1", "user": {"id": AUTHOR, "type": "User"}}]
     relevant = memory.relevant("Document tests for the docs task")
     assert [lesson.text for lesson in relevant] == ["Add tests for docs changes too"]
     # A validated lesson with no word in common with the task is not given to it.

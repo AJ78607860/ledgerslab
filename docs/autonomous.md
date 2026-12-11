@@ -132,16 +132,18 @@ records its source issue and PR, the merged commit, who raised it, how many
 rounds it took, the files involved and a confidence score.
 
 A candidate is still model text, so agents never see it until a maintainer on
-the trusted list confirms it with a :+1: reaction on the lesson's comment. Only
-then is it **validated**. Before building a new task, the builder is given up
+the trusted list confirms it with a :+1: reaction on the lesson's comment, and no trusted
+maintainer has given it a :-1: (a veto). Only then is it **validated**.
+Reactions from anyone else, and other reactions from maintainers, never count. Before building a new task, the builder is given up
 to five validated lessons that share at least one meaningful word with the
 task, as advisory context below the binding engineering rules. The issue's
 merge comment names the tasks whose lessons were used.
 
 Findings that read like standing policy (dependencies, installing packages,
 skipping or disabling tests or CI, workflows, permissions, secrets, tokens,
-budgets, "always", "never", "for all future" rules) are never recorded:
-those decisions stay with humans. Duplicate lessons are recorded once.
+budgets, "always", "never", "for all future" rules) are not recorded. This
+filter is defence in depth only, since wording can evade it; the human
+confirmation is the control. Duplicate lessons are recorded once.
 
 Lessons live as HMAC-signed comments by the runtime's App on one issue labelled
 `ll-memory`, which the runtime opens (in staging mode only) the first time it
