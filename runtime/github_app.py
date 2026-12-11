@@ -308,13 +308,15 @@ def verify_readonly(app: GitHubApp, installation_id: str | None = None,
 
 class WriteClient(InstallationClient):
     """Write access limited to an allow-list of endpoints on one repository:
-    open a pull request, comment, post a non-approving review, and add labels."""
+    open a pull request, comment, post a non-approving review, add labels and
+    request a human review."""
 
     ALLOWED = (
         ("POST", re.compile(r"^/pulls$")),
         ("POST", re.compile(r"^/issues/\d+/comments$")),
         ("POST", re.compile(r"^/pulls/\d+/reviews$")),
         ("POST", re.compile(r"^/issues/\d+/labels$")),
+        ("POST", re.compile(r"^/pulls/\d+/requested_reviewers$")),
     )
 
     def __init__(self, token, permissions, transport, repo_full):

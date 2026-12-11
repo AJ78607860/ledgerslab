@@ -12,6 +12,8 @@ Event-driven dispatcher for a flat team of interchangeable model peers (issue #4
 | `python -m runtime provider-limits` | free | Checks provider hard limits where the API exposes them |
 | `python -m runtime smoke` | paid | One bounded call per provider |
 | `python -m runtime pilot --review N` | paid | Independent read-only reviews of N PRs by three vendors |
+| `python -m runtime run --discover` | free | Autonomous queue: eligible issues in priority order (see `docs/autonomous.md`) |
+| `python -m runtime run --issue N` | paid | Autonomous pass on one issue: build, improve, verify, CI, hand-off |
 | `python -m runtime stop` / `resume` | free | Global, `peer:<id>`, `vendor:<name>` or `provider:<name>` stop switch |
 
 Configuration comes only from the environment (Actions secrets and variables):
