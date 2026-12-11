@@ -25,8 +25,10 @@ class FakeRepo:
             return [i for i in self.issues.values()
                     if "team:stop" in {lbl["name"] for lbl in i["labels"]}]
         if rel.startswith("/issues?labels=agent-task"):
-            return [i for i in self.issues.values()
-                    if "agent-task" in {lbl["name"] for lbl in i["labels"]}]
+            page = int(rel.split("page=")[-1]) if "&page=" in rel else 1
+            found = [i for i in self.issues.values()
+                     if "agent-task" in {lbl["name"] for lbl in i["labels"]}]
+            return found[(page - 1) * 100: page * 100]
         if rel.startswith("/issues/"):
             n = int(rel.split("/")[2])
             if n in self.pulls:
@@ -70,6 +72,18 @@ def test_discovery_respects_claims_holds_authors_and_dependencies():
                             7: "waiting for #100", 9: "not ready or held"}
     repo.pulls[100]["merged_at"] = "2026-12-11T00:00:00Z"
     assert 7 in discover_tasks(repo, TRUSTED, Conventions())["tasks"]
+
+
+def test_discovery_reads_every_page_of_agent_tasks():
+    repo = FakeRepo([issue(n) for n in range(1, 151)])
+    assert discover_tasks(repo, TRUSTED, Conventions())["tasks"] == list(range(1, 151))
+
+
+def test_parallel_slots_are_refused_until_spend_is_shared():
+    from pathlib import Path
+    flow = Path(__file__).resolve().parents[1] / ".github/workflows/caliber-agent.yml"
+    text = flow.read_text()
+    assert "matrix" not in text and "agent --slots 1" in text
 
 
 def test_stop_switch_empties_the_queue():

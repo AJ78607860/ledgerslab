@@ -247,6 +247,12 @@ def cmd_agent(args) -> int:
         if p.name == "anthropic":
             p.effort = "medium"
     out["provider_limits"], _ = _limit_guard(providers)
+    if args.slots is not None and args.slots != 1:
+        # Spend reservations live in this job's own ledger.db, so parallel
+        # jobs could each reserve against the whole cap. Serial until the
+        # ledger is shared.
+        _emit({**out, "error": "parallel slots are disabled: the spend ledger is per job"})
+        return 2
     if args.slots is None and args.issue is None:
         # Original single-task mode: exactly one open agent-task issue.
         try:
@@ -259,8 +265,8 @@ def cmd_agent(args) -> int:
         out["usage"] = budget.usage_report()
         _emit(out)
         return 0 if out.get("stage_at_end") not in (None,) else 2
-    # Queue mode: every eligible agent-task issue, shared across parallel
-    # slots, following the repository's own review conventions. Logs hold
+    # Queue mode: every eligible agent-task issue, worked one after another
+    # in this job (one spend ledger), following the repository's own review conventions. Logs hold
     # counts and stages only.
     from .autonomous import settings
     from .caliber import CALIBER_BASE_BRANCH, Conventions, discover_tasks
@@ -805,7 +811,7 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.add_argument("--issue", type=int, help="advance this agent-task issue only")
-    s.add_argument("--slots", type=int, help="queue mode: number of parallel slots")
+    s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
     s.add_argument("--slot", type=int, default=0, help="queue mode: this slot (0-based)")
     s.add_argument("--time-budget", type=int, default=4200,
                    help="queue mode: seconds before remaining tasks wait for the next run")

@@ -5,7 +5,8 @@ name: caliber-agent
 # merged): build, independent improvement, final verification (three
 # different model vendors), CI wait. Verified work is handed to Caliber's own
 # merger with `cto:final`; Ledger's Lab never merges into ledger/core.
-# Tasks are shared across `parallel` slots; each run is bounded.
+# Tasks are worked one after another in a single job, so every spend
+# reservation sees the same usage ledger and caps hold; each run is bounded.
 # Logs contain stages, vendors, booleans, counts and costs only.
 #
 # Stays skipped until a human sets LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true
@@ -16,13 +17,6 @@ name: caliber-agent
 
 on:
   workflow_dispatch:
-    inputs:
-      parallel:
-        description: Tasks worked at once (1-5)
-        required: false
-        default: "2"
-        type: choice
-        options: ["1", "2", "3", "4", "5"]
 
 permissions:
   contents: read
@@ -39,10 +33,6 @@ concurrency:
 jobs:
   advance:
     if: vars.LEDGERSLAB_CALIBER_DISPATCH_ENABLED == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        slot: ${{ fromJSON(format('[{0}]', inputs.parallel == '5' && '0,1,2,3,4' || inputs.parallel == '4' && '0,1,2,3' || inputs.parallel == '3' && '0,1,2' || inputs.parallel == '1' && '0' || '0,1')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: ledgerslab-caliber-dispatch
@@ -73,8 +63,6 @@ jobs:
       LEDGERSLAB: ${{ vars.LEDGERSLAB }}
       LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
       LEDGERSLAB_PAID_CALLS: enabled
-      SLOTS: ${{ inputs.parallel || '2' }}
-      SLOT: ${{ matrix.slot }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -85,12 +73,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ledger.db
-          key: ledger-${{ github.run_id }}-${{ matrix.slot }}
+          key: ledger-${{ github.run_id }}
           restore-keys: ledger-
       - name: Advance the agent task
         run: |
           rc=0
-          python -m runtime --state ledger.db agent --slots "$SLOTS" --slot "$SLOT" > report.json || rc=$?
+          python -m runtime --state ledger.db agent --slots 1 > report.json || rc=$?
           python -m runtime.annotate report.json
           exit $rc
       # Send the usage ledger to the hosted Control Tower (rows already
@@ -107,4 +95,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ledger.db
-          key: ledger-${{ github.run_id }}-${{ matrix.slot }}
+          key: ledger-${{ github.run_id }}

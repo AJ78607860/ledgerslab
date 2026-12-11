@@ -126,8 +126,14 @@ def discover_tasks(gh, trusted: set[int], conventions: Conventions) -> dict:
     number; the workflow logs only counts."""
     if open_flag(gh, "team:stop"):
         return {"stopped": True, "tasks": [], "skipped": {}}
-    issues = [i for i in gh.get(f"{gh.base}/issues?labels={TASK_LABEL}&state=open&per_page=100")
-              if "pull_request" not in i]
+    issues, page = [], 1
+    while True:  # every page: older eligible issues must not fall off the queue
+        batch = gh.get(f"{gh.base}/issues?labels={TASK_LABEL}&state=open"
+                       f"&sort=created&direction=asc&per_page=100&page={page}") or []
+        issues += [i for i in batch if "pull_request" not in i]
+        if len(batch) < 100:
+            break
+        page += 1
     tasks, skipped = [], {}
     for issue in sorted(issues, key=lambda i: i["number"]):
         n = issue["number"]
