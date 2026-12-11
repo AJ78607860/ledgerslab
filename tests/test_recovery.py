@@ -1,0 +1,267 @@
+"""Recovery from failed builders, superseded PRs and unreadable replies."""
+from __future__ import annotations
+
+from runtime.agent import _parse, parse_action_detail
+
+
+def test_regex_and_code_escapes_are_kept_not_rejected():
+    # \d, \s and \' are invalid JSON escapes that models write in regexes and code.
+    assert parse_action_detail(r'{"action":"search","pattern":"\d+\s","path":"runtime"}')[0] == {
+        "action": "search", "pattern": r"\d+\s", "path": "runtime"}
+    assert parse_action_detail(r'''{"action":"replace","path":"a.js","old":"it\'s","new":"x"}''')[0][
+        "old"] == r"it\'s"
+    # A valid escaped backslash is left alone.
+    assert parse_action_detail(r'{"action":"x","p":"a\\d"}')[0]["p"] == r"a\d"
+
+
+def test_prose_and_several_fenced_blocks_do_not_hide_the_action():
+    text = ('I will use {placeholder} first.\n```json\n{"action":"list","path":"."}\n```\n'
+            '```json\n{"action":"read","path":"a"}\n```')
+    assert parse_action_detail(text)[0] == {"action": "list", "path": "."}
+    assert parse_action_detail('use {x and then {"action":"run_tests"}')[0] == {
+        "action": "run_tests"}
+
+
+def test_unreadable_replies_are_classified_without_echoing_them():
+    assert _parse("")[2] == "empty"
+    assert _parse("thinking about it")[2] == "no_json"
+    assert _parse('{"action":"write","content":"abc')[2] == "unclosed"
+    assert _parse('{"path": "a"}')[2] == "no_action"
+    assert _parse('{"action": "write",}')[2] == "unparsable"
+    assert "secret" not in parse_action_detail('{"secret": 1,}')[1]
+
+
+# -- builder failover ------------------------------------------------------------
+
+import sys  # noqa: E402
+from dataclasses import replace  # noqa: E402
+
+import pytest  # noqa: E402
+
+from runtime.budget import Budget  # noqa: E402
+from runtime.github_app import AppAuthError  # noqa: E402
+from runtime.handover import MAX_ATTEMPTS, MAX_FAILOVERS, Handover, task_digest  # noqa: E402
+from runtime.live_pilot import (STAGING, PilotRunner, advance_pilot, ensure_staging,  # noqa: E402
+                                recovery_path, retired_pr)
+from runtime.store import Store  # noqa: E402
+from tests.test_autonomous import CI_GREEN, Scripted, StagingAPI  # noqa: E402
+from tests.test_caliber_agent import LOGIN, REPO, git, remote, team, writer  # noqa: E402,F401
+from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, issue  # noqa: E402
+
+
+def _failed_build(vendor, head=None, attempts=MAX_ATTEMPTS):
+    return [{"action": "start", "stage": "ready", "head": head, "attempt": n,
+             "vendor": vendor, "peer": f"peer-{vendor}"} for n in range(1, attempts + 1)]
+
+
+def test_a_builder_that_cannot_finish_is_replaced_by_an_untried_vendor_a_bounded_number_of_times():
+    records = _failed_build("a", attempts=MAX_ATTEMPTS - 1)
+    assert not Handover(records).stalled  # attempts left: no failover yet
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [{"action": "failover", "stage": "ready", "vendor": "b",
+                             "from": "a", "head": None, "round": 0}])
+    records = _failed_build("a")
+    stuck = Handover(records)
+    assert stuck.stalled and stuck.can_failover() and stuck.failed_vendor == "a"
+    with pytest.raises(AppAuthError):
+        stuck.failover_intent("a")  # never the builder that just failed
+    with pytest.raises(AppAuthError, match="human intervention"):
+        stuck.next_intent("a", "peer-a")  # no fourth attempt for the same builder
+    records.append(stuck.failover_intent("b"))
+    moved = Handover(records)
+    assert moved.builder == "b" and not moved.stalled and moved.attempts["ready"] == []
+    assert moved.next_intent("b", "peer-b")["attempt"] == 1
+    records += _failed_build("b")
+    again = Handover(records)
+    with pytest.raises(AppAuthError):
+        again.failover_intent("a")  # a vendor that failed this task never builds it again
+    records.append(again.failover_intent("c"))
+    records += _failed_build("c")
+    final = Handover(records)
+    assert len(final.failovers) == MAX_FAILOVERS and not final.can_failover()
+    assert final.failed_builders == ["a", "b"] and recovery_path(final) is None
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [{"action": "failover", "stage": "ready", "vendor": "d",
+                             "from": "c", "head": None, "round": 0}])
+
+
+def _staging(remote):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    return api, gh
+
+
+def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    give_up = {"action": "abandon", "reason": "cannot"}
+    scripts = {  # issue 7: anthropic builds first, and gives up every time
+        "anthropic": [give_up] * MAX_ATTEMPTS + [tests, passed],
+        "google": [{"action": "write", "path": "runtime/overview.py", "content": "X = 5\n"},
+                   tests, {"action": "finish", "summary": "Done"}],
+        "openai": [tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
+    reserved = []
+
+    def advance(budget_ok=True):
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None,
+                             reserve=lambda usd: reserved.append(usd) or budget_ok)
+    for _ in range(MAX_ATTEMPTS):
+        assert advance()["stage_failed"] == "ready"
+    # Budget first: nothing spendable, no failover, and the reason is exact.
+    with pytest.raises(AppAuthError, match=r"no builder could finish .*weekly ceiling"):
+        advance(False)
+    out = advance()
+    assert out["failovers"] == [{"from": "anthropic", "to": "google"}], out
+    assert out["merged_to_staging"] is True and reserved == [1.5, 1.5]
+    assert any("handed the build to `google`" in c["body"] and "abandoned" in c["body"]
+               for c in api.comments[7])
+    # The failed builder may review the replacement's work; it wrote none of it.
+    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 5"
+    assert all(not queue for queue in scripts.values())
+    # The replacement is told, from the signed journal, why the first builder failed.
+    briefs = [body for vendor, body in seen if vendor == "google" and "EARLIER BUILDERS" in body]
+    assert briefs and "anthropic: it abandoned the task" in briefs[0]
+
+
+def test_a_pr_is_retired_only_by_the_app_at_a_signed_fresh_start():
+    base = "e" * 40
+    handoff = Handover([])
+    handoff.recruit_bases = [base]
+    pr = {"state": "closed", "merged_at": None, "user": {"login": LOGIN},
+          "head": {"sha": base}}
+    assert retired_pr(pr, handoff, LOGIN)
+    assert not retired_pr({**pr, "user": {"login": "maintainer"}}, handoff, LOGIN)
+    assert not retired_pr({**pr, "head": {"sha": "f" * 40}}, handoff, LOGIN)
+    assert not retired_pr({**pr, "merged_at": "now"}, handoff, LOGIN)
+    assert not retired_pr({**pr, "state": "open"}, handoff, LOGIN)
+
+
+# -- pauses and self-recovery ----------------------------------------------------------
+
+def test_pauses_say_exactly_why_and_which_kind():
+    from runtime.__main__ import _advance_autonomously, pause_class
+
+    class Labels:
+        writes = []
+
+        def write(self, method, rel, body):
+            self.writes.append((rel, body))
+    for error, kind in (
+            ("no builder could finish the build stage (task budget too low)", "builders-exhausted"),
+            ("pilot requires human intervention after rejection or retry limit", "reviews-exhausted"),
+            ("existing PR does not match the signed pilot task", "pr-mismatch"),
+            ("the task's budget is spent", "budget")):
+        assert pause_class({"error": error}) == kind
+
+        def stuck():
+            raise AppAuthError(error)
+        gh = Labels()
+        gh.writes = []
+        _advance_autonomously(gh, stuck, 7)
+        assert f"<!-- ll-pause {kind} -->" in gh.writes[1][1]["body"]
+    assert "Every review round" not in pause_advice_for("builders-exhausted")
+
+
+def pause_advice_for(kind):
+    from runtime.__main__ import pause_advice
+    errors = {"builders-exhausted": "no builder could finish the build stage (x)"}
+    return pause_advice({"error": errors[kind]})
+
+
+def _paused(api, *, by=LOGIN, marked=False):
+    api.issues[7]["labels"].append({"name": "needs-human"})
+    api.events[7] = [{"event": "labeled", "label": {"name": "needs-human"},
+                      "actor": {"login": by, "type": "Bot" if by == LOGIN else "User"}}]
+    body = "Ledger's Lab paused this task: x." + ("\n\n<!-- ll-pause builders-exhausted -->"
+                                                  if marked else "")
+    api.comments.setdefault(7, []).append({"user": {"login": LOGIN, "type": "Bot"}, "body": body})
+
+
+def _journal(api, gh, records):
+    from runtime.handover import Journal
+    journal = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET)
+    for record in records:
+        journal.write(record)
+
+
+def test_the_runtime_resumes_a_task_it_paused_only_with_a_signed_way_forward(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    _journal(api, gh, _failed_build("anthropic"))
+    _paused(api, by="maintainer")  # a person's label stays
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    api.events[7][0]["actor"] = {"login": LOGIN, "type": "Bot"}
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET)
+    assert ("DELETE", "/issues/7/labels/needs-human") in api.writes
+    assert "resuming this task by itself" in api.comments[7][-1]["body"]
+
+
+def test_a_pause_after_every_bounded_path_was_tried_stays_with_a_person(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    _journal(api, gh, _failed_build("anthropic"))
+    _paused(api, marked=True)  # paused since recovery existed: it already tried
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert ("DELETE", "/issues/7/labels/needs-human") not in api.writes
+
+
+def test_a_legacy_pause_with_no_path_left_is_checked_once(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    records = _failed_build("a")
+    records.append(Handover(records).failover_intent("b"))
+    records += _failed_build("b")
+    records.append(Handover(records).failover_intent("c"))
+    records += _failed_build("c")
+    _journal(api, gh, records)
+    _paused(api)
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert "stays with a person" in api.comments[7][-1]["body"]
+    count = len(api.comments[7])
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert len(api.comments[7]) == count  # marked: never checked again
+    assert ("DELETE", "/issues/7/labels/needs-human") not in api.writes
+
+
+def test_discovery_sends_runtime_paused_tasks_and_retired_prs_to_the_work_job():
+    from runtime.autonomous import discover
+    from tests.test_autonomous import TRUSTED, Queue, task
+    bot = {"login": LOGIN, "type": "Bot"}
+    person = {"login": "maintainer", "type": "User"}
+    labelled = lambda actor: [{"event": "labeled", "label": {"name": "needs-human"},  # noqa: E731
+                               "actor": actor}]
+    legacy = [{"user": bot, "body": "Ledger's Lab paused this task: x."}]
+    marked = [{"user": bot, "body": "Ledger's Lab paused this task: x.\n\n<!-- ll-pause x -->"}]
+    gh = Queue([task(1, "needs-human"), task(2, "needs-human"), task(3, "needs-human"),
+                task(4, "needs-human", "hold"), task(5)],
+               prs={"5": [{"number": 61, "state": "closed", "merged_at": None, "user": bot,
+                           "head": {"sha": "e" * 40}}]},
+               comments={1: legacy, 2: legacy, 3: marked, 4: legacy},
+               events={1: labelled(bot), 2: labelled(person), 3: labelled(bot),
+                       4: labelled(bot), 61: [{"event": "closed", "actor": bot}]})
+    out = discover(gh, {TRUSTED})
+    # 1: the runtime paused it before recovery existed; 5: its PR was retired by the App.
+    assert out["tasks"] == [1, 5] and out["recovering"] == [1]
+    assert out["skipped"] == {"2": "held", "3": "held", "4": "held"}
+    gh.events[61] = [{"event": "closed", "actor": person}]
+    assert discover(gh, {TRUSTED})["skipped"]["5"] == "PR closed by a maintainer"

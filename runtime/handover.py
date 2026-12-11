@@ -25,6 +25,12 @@ MAX_ROUNDS = 3
 # still needs two fresh independent passes and exact-head CI. Then a human.
 MAX_RECRUITS = 1
 RECRUIT_ROUNDS = 2
+# A builder that cannot finish the build stage within its attempts (no signed
+# result: unreadable replies, the step limit, failing tests, a crash) is
+# replaced by a different vendor that has not failed this task, at most
+# MAX_FAILOVERS times per task. Each failover is signed, budget-checked and
+# leaves the two other vendors as independent reviewers. Then a human.
+MAX_FAILOVERS = 2
 MAX_FINDINGS = 2000
 UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
@@ -137,6 +143,11 @@ class Handover:
         self.recruits: list[str] = []  # vendors recruited as builder, in order
         self.exhausted = False  # rejected because every allowed round was used
         self.discarded = None  # set by a recruitment: the head it replaced
+        self.recruit_bases: list[str] = []  # signed fresh starts, oldest first
+        self.failovers: list[str] = []  # vendors given the build after another failed
+        self.failed_builders: list[str] = []  # vendors that used every build attempt
+        self._builder: str | None = None
+        self.failures: list[dict] = []  # attempts that ended without a result
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
@@ -144,6 +155,9 @@ class Handover:
             stage = event["stage"]
             if event.get("action") == "recruit":
                 self._recruit(event)
+                continue
+            if event.get("action") == "failover":
+                self._failover(event)
                 continue
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
@@ -161,6 +175,14 @@ class Handover:
             elif (not attempts or any(attempts[-1][key] != event[key] for key in
                                       ("attempt", "vendor", "peer", "head"))):
                 raise AppAuthError("pilot handoff has no matching stage intent")
+            elif event["action"] == "failed":
+                # The attempt ended without a result (fixed runtime reason
+                # codes only). It still counts against the attempt bound.
+                self.spent_usd += _usd(event)
+                self._settled += 1
+                self.failures.append({"stage": stage, "vendor": event["vendor"],
+                                      "reason": str(event.get("reason") or "")[:200]})
+                self.interrupted = True  # no signed result: any push is unverified
             elif event["action"] == "released":
                 # An administrator control refused the stage before any
                 # change was pushed: the attempt is returned, not consumed.
@@ -205,6 +227,52 @@ class Handover:
         average = self.spent_usd / self._settled if self._settled else UNSETTLED_STAGE_USD
         return self.spent_usd + unsettled * max(average, UNSETTLED_STAGE_USD)
 
+    @property
+    def stalled(self) -> bool:
+        """The build stage used every attempt without a signed result."""
+        return (self.stage == READY and not self.rejected
+                and len(self.attempts[READY]) >= MAX_ATTEMPTS)
+
+    @property
+    def failed_vendor(self) -> str | None:
+        attempts = self.attempts[READY]
+        return attempts[-1]["vendor"] if self.stalled and attempts else None
+
+    def failure_reasons(self, vendor: str | None) -> str:
+        """The signed reasons a vendor's build attempts failed, de-duplicated."""
+        reasons = []
+        for item in self.failures:
+            if item["vendor"] == vendor and item["stage"] == READY and item["reason"] not in reasons:
+                reasons.append(item["reason"])
+        return "; ".join(reasons) or "no signed result"
+
+    def can_failover(self) -> bool:
+        return self.stalled and len(self.failovers) < MAX_FAILOVERS
+
+    def failover_intent(self, vendor: str) -> dict:
+        """Give the build to ``vendor``, which has not failed this task.
+        Nothing was pushed by the failed builder (only a signed pass moves the
+        head), so the replacement starts from the same signed head."""
+        failed = self.failed_vendor
+        if (not self.can_failover() or not vendor or vendor == failed
+                or vendor in self.failed_builders):
+            raise AppAuthError("pilot cannot fail over this task")
+        return {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
+                "head": self.head, "round": self.round}
+
+    def _failover(self, event: dict) -> None:
+        failed = self.failed_vendor
+        if (not self.can_failover() or event.get("stage") != READY
+                or event.get("head") != self.head or event.get("from") != failed
+                or event.get("round") != self.round or not event.get("vendor")
+                or event["vendor"] == failed or event["vendor"] in self.failed_builders):
+            raise AppAuthError("pilot journal contains an unexpected failover")
+        self.failed_builders.append(failed)
+        self.failovers.append(event["vendor"])
+        self._builder = event["vendor"]
+        self.attempts[READY] = []
+        self.interrupted = False
+
     def can_recruit(self) -> bool:
         return self.exhausted and len(self.recruits) < MAX_RECRUITS
 
@@ -225,6 +293,8 @@ class Handover:
                 or event.get("vendor") not in {h["vendor"] for h in self.history}):
             raise AppAuthError("pilot journal contains an unexpected recruitment")
         self.recruits.append(event["vendor"])
+        self._builder = event["vendor"]
+        self.recruit_bases.append(event["base"])
         self.discarded = self.head  # the stuck builder's last signed head
         self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
@@ -236,8 +306,14 @@ class Handover:
 
     @property
     def builder(self) -> str | None:
-        """The recruited builder's vendor, or None for the team's usual builder."""
-        return self.recruits[-1] if self.recruits else None
+        """The recruited or failed-over builder's vendor, or None for the
+        team's usual builder."""
+        return self._builder
+
+    @property
+    def fresh_start(self) -> bool:
+        """The head is a recruitment's signed fresh base: nothing built yet."""
+        return bool(self.recruit_bases) and self.head == self.recruit_bases[-1]
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]

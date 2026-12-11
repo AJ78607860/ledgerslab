@@ -328,6 +328,9 @@ def cmd_dispatch(args) -> int:
                 # Someone merged the agent PR: the task is done, whatever its labels.
                 _emit({"finalised": args.issue, "merged_pr": merged})
                 return 0
+            from .live_pilot import resume_if_recoverable
+            if resume_if_recoverable(gh, current, task_digest(gh.repo, current), login, secret):
+                current = gh.get(f"{gh.base}/issues/{args.issue}")
             reason = why_ineligible(current, authors)
             if reason:
                 # Completed, held or relabelled since discovery: nothing to do.
@@ -418,16 +421,45 @@ def cmd_dispatch(args) -> int:
             lock.close()
 
 
+def pause_class(report: dict) -> str:
+    """A fixed code for why a task stopped, for people and the Control Tower."""
+    error = str(report.get("error") or "")
+    if error.startswith("no builder could finish"):
+        return "builders-exhausted"
+    if "retry limit" in error:
+        return "reviews-exhausted"
+    if "PR" in error or "branch" in error:
+        return "pr-mismatch"
+    if "budget" in error:
+        return "budget"
+    return "runtime-error"
+
+
+def pause_advice(report: dict) -> str:
+    kind = pause_class(report)
+    if kind == "builders-exhausted":
+        return ("A maintainer can narrow or split the issue, or raise its budget with a "
+                "`Budget: $N` line, then remove `needs-human`.")
+    if kind == "reviews-exhausted":
+        return ("Every review round and any recruited builder has been used, so removing "
+                "`needs-human` alone will not restart it. A maintainer can read the "
+                "rejection findings on the PR, then close the PR to start afresh, or narrow "
+                "the issue.")
+    return ("A maintainer can review the branch and PR, then remove `needs-human` "
+            "(or close the PR) to let it continue.")
+
+
 def _advance_autonomously(gh, advance, issue: int) -> dict:
     """Retry a failed stage within the journal's attempt bound, then hand the
     task to a human with a visible label instead of retrying forever."""
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
+    from .handover import MAX_ATTEMPTS, MAX_FAILOVERS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
     report: dict = {}
     try:
-        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS) + MAX_RECRUITS):
+        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS + MAX_FAILOVERS)
+                       + MAX_RECRUITS + MAX_FAILOVERS):
             report = advance()
             if not report.get("stage_failed"):
                 break
@@ -439,15 +471,9 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
         report["needs_human"] = True
         try:
             gh.write("POST", f"/issues/{issue}/labels", {"labels": ["needs-human"]})
-            exhausted = "rejection or retry limit" in str(exc)
             gh.write("POST", f"/issues/{issue}/comments", {"body": (
-                f"Ledger's Lab paused this task: {exc}. " + (
-                    "Every review round (and any recruited builder) has been used, so removing "
-                    "`needs-human` alone will not restart it. A maintainer can read the "
-                    "rejection findings on the PR, then close the PR to start afresh, or narrow "
-                    "the issue." if exhausted else
-                    "A maintainer can review the branch and PR, then remove `needs-human` "
-                    "(or close the PR) to let it continue."))})
+                f"Ledger's Lab paused this task: {exc}. {pause_advice(report)}\n\n"
+                f"<!-- ll-pause {pause_class(report)} -->")})
         except AppAuthError:
             report["needs_human_label_failed"] = True
     return report

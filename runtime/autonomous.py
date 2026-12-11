@@ -152,6 +152,34 @@ def why_ineligible(issue: dict, trusted: set[int]) -> str | None:
     return None
 
 
+def closed_by_its_bot(gh, pr: dict) -> bool:
+    author = pr.get("user") or {}
+    if author.get("type") != "Bot" or pr.get("merged_at"):
+        return False
+    closed = [e for e in _pages(gh, f"/issues/{pr['number']}/events")
+              if e.get("event") == "closed"]
+    return bool(closed) and (closed[-1].get("actor") or {}).get("login") == author.get("login")
+
+
+def paused_by_runtime(gh, issue: dict) -> bool:
+    """Held only by a ``needs-human`` label that a bot applied, with a pause
+    comment from before automatic recovery existed (no ``ll-pause`` mark).
+    The work job re-checks this against the App's login and signed journal."""
+    if _labels(issue) & BLOCKED_LABELS != {"needs-human"}:
+        return False
+    labelled = [e for e in _pages(gh, f"/issues/{issue['number']}/events")
+                if e.get("event") == "labeled"
+                and (e.get("label") or {}).get("name") == "needs-human"]
+    actor = (labelled[-1].get("actor") or {}) if labelled else {}
+    if actor.get("type") != "Bot":
+        return False
+    pauses = [c.get("body") or "" for c in _pages(gh, f"/issues/{issue['number']}/comments")
+              if (c.get("user") or {}).get("login") == actor.get("login")
+              and ((c.get("body") or "").startswith("Ledger's Lab paused this task")
+                   or "<!-- ll-pause" in (c.get("body") or ""))]
+    return bool(pauses) and "<!-- ll-pause" not in pauses[-1]
+
+
 def agent_pr_state(gh, number: int) -> str | None:
     """None (no PR yet or work in progress), or a reason to leave it alone."""
     owner = gh.repo.split("/")[0]
@@ -160,7 +188,10 @@ def agent_pr_state(gh, number: int) -> str | None:
     if not open_prs:
         if any(p.get("merged_at") for p in prs):
             return "merged"
-        return "PR closed by a maintainer" if prs else None
+        # A PR the App closed itself (a recruited builder's fresh start) is not
+        # a maintainer's decision; the work job checks it against the journal.
+        maintained = [p for p in prs if not closed_by_its_bot(gh, p)]
+        return "PR closed by a maintainer" if maintained else None
     pr = open_prs[0]
     author = (pr.get("user") or {}).get("login")
     text = HANDOFF.format(sha=pr["head"]["sha"])
@@ -217,7 +248,7 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             closed[number] = dep.get("state") == "closed" and dep.get("state_reason") == "completed"
         return closed[number]
 
-    tasks, skipped, budgets = [], {}, {}
+    tasks, skipped, budgets, recovering = [], {}, {}, []
     for issue in sorted(issues, key=lambda i: ("priority" not in _labels(i), i["number"])):
         number = issue["number"]
         if merged_agent_pr(gh, issue, trusted):
@@ -226,6 +257,12 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             budgets[str(number)] = 0.0
             continue
         reason = why_ineligible(issue, trusted)
+        if reason == "held" and paused_by_runtime(gh, issue):
+            reason = why_ineligible({**issue, "labels": [
+                label for label in issue.get("labels") or []
+                if (label or {}).get("name") != "needs-human"]}, trusted)
+            if reason is None:
+                recovering.append(number)
         if reason is None:
             deps = sorted({int(n) for n in DEPENDENCY.findall(issue.get("body") or "")})
             if not all(done(n) for n in deps):
@@ -237,4 +274,5 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             budgets[str(number)] = task_budget(issue)
         elif reason != "pull request":
             skipped[str(number)] = reason
-    return {"tasks": tasks, "skipped": skipped, "budgets": budgets, "stopped": False}
+    return {"tasks": tasks, "skipped": skipped, "budgets": budgets, "recovering": recovering,
+            "stopped": False}

@@ -156,6 +156,42 @@ not real-world throughput, which needs live evidence. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
 
+## Recovering without a person
+
+A stuck task should not wait for a person unless only a person can decide.
+The runtime recovers by itself in these bounded ways, all signed in the
+task's journal on the issue:
+
+- **Unreadable replies.** A model reply is read even when it wraps the action in
+  prose or in several fenced blocks, or leaves regex and code escapes such as
+  `\d` unescaped. Each reply that still cannot be read is counted by a fixed
+  reason (`empty`, `no_json`, `unparsable`, `unclosed`, `no_action`,
+  `truncated`) in the run's `agent_events`, never with the reply's text.
+- **Failed attempts are signed.** When a stage attempt ends without a result
+  (step limit, abandonment, failing tests, a runtime error), a `failed` record
+  with fixed reason codes and its cost is signed. A runner that is killed
+  leaves only its `start`; it still counts against the attempt bound.
+- **Builder failover.** When the builder uses all 3 build attempts without a
+  result, the build goes to a vendor that has not failed this task, at most
+  twice per task (`MAX_FAILOVERS`). Before that, 30% of the task budget must
+  still be unspent and spendable this week. The new builder starts from the
+  same signed head, is told the signed reasons the earlier builders failed, and
+  the two other vendors still review it independently.
+- **Retired PRs.** When a recruited builder starts afresh, the branch is reset
+  to `staging` and GitHub closes the old PR. That PR is retired, not a
+  maintainer's decision: it no longer blocks the task, and the recruit opens a
+  new PR once it has a change. A PR that a person closed still stops the task.
+- **Classified pauses.** When no bounded path is left, the task is labelled
+  `needs-human` with the exact reason and a fixed class in a hidden marker
+  (`builders-exhausted`, `reviews-exhausted`, `pr-mismatch`, `budget`,
+  `runtime-error`), so people and the Control Tower see why.
+- **Earlier pauses.** A task the runtime paused before this recovery existed
+  is checked once against its signed journal. If a bounded path exists
+  (failover, or a recruit's fresh start), the runtime removes its own
+  `needs-human` label, says why, and continues. Otherwise it says the task stays
+  with a person and never checks it again. A `needs-human` label a person
+  applied, or any other hold, is never removed.
+
 ## Safeguards agents cannot change
 
 Autonomous agents may change product features, but never the code that runs

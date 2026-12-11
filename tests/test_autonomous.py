@@ -62,10 +62,10 @@ def test_malformed_control_fails_closed(raw):
 class Queue:
     """Read-only GitHub double for discovery."""
 
-    def __init__(self, issues, prs=None, comments=None):
+    def __init__(self, issues, prs=None, comments=None, events=None):
         self.repo, self.base = REPO, "/repos/" + REPO
         self.issues = {i["number"]: i for i in issues}
-        self.prs, self.comments = prs or {}, comments or {}
+        self.prs, self.comments, self.events = prs or {}, comments or {}, events or {}
 
     def get(self, path):
         rel, _, query = path[len(self.base):].partition("?")
@@ -76,6 +76,8 @@ class Queue:
                     and (not want or want in {lbl["name"] for lbl in i["labels"]})]
         if rel.startswith("/issues/") and rel.endswith("/comments"):
             return self.comments.get(int(rel.split("/")[2]), [])
+        if rel.startswith("/issues/") and rel.endswith("/events"):
+            return self.events.get(int(rel.split("/")[2]), [])
         if rel.startswith("/issues/"):
             return self.issues[int(rel.split("/")[2])]
         if rel == "/pulls":
@@ -229,6 +231,16 @@ class Model:
 class StagingAPI(FakeRepoAPI):
     """Adds the staging-mode endpoints: create a ref, close an issue."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.events = {}
+
+    def _pr(self, p):
+        out = super()._pr(p)
+        if "frozen_sha" in p:  # a closed PR keeps the head it was closed at
+            out["head"] = {**out["head"], "sha": p["frozen_sha"]}
+        return {k: v for k, v in out.items() if k != "frozen_sha"}
+
     def __call__(self, method, url, headers, body, timeout):
         rel = url.split(f"/repos/{REPO}", 1)[-1]
         if method == "POST" and rel == "/git/refs":
@@ -240,7 +252,23 @@ class StagingAPI(FakeRepoAPI):
             data = json.loads(body)
             git("update-ref", rel[len("/git/"):], data["sha"], cwd=self.bare)
             self.writes.append((method, rel))
+            branch = rel[len("/git/refs/heads/"):]
+            for pr in self.prs.values():
+                # Like GitHub: a PR whose branch now equals its base is closed.
+                if (pr["state"] == "open" and pr["head"]["ref"] == branch
+                        and data["sha"] == self.sha(pr["base"]["ref"])):
+                    pr.update(state="closed", frozen_sha=data["sha"])
+                    self.events.setdefault(pr["number"], []).append(
+                        {"event": "closed", "actor": {"login": LOGIN, "type": "Bot"}})
             return 200, b"{}"
+        if method == "DELETE" and rel.startswith("/issues/") and "/labels/" in rel:
+            n, name = int(rel.split("/")[2]), rel.rsplit("/", 1)[1]
+            self.issues[n]["labels"] = [label for label in self.issues[n]["labels"]
+                                        if label["name"] != name]
+            self.writes.append((method, rel))
+            return 200, b"[]"
+        if method == "GET" and rel.startswith("/issues/") and rel.split("?")[0].endswith("/events"):
+            return 200, json.dumps(self.events.get(int(rel.split("/")[2]), [])).encode()
         if method == "PATCH" and rel.startswith("/issues/"):
             self.issues[int(rel.split("/")[2])].update(json.loads(body))
             self.writes.append((method, rel))
@@ -490,8 +518,9 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
     from runtime.handover import Journal
     records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
     improve = [r for r in records if r["stage"] == "review:1"]
+    # The failure in-process is signed; a killed runner would leave only "start".
     assert [(r["action"], r["attempt"]) for r in improve] == [
-        ("start", 1), ("start", 2), ("passed", 2)]
+        ("start", 1), ("failed", 1), ("start", 2), ("passed", 2)]
     assert any("set aside" in c["body"] for c in api.comments[7])
 
 
@@ -654,6 +683,11 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
     assert "X = 2" in history and not any(f"X = {n}" in history for n in (1, 3, 4))
     assert any("starts afresh" in c["body"] for c in api.comments[7])
+    # GitHub closed the stuck builder's PR when its branch was reset (#58).
+    # That retired PR must not block the recruit: a new PR carries its work.
+    assert api.prs[100]["state"] == "closed" and not api.prs[100]["merged_at"]
+    assert [n for n, p in api.prs.items() if p["merged_at"]] == [101]
+    assert api.prs[101]["head"]["ref"] == "agent/issue-7"
 
 
 def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
