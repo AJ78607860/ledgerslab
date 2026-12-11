@@ -20,6 +20,7 @@
     <button type="button" data-section="map" title="Live Intelligence Map"><span class="ico">⬡</span><span class="lbl">Map</span></button>
     <button type="button" data-section="workforce" title="Workforce"><span class="ico">◉</span><span class="lbl">Workforce</span></button>
     <button type="button" data-section="tasks" title="Tasks and workflows"><span class="ico">☰</span><span class="lbl">Tasks</span></button>
+    <button type="button" data-section="missions" title="Missions on connected repositories"><span class="ico">⚑</span><span class="lbl">Missions</span></button>
     <button type="button" data-section="replay" title="Time Machine: execution replay"><span class="ico">↺</span><span class="lbl">Replay</span></button>
     <button type="button" data-section="performance" title="Performance"><span class="ico">∿</span><span class="lbl">Performance</span></button>
     <button type="button" data-section="roadmap" title="Mission Control, Memory, Research, Simulation"><span class="ico">✦</span><span class="lbl">Next</span></button>
@@ -112,6 +113,31 @@
       </div>
     </section>
 
+
+    <section id="sec-missions" class="section" aria-label="Missions">
+      <p class="lede" id="ms-note">Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks.</p>
+      <div class="ms-grid">
+        <div class="glass card">
+          <h2>Connections</h2>
+          <p class="muted" id="ms-app"></p>
+          <div class="ms-actions"><a class="primary" id="ms-install" target="_blank" rel="noopener" hidden>Connect a repository on GitHub</a>
+            <button type="button" id="ms-sync" hidden>Refresh connections</button></div>
+          <ul class="list ms-tenants" id="ms-tenants"></ul>
+        </div>
+        <form class="glass card" id="ms-form">
+          <h2>New mission</h2>
+          <label class="ms-field">Repository <select id="ms-repo" required><option value="">No connected repository</option></select></label>
+          <label class="ms-field">Mission <textarea id="ms-text" rows="3" maxlength="4000" required
+            placeholder="Clear the eligible pull request backlog first, then continue with the next feature."></textarea></label>
+          <div class="ms-actions"><button type="submit" class="primary" id="ms-plan">Plan mission</button><span class="muted" id="ms-status" role="status"></span></div>
+        </form>
+        <div class="glass card ms-wide">
+          <h2>Missions</h2>
+          <ul class="list ms-list" id="ms-list"></ul>
+        </div>
+        <div class="glass card ms-wide" id="ms-detail" hidden></div>
+      </div>
+    </section>
 
     <section id="sec-performance" class="section" aria-label="Performance">
       <p class="lede">Measured from observed journal outcomes and the runtime ledger. Unknown values stay unknown.</p>

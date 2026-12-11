@@ -404,3 +404,118 @@ def test_hosted_without_password_serves_setup_page_only():
     assert status == 503 and b"LEDGERSLAB_ADMIN_TOKEN" in raw and b"agent" not in raw
     status, raw = _call(base, "/healthz", headers={"Host": "localhost"})
     assert status == 200 and json.loads(raw)["setup_needed"] == ["LEDGERSLAB_ADMIN_TOKEN"]
+
+
+# ---- missions -----------------------------------------------------------
+
+from runtime.jarvis_missions import Missions, MissionsError  # noqa: E402
+from runtime.missions import MissionStore  # noqa: E402
+from runtime.tenancy import TenantError, TenantRegistry, tenant_paths  # noqa: E402
+
+
+class FakeApp:
+    def __init__(self):
+        self.tokens = []
+
+    def all_installations(self):
+        return [{"id": 7, "account": {"login": "acme", "type": "Organization"},
+                 "permissions": {"contents": "read"}}]
+
+    def installation_repositories(self, inst):
+        return [{"full_name": "acme/app"}]
+
+    def readonly_token(self, inst, repository=None):
+        self.tokens.append(repository)
+        return object()
+
+
+def fake_submit(client, registry, iid, repository, text, actor, state_root, max_tasks):
+    plan = {"repository": repository, "intents": ["clear_backlog"], "idle": False,
+            "writes_allowed": False, "clarifications": [],
+            "tasks": [{"id": "t1", "kind": "improve", "ref": 12, "phase": "clear_backlog",
+                       "depends_on": [], "reason": "secret backlog detail"}]}
+    mid = MissionStore(tenant_paths(state_root, iid)["missions"]).submit(repository, text, actor, plan)
+    return {"mission": mid, "plan": plan}
+
+
+def make_missions(tmp_path, app=True, slug=None):
+    registry = TenantRegistry(":memory:")
+    events = EventLog(str(tmp_path / "mevents.db"), clock=lambda: NOW)
+    m = Missions(registry, str(tmp_path / "tenants"), app=FakeApp() if app else None,
+                 events=events, app_slug=slug, clock=lambda: NOW, submit=fake_submit)
+    return m, registry, events
+
+
+def test_missions_without_app_say_so_and_plan_nothing(tmp_path):
+    m, _, events = make_missions(tmp_path, app=False, slug="Bad slug!")
+    s = m.status()
+    assert s["app"] == "not configured" and s["install_url"] is None and s["tenants"] == []
+    with pytest.raises(MissionsError):
+        m.plan(None, "acme/app", "clear the backlog", "op")
+    assert events.after(0) == []
+    (tmp_path / "x").mkdir()
+    m2, _, _ = make_missions(tmp_path / "x", app=False, slug="ledgers-lab")
+    assert m2.status()["install_url"] == "https://github.com/apps/ledgers-lab/installations/new"
+
+
+def test_mission_planned_only_for_authorised_repository(tmp_path):
+    m, registry, events = make_missions(tmp_path)
+    with pytest.raises(TenantError):
+        m.plan(None, "acme/app", "clear the backlog", "op")     # nothing connected yet
+    assert m.sync("op") == {"installations": 1, "repositories": 1, "revoked": 0}
+    with pytest.raises(TenantError):
+        m.plan(7, "acme/other", "clear the backlog", "op")      # not authorised by the customer
+    out = m.plan(None, "acme/app", "clear the backlog", "op")
+    assert out["installation"] == 7 and out["plan"]["tasks"][0]["ref"] == 12
+    assert "does not yet run missions" in out["execution"]
+    assert m.app.tokens == ["acme/app"]
+    s = m.status()
+    assert s["tenants"][0]["repositories"] == ["acme/app"] and s["missions"][0]["id"] == out["mission"]
+    assert m.get(7, out["mission"])["text"] == "clear the backlog"
+    assert m.get(7, "../../etc") is None and m.get(99, out["mission"]) is None
+    logged = json.dumps(events.after(0))
+    assert "acme" not in logged and "secret backlog" not in logged    # counts only in the shared stream
+    registry.disconnect(7)
+    with pytest.raises(TenantError):
+        m.plan(7, "acme/app", "clear the backlog", "op")
+
+
+def test_emergency_stop_also_stops_missions(tmp_path):
+    m, _, _ = make_missions(tmp_path)
+    m.sync("op")
+    out = m.plan(None, "acme/app", "clear the backlog", "op")
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    j.missions = m
+    j.poll()
+    r = respond(j, "emergency stop", can_write=True)
+    result = j.execute(r["proposal"]["token"], "test stop")
+    assert "1 planned mission stopped" in result["message"]
+    assert m.get(7, out["mission"])["state"] == "stopped"
+
+
+def test_mission_voice_command(tmp_path):
+    m, _, _ = make_missions(tmp_path)
+    m.sync("op")
+    j, _ = make_jarvis(tmp_path)
+    j.missions = m
+    j.poll()
+    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=False)
+    assert "administrator" in r["reply"] and m.status()["missions"] == []
+    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=True)
+    assert "1 task" in r["reply"] and r["proposal"] is None
+    assert {"do": "section", "section": "missions"} in r["ui"]
+    r = respond(j, "plan a mission on acme/nope: clear the backlog", can_write=True)
+    assert "couldn't plan" in r["reply"]
+
+
+def test_missions_http_is_operator_only(server, tmp_path):
+    base, cookie = server
+    assert _call(base, "/api/jarvis/missions")[0] == 401
+    status, raw = _call(base, "/api/jarvis/missions", headers=cookie)
+    assert status == 404                                      # not attached in this fixture: says so
+    full = {**cookie, "Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}',
+                 {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})[0] == 401
+    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}', full)[0] == 404

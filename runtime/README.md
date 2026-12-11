@@ -14,6 +14,8 @@ Event-driven dispatcher for a flat team of interchangeable model peers (issue #4
 | `python -m runtime pilot --review N` | paid | Independent read-only reviews of N PRs by three vendors |
 | `python -m runtime run --discover` | free | Autonomous queue: eligible issues in priority order (see `docs/autonomous.md`) |
 | `python -m runtime run --issue N` | paid | Autonomous pass on one issue: build, improve, verify, CI, hand-off |
+| `python -m runtime tenants sync\|list\|disconnect` | free | Multi-tenant App installations and authorised repositories (see `docs/multi-tenant.md`) |
+| `python -m runtime mission --repo R --text "..."` | free | Profile an authorised repository and store a bounded mission plan, read-only |
 | `python -m runtime stop` / `resume` | free | Global, `peer:<id>`, `vendor:<name>` or `provider:<name>` stop switch |
 
 Configuration comes only from the environment (Actions secrets and variables):

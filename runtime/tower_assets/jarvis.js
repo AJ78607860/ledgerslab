@@ -8,7 +8,7 @@
   const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const FN = {build: "Building", challenge: "Challenging", verify: "Verifying"};
   const SECTION_TITLES = {command: "Command Centre", map: "Live Intelligence Map", workforce: "Workforce", tasks: "Tasks and workflows",
-                          replay: "Time Machine", performance: "Performance", roadmap: "Coming next"};
+                          replay: "Time Machine", missions: "Missions", performance: "Performance", roadmap: "Coming next"};
   let state = null, map = null, selected = null, lastSubject = null, section = "command";
   let project = sessionStorage.getItem("jarvis.project") || "";
   let agentFilter = null, showDone = false, replay = null, lastSeq = 0, pending = null;
@@ -32,7 +32,7 @@
     }
     Object.assign(opts, extra);
     const r = await fetch(path, opts);
-    if (r.status === 401 && body === undefined) { window.location.assign("/login"); throw new Error("sign in"); }
+    if (r.status === 401 && body === undefined && !extra.soft) { window.location.assign("/login"); throw new Error("sign in"); }
     if (extra.raw) { if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status), {status: r.status}); return r; }
     const data = await r.json().catch(() => ({error: "unreadable response"}));
     if (!r.ok) throw Object.assign(new Error(data.error || "HTTP " + r.status), {status: r.status, data});
@@ -59,6 +59,7 @@
     if (section === "tasks") renderTasks();
     if (section === "performance") renderPerformance();
     if (section === "roadmap") renderRoadmap();
+    if (section === "missions" && !renderMissions.loaded) loadMissions();
     if (selected) openInspector(selected, false);
     $("voice-status").textContent = "Voice: " + (state.voice.provider === "elevenlabs" ? "ElevenLabs (British voice)" : "browser speech (ElevenLabs key not set)") +
       (state.operator ? "" : " · read-only: sign in as administrator to act");
@@ -391,9 +392,96 @@
     box.append(el("p", state.performance.note + " Single-agent baselines are not yet measured, so no comparison is claimed.", "muted"));
   }
 
+  // ---------------------------------------------------------------- missions
+  let missions = null;
+  async function loadMissions() {
+    renderMissions.loaded = true;
+    try { missions = await api("/api/jarvis/missions", undefined, {soft: true}); }
+    catch (err) { missions = {error: err.status === 401 ? "Sign in as the administrator to see missions." : err.message}; }
+    renderMissions();
+  }
+  function renderMissions() {
+    const m = missions || {};
+    $("ms-app").textContent = m.error ? m.error :
+      m.app === "configured" ? "The Ledger’s Lab GitHub App is configured on this host." :
+      "The Ledger’s Lab GitHub App is not configured on this host, so no repository can be connected or read yet.";
+    const install = $("ms-install");
+    install.hidden = !(m.install_url && m.app === "configured"); if (m.install_url) install.href = m.install_url;
+    $("ms-sync").hidden = m.app !== "configured";
+    if (m.execution) $("ms-note").textContent = "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks. " + m.execution;
+    const tl = $("ms-tenants"); tl.replaceChildren();
+    const tenants = m.tenants || [];
+    if (!tenants.length) tl.append(el("li", m.error ? "Unavailable." : "No connected accounts recorded on this host.", "empty"));
+    const repoSel = $("ms-repo"); const keep = repoSel.value; repoSel.replaceChildren();
+    tenants.forEach((t) => {
+      const li = el("li"); li.append(el("b", t.account + " "), el("span", t.status + (t.revoked_by === "human" ? " (disconnected by a person)" : ""), "muted"));
+      li.append(el("small", t.repositories.length + " repositor" + (t.repositories.length === 1 ? "y" : "ies") + " authorised"));
+      tl.append(li);
+      if (t.status === "active") t.repositories.forEach((r) => { const o = el("option", r); o.value = t.installation + "|" + r; repoSel.append(o); });
+    });
+    if (!repoSel.options.length) { const o = el("option", "No connected repository"); o.value = ""; repoSel.append(o); }
+    if ([...repoSel.options].some((o) => o.value === keep)) repoSel.value = keep;
+    $("ms-plan").disabled = m.app !== "configured" || !repoSel.value;
+    const ml = $("ms-list"); ml.replaceChildren();
+    const rows = m.missions || [];
+    if (!rows.length) ml.append(el("li", m.error ? "Unavailable." : "No missions yet.", "empty"));
+    rows.forEach((x) => {
+      const li = el("li"); li.append(el("b", x.repository + " "), el("span", x.state, "muted"), el("small", "Planned " + stamp(x.created) + " · updated " + ago(x.updated)));
+      li.tabIndex = 0; li.addEventListener("click", () => openMission(x.installation, x.id));
+      li.addEventListener("keydown", (e) => { if (e.key === "Enter") openMission(x.installation, x.id); });
+      ml.append(li);
+    });
+  }
+  async function openMission(installation, id) {
+    try { showPlan(await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id))); }
+    catch (err) { $("ms-status").textContent = err.message; }
+  }
+  function showPlan(d) {
+    const plan = d.plan || {}, box = $("ms-detail"); box.replaceChildren(); box.hidden = false;
+    box.append(el("h2", "Plan · " + (plan.repository || d.repository || "")));
+    if (d.text) box.append(el("p", "“" + d.text + "”", "muted"));
+    const facts = el("p");
+    facts.textContent = "State: " + (d.state || "unknown") + ". Development branch: " + (plan.development_branch || "unknown") +
+      ". Writes allowed by the repository: " + (plan.writes_allowed ? "yes" : "no") + ". Merge policy: " + (plan.merge_policy || "unknown") + ".";
+    box.append(facts);
+    if ((plan.clarifications || []).length) { box.append(el("h4", "Needs your answer first")); const ul = el("ul"); plan.clarifications.forEach((c) => ul.append(el("li", c))); box.append(ul); }
+    const tasks = plan.tasks || [];
+    box.append(el("h4", tasks.length ? tasks.length + " task" + (tasks.length === 1 ? "" : "s") + (plan.truncated ? " (capped at " + plan.max_tasks + ")" : "") : "No eligible work found"));
+    if (tasks.length) {
+      const ol = el("ol", null, "ms-tasks");
+      tasks.forEach((t) => {
+        const li = el("li"); li.append(el("b", t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " "), el("span", t.phase.replace(/_/g, " "), "muted"));
+        li.append(el("small", t.reason + (t.depends_on.length ? " · after " + t.depends_on.join(", ") : "")));
+        ol.append(li);
+      });
+      box.append(ol);
+    }
+    if ((plan.governance_gaps || []).length) box.append(el("p", "Governance gaps: " + plan.governance_gaps.join("; "), "muted"));
+    box.append(el("p", d.execution || (missions && missions.execution) || "", "muted"));
+  }
+  $("ms-repo").addEventListener("change", () => { $("ms-plan").disabled = !(missions && missions.app === "configured" && $("ms-repo").value); });
+  $("ms-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const [installation, repository] = ($("ms-repo").value || "|").split("|");
+    const text = $("ms-text").value.trim();
+    if (!repository || !text) return;
+    $("ms-plan").disabled = true; $("ms-status").textContent = "Reading " + repository + " and planning…";
+    try {
+      const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text});
+      $("ms-status").textContent = "Planned."; $("ms-text").value = "";
+      showPlan(Object.assign({text}, d)); await loadMissions();
+    } catch (err) { $("ms-status").textContent = "Not planned: " + err.message; }
+    finally { $("ms-plan").disabled = false; }
+  });
+  $("ms-sync").addEventListener("click", async () => {
+    $("ms-status").textContent = "Reading installations from GitHub…";
+    try { const c = await api("/api/jarvis/missions/sync", {}); $("ms-status").textContent = c.installations + " installation(s), " + c.repositories + " repositories."; await loadMissions(); }
+    catch (err) { $("ms-status").textContent = "Refresh failed: " + err.message; }
+  });
+
   function renderRoadmap() {
     const items = [
-      ["PHASE 2", "Mission Control", "Give JARVIS an objective; it decomposes it into dependent tasks with acceptance criteria. Not yet delivered: today a mission is one task at a time."],
+      ["PHASE 2", "Mission Control", "Planning works now under Missions: pick a connected repository, describe the outcome, and JARVIS reads it and plans bounded, dependent tasks. Not yet delivered: running those plans on connected repositories, which stays switched off until the reviewed execution path is built."],
       ["PHASE 2", "Proactive intelligence and recovery", "Stalled stages, rejections and blockers are already detected and shown under Needs you. Automatic recovery after rejection arrives with the runtime’s self-correction change."],
       ["PHASE 2", "Scheduled briefings", "On-demand briefings work now (“Jarvis, brief me”). Scheduled delivery is not yet built."],
       ["PHASE 3", "Intelligence Memory", "Validated lessons with provenance, evidence and version history. Not yet built: nothing here is presented as learned."],
@@ -419,6 +507,9 @@
       case "task.status": return `${t.trim()} ${e.from} → ${e.to}`;
       case "signal.raised": return `Noticed: ${e.text}`;
       case "runtime.audit": return `${e.actor}: ${e.action}${t}`;
+      case "missions.planned": return `Mission planned: ${e.tasks} task${e.tasks === 1 ? "" : "s"}`;
+      case "missions.stopped": return `${e.missions} mission${e.missions === 1 ? "" : "s"} stopped`;
+      case "missions.connections_synced": return `Connections refreshed: ${e.installations} installation${e.installations === 1 ? "" : "s"}`;
       default: return e.kind.startsWith("command.") ? `JARVIS ${e.kind.slice(8)}${t}: ${e.outcome}` : e.kind;
     }
   }
@@ -617,7 +708,8 @@
     if (d.do === "view") setView(d.view);
     else if (d.do === "select") focusNode(d.id);
     else if (d.do === "filter") { project = d.project; $("project").value = project; render(); }
-    else if (d.do === "section") show(d.section);
+    else if (d.do === "section") { if (d.section === "missions") renderMissions.loaded = false; show(d.section); }
+    else if (d.do === "mission") openMission(d.installation, d.id);
     else if (d.do === "open") window.open(d.url, "_blank", "noopener");
     else if (d.do === "navigate") window.location.assign(d.href);
     else if (d.do === "fullscreen") enterFullscreen();

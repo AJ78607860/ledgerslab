@@ -257,8 +257,42 @@ def performance(state):
 HELP = ("I can tell you what the workforce is doing, explain a task or agent, show what was completed, "
         "brief you, compare agents, and show the dependency, collaboration or execution views. "
         "I can create a task, pause or resume a task, change its priority, and engage the emergency stop, "
-        "each after you confirm. Try: “What's happening with Caliber?”, “Why is #34 blocked?”, "
-        "“Create a task: document the JARVIS voice commands”.")
+        "each after you confirm. On a connected repository I can plan a mission (read-only). Try: “What's happening with Caliber?”, “Why is #34 blocked?”, "
+        "“Create a task: document the JARVIS voice commands”, “Plan a mission on owner/repo: clear the "
+        "pull request backlog”.")
+
+
+def _mission(jarvis, out, ui, repository, goal, can_write):
+    from .jarvis_missions import MissionsError, TenantError
+    if getattr(jarvis, "missions", None) is None:
+        out["reply"] = "Missions are switched off on this host."
+        return out
+    if not can_write:
+        out["reply"] = "I'm afraid you need to be signed in as the administrator to plan a mission."
+        return out
+    if not goal.strip():
+        out["reply"] = (f"What should the mission on {repository} do? For example: clear the pull "
+                        "request backlog, then build the next feature.")
+        return out
+    try:
+        result = jarvis.missions.plan(None, repository, goal, "administrator via JARVIS")
+    except (MissionsError, TenantError) as exc:
+        out["reply"] = f"I couldn't plan that: {exc}"
+        return out
+    except Exception as exc:
+        out["reply"] = f"I couldn't read {repository} from GitHub ({type(exc).__name__}), so there is no plan."
+        return out
+    plan = result["plan"]
+    n = len(plan.get("tasks", []))
+    parts = [f"Mission planned for {repository}: {n} task{'s' if n != 1 else ''}"
+             + (f" across {', '.join(i.replace('_', ' ') for i in plan['intents'])}." if plan.get("intents") else ".")]
+    if plan.get("clarifications"):
+        parts.append("It needs answers first: " + " ".join(plan["clarifications"][:2]))
+    parts.append(result["execution"])
+    ui("section", section="missions")
+    ui("mission", installation=result["installation"], id=result["mission"])
+    out["reply"] = " ".join(parts)
+    return out
 
 
 def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
@@ -316,6 +350,17 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
             return out
         return propose({"kind": "master_stop"}, "This engages the master kill switch: no dispatch and no model "
                        "requests on any project. Resuming needs the Control Centre and the word RESUME.")
+
+    # -- missions on connected repositories (read-only planning) -------------
+    if re.search(r"\b(show|open|list)\b.*\b(missions?|connections?|connected repos|repositories)\b", low):
+        ui("section", section="missions")
+        out["reply"] = ("Opening missions." if getattr(jarvis, "missions", None) is not None
+                        else "Missions are switched off on this host.")
+        return out
+    m = re.search(r"\b(?:plan|start|new|run|begin)\b.{0,20}\bmission\s+(?:on|for|in)\s+"
+                  r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})\s*[:,.-]?\s*(.*)", text, re.I)
+    if m:
+        return _mission(jarvis, out, ui, m.group(1), m.group(2), can_write)
 
     kind, subject = _subject(jarvis, state, text, context)
     if subject is not None:

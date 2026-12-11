@@ -346,6 +346,7 @@ class Jarvis:
         self.assistant = assistant
         self.reader_kind = reader_kind
         self.bot = bot_login
+        self.missions = None  # jarvis_missions.Missions, set by the host when available
         self._pending_lock = threading.Lock()
         self.configured = {}
         for model in configured_models:
@@ -872,8 +873,16 @@ class Jarvis:
             pub = result.get("publication", {}).get("status")
             reach = ("and published to hosted runners" if pub == "confirmed" else
                      "but it is NOT published to hosted runners (" + str(pub) + ")")
+            missions = ""
+            if self.missions is not None:
+                try:
+                    n = self.missions.stop_all("administrator via JARVIS")
+                    missions = f" {n} planned mission{'s' if n != 1 else ''} stopped."
+                except Exception as exc:
+                    missions = f" Stopping missions failed ({type(exc).__name__}); check them."
             self._log_action(action, "done")
-            return {"ok": True, "message": f"Master kill switch is on, version {result['version']}, {reach}."}
+            return {"ok": True, "message": f"Master kill switch is on, version {result['version']}, "
+                                          f"{reach}.{missions}"}
         if self.writer is None:
             raise PermissionError("GitHub writes are not configured on this host")
         number = action.get("number")
