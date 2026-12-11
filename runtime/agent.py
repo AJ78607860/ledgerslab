@@ -33,20 +33,7 @@ PROTOCOL = """Reply with exactly ONE JSON object per turn and nothing else. Acti
 {"action":"search","pattern":"regex","path":"dir"}
 {"action":"run_tests"}
 %s
-The runtime replies with the result. Keep files small per write.
-You have at most %d turns in total and every reply uses one. Read only what the task
-needs, write the change early, and finish (or abandon) before the turns run out: work
-that is not written when the turns run out is lost."""
-
-DOCS_ONLY = """Write scope for this task (enforced by the runtime): only Markdown files under docs/
-can be written. Do not add tests or change code; the runtime still runs the existing test
-suite before accepting a finish."""
-
-STEP_LIMIT = "step limit reached"
-# Failure reasons the runtime itself writes. Only these may appear in public reports.
-RUNTIME_FAILURES = frozenset({STEP_LIMIT})
-LOGGED_ACTIONS = ("list", "read", "search", "write", "replace", "run_tests", "finish",
-                  "verdict", "abandon", "invalid")
+The runtime replies with the result. Keep files small per write."""
 
 WRITE_ACTIONS = """{"action":"write","path":"file","content":"full new content"}
 {"action":"replace","path":"file","old":"exact unique text","new":"replacement"}"""
@@ -87,13 +74,25 @@ class AgentOutcome:
 
 
 def parse_action(text: str) -> dict | None:
-    text = text.strip()
+    return parse_action_detail(text)[0]
+
+
+def parse_action_detail(text: str) -> tuple[dict | None, str]:
+    """The first JSON object in a reply, and a short reason when there is none.
+
+    Strings may contain literal line breaks (``strict=False``): models writing
+    multi-line Markdown often emit them, and rejecting such writes silently
+    used up the step budget without a single edit. The reason never echoes the
+    reply itself."""
+    text = (text or "").strip()
+    if not text:
+        return None, "the reply was empty"
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
     if fenced:
         text = fenced.group(1)
     start = text.find("{")
     if start < 0:
-        return None
+        return None, "no JSON object was found"
     depth, in_str, esc = 0, False, False
     for i in range(start, len(text)):
         ch = text[i]
@@ -113,20 +112,13 @@ def parse_action(text: str) -> dict | None:
             if depth == 0:
                 try:
                     obj = json.loads(text[start:i + 1], strict=False)
-                except ValueError:
-                    return None
-                return obj if isinstance(obj, dict) else None
-    return None
-
-
-def action_counts(log: list) -> dict:
-    """Tally of the agent's actions by kind, safe for public reports: only
-    runtime-defined names, never model text or paths."""
-    counts: dict[str, int] = {}
-    for kind in log:
-        name = kind if kind in LOGGED_ACTIONS else "other"
-        counts[name] = counts.get(name, 0) + 1
-    return counts
+                except ValueError as exc:
+                    reason = str(exc).split(":")[0] if str(exc) else "invalid JSON"
+                    return None, f"the JSON object could not be parsed ({reason[:80]})"
+                if not isinstance(obj, dict):
+                    return None, "the reply was not a JSON object"
+                return obj, ""
+    return None, "the JSON object was not closed (reply may be truncated)"
 
 
 def tests_ok(code: int) -> bool:
@@ -141,17 +133,7 @@ class Agent:
 
     def system(self, mode: str) -> str:
         actions = (WRITE_ACTIONS + "\n" if mode != "verify" else "") + FINISH[mode]
-        scope = (f"\n\n{DOCS_ONLY}" if mode != "verify"
-                 and getattr(self.ws, "pilot_docs_only", False) else "")
-        return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
-
-    def _budget_note(self, step: int, mode: str) -> str:
-        left = self.max_steps - step
-        note = f"\n[turn {step} of {self.max_steps}; {left} left]"
-        if 0 < left <= 2:
-            note += (" Give your verdict now." if mode != "build" else
-                     " Write the change now if it is not written, then finish or abandon.")
-        return note
+        return f"{ROLE[mode]}\n\n{RULES}\n\n{PROTOCOL % actions}"
 
     def _run_tests(self) -> tuple[bool, str]:
         code, out = self.ws.run(self.test_command)
@@ -177,12 +159,14 @@ class Agent:
             c = self.provider.chat(system, self._render(brief, turns), self.max_tokens,
                                    self.task_key)
             out.cost_usd += c.cost_usd or 0.0
-            action = parse_action(c.text)
+            action, problem = parse_action_detail(c.text)
             reply = c.text if c.text.strip() else "{}"
+            remaining = self.max_steps - step
             if action is None:
                 result = ("Output truncated; use smaller writes." if c.truncated else
-                          "Invalid reply: send exactly one JSON object.")
-                turns.append((reply, result + self._budget_note(step, mode)))
+                          f"Invalid reply: {problem}. Send exactly one JSON object and nothing "
+                          "else; escape line breaks inside strings as \\n.")
+                turns.append((reply, result + self._budget_note(mode, remaining, out)))
                 out.log.append("invalid")
                 continue
             kind = str(action.get("action", ""))
@@ -231,6 +215,29 @@ class Agent:
                     result = f"Unknown or disallowed action {kind!r} in {mode} mode."
             except (WorkspaceError, KeyError, ValueError, TypeError, OSError) as exc:
                 result = f"Error: {exc}"
-            turns.append((reply, result[:MAX_RESULT] + self._budget_note(step, mode)))
-        out.failure = STEP_LIMIT
+            turns.append((reply, result[:MAX_RESULT] + self._budget_note(mode, remaining, out)))
+        out.failure = "step limit reached"
         return out
+
+    @staticmethod
+    def _budget_note(mode: str, remaining: int, out: "AgentOutcome") -> str:
+        """Tell the model how many turns are left, and insist on a decision
+        before the budget runs out."""
+        note = f"\n\n[Steps remaining: {remaining}]"
+        if remaining <= 3:
+            if mode == "build" and out.edits == 0:
+                note += " Write the change now, then finish, or abandon with a reason."
+            else:
+                note += (" Finish now." if mode == "build"
+                         else " Give your verdict now.")
+        return note
+
+    def action_counts(self, out: "AgentOutcome") -> dict:
+        """Counts of action kinds only (no content), safe for public logs."""
+        known = {"list", "read", "search", "write", "replace", "run_tests", "finish",
+                 "abandon", "verdict", "invalid"}
+        counts: dict[str, int] = {}
+        for kind in out.log:
+            key = kind if kind in known else "other"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
