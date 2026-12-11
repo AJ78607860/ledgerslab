@@ -307,3 +307,92 @@ def test_transient_discovery_failures_are_retried_then_requeued_not_stalled(monk
     assert 'if [ "$code" = 3 ]' in text and "transient=1" in text
     requeue = text.split("\n  requeue:\n", 1)[1]
     assert "needs.discover.outputs.transient == '1'" in requeue and "!cancelled()" in requeue
+
+
+# -- no self-review after a failover in a revision round (PR 32 review) ------------
+
+def test_a_failover_after_a_signed_build_starts_afresh_so_no_builder_reviews_its_code():
+    built = [{"action": "start", "stage": "ready", "head": None, "attempt": 1,
+              "vendor": "a", "peer": "peer-a"}]
+    built.append({**built[0], "action": "passed", "result": "1" * 40, "tests_passed": True})
+    for stage, vendor, action in (("review:1", "b", "passed"), ("review:2", "c", "rejected")):
+        start = {"action": "start", "stage": stage, "head": "1" * 40, "attempt": 1,
+                 "vendor": vendor, "peer": f"peer-{vendor}"}
+        built += [start, {**start, "action": action, "result": "1" * 40, "tests_passed": True,
+                          "findings": "X must be 2"}]
+    records = built + _failed_build("a", head="1" * 40)
+    stuck = Handover(records)
+    assert stuck.round == 1 and stuck.stalled and stuck.needs_fresh_base
+    # Building on a's signed commits would let a review mostly its own code: refused.
+    with pytest.raises(AppAuthError):
+        stuck.failover_intent("c")
+    old_style = {"action": "failover", "stage": "ready", "vendor": "c", "from": "a",
+                 "head": "1" * 40, "round": 1}
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [old_style])
+    records.append(stuck.failover_intent("c", "e" * 40))
+    fresh = Handover(records)
+    assert fresh.head == "e" * 40 and fresh.fresh_start and fresh.builders == set()
+    assert "X must be 2" in fresh.findings and fresh.builder == "c"
+    start = {"action": "start", "stage": "ready", "head": "e" * 40, "attempt": 1,
+             "vendor": "c", "peer": "peer-c"}
+    records += [start, {**start, "action": "passed", "result": "2" * 40, "tests_passed": True}]
+    after = Handover(records)
+    assert after.builders == {"c"}
+    with pytest.raises(AppAuthError, match="involved"):
+        after.next_intent("c", "peer-c")  # the builder never reviews its own head
+    assert after.next_intent("a", "peer-a")["stage"] == "review:1"  # a built none of it
+    # Replaying a journal where a head's builder reviews it is refused too.
+    with pytest.raises(AppAuthError, match="independence"):
+        Handover(records + [{"action": "start", "stage": "review:1", "head": "2" * 40,
+                             "attempt": 1, "vendor": "c", "peer": "peer-c"}])
+
+
+def test_live_failover_in_a_revision_round_starts_afresh_and_stays_independent(
+        remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    reject = {"action": "verdict", "verdict": "reject", "summary": "X must be 7"}
+
+    def build(value):
+        return [{"action": "write", "path": "docs/notes.md", "content": f"X = {value}\n"},
+                tests, {"action": "finish", "summary": "Done"}]
+    give_up = {"action": "abandon", "reason": "cannot"}
+    scripts = {  # issue 7: anthropic builds, google improves, openai verifies
+        "anthropic": build(1) + [give_up] * MAX_ATTEMPTS + [tests, passed],
+        "google": [tests, passed] + build(7),
+        "openai": [tests, reject, tests, passed],
+    }
+    seen, roles = [], []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    assert advance()["stage_failed"] == "review:2"  # round 1 rejected
+    for _ in range(MAX_ATTEMPTS):
+        assert advance()["stage_failed"] == "ready"  # anthropic cannot revise it
+    out = advance()
+    assert out["failovers"] == [{"from": "anthropic", "to": "google"}]
+    assert out["merged_to_staging"] is True, out
+    assert all(not queue for queue in scripts.values())
+    # google rebuilt from staging: none of anthropic's code is on the branch,
+    # so anthropic reviewing it reviewed nothing it wrote.
+    history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
+    assert "X = 7" in history and "X = 1" not in history
+    assert any("starts afresh" in c["body"] for c in api.comments[7])
+    from runtime.handover import Journal
+    records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+    last_round = records[[r["action"] for r in records].index("failover") + 1:]
+    reviewers = {r["vendor"] for r in last_round if r["stage"] != "ready"}
+    assert reviewers == {"anthropic", "openai"} and "google" not in reviewers

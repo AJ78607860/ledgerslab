@@ -156,6 +156,9 @@ class Handover:
         self.failed_builders: list[str] = []  # vendors that used every build attempt
         self._builder: str | None = None
         self.failures: list[dict] = []  # attempts that ended without a result
+        # Vendors whose signed builds make up the current head since the last
+        # fresh start. None of them may review it.
+        self.builders: set[str] = set()
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
@@ -250,6 +253,8 @@ class Handover:
                     self.touches.append((event["peer"], event["vendor"], stage))
                 if stage == REVIEW2:
                     self.verified_head = result
+                if stage == READY:
+                    self.builders.add(event["vendor"])
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
                 if self.stage == REVIEW2 and self.verified_head == self.head:
@@ -291,28 +296,51 @@ class Handover:
     def can_failover(self) -> bool:
         return self.stalled and len(self.failovers) < MAX_FAILOVERS
 
-    def failover_intent(self, vendor: str) -> dict:
-        """Give the build to ``vendor``, which has not failed this task.
-        Nothing was pushed by the failed builder (only a signed pass moves the
-        head), so the replacement starts from the same signed head."""
+    @property
+    def needs_fresh_base(self) -> bool:
+        """A failover after a signed build must start afresh: otherwise the
+        replacement would build on the stuck builder's commits, and that
+        builder, now free to review, would review mostly its own code."""
+        return self.head is not None and not self.fresh_start
+
+    def failover_intent(self, vendor: str, base: str | None = None) -> dict:
+        """Give the build to ``vendor``, which has not failed this task. Before
+        any signed build it starts from the same (empty) head; after one it
+        starts afresh from ``base``, like a recruit, and the signed commits so
+        far are set aside."""
         failed = self.failed_vendor
         if (not self.can_failover() or not vendor or vendor == failed
-                or vendor in self.failed_builders):
+                or vendor in self.failed_builders
+                or (self.needs_fresh_base and not SHA.fullmatch(base or ""))
+                or (not self.needs_fresh_base and base is not None)):
             raise AppAuthError("pilot cannot fail over this task")
-        return {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
-                "head": self.head, "round": self.round}
+        event = {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
+                 "head": self.head, "round": self.round}
+        if base is not None:
+            event["base"] = base
+        return event
 
     def _failover(self, event: dict) -> None:
         failed = self.failed_vendor
+        base = event.get("base")
         if (not self.can_failover() or event.get("stage") != READY
                 or event.get("head") != self.head or event.get("from") != failed
                 or event.get("round") != self.round or not event.get("vendor")
-                or event["vendor"] == failed or event["vendor"] in self.failed_builders):
+                or event["vendor"] == failed or event["vendor"] in self.failed_builders
+                or (self.needs_fresh_base != (base is not None))
+                or (base is not None and not SHA.fullmatch(base))):
             raise AppAuthError("pilot journal contains an unexpected failover")
         self.failed_builders.append(failed)
         self.failovers.append(event["vendor"])
         self._builder = event["vendor"]
         self.attempts[READY] = []
+        if base is not None:
+            self.discarded = self.head
+            self.head = base
+            self.recruit_bases.append(base)
+            self.builders = set()
+            if self.history:
+                self.findings = consolidated(self.history)
         # interrupted stays as it was: an unsigned push by the failed builder
         # is still discarded by the interrupted-stage recovery.
 
@@ -338,6 +366,7 @@ class Handover:
         self.recruits.append(event["vendor"])
         self._builder = event["vendor"]
         self.recruit_bases.append(event["base"])
+        self.builders = set()
         self.discarded = self.head  # the stuck builder's last signed head
         self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
@@ -350,8 +379,11 @@ class Handover:
     def excluded(self, stage: str) -> set[str]:
         """Vendors that may not take ``stage``: anyone involved so far, and for
         the red team anyone who wrote the change (a legacy verifier may attack)."""
-        return {vendor for _, vendor, st in self.touches
-                if stage != REDTEAM or st in AUTHOR_STAGES}
+        involved = {vendor for _, vendor, st in self.touches
+                    if stage != REDTEAM or st in AUTHOR_STAGES}
+        if stage != READY:
+            involved |= self.builders  # nobody reviews or attacks a head they built
+        return involved
 
     def store_touches(self) -> list[tuple[str, str, str]]:
         """Touches as the lease queue should see them for the current stage."""
