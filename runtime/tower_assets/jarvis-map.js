@@ -193,7 +193,8 @@
           let dx = q.x - p.x, dy = q.y - p.y; let d2 = dx * dx + dy * dy;
           if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; d2 = 1; }
           if (d2 > 160000) continue;
-          const force = (this.view === "collaboration" ? 2200 : 1700) * a / d2;
+          const both = p.kind === "agent" && q.kind === "agent";
+          const force = (this.view === "collaboration" ? 2200 : 1700) * (both ? 4 : 1) * a / d2;
           const d = Math.sqrt(d2);
           const fx = dx / d * force, fy = dy / d * force;
           p.vx -= fx; p.vy -= fy; q.vx += fx; q.vy += fy;
@@ -209,7 +210,7 @@
         s.vx += dx / d * f; s.vy += dy / d * f; t.vx -= dx / d * f; t.vy -= dy / d * f;
       }
       const agents = nodes.filter((n) => n.kind === "agent");
-      agents.forEach((n, i) => { if (this.view !== "collaboration") n.vy += ((h * (i + 1)) / (agents.length + 1) - n.y) * .02 * a; });
+      agents.forEach((n, i) => { if (this.view !== "collaboration") n.vy += ((h * (i + 1)) / (agents.length + 1) - n.y) * .05 * a; });
       for (const n of nodes) {
         const tx = this._targetX(n);
         if (tx !== null) n.vx += (tx - n.x) * .02 * a;
@@ -240,6 +241,11 @@
     _applyTransform() {
       const {x, y, k} = this.transform;
       this.viewport.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
+      // Labels thin out as the map zooms out, so they never pile on top of
+      // each other; hovering or selecting a node always shows its label.
+      const dense = this.nodes.size > 24;
+      this.container.classList.toggle("far", dense && k < .8);
+      this.container.classList.toggle("mid", dense && k < 1.15);
     }
 
     _toGraph(ev) {

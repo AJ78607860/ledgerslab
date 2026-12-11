@@ -409,6 +409,38 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
         return propose({"kind": "create_task", "project": project, "title": title, "body": body,
                         "labels": labels}, summary)
 
+    # -- answering a task that asked for a human ---------------------------------
+    m = re.match(r"(?:please\s+)?(?:reply|respond|answer|tell)\s+(?:to\s+|on\s+)?(?:#|task\s+|issue\s+)?([1-9][0-9]{0,6})\s*[:,-]\s*(.{3,})",
+                 text, re.I | re.S)
+    if m:
+        task = next((t for t in state["tasks"] if t["number"] == int(m.group(1))
+                     and t["project"] == "Ledger’s Lab"), None)
+        if task is None or jarvis.writer is None:
+            out["reply"] = ("I can reply on Ledger's Lab tasks only, and only when writes are configured."
+                            if task is not None or jarvis.writer is None else f"I can't find #{m.group(1)} on Ledger's Lab.")
+            return out
+        body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through JARVIS._"
+        ui("select", id=task["id"])
+        return propose({"kind": "comment", "number": task["number"], "project": task["project"], "body": body},
+                       f"I'll post your reply on #{task['number']} as a comment: “{m.group(2).strip()[:160]}”.")
+    if re.search(r"\b(let (it|.{1,20}) continue|unblock|clear (the )?needs-human|remove (the )?needs-human|"
+                 r"approve (it|#|task))", low):
+        if kind != "task":
+            out["reply"] = "Which task? Select it or say its number."
+            return out
+        if "needs-human" not in subject["labels"]:
+            out["reply"] = (f"#{subject['number']} isn't waiting for a human (no `needs-human` label)."
+                            + (f" It's blocked by: {'; '.join(subject['blockers'][:2])}." if subject["blockers"] else ""))
+            return out
+        if jarvis.writer is None or subject["project"] != "Ledger’s Lab":
+            out["reply"] = "I can change task labels on Ledger's Lab only, and only when writes are configured."
+            return out
+        ui("select", id=subject["id"])
+        return propose({"kind": "remove_label", "label": "needs-human", "number": subject["number"],
+                        "project": subject["project"]},
+                       f"I'll remove `needs-human` from #{subject['number']} so the runtime may continue it. "
+                       "If every review round has been used, it will not restart on its own; read the findings first.")
+
     # -- task controls -----------------------------------------------------------
     control = None
     if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):

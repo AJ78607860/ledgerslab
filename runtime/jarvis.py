@@ -57,6 +57,9 @@ TOKEN = re.compile(
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
 WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
+# Labels JARVIS may only take off: removing needs-human is the administrator
+# letting a paused task continue. JARVIS never applies it.
+REMOVE_ONLY_LABELS = {"needs-human"}
 
 
 def _safe(value, limit=300):
@@ -158,7 +161,8 @@ class IssueWriter:
             raise PermissionError(f"JARVIS may not {method} {rel.split('/')[1]}")
         if method in ("POST", "DELETE") and "/labels" in rel:
             names = body["labels"] if body else [rel.rsplit("/", 1)[1]]
-            if not set(names) <= WRITE_LABELS:
+            allowed_labels = WRITE_LABELS | (REMOVE_ONLY_LABELS if method == "DELETE" else set())
+            if not set(names) <= allowed_labels:
                 raise PermissionError("JARVIS may only change workflow labels")
         headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
@@ -493,6 +497,11 @@ class Jarvis:
             })
             for t in view.get("tasks", []):
                 records = journals.get(name, {}).get(t["number"], [])
+                for r in records:
+                    if not r.get("peer"):
+                        # A record that names no peer is still evidence, but it must not
+                        # pose as a known agent: it gets its own, plainly named identity.
+                        r["peer"] = f"unidentified-{r.get('vendor') or 'agent'}"
                 phase = task_phase(records)
                 job = running_jobs.get(t["number"])
                 working = phase["state"] == "working" and phase["since"] and now - phase["since"] < ACTIVE_WINDOW
@@ -567,7 +576,21 @@ class Jarvis:
             "sources": self._sources(snapshot, journals, jobs),
             "capabilities": self.capabilities(),
             "ledger": snapshot.get("ledger"),
+            "runs": self._runs(jobs),
         }
+
+    @staticmethod
+    def _runs(jobs, limit=80):
+        """Recent GitHub Actions jobs, newest first. None per project means
+        the runs could not be read, which the page shows as unavailable."""
+        runs = []
+        for project, project_jobs in jobs.items():
+            for j in project_jobs or []:
+                runs.append({**{k: j.get(k) for k in ("id", "run", "workflow", "name", "status", "conclusion",
+                                                      "started", "completed", "issue", "url", "event")},
+                             "project": project})
+        runs.sort(key=lambda j: j["started"] or j["completed"] or 0, reverse=True)
+        return runs[:limit]
 
     def _agent_stub(self, record):
         return {"id": f"agent:{record['peer']}", "peer": record["peer"], "vendor": record["vendor"],
@@ -603,6 +626,8 @@ class Jarvis:
     @staticmethod
     def _agent_name(peer, vendor):
         base = (vendor or peer or "agent").replace("peer-", "")
+        if (peer or "").startswith("unidentified-"):
+            return "Unidentified " + (vendor or "agent")
         return {"anthropic": "Anthropic peer", "openai": "OpenAI peer", "google": "Google peer",
                 "xai": "xAI peer", "x-ai": "xAI peer"}.get(base.lower(), _safe(peer, 60))
 
@@ -841,6 +866,47 @@ class Jarvis:
                 return a
         return None
 
+    # -- collective memory -------------------------------------------------------
+    def memory(self, trusted_ids=()):
+        """Lessons from the runtime's signed memory on Ledger's Lab, cached for
+        ten minutes. Without the hand-over key and the runtime's bot login the
+        lessons cannot be verified, so none are shown."""
+        cached = getattr(self, "_memory_cache", None)
+        if cached and self.clock() - cached[0] < 600:
+            return cached[1]
+        repo = self.tower.projects.get("Ledger’s Lab")
+        if not (self.key and self.bot and repo):
+            missing = [n for n, ok in (("LEDGERSLAB_PILOT_HANDOVER_KEY", self.key),
+                                       ("LEDGERSLAB_PILOT_BOT_LOGIN", self.bot)) if not ok]
+            return {"status": "unavailable", "lessons": [], "volumes": [], "repository": repo,
+                    "reason": "Lessons are signed by the runtime. This host cannot verify them without "
+                              + " and ".join(missing) + ", so none are shown."}
+        from .memory import Memory
+        reader = self.reader.get("Ledger’s Lab") if isinstance(self.reader, dict) else self.reader
+
+        class _GH:  # the read-only subset Memory uses
+            base = "/repos/" + repo
+
+            def get(self, path):
+                return reader.get(path)
+        gh = _GH()
+        gh.repo = repo
+        try:
+            mem = Memory(gh, self.bot, self.key, trusted=set(trusted_ids))
+            lessons = mem.read()
+            out = {"status": "connected", "repository": repo, "volumes": mem.volumes(),
+                   "trusted_reviewers": len(set(trusted_ids)),
+                   "lessons": [{"text": l.text, "kind": l.kind, "status": l.status,
+                                "confidence": l.confidence, "applies_to": l.applies_to[:10],
+                                "evidence": {k: l.evidence.get(k) for k in ("issue", "pr", "rounds", "vendors")
+                                             if k in l.evidence},
+                                "task": l.task} for l in reversed(lessons)][:200]}
+        except Exception as exc:
+            return {"status": "unavailable", "lessons": [], "volumes": [], "repository": repo,
+                    "reason": f"Reading memory from GitHub failed ({type(exc).__name__}); try again shortly."}
+        self._memory_cache = (self.clock(), out)
+        return out
+
     # -- actions -----------------------------------------------------------------
     def propose(self, action, summary, owner=None):
         token = secrets.token_urlsafe(18)
@@ -905,6 +971,13 @@ class Jarvis:
             return {"ok": True, "number": number, "url": check.get("html_url"),
                     "message": f"Created task #{number}, labelled {', '.join(sorted(labels))}. "
                                "The autonomous queue picks it up on its next wake."}
+        if kind == "comment":
+            posted = self.writer.comment(number, action["body"])
+            if not posted.get("id"):
+                raise RuntimeError("GitHub did not return the comment")
+            self._log_action(action, "done", number)
+            return {"ok": True, "number": number, "url": posted.get("html_url"),
+                    "message": f"Posted your reply on #{number}. The runtime reads replies on its next wake."}
         if kind in ("add_label", "remove_label"):
             label = action["label"]
             if kind == "add_label":

@@ -1,18 +1,30 @@
 "use strict";
-// JARVIS command centre. Everything shown comes from /api/jarvis/*; every
-// animation is triggered by a recorded runtime event; every action goes
-// through the server, which asks for confirmation and verifies the result.
+// JARVIS command centre. Everything shown comes from the server: /api/jarvis/*
+// (live world model, events, memory, missions) and /api/control (the Control
+// Centre). Every page has a URL, every count links to the records it counts,
+// and every action goes through the server, which asks for confirmation and
+// verifies the result on GitHub. Unknown values stay unknown.
 (() => {
+  // ------------------------------------------------------------------ helpers
   const $ = (id) => document.getElementById(id);
-  const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+  function h(tag, attrs, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k === "class") e.className = v;
+      else if (k === "style") e.style.cssText = v;  // CSSOM: allowed by the page's style-src CSP
+      else if (k === "text") e.textContent = v;
+      else if (k === "on") for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+      else if (k === "dataset") Object.assign(e.dataset, v);
+      else e.setAttribute(k, v === true ? "" : v);
+    }
+    for (const kid of kids.flat()) if (kid != null && kid !== false) e.append(kid instanceof Node ? kid : String(kid));
+    return e;
+  }
   const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const FN = {build: "Building", challenge: "Challenging", verify: "Verifying"};
-  const SECTION_TITLES = {command: "Command Centre", map: "Live Intelligence Map", workforce: "Workforce", tasks: "Tasks and workflows",
-                          replay: "Time Machine", missions: "Missions", performance: "Performance", roadmap: "Coming next"};
-  let state = null, map = null, selected = null, lastSubject = null, section = "command";
-  let project = sessionStorage.getItem("jarvis.project") || "";
-  let agentFilter = null, showDone = false, replay = null, lastSeq = 0, pending = null;
-
+  const DONE = ["merged", "closed"];
+  const nowS = () => (state && state.now) ? state.now + (Date.now() / 1000 - state._received) : Date.now() / 1000;
   function ago(ts) {
     if (!ts) return "unknown";
     const s = Math.max(0, Date.now() / 1000 - ts);
@@ -20,7 +32,23 @@
     if (s < 86400) return Math.floor(s / 3600) + " h ago"; return Math.floor(s / 86400) + " d ago";
   }
   const clock = (ts) => ts ? new Date(ts * 1000).toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"}) : "—";
-  const stamp = (ts) => ts ? new Date(ts * 1000).toLocaleString("en-GB", {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"}) : "—";
+  const stamp = (ts) => ts ? new Date(ts * 1000).toLocaleString("en-GB", {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"}) : "unknown";
+  const isoTs = (v) => { if (!v) return null; if (typeof v === "number") return v; const t = Date.parse(v); return Number.isNaN(t) ? null : t / 1000; };
+  const usd = (v) => v == null ? "unknown" : "$" + Number(v).toFixed(Number(v) < 10 ? 2 : 0);
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : (many || one + "s")}`;
+  const ext = (text, url) => url ? h("a", {href: url, target: "_blank", rel: "noopener noreferrer", text: text + " ↗"}) : h("span", {class: "muted", text: "no link"});
+  const badge = (text, cls) => h("span", {class: "badge " + (cls || ""), text});
+  function dl(rows) {
+    const d = h("dl", {class: "facts"});
+    for (const [k, v] of rows) d.append(h("dt", {text: k}), h("dd", {}, v instanceof Node ? v : (v == null || v === "" ? "unknown" : String(v))));
+    return d;
+  }
+  function panel(title, opts = {}, ...body) {
+    const head = h("header", {}, h("h2", {text: title}), opts.note ? h("span", {class: "muted", text: opts.note}) : null,
+                   opts.more ? h("a", {class: "more", href: opts.more[1], text: opts.more[0]}) : null);
+    return h("section", {class: "glass panel " + (opts.cls || "")}, head, ...body);
+  }
+  const stateBox = (text, cls, action) => h("div", {class: "state-box " + (cls || "")}, h("div", {text}), action || null);
 
   async function api(path, body, extra = {}) {
     const opts = {cache: "no-store", credentials: "same-origin", headers: {}};
@@ -30,7 +58,6 @@
       if (body instanceof Blob) { opts.headers["Content-Type"] = body.type || "audio/webm"; opts.body = body; }
       else { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     }
-    Object.assign(opts, extra);
     const r = await fetch(path, opts);
     if (r.status === 401 && body === undefined && !extra.soft) { window.location.assign("/login"); throw new Error("sign in"); }
     if (extra.raw) { if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status), {status: r.status}); return r; }
@@ -39,462 +66,192 @@
     return data;
   }
 
-  // ---------------------------------------------------------------- state
+  // ------------------------------------------------------------------ data
+  let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
+  let project = sessionStorage.getItem("jarvis.project") || "";
+  const prefs = Object.assign({speak: true, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
+  const savePrefs = () => localStorage.setItem("jarvis.prefs", JSON.stringify(prefs));
+  const events = []; let lastSeq = 0;
+
+  const inProject = (x) => !project || x.project === project || (x.projects || []).includes(project);
+  const tasks = () => state ? state.tasks.filter(inProject) : [];
+  const isOpen = (t) => !DONE.includes(t.status);
+  const needsYou = (t) => !!t.attention && t.attention.level !== "info";
+  const decision = (t) => !!t.attention && (t.attention.level === "critical" || t.status === "awaiting approval");
+  const SECURITY = /\b(security|secret|credential|token|vulnerab|injection|xss|csrf|permission|auth)/i;
+  const securityText = (t) => [t.attention && t.attention.reason, t.attention && t.attention.findings, ...(t.blockers || [])].filter(Boolean).join(" ");
+  const TASK_FILTERS = {
+    open: ["Open", isOpen],
+    "in-flight": ["In flight", (t) => t.phase.state === "working"],
+    blocked: ["Blocked", (t) => isOpen(t) && (t.status === "blocked" || ["rejected", "stalled"].includes(t.phase.state))],
+    "needs-you": ["Needs you", needsYou],
+    "merged-24h": ["Merged · 24 h", (t) => t.prs.some((p) => p.state === "merged" && (isoTs(p.merged) || 0) >= nowS() - 86400)],
+    done: ["Completed", (t) => !isOpen(t)],
+    all: ["All", () => true],
+  };
+  function journal() {
+    const out = [];
+    for (const t of tasks()) for (const r of t.journal) out.push({...r, project: t.project, number: t.number, title: t.title});
+    return out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  }
+  const JOURNAL_FILTERS = {
+    all: ["All records", () => true],
+    started: ["Started", (r) => r.action === "start"],
+    passed: ["Passed", (r) => r.action === "passed"],
+    verified: ["Verified", (r) => r.action === "passed" && r.stage === "review:2"],
+    rejected: ["Rejected", (r) => r.action === "rejected"],
+    released: ["Released", (r) => r.action === "released"],
+  };
+  const runs = () => state ? (state.runs || []).filter((r) => !project || r.project === project) : [];
+  const ACTIVE_RUN = ["queued", "in_progress", "waiting", "requested", "pending"];
+  const RUN_FILTERS = {
+    all: ["All", () => true],
+    active: ["Active", (r) => ACTIVE_RUN.includes(r.status)],
+    failed: ["Failed", (r) => r.conclusion === "failure"],
+    succeeded: ["Succeeded", (r) => r.conclusion === "success"],
+    cancelled: ["Cancelled", (r) => r.conclusion === "cancelled"],
+    skipped: ["Skipped", (r) => r.conclusion === "skipped"],
+  };
+  const prs = () => state ? state.prs.filter(inProject) : [];
+  const PR_FILTERS = {
+    open: ["Open", (p) => p.state === "open"],
+    draft: ["Draft", (p) => p.state === "open" && p.draft],
+    merged: ["Merged", (p) => p.state === "merged"],
+    closed: ["Closed unmerged", (p) => p.state === "closed"],
+    all: ["All", () => true],
+  };
+  const within = (ts, w) => w !== "24h" || (ts || 0) >= nowS() - 86400;
+  function agents() {
+    if (!state) return [];
+    const list = state.agents.filter(inProject);
+    const seen = {};
+    for (const a of state.agents) seen[a.name] = (seen[a.name] || 0) + 1;
+    return list.map((a) => ({...a, label: seen[a.name] > 1 ? `${a.name} · ${a.peer}` : a.name}));
+  }
+  const taskHref = (t) => `#/tasks/${t.number}?p=${encodeURIComponent(t.project)}`;
+  const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
+  const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
+  const peerOf = (id) => (id || "").replace(/^agent:/, "");
+  const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
+  const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
+    : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
+
   async function refresh() {
     try {
-      state = await api("/api/jarvis/state");
-      render();
-    } catch (err) {
-      $("freshness").textContent = "Connection lost: retrying";
-      $("freshness").classList.add("stale");
-    }
+      const s = await api("/api/jarvis/state");
+      s._received = Date.now() / 1000;
+      state = s; stateError = null;
+    } catch (err) { stateError = err; }
+    renderChrome();
+    if (current && current.update) current.update();
+  }
+  async function loadControl(force) {
+    if (control && !force && Date.now() - control._at < 30000) return control;
+    try { control = await api("/api/control", undefined, {soft: true}); control._at = Date.now(); controlError = null; }
+    catch (err) { controlError = err.status === 401 ? "Sign in as the administrator to see controls and spending."
+                                 : err.status === 404 ? "The Control Centre is not configured on this host (LEDGERSLAB_CONTROL_DB)." : err.message; }
+    return control;
   }
 
-  function inProject(x) { return !project || x.project === project || (x.projects || []).includes(project); }
-
-  function render() {
-    if (!state) return;
-    renderTop(); renderStrip(); renderSide(); renderMap();
-    if (section === "workforce") renderWorkforce();
-    if (section === "tasks") renderTasks();
-    if (section === "performance") renderPerformance();
-    if (section === "roadmap") renderRoadmap();
-    if (section === "missions" && !renderMissions.loaded) loadMissions();
-    if (selected) openInspector(selected, false);
-    $("voice-status").textContent = "Voice: " + (state.voice.provider === "elevenlabs" ? "ElevenLabs (British voice)" : "browser speech (ElevenLabs key not set)") +
-      (state.operator ? "" : " · read-only: sign in as administrator to act");
-  }
-
-  function renderTop() {
+  // ------------------------------------------------------------------ chrome
+  function renderChrome() {
+    const f = $("freshness");
+    f.classList.remove("live", "stale", "down");
+    if (!state) { f.textContent = stateError ? "Unavailable · cannot reach JARVIS" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
+    else if (stateError) { f.textContent = `Stale · connection lost, last data ${ago(state._received)}`; f.classList.add("stale"); }
+    else if (state.stale) { f.textContent = `Stale · GitHub last read ${ago(state.observed_at)}`; f.classList.add("stale"); }
+    else { f.textContent = `Live · updated ${ago(state.observed_at)}`; f.classList.add("live"); }
+    f.title = state ? `World model observed ${stamp(state.observed_at)}. ${state.poll_error ? "Last error: " + state.poll_error + ". " : ""}Open Settings for each source.` : "No data yet";
     const sel = $("project");
-    if (sel.options.length === 1) {
+    if (state && sel.options.length === 1) {
       for (const p of state.projects) {
-        const o = el("option", p.name + (p.status === "not authorised" ? " (not authorised)" : ""));
-        o.value = p.name; o.disabled = p.status === "not authorised"; sel.append(o);
+        const o = h("option", {value: p.name, text: p.name + (p.status === "not authorised" ? " (not authorised)" : "")});
+        o.disabled = p.status === "not authorised"; sel.append(o);
       }
       sel.value = project;
     }
-    const s = state.sources, box = $("sources");
-    box.replaceChildren();
-    const pill = (label, level, title) => { const p = el("span", label, "src " + level); p.title = title; box.append(p); };
-    for (const g of s.github) if (g.status !== "not authorised")
-      pill(g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", `GitHub ${g.status} via ${s.github_access}`);
-    pill("Journal", s.journal.startsWith("signature") ? "ok" : "warn", "Runtime journal: " + s.journal);
-    const actions = Object.values(s.actions);
-    pill("Runs", actions.length && actions.every((v) => v === "connected") ? "ok" : "warn", "GitHub Actions jobs: " + JSON.stringify(s.actions));
-    pill("Ledger", s.ledger === "connected" ? "ok" : "warn", "Runtime ledger (spend, models): " + s.ledger);
-    pill("Controls", s.controls === "confirmed" ? "ok" : "warn", "Control publication to hosted runners: " + s.controls);
-    pill("Writes", s.writes === "enabled" ? "ok" : "warn", "GitHub task writes: " + s.writes);
-    const f = $("freshness");
-    f.textContent = state.stale ? `STALE · last refresh ${ago(state.observed_at)}` : `Live · ${ago(state.observed_at)}`;
-    f.classList.toggle("stale", !!state.stale);
+    const n = state ? tasks().filter(needsYou).length : 0;
+    const c = $("nav-needs"); c.hidden = !n; c.textContent = n;
   }
+  $("project").addEventListener("change", (e) => { project = e.target.value; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); });
 
-  function renderStrip() {
-    const s = state.summary, strip = $("pulse-strip");
-    strip.replaceChildren();
-    const chip = (n, label, cls) => { const c = el("div", null, "chip " + (cls || "")); c.append(el("b", n == null ? "—" : String(n)), el("span", label)); strip.append(c); };
-    chip(s.agents_working, `of ${s.agents_known} agents working`, s.agents_working ? "live" : "");
-    chip(s.tasks_in_flight, "stages in flight", s.tasks_in_flight ? "live" : "");
-    chip(s.tasks_open, "open tasks");
-    chip(s.needs_you, "need you", s.needs_you ? "alert" : "");
-    chip(s.blocked, "blocked", s.blocked ? "alert" : "");
-    chip(s.verified_24h, "verified · 24 h");
-    chip(s.merged_24h, "merged · 24 h");
-    chip(s.rejections_24h, "rejections · 24 h", s.rejections_24h ? "alert" : "");
+  // ------------------------------------------------------------------ router
+  function route() {
+    const raw = location.hash.replace(/^#\/?/, "");
+    const [path, qs] = raw.split("?");
+    const parts = path.split("/").filter(Boolean).map((p) => { try { return decodeURIComponent(p); } catch (_) { return p; } });
+    return {name: parts[0] || "dashboard", parts, q: new URLSearchParams(qs || "")};
   }
+  function link(name, params = {}) {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== ""));
+    const s = q.toString();
+    return "#/" + name + (s ? "?" + s : "");
+  }
+  function setQuery(key, value) {
+    const r = route(); if (value) r.q.set(key, value); else r.q.delete(key);
+    const s = r.q.toString();
+    history.replaceState(null, "", "#/" + r.parts.join("/") + (s ? "?" + s : ""));
+  }
+  const go = (hash) => { if (location.hash === hash) mount(); else location.hash = hash; };
 
-  function renderSide() {
-    const att = $("attention"); att.replaceChildren();
-    const items = state.attention.filter(inProject);
-    if (!items.length) att.append(el("li", "Nothing needs you.", "empty"));
-    for (const t of items.slice(0, 8)) {
-      const li = el("li", null, "lvl-" + t.attention.level);
-      li.append(el("b", `#${t.number} ${t.title}`), el("small", t.attention.reason));
-      li.addEventListener("click", () => focusNode(t.id)); att.append(li);
-    }
-    const sig = $("signals"); sig.replaceChildren();
-    const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
-    if (!signals.length) sig.append(el("li", "No stalls, failed runs, bottlenecks or repeated rejections.", "empty"));
-    for (const x of signals.slice(0, 6)) {
-      const li = el("li", null, "lvl-" + x.level);
-      li.append(el("b", x.text));
-      if (x.evidence && x.evidence.length) li.append(el("small", "Evidence: " + x.evidence.slice(0, 3).join(" · ")));
-      if (x.task) li.addEventListener("click", () => focusNode(x.task));
-      sig.append(li);
-    }
-    const live = $("live"); live.replaceChildren();
-    const busy = state.agents.filter((a) => a.availability === "working" && inProject(a));
-    if (!busy.length) live.append(el("li", "No agent is mid-stage right now.", "empty"));
-    for (const a of busy) {
-      const li = el("li");
-      li.append(el("b", `${a.name}`), el("small", `${FN[a.current.function] || a.current.function} #${a.current.number} · since ${ago(a.current.since)}${a.current.job ? " · run active" : ""}`));
-      li.addEventListener("click", () => focusNode(a.id)); live.append(li);
-    }
-  }
-
-  // ---------------------------------------------------------------- map
-  function graphModel(snapshot) {
-    const nodes = [], edges = [];
-    const view = map.view;
-    const depth = {};
-    const tasks = snapshot.tasks.filter((t) => inProject(t) && (showDone || !["merged", "closed"].includes(t.status) || t.phase.state === "working"));
-    const ids = new Set(tasks.map((t) => t.id));
-    const byNumber = Object.fromEntries(tasks.map((t) => [t.project + "#" + t.number, t]));
-    const d = (t, seen = new Set()) => {
-      if (depth[t.id] != null) return depth[t.id];
-      if (seen.has(t.id)) return 0; seen.add(t.id);
-      const deps = t.dependencies.map((n) => byNumber[t.project + "#" + n]).filter(Boolean);
-      return (depth[t.id] = deps.length ? 1 + Math.max(...deps.map((x) => d(x, seen))) : 0);
-    };
-    tasks.forEach((t) => d(t));
-    const activeAgents = new Set();
-    for (const t of tasks) {
-      const working = t.phase.state === "working";
-      const blocked = t.status === "blocked" || ["rejected", "stalled"].includes(t.phase.state);
-      nodes.push({id: t.id, kind: "task", project: t.project, label: "#" + t.number, sub: t.title.slice(0, 26),
-                  title: `#${t.number} ${t.title}\n${t.status}${t.phase.function ? " · " + t.phase.function + " " + t.phase.state : ""}`,
-                  aria: `Task ${t.number}, ${t.title}, ${t.status}`, depth: depth[t.id],
-                  check: ["merged", "closed"].includes(t.status),
-                  classes: [`status-${t.status.replace(/\s+/g, "-")}`, working ? "working" : "", blocked ? "blocked" : "", t.attention && t.attention.level === "critical" ? "attention" : ""].join(" ")});
-      if (working && t.phase.peer) activeAgents.add("agent:" + t.phase.peer);
-    }
-    if (view !== "dependencies") {
-      for (const a of snapshot.agents.filter(inProject)) {
-        nodes.push({id: a.id, kind: "agent", label: a.name, sub: a.current ? (FN[a.current.function] || "") + " #" + a.current.number : a.availability,
-                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(),
-                    title: `${a.name}\n${a.models.join(", ") || a.configured_model || "model not reported"}`,
-                    classes: a.availability, aria: `Agent ${a.name}, ${a.availability}`});
-      }
-    }
-    if (view === "execution") {
-      for (const p of snapshot.projects.filter((p) => p.status !== "not authorised" && (!project || p.name === project)))
-        nodes.push({id: p.id, kind: "project", label: p.name, sub: p.status, title: `${p.name}: ${p.status}. Double-click to collapse.`});
-      for (const pr of snapshot.prs.filter((pr) => inProject(pr)))
-        if (snapshot.edges.some((e) => e.kind === "delivers" && e.target === pr.id && ids.has(e.source)))
-          nodes.push({id: pr.id, kind: "pr", project: pr.project, label: "PR " + pr.number, title: `PR #${pr.number} ${pr.title} (${pr.state})`, classes: "state-" + pr.state});
-    }
-    const present = new Set(nodes.map((n) => n.id));
-    for (const e of snapshot.edges) {
-      if (!present.has(e.source) || !present.has(e.target)) continue;
-      if (view === "dependencies" && e.kind !== "depends") continue;
-      if (view === "collaboration" && !["works", "handoff"].includes(e.kind)) continue;
-      if (view === "execution" && e.kind === "handoff") continue;
-      edges.push(e);
-    }
-    if (view === "collaboration") {
-      // keep only tasks that agents touched
-      const touched = new Set(edges.filter((e) => e.kind === "works").map((e) => e.target));
-      return {nodes: nodes.filter((n) => n.kind !== "task" || touched.has(n.id)), edges};
-    }
-    return {nodes, edges};
-  }
-
-  function renderMap() {
-    if (replay) return;
-    const {nodes, edges} = graphModel(state);
-    map.setData(nodes, edges);
-    if (!renderMap.fitted && nodes.length) { renderMap.fitted = true; setTimeout(() => map.fit(), 900); }
-    renderAgentFilter();
-    map.dim(agentFilter ? (n) => n.id === agentFilter || n.kind === "project" ||
-      state.edges.some((e) => e.source === agentFilter && e.target === n.id) : null);
-  }
-
-  function renderAgentFilter() {
-    const box = $("agent-filter"); box.replaceChildren();
-    for (const a of state.agents) {
-      const b = el("button", a.name.replace(" peer", ""), agentFilter === a.id ? "on" : "");
-      b.type = "button"; b.title = "Show only work involving " + a.name;
-      b.addEventListener("click", () => { agentFilter = agentFilter === a.id ? null : a.id; renderMap(); });
-      box.append(b);
-    }
-  }
-
-  function focusNode(id) {
-    if (section !== "command" && section !== "map") show("command");
-    selected = id; lastSubject = id;
-    map.select(id); map.highlight(id);
-    openInspector(id, true);
-  }
-
-  // ---------------------------------------------------------------- inspector
-  function dl(rows) {
-    const d = el("dl");
-    for (const [k, v] of rows) { d.append(el("dt", k)); const dd = el("dd"); if (v instanceof Node) dd.append(v); else dd.textContent = v == null || v === "" ? "unknown" : String(v); d.append(dd); }
-    return d;
-  }
-  function link(text, href) { const a = el("a", text); a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; return a; }
-  function badge(text, cls) { return el("span", text, "badge " + (cls || "")); }
-  function actionButtons(list) {
-    const box = el("div", null, "actions");
-    for (const [label, command] of list) {
-      const b = el("button", label); b.type = "button";
-      b.addEventListener("click", () => typeof command === "function" ? command() : ask(command));
-      box.append(b);
-    }
-    return box;
-  }
-
-  function openInspector(id, scroll) {
-    const body = $("ins-body");
-    const task = state.tasks.find((t) => t.id === id);
-    const agent = state.agents.find((a) => a.id === id);
-    const proj = state.projects.find((p) => p.id === id);
-    const pr = state.prs.find((p) => p.id === id);
-    if (!task && !agent && !proj && !pr) { closeInspector(); return; }
-    body.replaceChildren();
-    if (task) {
-      body.append(el("div", `Task · ${task.project}`, "kicker"), el("h3", `#${task.number} ${task.title}`));
-      const st = badge(task.status, ["merged", "closed"].includes(task.status) ? "good" : task.status === "blocked" ? "bad" : "live");
-      const ph = badge(task.phase.function ? `${task.phase.function}: ${task.phase.state}` : task.phase.state,
-                       task.phase.state === "rejected" || task.phase.state === "stalled" ? "bad" : task.phase.state === "working" ? "live" : "");
-      const row = el("div"); row.append(st, " ", ph); body.append(row);
-      body.append(dl([["Issue", link("#" + task.number + " on GitHub", task.url)],
-        ["Current agent", task.phase.state === "working" ? task.phase.peer : "none"],
-        ["Since", task.phase.since ? stamp(task.phase.since) : "—"],
-        ["Correction rounds", task.phase.rounds], ["Depends on", task.dependencies.map((d) => "#" + d).join(", ") || "none"],
-        ["Labels", task.labels.join(", ") || "none"],
-        ["Run", task.job ? link(task.job.name, task.job.url) : "no active run observed"]]));
-      if (task.blockers.length) { const s = el("section"); s.append(el("h4", "Blockers")); const ul = el("ul"); task.blockers.forEach((b) => ul.append(el("li", b))); s.append(ul); body.append(s); }
-      if (task.prs.length) { const s = el("section"); s.append(el("h4", "Pull requests")); const ul = el("ul");
-        task.prs.forEach((p) => { const li = el("li"); li.append(link(`#${p.number} ${p.title}`, p.url), " ", badge(p.state + (p.draft ? " draft" : ""))); ul.append(li); }); s.append(ul); body.append(s); }
-      const s = el("section"); s.append(el("h4", "Journal (signed runtime records)"));
-      const ul = el("ul");
-      if (!task.journal.length) ul.append(el("li", "No runtime records yet."));
-      for (const r of task.journal.slice().reverse().slice(0, 14)) {
-        const li = el("li", `${clock(r.ts)} · ${r.peer} ${r.action} ${r.function}${r.tests_passed === true ? " · tests passed" : r.tests_passed === false ? " · tests failed" : ""}${r.verified ? " · signature verified" : ""}`);
-        if (r.action === "rejected") li.className = "k-stage-rejected";
-        if (r.findings) li.append(el("div", "Findings: " + r.findings, "muted"));
-        ul.append(li);
-      }
-      s.append(ul); body.append(s);
-      const acts = [["Explain", `why is #${task.number} ${task.status}?`]];
-      if (state.operator && task.project === "Ledger’s Lab" && !["merged", "closed"].includes(task.status)) {
-        acts.push(task.labels.includes("hold") ? ["Resume", `resume #${task.number}`] : ["Pause", `pause #${task.number}`]);
-        acts.push(task.labels.includes("priority") ? ["Lower priority", `lower priority of #${task.number}`] : ["Prioritise", `prioritise #${task.number}`]);
-        acts.push(["Investigate", `investigate the problem in #${task.number}`]);
-      }
-      if (task.prs.length) acts.push(["Open PR", () => window.open(task.prs[0].url, "_blank", "noopener")]);
-      body.append(actionButtons(acts));
-    } else if (agent) {
-      body.append(el("div", "Agent", "kicker"), el("h3", agent.name));
-      const row = el("div"); row.append(badge(agent.availability, agent.availability === "working" ? "live" : ""), " ",
-        badge(agent.function ? "function: " + agent.function : "no function right now")); body.append(row);
-      body.append(dl([["Identity", agent.peer], ["Vendor", agent.vendor],
-        ["Model", agent.models.length ? agent.models.join(", ") : agent.configured_model ? agent.configured_model + " (configured, not yet reported)" : "not reported"],
-        ["Projects", agent.projects.join(", ")],
-        ["Current work", agent.current ? `${FN[agent.current.function]} #${agent.current.number} ${agent.current.title}` : "none"],
-        ["Last active", agent.last_active ? stamp(agent.last_active) + " (" + ago(agent.last_active) + ")" : "unknown"],
-        ["Outcomes", `${agent.completed} passed · ${agent.rejected} rejected`]]));
-      const s = el("section"); s.append(el("h4", "By function"));
-      const ul = el("ul");
-      for (const [fn, c] of Object.entries(agent.stats)) ul.append(el("li", `${fn}: ${c.passed || 0} passed, ${c.rejected || 0} rejected`));
-      if (!ul.children.length) ul.append(el("li", "No outcomes observed yet."));
-      s.append(ul); body.append(s);
-      const h = el("section"); h.append(el("h4", "Recent activity (evidence: signed journal)")); const hl = el("ul");
-      for (const r of agent.history.slice().reverse().slice(0, 15)) hl.append(el("li", `${stamp(r.ts)} · ${r.action} ${r.function} on #${r.task}`));
-      h.append(hl); body.append(h);
-      const l = el("section"); l.append(el("h4", "Learning history"), el("p", "No validated lessons are recorded yet. Collective memory is Phase 3.", "muted")); body.append(l);
-      body.append(actionButtons([["Progress report", `progress report from ${agent.peer}`],
-        ["Show its work", () => { agentFilter = agent.id; renderMap(); }]]));
-    } else if (proj) {
-      body.append(el("div", "Project", "kicker"), el("h3", proj.name));
-      body.append(dl([["Repository", proj.repository], ["GitHub", proj.status], ["Runs", proj.actions], ["Refreshed", stamp(proj.fetched_at)],
-        ["Tasks", Object.entries(proj.counts).map(([k, v]) => `${v} ${k}`).join(", ")]]));
-      body.append(actionButtons([["What’s happening?", `what's happening with ${proj.name}?`],
-        ["Filter to project", () => { project = proj.name; $("project").value = project; sessionStorage.setItem("jarvis.project", project); render(); }]]));
-    } else if (pr) {
-      body.append(el("div", "Pull request", "kicker"), el("h3", `#${pr.number} ${pr.title}`));
-      body.append(dl([["State", pr.state + (pr.draft ? " (draft)" : "")], ["Branch", pr.branch], ["Link", link("Open on GitHub", pr.url)]]));
-    }
-    $("inspector").hidden = false;
-    if (scroll) $("inspector").scrollTop = 0;
-  }
-  function closeInspector() { $("inspector").hidden = true; selected = null; map && map.select(null); }
-  $("ins-close").addEventListener("click", closeInspector);
-
-  // ---------------------------------------------------------------- sections
-  function show(name) {
-    section = name;
-    document.querySelectorAll(".rail button[data-section]").forEach((b) => b.classList.toggle("active", b.dataset.section === name));
-    const target = name === "map" || name === "replay" ? "command" : name;
-    document.querySelectorAll(".live-card").forEach((c) => { c.hidden = name === "replay"; });
-    $("replay-side").hidden = name !== "replay";
-    if (name !== "replay" && replay) { replay = null; $("replay-banner").hidden = true; map.setData([], []); renderMap.fitted = false; }
-    document.querySelectorAll(".section").forEach((s) => s.classList.toggle("active", s.id === "sec-" + target));
-    $("section-title").textContent = SECTION_TITLES[name];
-    if (name === "map") enterFullscreen();
-    render();
-    if (name === "replay") loadReplay();
-  }
-  document.querySelectorAll(".rail button[data-section]").forEach((b) => b.addEventListener("click", () => show(b.dataset.section)));
-
-  function renderWorkforce() {
-    const box = $("agents"); box.replaceChildren();
-    const agents = state.agents.filter(inProject);
-    if (!agents.length) box.append(el("p", "No agents observed yet. Agents appear when the runtime journals their first stage.", "muted"));
-    for (const a of agents) {
-      const card = el("article", null, "glass agent-card " + a.availability);
-      const head = el("header"); head.append(el("div", (a.vendor || "A")[0].toUpperCase(), "avatar"));
-      const t = el("div"); t.append(el("h3", a.name), badge(a.availability, a.availability === "working" ? "live" : "")); head.append(t);
-      card.append(head);
-      card.append(el("p", a.current ? `${FN[a.current.function]} #${a.current.number} · ${a.current.title}` : `Last active ${ago(a.last_active)}`));
-      card.append(el("p", `Model: ${a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured)" : "not reported")}`));
-      const bars = el("div", null, "bars");
-      a.history.filter((r) => r.action !== "start").slice(-24).forEach((r) => { const i = el("i", null, r.action === "rejected" ? "rej" : ""); i.style.height = r.action === "rejected" ? "100%" : "70%"; i.title = `${r.action} ${r.function} #${r.task}`; bars.append(i); });
-      card.append(bars, el("p", `${a.completed} passed · ${a.rejected} rejected`));
-      card.addEventListener("click", () => focusNode(a.id));
-      box.append(card);
-    }
-  }
-
-  function renderTasks() {
-    const q = $("task-search").value.toLowerCase();
-    const rows = $("task-rows"); rows.replaceChildren();
-    const list = state.tasks.filter(inProject).filter((t) => !q || (`#${t.number} ${t.title} ${t.status}`).toLowerCase().includes(q));
-    $("task-total").textContent = `${list.length} tasks`;
-    for (const t of list) {
-      const tr = el("tr");
-      const c1 = el("td"); c1.append(el("b", `#${t.number} `), t.title, el("div", t.project, "muted"));
-      const c2 = el("td"); c2.append(badge(t.status, ["merged", "closed"].includes(t.status) ? "good" : t.status === "blocked" ? "bad" : ""));
-      const c3 = el("td", t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state);
-      const c4 = el("td", t.phase.state === "working" ? t.phase.peer : "—");
-      const c5 = el("td"); if (t.prs[0]) c5.append(link("#" + t.prs[0].number, t.prs[0].url), " ", badge(t.prs[0].state)); else c5.textContent = "—";
-      const c6 = el("td", t.updated_at ? new Date(t.updated_at).toLocaleString("en-GB") : "—");
-      tr.append(c1, c2, c3, c4, c5, c6);
-      tr.addEventListener("click", () => focusNode(t.id));
-      rows.append(tr);
-    }
-  }
-  $("task-search").addEventListener("input", renderTasks);
-
-  function renderPerformance() {
-    const box = $("perf"); box.replaceChildren();
-    const s = state.summary;
-    const card = (title, big, note, ratio) => {
-      const c = el("article", null, "glass perf-card"); c.append(el("h3", title), el("div", big == null ? "unknown" : String(big), "big"));
-      if (ratio != null) { const m = el("div", null, "meter"); const i = el("i"); i.style.width = Math.round(ratio * 100) + "%"; m.append(i); c.append(m); }
-      c.append(el("small", note)); box.append(c);
-    };
-    const totals = state.performance.agents.reduce((acc, a) => { acc.p += a.passed; acc.r += a.rejected; return acc; }, {p: 0, r: 0});
-    const decided = totals.p + totals.r;
-    card("Stage acceptance", decided ? Math.round(100 * totals.p / decided) + "%" : null, `${totals.p} passed of ${decided} decided stages observed (journal).`, decided ? totals.p / decided : null);
-    card("Verified in 24 h", s.verified_24h, "Tasks that passed independent verification.");
-    card("Merged in 24 h", s.merged_24h, "Pull requests merged (GitHub).");
-    card("Rejections in 24 h", s.rejections_24h, "Independent reviewers rejecting submitted work.");
-    for (const a of state.performance.agents) {
-      card(a.name, a.build_pass_rate == null ? `${a.passed} passed` : Math.round(a.build_pass_rate * 100) + "% build first-pass",
-        `${a.starts} stage starts · ${a.passed} passed · ${a.rejected} rejected` + (a.samples ? ` · ${a.samples} build samples` : ""), a.build_pass_rate);
-    }
-    const led = state.ledger || {};
-    card("Token usage and cost", led.status === "connected" ? "see Tables" : null,
-      led.status === "connected" ? "From the runtime ledger." : "Unknown: the runtime ledger has not been received by this host (telemetry ingest not configured).");
-    box.append(el("p", state.performance.note + " Single-agent baselines are not yet measured, so no comparison is claimed.", "muted"));
-  }
-
-  // ---------------------------------------------------------------- missions
-  let missions = null;
-  async function loadMissions() {
-    renderMissions.loaded = true;
-    try { missions = await api("/api/jarvis/missions", undefined, {soft: true}); }
-    catch (err) { missions = {error: err.status === 401 ? "Sign in as the administrator to see missions." : err.message}; }
-    renderMissions();
-  }
-  function renderMissions() {
-    const m = missions || {};
-    $("ms-app").textContent = m.error ? m.error :
-      m.app === "configured" ? "The Ledger’s Lab GitHub App is configured on this host." :
-      "The Ledger’s Lab GitHub App is not configured on this host, so no repository can be connected or read yet.";
-    const install = $("ms-install");
-    install.hidden = !(m.install_url && m.app === "configured"); if (m.install_url) install.href = m.install_url;
-    $("ms-sync").hidden = m.app !== "configured";
-    if (m.execution) $("ms-note").textContent = "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks. " + m.execution;
-    const tl = $("ms-tenants"); tl.replaceChildren();
-    const tenants = m.tenants || [];
-    if (!tenants.length) tl.append(el("li", m.error ? "Unavailable." : "No connected accounts recorded on this host.", "empty"));
-    const repoSel = $("ms-repo"); const keep = repoSel.value; repoSel.replaceChildren();
-    tenants.forEach((t) => {
-      const li = el("li"); li.append(el("b", t.account + " "), el("span", t.status + (t.revoked_by === "human" ? " (disconnected by a person)" : ""), "muted"));
-      li.append(el("small", t.repositories.length + " repositor" + (t.repositories.length === 1 ? "y" : "ies") + " authorised"));
-      tl.append(li);
-      if (t.status === "active") t.repositories.forEach((r) => { const o = el("option", r); o.value = t.installation + "|" + r; repoSel.append(o); });
+  let current = null;
+  function mount(focus) {
+    const r = route();
+    const page = PAGES[r.name] || PAGES.notfound;
+    if (current && current.leave) current.leave();
+    $("map-home").append($("map-shell"));
+    const view = $("view");
+    view.replaceChildren();
+    view.scrollTop = 0;
+    const root = h("div", {class: "page"});
+    view.append(root);
+    document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
+      const on = a.dataset.route === (page.nav || r.name);
+      a.classList.toggle("active", on);
+      if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
-    if (!repoSel.options.length) { const o = el("option", "No connected repository"); o.value = ""; repoSel.append(o); }
-    if ([...repoSel.options].some((o) => o.value === keep)) repoSel.value = keep;
-    $("ms-plan").disabled = m.app !== "configured" || !repoSel.value;
-    const ml = $("ms-list"); ml.replaceChildren();
-    const rows = m.missions || [];
-    if (!rows.length) ml.append(el("li", m.error ? "Unavailable." : "No missions yet.", "empty"));
-    rows.forEach((x) => {
-      const li = el("li"); li.append(el("b", x.repository + " "), el("span", x.state, "muted"), el("small", "Planned " + stamp(x.created) + " · updated " + ago(x.updated)));
-      li.tabIndex = 0; li.addEventListener("click", () => openMission(x.installation, x.id));
-      li.addEventListener("keydown", (e) => { if (e.key === "Enter") openMission(x.installation, x.id); });
-      ml.append(li);
-    });
+    $("page-title").textContent = typeof page.title === "function" ? page.title(r) : page.title;
+    $("page-sub").textContent = page.sub || "";
+    document.title = $("page-title").textContent + " · JARVIS";
+    current = page.mount(root, r) || {};
+    if (current.update) current.update();
+    closeNav();
+    if (focus) view.focus({preventScroll: true});
   }
-  async function openMission(installation, id) {
-    try { showPlan(await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id))); }
-    catch (err) { $("ms-status").textContent = err.message; }
-  }
-  function showPlan(d) {
-    const plan = d.plan || {}, box = $("ms-detail"); box.replaceChildren(); box.hidden = false;
-    box.append(el("h2", "Plan · " + (plan.repository || d.repository || "")));
-    if (d.text) box.append(el("p", "“" + d.text + "”", "muted"));
-    const facts = el("p");
-    facts.textContent = "State: " + (d.state || "unknown") + ". Development branch: " + (plan.development_branch || "unknown") +
-      ". Writes allowed by the repository: " + (plan.writes_allowed ? "yes" : "no") + ". Merge policy: " + (plan.merge_policy || "unknown") + ".";
-    box.append(facts);
-    if ((plan.clarifications || []).length) { box.append(el("h4", "Needs your answer first")); const ul = el("ul"); plan.clarifications.forEach((c) => ul.append(el("li", c))); box.append(ul); }
-    const tasks = plan.tasks || [];
-    box.append(el("h4", tasks.length ? tasks.length + " task" + (tasks.length === 1 ? "" : "s") + (plan.truncated ? " (capped at " + plan.max_tasks + ")" : "") : "No eligible work found"));
-    if (tasks.length) {
-      const ol = el("ol", null, "ms-tasks");
-      tasks.forEach((t) => {
-        const li = el("li"); li.append(el("b", t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " "), el("span", t.phase.replace(/_/g, " "), "muted"));
-        li.append(el("small", t.reason + (t.depends_on.length ? " · after " + t.depends_on.join(", ") : "")));
-        ol.append(li);
-      });
-      box.append(ol);
-    }
-    if ((plan.governance_gaps || []).length) box.append(el("p", "Governance gaps: " + plan.governance_gaps.join("; "), "muted"));
-    box.append(el("p", d.execution || (missions && missions.execution) || "", "muted"));
-  }
-  $("ms-repo").addEventListener("change", () => { $("ms-plan").disabled = !(missions && missions.app === "configured" && $("ms-repo").value); });
-  $("ms-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const [installation, repository] = ($("ms-repo").value || "|").split("|");
-    const text = $("ms-text").value.trim();
-    if (!repository || !text) return;
-    $("ms-plan").disabled = true; $("ms-status").textContent = "Reading " + repository + " and planning…";
-    try {
-      const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text});
-      $("ms-status").textContent = "Planned."; $("ms-text").value = "";
-      showPlan(Object.assign({text}, d)); await loadMissions();
-    } catch (err) { $("ms-status").textContent = "Not planned: " + err.message; }
-    finally { $("ms-plan").disabled = false; }
-  });
-  $("ms-sync").addEventListener("click", async () => {
-    $("ms-status").textContent = "Reading installations from GitHub…";
-    try { const c = await api("/api/jarvis/missions/sync", {}); $("ms-status").textContent = c.installations + " installation(s), " + c.repositories + " repositories."; await loadMissions(); }
-    catch (err) { $("ms-status").textContent = "Refresh failed: " + err.message; }
-  });
+  window.addEventListener("hashchange", () => mount(true));
 
-  function renderRoadmap() {
-    const items = [
-      ["PHASE 2", "Mission Control", "Planning works now under Missions: pick a connected repository, describe the outcome, and JARVIS reads it and plans bounded, dependent tasks. Not yet delivered: running those plans on connected repositories, which stays switched off until the reviewed execution path is built."],
-      ["PHASE 2", "Proactive intelligence and recovery", "Stalled stages, rejections and blockers are already detected and shown under Needs you. Automatic recovery after rejection arrives with the runtime’s self-correction change."],
-      ["PHASE 2", "Scheduled briefings", "On-demand briefings work now (“Jarvis, brief me”). Scheduled delivery is not yet built."],
-      ["PHASE 3", "Intelligence Memory", "Validated lessons with provenance, evidence and version history. Not yet built: nothing here is presented as learned."],
-      ["PHASE 3", "Simulation Lab", "Compare orchestration strategies against recorded history before committing resources. Not yet built."],
-      ["PHASE 3", "Research and Discovery", "Investigation tasks can be created now; competing-hypothesis research missions are not yet built."],
-    ];
-    const box = $("roadmap"); box.replaceChildren();
-    for (const [phase, title, text] of items) { const c = el("article", null, "glass road-card"); c.append(el("div", phase, "phase"), el("h3", title), el("p", text)); box.append(c); }
+  // mobile navigation drawer
+  function closeNav() { $("nav").classList.remove("open"); $("nav-scrim").hidden = true; $("menu-btn").setAttribute("aria-expanded", "false"); }
+  $("menu-btn").addEventListener("click", () => { const open = !$("nav").classList.contains("open"); $("nav").classList.toggle("open", open); $("nav-scrim").hidden = !open; $("menu-btn").setAttribute("aria-expanded", String(open)); });
+  $("nav-scrim").addEventListener("click", closeNav);
+
+  // a page that needs live state shows loading or error until it has it
+  function needState(box) {
+    if (state) return true;
+    box.replaceChildren(stateError
+      ? stateBox("JARVIS can't reach its server, so there is no data to show. " + stateError.message, "err", h("button", {class: "btn", type: "button", text: "Retry now", on: {click: refresh}}))
+      : stateBox("Loading live data…"));
+    return false;
   }
 
-  // ---------------------------------------------------------------- events
+  function filterChips(base, filters, active, counts, extra = {}) {
+    return h("div", {class: "chips", role: "navigation", "aria-label": "Filters"},
+      Object.entries(filters).map(([key, [label]]) =>
+        h("a", {class: "chip" + (key === active ? " on" : ""), href: link(base, {...extra, f: key}), "aria-current": key === active ? "true" : null},
+          label, counts ? h("em", {text: counts[key]}) : null)));
+  }
+  function searchBox(placeholder, value, onInput) {
+    return h("input", {type: "search", class: "search", placeholder, value: value || "", "aria-label": placeholder,
+                       on: {input: (e) => { setQuery("q", e.target.value.trim()); onInput(e.target.value.trim().toLowerCase()); }}});
+  }
+  function rowLink(tr, hash) {
+    tr.classList.add("rowlink");
+    tr.addEventListener("click", (e) => { if (!e.target.closest("a, button")) go(hash); });
+  }
+
+  // ------------------------------------------------------------------ shared views
   function describeEvent(e) {
-    const who = e.agent ? e.agent.replace("agent:", "") : "";
+    const who = e.agent ? peerOf(e.agent) : "";
     const t = e.task ? ` #${e.task}` : "";
     switch (e.kind) {
       case "stage.started": return `${who} started ${e.function}${t}`;
@@ -507,21 +264,920 @@
       case "task.status": return `${t.trim()} ${e.from} → ${e.to}`;
       case "signal.raised": return `Noticed: ${e.text}`;
       case "runtime.audit": return `${e.actor}: ${e.action}${t}`;
-      case "missions.planned": return `Mission planned: ${e.tasks} task${e.tasks === 1 ? "" : "s"}`;
-      case "missions.stopped": return `${e.missions} mission${e.missions === 1 ? "" : "s"} stopped`;
-      case "missions.connections_synced": return `Connections refreshed: ${e.installations} installation${e.installations === 1 ? "" : "s"}`;
+      case "missions.planned": return `Mission planned: ${plural(e.tasks, "task")}`;
+      case "missions.stopped": return `${plural(e.missions, "mission")} stopped`;
+      case "missions.connections_synced": return `Connections refreshed: ${plural(e.installations, "installation")}`;
       default: return e.kind.startsWith("command.") ? `JARVIS ${e.kind.slice(8)}${t}: ${e.outcome}` : e.kind;
     }
   }
-
+  function eventHref(e) {
+    if (e.task && e.project) return taskHrefN(e.project, e.task);
+    if (e.kind.startsWith("job.")) return link("runs");
+    if (e.kind.startsWith("missions.")) return link("missions");
+    return null;
+  }
   function feedItem(e, fresh) {
-    const li = el("li", null, fresh ? "new" : "");
-    li.append(el("time", clock(e.ts)), el("span", describeEvent(e), "k-" + e.kind.replace(".", "-")));
-    li.title = new Date(e.ts * 1000).toLocaleString("en-GB") + (e.project ? " · " + e.project : "");
-    if (e.task && e.project) li.addEventListener("click", () => focusNode(`task:${e.project}#${e.task}`));
+    const target = eventHref(e);
+    const inner = [h("time", {text: clock(e.ts), datetime: new Date(e.ts * 1000).toISOString()}), h("span", {class: "k-" + e.kind.replace(".", "-"), text: describeEvent(e)})];
+    const li = h("li", {class: fresh ? "new" : "", title: new Date(e.ts * 1000).toLocaleString("en-GB") + (e.project ? " · " + e.project : "")},
+      target ? h("a", {href: target}, inner) : h("span", {}, inner));
     return li;
   }
+  function attentionItem(t) {
+    return h("li", {}, h("a", {href: taskHref(t), class: "lvl-" + t.attention.level},
+      h("b", {text: `#${t.number} ${t.title}`}), h("small", {text: `${t.project} · ${t.attention.reason}`})));
+  }
+  function signalItem(x) {
+    const body = [h("b", {text: x.text}), x.evidence && x.evidence.length ? h("small", {text: "Evidence: " + x.evidence.slice(0, 3).join(" · ")}) : null];
+    const target = x.task ? (() => { const t = state.tasks.find((y) => y.id === x.task); return t ? taskHref(t) : null; })() : null;
+    return h("li", {}, target ? h("a", {href: target, class: "lvl-" + x.level}, body) : h("div", {class: "item lvl-" + x.level}, body));
+  }
+  function liveItem(a) {
+    const c = a.current;
+    return h("li", {}, h("a", {href: agentHref(a.peer)}, h("b", {text: a.label}),
+      h("small", {text: `${FN[c.function] || c.function} #${c.number} · since ${ago(c.since)}${c.job ? " · run active" : ""}`})));
+  }
 
+  // ------------------------------------------------------------------ pages
+  const PAGES = {};
+
+  // ---- Dashboard
+  PAGES.dashboard = {
+    title: "Dashboard", sub: "The workforce at a glance",
+    mount(root) {
+      const kpis = h("div", {class: "kpis", "aria-label": "Key figures; each opens its records"});
+      const needs = h("ul", {class: "items"}), live = h("ul", {class: "items"}), sigs = h("ul", {class: "items"});
+      const feed = h("ol", {class: "feed", id: "dash-feed"});
+      const slot = h("div", {class: "map-slot"});
+      const needsPanel = panel("Needs you", {more: ["Open Needs you", link("needs-you")]}, needs);
+      const sigPanel = panel("Signals", {note: "noticed by JARVIS", more: ["All signals", link("needs-you", {tab: "signals"})]}, sigs);
+      const feedPanel = panel("Event stream", {more: ["Replay", link("replay")]}, feed);
+      root.append(kpis, h("div", {class: "grid-dash"},
+        h("div", {class: "stack"}, panel("Live map", {more: ["Open full map", link("map")]}, slot), feedPanel),
+        h("div", {class: "stack"}, needsPanel, panel("Live now", {more: ["All agents", link("agents")]}, live), sigPanel)));
+      slot.append($("map-shell")); setTimeout(() => map.fit(), 400);
+      loadControl().then(() => current && current.update && current.update());
+      return {
+        update() {
+          if (!needState(kpis)) return;
+          renderKpis(kpis);
+          const att = tasks().filter(needsYou);
+          needs.replaceChildren(...(att.length ? att.slice(0, 5).map(attentionItem) : [h("li", {class: "empty", text: "Nothing needs you right now."})]));
+          if (att.length > 5) needs.append(h("li", {}, h("a", {href: link("needs-you"), text: `${att.length - 5} more…`})));
+          const busy = agents().filter((a) => a.availability === "working" && a.current);
+          live.replaceChildren(...(busy.length ? busy.map(liveItem) : [h("li", {class: "empty", text: "No agent is mid-stage right now."})]));
+          const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
+          sigs.replaceChildren(...(signals.length ? signals.slice(0, 4).map(signalItem) : [h("li", {class: "empty", text: "No stalls, failed runs or repeated rejections noticed."})]));
+          feedPanel.querySelector("header .muted")?.remove();
+          feedPanel.querySelector("header").insertBefore(h("span", {class: "muted", text: `${lastSeq} recorded`}), feedPanel.querySelector("header a"));
+          if (!feed.children.length) {
+            const shown = events.filter((e) => !project || !e.project || e.project === project).slice(-60).reverse();
+            feed.replaceChildren(...(shown.length ? shown.map((e) => feedItem(e, false)) : [h("li", {}, h("span", {text: "No events recorded yet."}))]));
+          }
+          renderMap();
+        },
+        onEvent(e) { const f = $("dash-feed"); if (f) { f.querySelector("li > span:only-child")?.parentElement?.remove(); f.prepend(feedItem(e, true)); while (f.children.length > 80) f.lastChild.remove(); } },
+      };
+    },
+  };
+  function renderKpis(box) {
+    const ts = tasks(), j = journal(), rs = runs();
+    const ag = agents();
+    const led = control && control.ledger;
+    const week = led && led.status === "connected" ? led.windows.week : null;
+    const items = [
+      [ag.filter((a) => a.availability === "working").length, `of ${ag.length} agents working`, "Open active agent sessions", link("agents", {f: "working"}), "live"],
+      [ts.filter(TASK_FILTERS["in-flight"][1]).length, "stages in flight", "Tasks with a stage running", link("tasks", {f: "in-flight"}), "live"],
+      [ts.filter(isOpen).length, "open tasks", "Not merged or closed", link("tasks", {f: "open"})],
+      [ts.filter(needsYou).length, "need you", "Human intervention queue", link("needs-you"), "alert"],
+      [ts.filter(TASK_FILTERS.blocked[1]).length, "blocked", "With the reason for each", link("tasks", {f: "blocked"}), "alert"],
+      [prs().filter(PR_FILTERS.open[1]).length, "open pull requests", "Linked to tasks", link("prs", {f: "open"})],
+      [state.sources.actions && Object.values(state.sources.actions).every((v) => v === "unavailable") ? null : rs.filter(RUN_FILTERS.failed[1]).length,
+        "failed runs · recent", "Active or finished in the last 3 h", link("runs", {f: "failed"}), "alert"],
+      [j.filter((r) => JOURNAL_FILTERS.verified[1](r) && within(r.ts, "24h")).length, "verified · 24 h", "Independent verification passes", link("journal", {f: "verified", w: "24h"})],
+      [ts.filter(TASK_FILTERS["merged-24h"][1]).length, "merged · 24 h", "Tasks with a merged PR", link("tasks", {f: "merged-24h"})],
+      [j.filter((r) => JOURNAL_FILTERS.rejected[1](r) && within(r.ts, "24h")).length, "rejections · 24 h", "Reviewer rejections", link("journal", {f: "rejected", w: "24h"}), "alert"],
+      [week ? usd(week.committed_usd) : null, "spend · this week", week ? `${week.calls} model calls` : (controlError ? "not available here" : "runtime ledger not received"), link("ledger")],
+    ];
+    box.replaceChildren(...items.map(([n, label, small, href, tone]) => {
+      const unknown = n == null;
+      const cls = "glass kpi" + (unknown ? " unknown" : tone === "alert" && Number(n) > 0 ? " alert" : tone === "live" && Number(n) > 0 ? " live" : "");
+      return h("a", {class: cls, href, title: small}, h("b", {text: unknown ? "unknown" : String(n)}), h("span", {text: label}), h("small", {text: small}));
+    }));
+  }
+
+  // ---- Needs you
+  PAGES["needs-you"] = {
+    title: "Needs you", sub: "Decisions that need a human, and alerts for your information",
+    mount(root, r) {
+      const tab = r.q.get("tab") || "decisions";
+      const head = h("div", {class: "toolbar"}), body = h("div", {class: "stack"});
+      root.append(h("p", {class: "lede", text: "Decisions need your approval before work continues. Alerts are for information; nothing waits on them. Every action here asks you to confirm and is checked on GitHub."}), head, body);
+      return {
+        update() {
+          if (!needState(body)) return;
+          const ts = tasks();
+          const decisions = ts.filter(decision), warnings = ts.filter((t) => needsYou(t) && !decision(t));
+          const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
+          const security = ts.filter((t) => needsYou(t) && SECURITY.test(securityText(t)));
+          const tabs = {decisions: ["Decisions", decisions.length], warnings: ["Warnings", warnings.length], security: ["Security", security.length], signals: ["Signals", signals.length]};
+          head.replaceChildren(h("div", {class: "chips"}, Object.entries(tabs).map(([k, [label, n]]) =>
+            h("a", {class: "chip" + (k === tab ? " on" : ""), href: link("needs-you", {tab: k})}, label, h("em", {text: n})))));
+          body.replaceChildren();
+          if (pending) body.append(h("div", {class: "notice"}, h("b", {text: "Waiting for your confirmation: "}), pending.summary + " ",
+            h("span", {class: "btn-row"}, h("button", {class: "btn go", type: "button", text: "Confirm", on: {click: () => confirmPending()}}),
+              h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => cancelPending()}}))));
+          const note = writesNote();
+          if (note && tab !== "signals") body.append(h("div", {class: "notice warn", text: note}));
+          if (tab === "signals") {
+            body.append(signals.length ? h("ul", {class: "items"}, signals.map(signalItem)) : stateBox("No stalls, failed runs, bottlenecks or repeated rejections noticed."));
+            return;
+          }
+          const list = tab === "decisions" ? decisions : tab === "warnings" ? warnings : security;
+          if (tab === "security") body.append(h("p", {class: "muted", text: "Items whose reason or reviewer findings mention security, secrets, credentials, permissions or vulnerabilities. JARVIS matches the text; it does not run its own security scan."}));
+          if (!list.length) { body.append(stateBox(tab === "decisions" ? "No decisions are waiting for you." : tab === "warnings" ? "No warnings." : "No security concerns are reported in the current tasks.")); return; }
+          for (const t of list) body.append(decisionCard(t));
+        },
+      };
+    },
+  };
+  function decisionCard(t) {
+    const critical = decision(t);
+    const card = h("article", {class: "glass decision" + (critical ? "" : " warning")});
+    card.append(h("div", {class: critical ? "tag-approval" : "tag-info", text: critical ? "Needs your decision" : "For information"}));
+    card.append(h("h3", {}, h("a", {href: taskHref(t), text: `#${t.number} ${t.title}`})));
+    card.append(h("div", {class: "why", text: t.attention.reason}));
+    const lastRej = [...t.journal].reverse().find((r) => r.action === "rejected");
+    card.append(dl([
+      ["Project", t.project], ["Status", t.status],
+      ["Stage", t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state],
+      ["Rounds", `${t.phase.rounds} round${t.phase.rounds === 1 ? "" : "s"}, ${t.phase.rejections} rejection${t.phase.rejections === 1 ? "" : "s"}`],
+      ["Blockers", t.blockers.join("; ") || "none recorded"],
+      ["Last reviewer", lastRej ? `${lastRej.peer} at ${stamp(lastRej.ts)}` : "none"],
+    ]));
+    const findings = t.attention.findings || (lastRej && lastRej.findings);
+    if (findings) card.append(h("div", {}, h("b", {text: "Reviewer findings (agent recommendation, untrusted text)"}), h("pre", {class: "findings", text: findings})));
+    if (SECURITY.test(securityText(t))) card.append(badge("Mentions security", "sec"));
+    const row = h("div", {class: "btn-row"});
+    const lab = t.project === "Ledger’s Lab";
+    if (canWrite() && lab && isOpen(t)) {
+      if (t.labels.includes("needs-human")) row.append(h("button", {class: "btn go", type: "button", text: "Approve: let it continue", title: "Removes needs-human after you confirm", on: {click: () => ask(`let #${t.number} continue`)}}));
+      if (!t.labels.includes("hold")) row.append(h("button", {class: "btn danger", type: "button", text: "Reject: keep it on hold", title: "Adds the hold label after you confirm", on: {click: () => ask(`pause #${t.number}`)}}));
+      else row.append(h("button", {class: "btn", type: "button", text: "Release the hold", on: {click: () => ask(`resume #${t.number}`)}}));
+    }
+    row.append(h("button", {class: "btn", type: "button", text: "Explain", on: {click: () => ask(`why is #${t.number} ${t.status}?`)}}));
+    row.append(h("a", {class: "btn", href: t.url, target: "_blank", rel: "noopener noreferrer", text: "Issue on GitHub ↗"}));
+    for (const p of t.prs.slice(0, 2)) row.append(h("a", {class: "btn", href: p.url, target: "_blank", rel: "noopener noreferrer", text: `PR #${p.number} ↗`}));
+    card.append(row);
+    if (canWrite() && lab && isOpen(t)) {
+      const ta = h("textarea", {placeholder: "Reply with guidance. It is posted on the issue as a comment after you confirm.", "aria-label": `Reply on #${t.number}`, maxlength: "2000"});
+      const send = h("button", {class: "btn", type: "button", text: "Send reply", on: {click: () => { const v = ta.value.trim(); if (v.length < 3) { ta.focus(); return; } ask(`reply to #${t.number}: ${v}`); ta.value = ""; }}});
+      card.append(h("div", {class: "stack", style: "gap:6px"}, ta, h("div", {class: "btn-row"}, send)));
+    }
+    return card;
+  }
+
+  // ---- Agents
+  PAGES.agents = {
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", sub: "Model peers identified by the runtime journal",
+    mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
+  };
+  function agentList(root, r) {
+    const f = r.q.get("f") || "all";
+    const filters = {all: ["All", () => true], working: ["Working", (a) => a.availability === "working"], idle: ["Not working", (a) => a.availability !== "working"]};
+    const head = h("div", {class: "toolbar"}), grid = h("div", {class: "agent-grid"});
+    root.append(h("p", {class: "lede", text: "Functions are allocated per task; nobody holds a permanent role. Open an agent for its assignment, evidence and controls."}), head, grid);
+    return {
+      update() {
+        if (!needState(grid)) return;
+        const all = agents(), counts = Object.fromEntries(Object.entries(filters).map(([k, [, fn]]) => [k, all.filter(fn).length]));
+        head.replaceChildren(filterChips("agents", filters, f, counts));
+        const list = all.filter((filters[f] || filters.all)[1]);
+        grid.replaceChildren(...(list.length ? list.map(agentCard) : [stateBox(f === "working" ? "No agent is mid-stage right now." : "No agents observed yet. Agents appear when the runtime journals their first stage.")]));
+      },
+    };
+  }
+  function agentCard(a) {
+    const bars = h("div", {class: "bars", "aria-hidden": "true"});
+    a.history.filter((x) => x.action !== "start").slice(-24).forEach((x) => { const i = h("i", {class: x.action === "rejected" ? "rej" : "", title: `${x.action} ${x.function} #${x.task}`}); i.style.height = x.action === "rejected" ? "100%" : "70%"; bars.append(i); });
+    return h("a", {class: "glass agent-card " + a.availability, href: agentHref(a.peer)},
+      h("header", {}, h("div", {class: "avatar", text: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase()}),
+        h("div", {}, h("h3", {text: a.label}), badge(a.availability, a.availability === "working" ? "live" : ""))),
+      h("p", {text: a.current ? `${FN[a.current.function] || a.current.function} #${a.current.number} · ${a.current.title}` : `Last active ${ago(a.last_active)}`}),
+      h("p", {text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
+      bars, h("p", {text: `${a.completed} passed · ${a.rejected} rejected`}));
+  }
+  function agentDetail(root, peer) {
+    const body = h("div", {class: "stack"});
+    root.append(h("nav", {class: "crumbs", "aria-label": "Breadcrumb"}, h("a", {href: link("agents"), text: "Agents"}), "›", h("span", {text: peer})), body);
+    return {
+      update() {
+        if (!needState(body)) return;
+        const a = agents().find((x) => x.peer === peer) || (state.agents.find((x) => x.peer === peer) && {...state.agents.find((x) => x.peer === peer), label: state.agents.find((x) => x.peer === peer).name});
+        if (!a) { body.replaceChildren(stateBox(`No agent called “${peer}” has been observed.`, "", h("a", {class: "btn", href: link("agents"), text: "All agents"}))); return; }
+        const cur = a.current;
+        const curTask = cur && state.tasks.find((t) => t.id === cur.task);
+        const repo = curTask ? (state.projects.find((p) => p.name === curTask.project) || {}).repository : null;
+        const branch = curTask && curTask.prs[0] ? curTask.prs[0].branch : null;
+        const tests = a.history.filter((x) => x.tests_passed != null);
+        const usage = (a.ledger_runs || []).filter((x) => x.usage);
+        const touched = {};
+        for (const x of a.history) { const k = x.project + "#" + x.task; (touched[k] = touched[k] || {project: x.project, task: x.task, title: x.title, attempts: new Set(), rejected: 0, last: 0}); touched[k].attempts.add(x.attempt); if (x.action === "rejected") touched[k].rejected++; touched[k].last = Math.max(touched[k].last, x.ts || 0); }
+        const retries = Object.values(touched).filter((x) => x.rejected || x.attempts.size > 1).sort((p, q) => q.last - p.last);
+        const blocked = Object.values(touched).map((x) => state.tasks.find((t) => t.project === x.project && t.number === x.task)).filter((t) => t && isOpen(t) && t.blockers.length);
+        body.replaceChildren(
+          h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
+            h("div", {}, h("h2", {text: a.label}), h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))))),
+          h("div", {class: "grid-2"},
+            panel("Current assignment", {}, cur ? dl([
+              ["Task", h("a", {href: taskHrefN(cur.project, cur.number), text: `#${cur.number} ${cur.title}`})],
+              ["Function", FN[cur.function] || cur.function], ["Since", `${stamp(cur.since)} (${ago(cur.since)})`],
+              ["Execution", cur.job ? h("span", {}, badge(cur.job.status || "running", "live"), " ", ext(cur.job.name, cur.job.url)) : "no active run observed"],
+              ["Repository", repo || "unknown"], ["Branch", branch || "no branch observed yet"],
+            ]) : h("p", {class: "muted", text: `Not working on anything now. Last active ${a.last_active ? stamp(a.last_active) + " (" + ago(a.last_active) + ")" : "unknown"}.`})),
+            panel("Model and provider", {}, dl([
+              ["Identity", a.peer], ["Provider", a.vendor || "unknown"],
+              ["Model", a.models.length ? a.models.join(", ") : a.configured_model ? a.configured_model + " (configured, not yet reported by a run)" : "not reported"],
+              ["Projects", a.projects.join(", ") || "none"],
+              ["Outcomes", `${a.completed} passed · ${a.rejected} rejected`],
+              ["By function", Object.entries(a.stats).map(([fn, c]) => `${fn}: ${c.passed || 0} passed, ${c.rejected || 0} rejected`).join(" · ") || "no outcomes yet"],
+            ]))),
+          h("div", {class: "grid-2"},
+            panel("Test results", {note: "reported in signed stage records"}, tests.length ? h("ul", {class: "timeline"}, tests.slice().reverse().slice(0, 12).map((x) =>
+              h("li", {}, h("time", {text: stamp(x.ts)}), h("span", {class: x.tests_passed ? "pass" : "rej"}, `${x.tests_passed ? "Tests passed" : "Tests failed"} · ${x.function} `, h("a", {href: taskHrefN(x.project, x.task), text: `#${x.task}`}))))) : h("p", {class: "muted", text: "No stage record from this agent reports a test result yet."})),
+            panel("Budget consumption", {}, usage.length ? h("ul", {class: "timeline"}, usage.slice(0, 12).map((x) => h("li", {}, h("time", {text: stamp(isoTs(x.started_at))}), h("span", {text: `${x.model || "model unknown"} · ${JSON.stringify(x.usage)}`}))))
+              : h("p", {class: "muted"}, "Unknown. Per-agent spend comes from the runtime ledger, which this host has not received (", h("a", {href: link("ledger"), text: "Ledger"}), ").")),
+          ),
+          h("div", {class: "grid-2"},
+            panel("Blockers and retry history", {}, retries.length || blocked.length ? h("ul", {class: "items"},
+              blocked.map((t) => h("li", {}, h("a", {href: taskHref(t), class: "lvl-warning"}, h("b", {text: `#${t.number} blocked`}), h("small", {text: t.blockers.join("; ")})))),
+              retries.slice(0, 10).map((x) => h("li", {}, h("a", {href: taskHrefN(x.project, x.task), class: x.rejected ? "lvl-critical" : "lvl-info"},
+                h("b", {text: `#${x.task} ${x.title || ""}`}), h("small", {text: `${plural(x.attempts.size, "attempt")} · ${plural(x.rejected, "rejection")} · last ${ago(x.last)}`})))))
+              : h("p", {class: "muted", text: "No retries, rejections or blockers in this agent’s recorded work."})),
+            panel("Controls", {}, h("p", {class: "muted", text: "Pausing an agent or limiting its model is a Control Centre change, recorded in the audit log."}),
+              h("div", {class: "btn-row"},
+                h("button", {class: "btn", type: "button", text: "Progress report", on: {click: () => ask(`progress report from ${a.peer}`)}}),
+                h("a", {class: "btn", href: link("map", {agent: a.peer}), text: "Show its work on the map"}),
+                h("a", {class: "btn", href: link("journal", {agent: a.peer}), text: "Its journal records"}),
+                h("a", {class: "btn", href: "/admin", text: "Pause or limit in Control Centre"})))),
+          panel("Recent activity", {note: "evidence: signed journal"}, a.history.length ? h("ul", {class: "timeline"}, a.history.slice().reverse().slice(0, 20).map((x) =>
+            h("li", {}, h("time", {text: stamp(x.ts)}), h("span", {class: x.action === "rejected" ? "rej" : x.action === "passed" ? "pass" : ""},
+              `${x.action} ${x.function} on `, h("a", {href: taskHrefN(x.project, x.task), text: `#${x.task}`}), x.title ? ` ${x.title}` : "")))) : h("p", {class: "muted", text: "No recorded activity."})),
+        );
+      },
+    };
+  }
+
+  // ---- Tasks
+  PAGES.tasks = {
+    title: (r) => r.parts[1] ? "Task" : "Tasks", nav: "tasks", sub: "Every task JARVIS can see, with its stage and evidence",
+    mount(root, r) { return r.parts[1] ? taskDetail(root, Number(r.parts[1]), r.q.get("p")) : taskList(root, r); },
+  };
+  function taskList(root, r) {
+    const f = TASK_FILTERS[r.q.get("f")] ? r.q.get("f") : "open";
+    let q = (r.q.get("q") || "").toLowerCase();
+    const agent = r.q.get("agent") || "";
+    const head = h("div", {class: "toolbar"}), tools = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"});
+    const tbody = h("tbody"), wrap = h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"},
+      h("thead", {}, h("tr", {}, ["Task", "Status", "Stage", "Agent", "Pull request", "Updated"].map((x) => h("th", {text: x})))), tbody));
+    const agentSel = h("select", {"aria-label": "Agent", on: {change: (e) => go(link("tasks", {f, q, agent: e.target.value}))}}, h("option", {value: "", text: "Any agent"}));
+    tools.append(searchBox("Search tasks by number, title, status or blocker…", q, (v) => { q = v; draw(); }), agentSel);
+    root.append(head, tools, count, wrap);
+    function draw() {
+      if (!needState(tbody)) return;
+      const all = tasks();
+      const counts = Object.fromEntries(Object.entries(TASK_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
+      head.replaceChildren(filterChips("tasks", TASK_FILTERS, f, counts, {agent}));
+      if (agentSel.options.length === 1) { agents().forEach((a) => agentSel.append(h("option", {value: a.peer, text: a.label}))); agentSel.value = agent; }
+      const list = all.filter(TASK_FILTERS[f][1])
+        .filter((t) => !agent || t.journal.some((x) => x.peer === agent))
+        .filter((t) => !q || `#${t.number} ${t.title} ${t.status} ${t.blockers.join(" ")} ${t.project}`.toLowerCase().includes(q));
+      count.textContent = `${plural(list.length, "task")} · ${TASK_FILTERS[f][0].toLowerCase()}${agent ? " · " + agent : ""}${q ? ` · matching “${q}”` : ""}`;
+      tbody.replaceChildren(...list.map((t) => {
+        const tr = h("tr", {},
+          h("td", {class: "title-cell"}, h("a", {class: "rec", href: taskHref(t), text: `#${t.number} ${t.title}`}), h("div", {class: "muted", text: t.project + (t.blockers.length && f === "blocked" ? " · " + t.blockers.join("; ") : "")})),
+          h("td", {"data-label": "Status"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : t.phase.state === "working" ? "live" : "")),
+          h("td", {"data-label": "Stage", text: t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state}),
+          h("td", {"data-label": "Agent"}, t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "—"),
+          h("td", {"data-label": "PR"}, t.prs[0] ? h("span", {}, ext("#" + t.prs[0].number, t.prs[0].url), " ", badge(t.prs[0].state)) : "—"),
+          h("td", {"data-label": "Updated", text: t.updated_at ? ago(isoTs(t.updated_at)) : "unknown"}));
+        rowLink(tr, taskHref(t));
+        return tr;
+      }));
+      if (!list.length) tbody.append(h("tr", {}, h("td", {colspan: "6", class: "muted", text: "No tasks match."})));
+    }
+    return {update: draw};
+  }
+  function taskDetail(root, number, projectName) {
+    const body = h("div", {class: "stack"});
+    root.append(h("nav", {class: "crumbs", "aria-label": "Breadcrumb"}, h("a", {href: link("tasks"), text: "Tasks"}), "›", h("span", {text: `#${number}`})), body);
+    return {
+      update() {
+        if (!needState(body)) return;
+        const matches = state.tasks.filter((t) => t.number === number && (!projectName || t.project === projectName));
+        const t = matches[0];
+        if (!t) { body.replaceChildren(stateBox(`Task #${number} isn't in the current view of ${projectName || "any project"}. It may be closed and older than the window JARVIS reads.`, "", h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))); return; }
+        const acts = h("div", {class: "btn-row"},
+          h("button", {class: "btn", type: "button", text: "Explain", on: {click: () => ask(`why is #${t.number} ${t.status}?`)}}),
+          h("a", {class: "btn", href: t.url, target: "_blank", rel: "noopener noreferrer", text: "Issue on GitHub ↗"}),
+          t.prs.map((p) => h("a", {class: "btn", href: p.url, target: "_blank", rel: "noopener noreferrer", text: `PR #${p.number} ↗`})),
+          h("a", {class: "btn", href: link("journal", {q: "#" + t.number, f: "all"}), text: "Journal records"}));
+        if (canWrite() && t.project === "Ledger’s Lab" && isOpen(t)) {
+          acts.append(t.labels.includes("hold") ? h("button", {class: "btn", type: "button", text: "Resume", on: {click: () => ask(`resume #${t.number}`)}})
+                                                : h("button", {class: "btn", type: "button", text: "Pause", on: {click: () => ask(`pause #${t.number}`)}}));
+          acts.append(t.labels.includes("priority") ? h("button", {class: "btn", type: "button", text: "Lower priority", on: {click: () => ask(`lower priority of #${t.number}`)}})
+                                                    : h("button", {class: "btn", type: "button", text: "Prioritise", on: {click: () => ask(`prioritise #${t.number}`)}}));
+          if (t.labels.includes("needs-human")) acts.append(h("button", {class: "btn go", type: "button", text: "Let it continue", on: {click: () => ask(`let #${t.number} continue`)}}));
+        }
+        body.replaceChildren(
+          h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
+            h("div", {class: "muted", text: t.project}), h("h2", {text: `#${t.number} ${t.title}`}),
+            h("div", {class: "badges"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : "live"),
+              badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
+              t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null))),
+            h("div", {style: "margin-top:12px"}, acts), writesNote() && isOpen(t) ? h("p", {class: "muted", text: writesNote()}) : null),
+          h("div", {class: "grid-2"},
+            panel("Facts", {}, dl([
+              ["Current agent", t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "none"],
+              ["Since", t.phase.since ? `${stamp(t.phase.since)} (${ago(t.phase.since)})` : "—"],
+              ["Correction rounds", t.phase.rounds], ["Rejections", t.phase.rejections],
+              ["Depends on", t.dependencies.length ? h("span", {}, t.dependencies.map((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
+              ["Labels", t.labels.join(", ") || "none"],
+              ["Run", t.job ? ext(t.job.name, t.job.url) : "no active run observed"],
+              ["Created", t.created_at ? stamp(isoTs(t.created_at)) : "unknown"], ["Updated", t.updated_at ? stamp(isoTs(t.updated_at)) : "unknown"],
+            ])),
+            panel("Blockers and pull requests", {},
+              t.blockers.length ? h("ul", {class: "items"}, t.blockers.map((b) => h("li", {}, h("div", {class: "item lvl-warning", text: b})))) : h("p", {class: "muted", text: "No blockers recorded."}),
+              t.prs.length ? h("ul", {class: "items", style: "margin-top:10px"}, t.prs.map((p) => h("li", {}, h("a", {href: p.url, target: "_blank", rel: "noopener noreferrer"},
+                h("b", {text: `PR #${p.number} ${p.title} ↗`}), h("small", {text: `${p.state}${p.draft ? " · draft" : ""} · ${p.branch}`}))))) : h("p", {class: "muted", text: "No pull request yet."}),
+              t.attention && t.attention.findings ? h("div", {}, h("b", {text: "Latest reviewer findings (untrusted text)"}), h("pre", {class: "findings", text: t.attention.findings})) : null)),
+          panel("Journal", {note: "signed runtime records, newest first"}, t.journal.length ? h("ul", {class: "timeline"}, t.journal.slice().reverse().map((x) =>
+            h("li", {}, h("time", {text: stamp(x.ts)}), h("div", {},
+              h("span", {class: x.action === "rejected" ? "rej" : x.action === "passed" ? "pass" : ""}, h("a", {href: agentHref(x.peer), text: x.peer}),
+                ` ${x.action} ${x.function} (attempt ${x.attempt || 1})${x.tests_passed === true ? " · tests passed" : x.tests_passed === false ? " · tests failed" : ""}${x.verified ? " · signature verified" : ""}`),
+              x.findings ? h("pre", {class: "findings", text: x.findings}) : null)))) : h("p", {class: "muted", text: "No runtime records yet."})),
+        );
+      },
+    };
+  }
+
+  // ---- Pull requests
+  PAGES.prs = {
+    title: "Pull requests", sub: "Pull requests linked to tasks",
+    mount(root, r) {
+      const f = PR_FILTERS[r.q.get("f")] ? r.q.get("f") : "open";
+      let q = (r.q.get("q") || "").toLowerCase();
+      const head = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"}), tbody = h("tbody");
+      root.append(h("p", {class: "lede", text: "Pull requests JARVIS links to a task (up to two per task). Review and merging happen on GitHub; merges to main stay with you."}), head,
+        h("div", {class: "toolbar"}, searchBox("Search by number, title or branch…", q, (v) => { q = v; draw(); })), count,
+        h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Pull request", "State", "Task", "Branch", "GitHub"].map((x) => h("th", {text: x})))), tbody)));
+      function draw() {
+        if (!needState(tbody)) return;
+        const all = prs(), counts = Object.fromEntries(Object.entries(PR_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
+        head.replaceChildren(filterChips("prs", PR_FILTERS, f, counts));
+        const list = all.filter(PR_FILTERS[f][1]).filter((p) => !q || `#${p.number} ${p.number} ${p.title} ${p.branch}`.toLowerCase().includes(q.replace(/^#/, "")) || `#${p.number}` === q);
+        count.textContent = `${plural(list.length, "pull request")} · ${PR_FILTERS[f][0].toLowerCase()}`;
+        tbody.replaceChildren(...list.map((p) => {
+          const task = state.tasks.find((t) => t.project === p.project && t.prs.some((x) => x.number === p.number));
+          const tr = h("tr", {},
+            h("td", {class: "title-cell"}, h("b", {text: `#${p.number} ${p.title}`}), h("div", {class: "muted", text: p.project})),
+            h("td", {"data-label": "State"}, badge(p.state + (p.draft ? " · draft" : ""), p.state === "merged" ? "good" : p.state === "open" ? "live" : "")),
+            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : "—"),
+            h("td", {"data-label": "Branch", class: "mono", text: p.branch || "unknown"}),
+            h("td", {"data-label": "GitHub"}, ext("Open", p.url)));
+          if (task) rowLink(tr, taskHref(task));
+          return tr;
+        }));
+        if (!list.length) tbody.append(h("tr", {}, h("td", {colspan: "5", class: "muted", text: "No pull requests match."})));
+      }
+      return {update: draw};
+    },
+  };
+
+  // ---- Runs
+  PAGES.runs = {
+    title: "Runs", sub: "GitHub Actions jobs for the autonomous workforce",
+    mount(root, r) {
+      const f = RUN_FILTERS[r.q.get("f")] ? r.q.get("f") : "all";
+      const w = r.q.get("w") === "24h" ? "24h" : "all";
+      let q = (r.q.get("q") || "").toLowerCase();
+      const head = h("div", {class: "toolbar"}), notice = h("div"), count = h("div", {class: "count-line"}), tbody = h("tbody");
+      const winSel = h("select", {"aria-label": "Time window", on: {change: (e) => go(link("runs", {f, w: e.target.value, q}))}},
+        h("option", {value: "all", text: "All recent"}), h("option", {value: "24h", text: "Last 24 hours"}));
+      winSel.value = w;
+      root.append(head, h("div", {class: "toolbar"}, searchBox("Search runs by job, workflow or issue…", q, (v) => { q = v; draw(); }), winSel), notice, count,
+        h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Job", "Result", "Task", "Started", "Duration", "Log"].map((x) => h("th", {text: x})))), tbody)));
+      function draw() {
+        if (!needState(tbody)) return;
+        const unavailable = Object.entries(state.sources.actions || {}).filter(([, v]) => v !== "connected").map(([k]) => k);
+        const repos = state.projects.filter((x) => x.repository && x.status !== "not authorised" && (!project || x.name === project));
+        notice.replaceChildren(...(unavailable.length ? [h("div", {class: "notice warn", text: `Runs could not be read for ${unavailable.join(", ")}. Those projects are missing below, not empty.`})] : []),
+          h("p", {class: "muted"}, "Full history: ", repos.map((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
+        const all = runs().filter((x) => within(x.completed || x.started, w));
+        const counts = Object.fromEntries(Object.entries(RUN_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
+        head.replaceChildren(filterChips("runs", RUN_FILTERS, f, counts, {w}));
+        const list = all.filter(RUN_FILTERS[f][1]).filter((x) => !q || `${x.name} ${x.workflow} #${x.issue || ""} ${x.project}`.toLowerCase().includes(q));
+        count.textContent = `${plural(list.length, "job")} · ${RUN_FILTERS[f][0].toLowerCase()}${w === "24h" ? " · last 24 hours" : ""}. JARVIS reads jobs from the 20 latest workflow runs that are active or finished in the last 3 hours; older runs are on GitHub.`;
+        tbody.replaceChildren(...list.map((x) => {
+          const task = x.issue ? state.tasks.find((t) => t.project === x.project && t.number === x.issue) : null;
+          const result = x.conclusion || x.status || "unknown";
+          const dur = x.started && x.completed ? Math.round((x.completed - x.started) / 60) + " min" : x.started && ACTIVE_RUN.includes(x.status) ? "running " + ago(x.started).replace(" ago", "") : "—";
+          return h("tr", {},
+            h("td", {class: "title-cell"}, h("b", {text: x.name}), h("div", {class: "muted", text: `${x.workflow} · ${x.project}${x.event ? " · " + x.event : ""}`})),
+            h("td", {"data-label": "Result"}, badge(result, result === "success" ? "good" : result === "failure" ? "bad" : ACTIVE_RUN.includes(result) ? "live" : "")),
+            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : x.issue ? `#${x.issue}` : "queue housekeeping"),
+            h("td", {"data-label": "Started", text: x.started ? stamp(x.started) : "unknown"}),
+            h("td", {"data-label": "Duration", text: dur}),
+            h("td", {"data-label": "Log"}, ext("Open log", x.url)));
+        }));
+        if (!list.length) tbody.append(h("tr", {}, h("td", {colspan: "6", class: "muted", text: "No runs match."})));
+      }
+      return {update: draw};
+    },
+  };
+
+  // ---- Journal
+  PAGES.journal = {
+    title: "Journal", sub: "Signed stage records written by the runtime",
+    mount(root, r) {
+      const f = JOURNAL_FILTERS[r.q.get("f")] ? r.q.get("f") : "all";
+      const w = r.q.get("w") === "24h" ? "24h" : "all";
+      const agent = r.q.get("agent") || "";
+      let q = (r.q.get("q") || "").toLowerCase();
+      const head = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"}), tbody = h("tbody"), notice = h("div");
+      const winSel = h("select", {"aria-label": "Time window", on: {change: (e) => go(link("journal", {f, w: e.target.value, agent, q}))}},
+        h("option", {value: "all", text: "All records"}), h("option", {value: "24h", text: "Last 24 hours"}));
+      winSel.value = w;
+      const agentSel = h("select", {"aria-label": "Agent", on: {change: (e) => go(link("journal", {f, w, agent: e.target.value, q}))}}, h("option", {value: "", text: "Any agent"}));
+      root.append(head, h("div", {class: "toolbar"}, searchBox("Search by task, agent or findings…", q, (v) => { q = v; draw(); }), winSel, agentSel), notice, count,
+        h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["When", "Agent", "Record", "Task", "Tests"].map((x) => h("th", {text: x})))), tbody)));
+      function draw() {
+        if (!needState(tbody)) return;
+        notice.replaceChildren(h("p", {class: "muted", text: "Journal: " + state.sources.journal + "."}));
+        if (agentSel.options.length === 1) { agents().forEach((a) => agentSel.append(h("option", {value: a.peer, text: a.label}))); agentSel.value = agent; }
+        const all = journal().filter((x) => within(x.ts, w) && (!agent || x.peer === agent));
+        const counts = Object.fromEntries(Object.entries(JOURNAL_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
+        head.replaceChildren(filterChips("journal", JOURNAL_FILTERS, f, counts, {w, agent}));
+        const qq = q.replace(/^#/, "");
+        const list = all.filter(JOURNAL_FILTERS[f][1]).filter((x) => !q || (q.startsWith("#") ? String(x.number) === qq : `#${x.number} ${x.title} ${x.peer} ${x.findings || ""}`.toLowerCase().includes(q)));
+        count.textContent = `${plural(list.length, "record")} · ${JOURNAL_FILTERS[f][0].toLowerCase()}${w === "24h" ? " · last 24 hours" : ""}${agent ? " · " + agent : ""}`;
+        tbody.replaceChildren(...list.slice(0, 400).map((x) => {
+          const tr = h("tr", {},
+            h("td", {"data-label": "When", text: stamp(x.ts)}),
+            h("td", {"data-label": "Agent"}, h("a", {href: agentHref(x.peer), text: x.peer})),
+            h("td", {"data-label": "Record"}, badge(`${x.action} ${x.function}`, x.action === "rejected" ? "bad" : x.action === "passed" ? "good" : ""), x.stage === "review:2" && x.action === "passed" ? " verified" : "", x.findings ? h("div", {class: "muted", text: x.findings.slice(0, 160) + (x.findings.length > 160 ? "…" : "")}) : null),
+            h("td", {class: "title-cell"}, h("a", {class: "rec", href: taskHrefN(x.project, x.number), text: `#${x.number} ${x.title}`})),
+            h("td", {"data-label": "Tests", text: x.tests_passed === true ? "passed" : x.tests_passed === false ? "failed" : "not reported"}));
+          rowLink(tr, taskHrefN(x.project, x.number));
+          return tr;
+        }));
+        if (!list.length) tbody.append(h("tr", {}, h("td", {colspan: "5", class: "muted", text: "No records match."})));
+      }
+      return {update: draw};
+    },
+  };
+
+  // ---- Ledger
+  PAGES.ledger = {
+    title: "Ledger", sub: "Spending and model usage from the runtime ledger",
+    mount(root) {
+      const body = h("div", {class: "stack"}, stateBox("Loading the ledger…"));
+      root.append(body);
+      loadControl(true).then(draw);
+      function draw() {
+        if (!control) { body.replaceChildren(stateBox(controlError || "The ledger is unavailable.", "", h("a", {class: "btn", href: "/admin", text: "Open Control Centre"}))); return; }
+        const led = control.ledger;
+        if (led.status !== "connected") {
+          body.replaceChildren(h("div", {class: "notice warn"}, "Spending is unknown: this host has not received the runtime ledger, so no figure is shown rather than a zero. ",
+            "The hosted runners send it when telemetry ingest is configured (see docs/hosting.md)."),
+            panel("Budgets", {}, h("p", {class: "muted", text: Object.keys((control.control.state || {}).budgets || {}).length ? "Budgets are configured; utilisation needs the ledger." : "No budgets configured. Provider limits still apply."}),
+              h("a", {class: "btn", href: "/admin", text: "Manage budgets in Control Centre"})));
+          return;
+        }
+        const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big", text: usd(w.committed_usd)}),
+          h("small", {text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)} · ${w.calls} calls${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
+        body.replaceChildren(
+          h("div", {class: "card-grid"}, win("This hour", led.windows.hour), win("Today", led.windows.day), win("This week", led.windows.week), win("This month", led.windows.month)),
+          panel("Budgets", {more: ["Change in Control Centre", "/admin"]}, led.budgets.length ? h("ul", {class: "items"}, led.budgets.map((b) => h("li", {}, h("div", {class: "item"},
+            h("b", {text: `${b.scope} · ${b.window}`}), h("div", {class: "meter"}, h("i", {style: `width:${Math.min(100, Math.round((b.utilisation || 0) * 100))}%`})),
+            h("small", {text: `${usd(b.committed_usd)} of ${usd(b.limit_usd)} · ${usd(b.remaining_usd)} left`}))))) : h("p", {class: "muted", text: "No budgets configured. Provider limits still apply."})),
+          panel("Models this week", {}, led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
+            h("tbody", {}, led.models.map((m) => h("tr", {}, h("td", {class: "mono", text: m.model}), h("td", {"data-label": "Spend", text: usd(m.committed_usd)}), h("td", {"data-label": "Calls", text: m.calls}),
+              h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"}))))))
+            : h("p", {class: "muted", text: "No model calls this week."})),
+          panel("Projects this week", {}, h("ul", {class: "items"}, led.projects.map((p) => h("li", {}, h("div", {class: "item"}, h("b", {text: p.project}), h("small", {text: `${usd(p.committed_usd)} · ${p.calls} calls`})))))),
+        );
+      }
+      return {update: () => {}};
+    },
+  };
+
+  // ---- Controls
+  PAGES.controls = {
+    title: "Controls", sub: "Kill switches, pauses and the audit trail",
+    mount(root) {
+      const body = h("div", {class: "stack"}, stateBox("Loading controls…"));
+      root.append(body);
+      loadControl(true).then(draw);
+      function draw() {
+        if (!control) { body.replaceChildren(stateBox(controlError || "Controls are unavailable.")); return; }
+        const s = control.control.state;
+        const level = control.status.level;
+        const paused = s ? [...Object.entries(s.projects || {}).filter(([, v]) => v.paused).map(([k]) => "project " + k), ...Object.entries(s.agents || {}).filter(([, v]) => v.paused).map(([k]) => "agent " + k)] : [];
+        body.replaceChildren(
+          h("div", {class: "notice " + (level === "good" ? "" : level === "warning" ? "warn" : "bad")}, h("b", {text: control.status.label}),
+            ` · control version ${control.control.version ?? "unknown"} · hosted runners: ${control.publication.status}${control.publication.status === "not configured" ? " (changes here do not reach hosted runners yet)" : ""}`),
+          h("div", {class: "grid-2"},
+            panel("Switches", {}, s ? dl([["Master kill switch", s.master_stop ? badge("ON: all development stopped", "bad") : badge("off", "good")],
+              ["All LLM requests", s.llm_stop ? badge("disabled", "bad") : badge("allowed", "good")],
+              ["Unregistered models", s.unlisted_models === "deny" ? "refused" : "allowed"],
+              ["Paused scopes", paused.join(", ") || "none"],
+              ["Per-task limit", s.limits && s.limits.per_task_usd != null ? usd(s.limits.per_task_usd) : "not set"]]) : h("p", {class: "muted", text: "Control state is unverifiable, so execution fails closed."}),
+              h("div", {class: "btn-row", style: "margin-top:12px"}, h("button", {class: "btn danger", type: "button", text: "Emergency stop…", on: {click: () => ask("emergency stop")}}),
+                h("a", {class: "btn", href: "/admin", text: "Change controls in Control Centre"}))),
+            panel("Cancellation requests", {}, dl([["Outstanding", (control.cancellations || []).filter((c) => !c.acknowledged_at).length], ["Total", (control.cancellations || []).length]]))),
+          panel("Audit trail", {note: "every control change, newest first"}, control.history.length ? h("ul", {class: "timeline"}, control.history.slice(0, 30).map((x) =>
+            h("li", {}, h("time", {text: stamp(x.ts)}), h("span", {text: `v${x.version} · ${x.actor}: ${x.reason}${Object.keys(x.change || {}).length ? " · " + Object.keys(x.change).join(", ") : ""}`})))) : h("p", {class: "muted", text: "No changes recorded."})),
+        );
+      }
+      return {update: () => {}};
+    },
+  };
+
+  // ---- Missions
+  PAGES.missions = {
+    title: "Missions", sub: "Plan work on connected repositories",
+    mount(root) {
+      const app = h("p", {class: "muted"}), tenants = h("ul", {class: "items"}), list = h("ul", {class: "items"}), detail = h("section", {class: "glass panel", hidden: true});
+      const install = h("a", {class: "primary", target: "_blank", rel: "noopener", hidden: true, text: "Connect a repository on GitHub ↗"});
+      const sync = h("button", {class: "btn", type: "button", hidden: true, text: "Refresh connections"});
+      const repo = h("select", {id: "ms-repo", required: true}), text = h("textarea", {id: "ms-text", rows: "3", maxlength: "4000", required: true, placeholder: "Clear the eligible pull request backlog first, then continue with the next feature."});
+      const plan = h("button", {type: "submit", class: "primary", text: "Plan mission"}), status = h("span", {class: "muted", role: "status"});
+      const note = h("p", {class: "lede", text: "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks."});
+      const form = h("form", {class: "glass panel"}, h("header", {}, h("h2", {text: "New mission"})),
+        h("label", {class: "ms-field"}, "Repository", repo), h("label", {class: "ms-field"}, "Mission", text), h("div", {class: "btn-row"}, plan, status));
+      root.append(note, h("div", {class: "grid-2"}, panel("Connections", {}, app, h("div", {class: "btn-row", style: "margin-bottom:10px"}, install, sync), tenants), form), panel("Missions", {}, list), detail);
+      async function load() {
+        try { missions = await api("/api/jarvis/missions", undefined, {soft: true}); }
+        catch (err) { missions = {error: err.status === 401 ? "Sign in as the administrator to see missions." : err.message}; }
+        draw();
+      }
+      function draw() {
+        const m = missions || {};
+        app.textContent = m.error ? m.error : m.app === "configured" ? "The Ledger’s Lab GitHub App is configured on this host."
+          : "The Ledger’s Lab GitHub App is not configured on this host (LEDGERSLAB_APP_ID and LEDGERSLAB_APP_PRIVATE_KEY), so no repository can be connected or read yet.";
+        install.hidden = !(m.install_url && m.app === "configured"); if (m.install_url) install.href = m.install_url;
+        sync.hidden = m.app !== "configured";
+        if (m.execution) note.textContent = "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks. " + m.execution;
+        const keep = repo.value; repo.replaceChildren();
+        tenants.replaceChildren(...((m.tenants || []).length ? m.tenants.map((t) => {
+          if (t.status === "active") t.repositories.forEach((x) => repo.append(h("option", {value: t.installation + "|" + x, text: x})));
+          return h("li", {}, h("div", {class: "item"}, h("b", {text: t.account + " "}), h("span", {class: "muted", text: t.status + (t.revoked_by === "human" ? " (disconnected by a person)" : "")}), h("small", {text: plural(t.repositories.length, "repository", "repositories") + " authorised"})));
+        }) : [h("li", {class: "empty", text: m.error ? "Unavailable." : "No connected accounts recorded on this host."})]));
+        if (!repo.options.length) repo.append(h("option", {value: "", text: "No connected repository"}));
+        if ([...repo.options].some((o) => o.value === keep)) repo.value = keep;
+        plan.disabled = m.app !== "configured" || !repo.value;
+        list.replaceChildren(...((m.missions || []).length ? m.missions.map((x) => h("li", {}, h("a", {href: "#", on: {click: (e) => { e.preventDefault(); open(x.installation, x.id); }}},
+          h("b", {text: x.repository + " "}), h("span", {class: "muted", text: x.state}), h("small", {text: "Planned " + stamp(x.created) + " · updated " + ago(x.updated)}))))
+          : [h("li", {class: "empty", text: m.error ? "Unavailable." : "No missions yet."})]));
+      }
+      async function open(installation, id) {
+        try { show(await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id))); }
+        catch (err) { status.textContent = err.message; }
+      }
+      function show(d) {
+        const p = d.plan || {}; detail.hidden = false;
+        const ts = p.tasks || [];
+        detail.replaceChildren(h("header", {}, h("h2", {text: "Plan · " + (p.repository || d.repository || "")})),
+          d.text ? h("p", {class: "muted", text: "“" + d.text + "”"}) : null,
+          dl([["State", d.state || "unknown"], ["Development branch", p.development_branch || "unknown"], ["Writes allowed by the repository", p.writes_allowed ? "yes" : "no"], ["Merge policy", p.merge_policy || "unknown"]]),
+          (p.clarifications || []).length ? h("div", {}, h("h4", {text: "Needs your answer first"}), h("ul", {}, p.clarifications.map((c) => h("li", {text: c})))) : null,
+          h("h4", {text: ts.length ? plural(ts.length, "task") + (p.truncated ? ` (capped at ${p.max_tasks})` : "") : "No eligible work found"}),
+          ts.length ? h("ol", {class: "ms-tasks"}, ts.map((t) => h("li", {}, h("b", {text: t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " "}), h("span", {class: "muted", text: t.phase.replace(/_/g, " ")}),
+            h("small", {text: t.reason + (t.depends_on.length ? " · after " + t.depends_on.join(", ") : "")})))) : null,
+          (p.governance_gaps || []).length ? h("p", {class: "muted", text: "Governance gaps: " + p.governance_gaps.join("; ")}) : null,
+          h("p", {class: "muted", text: d.execution || (missions && missions.execution) || ""}));
+        detail.scrollIntoView({behavior: reduced() ? "auto" : "smooth", block: "nearest"});
+      }
+      repo.addEventListener("change", () => { plan.disabled = !(missions && missions.app === "configured" && repo.value); });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const [installation, repository] = (repo.value || "|").split("|");
+        const goal = text.value.trim();
+        if (!repository || !goal) return;
+        plan.disabled = true; status.textContent = "Reading " + repository + " and planning…";
+        try { const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text: goal}); status.textContent = "Planned."; text.value = ""; show(Object.assign({text: goal}, d)); await load(); }
+        catch (err) { status.textContent = "Not planned: " + err.message; }
+        finally { plan.disabled = false; }
+      });
+      sync.addEventListener("click", async () => {
+        status.textContent = "Reading installations from GitHub…";
+        try { const c = await api("/api/jarvis/missions/sync", {}); status.textContent = `${plural(c.installations, "installation")}, ${plural(c.repositories, "repository", "repositories")}.`; await load(); }
+        catch (err) { status.textContent = "Refresh failed: " + err.message; }
+      });
+      load();
+      PAGES.missions.open = open;
+      return {update: () => {}};
+    },
+  };
+
+  // ---- Map
+  let agentFilter = null, showDone = false;
+  PAGES.map = {
+    title: "Live map", sub: "Agents, tasks and pull requests as a live graph",
+    mount(root, r) {
+      agentFilter = r.q.get("agent") ? "agent:" + r.q.get("agent") : null;
+      const chips = h("div", {class: "chips"});
+      const slot = h("div", {class: "map-slot tall"});
+      root.append(h("div", {class: "toolbar"}, h("span", {class: "muted", text: "Show work by:"}), chips), slot);
+      slot.append($("map-shell")); renderMap.fitted = false;
+      return {
+        update() {
+          if (!state) return;
+          chips.replaceChildren(h("a", {class: "chip" + (!agentFilter ? " on" : ""), href: link("map"), text: "Everyone"}),
+            ...agents().map((a) => h("a", {class: "chip" + (agentFilter === a.id ? " on" : ""), href: link("map", {agent: a.peer}), text: a.label})));
+          renderMap();
+        },
+        leave() { agentFilter = null; },
+      };
+    },
+  };
+  function graphModel(snapshot) {
+    const nodes = [], edges = [];
+    const view = map.view;
+    const depth = {};
+    const ts = snapshot.tasks.filter((t) => inProject(t) && (showDone || isOpen(t) || t.phase.state === "working"));
+    const ids = new Set(ts.map((t) => t.id));
+    const byNumber = Object.fromEntries(ts.map((t) => [t.project + "#" + t.number, t]));
+    const d = (t, seen = new Set()) => {
+      if (depth[t.id] != null) return depth[t.id];
+      if (seen.has(t.id)) return 0; seen.add(t.id);
+      const deps = t.dependencies.map((n) => byNumber[t.project + "#" + n]).filter(Boolean);
+      return (depth[t.id] = deps.length ? 1 + Math.max(...deps.map((x) => d(x, seen))) : 0);
+    };
+    ts.forEach((t) => d(t));
+    for (const t of ts) {
+      const working = t.phase.state === "working";
+      const blocked = t.status === "blocked" || ["rejected", "stalled"].includes(t.phase.state);
+      nodes.push({id: t.id, kind: "task", project: t.project, label: "#" + t.number, sub: t.title.slice(0, 26),
+                  title: `#${t.number} ${t.title}\n${t.status}${t.phase.function ? " · " + t.phase.function + " " + t.phase.state : ""}\nClick to open`,
+                  aria: `Task ${t.number}, ${t.title}, ${t.status}`, depth: depth[t.id], check: DONE.includes(t.status),
+                  classes: [`status-${t.status.replace(/\s+/g, "-")}`, working ? "working" : "", blocked ? "blocked" : "", t.attention && t.attention.level === "critical" ? "attention" : ""].join(" ")});
+    }
+    if (view !== "dependencies") {
+      for (const a of agents()) {
+        nodes.push({id: a.id, kind: "agent", label: a.label, sub: a.current ? (FN[a.current.function] || "") + " #" + a.current.number : a.availability,
+                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(),
+                    title: `${a.label}\n${a.models.join(", ") || a.configured_model || "model not reported"}\nClick to open`, classes: a.availability, aria: `Agent ${a.label}, ${a.availability}`});
+      }
+    }
+    if (view === "execution") {
+      for (const p of snapshot.projects.filter((p) => p.status !== "not authorised" && (!project || p.name === project)))
+        nodes.push({id: p.id, kind: "project", label: p.name, sub: p.status, title: `${p.name}: ${p.status}. Click to filter; double-click to collapse.`});
+      for (const pr of snapshot.prs.filter(inProject))
+        if (snapshot.edges.some((e) => e.kind === "delivers" && e.target === pr.id && ids.has(e.source)))
+          nodes.push({id: pr.id, kind: "pr", project: pr.project, label: "PR " + pr.number, title: `PR #${pr.number} ${pr.title} (${pr.state})`, classes: "state-" + pr.state});
+    }
+    const present = new Set(nodes.map((n) => n.id));
+    for (const e of snapshot.edges) {
+      if (!present.has(e.source) || !present.has(e.target)) continue;
+      if (view === "dependencies" && e.kind !== "depends") continue;
+      if (view === "collaboration" && !["works", "handoff"].includes(e.kind)) continue;
+      if (view === "execution" && e.kind === "handoff") continue;
+      edges.push(e);
+    }
+    if (view === "collaboration") {
+      const touched = new Set(edges.filter((e) => e.kind === "works").map((e) => e.target));
+      return {nodes: nodes.filter((n) => n.kind !== "task" || touched.has(n.id)), edges};
+    }
+    return {nodes, edges};
+  }
+  function renderMap() {
+    if (replay || !state || !map) return;
+    const {nodes, edges} = graphModel(state);
+    map.setData(nodes, edges);
+    if (!renderMap.fitted && nodes.length) { renderMap.fitted = true; setTimeout(() => map.fit(), 900); }
+    map.dim(agentFilter ? (n) => n.id === agentFilter || n.kind === "project" || state.edges.some((e) => e.source === agentFilter && e.target === n.id) : null);
+  }
+
+  // ---- Replay (Time Machine)
+  let replay = null;
+  PAGES.replay = {
+    title: "Replay", sub: "Time Machine: recorded runtime events, historical not live",
+    mount(root) {
+      const range = h("select", {"aria-label": "Window"}, [["6", "last 6 hours"], ["24", "last 24 hours"], ["72", "last 3 days"], ["168", "last 7 days"]].map(([v, t]) => h("option", {value: v, text: t})));
+      range.value = "24";
+      const speed = h("select", {"aria-label": "Speed"}, [["60", "60×"], ["300", "300×"], ["1200", "1200×"], ["3600", "3600×"]].map(([v, t]) => h("option", {value: v, text: t})));
+      const play = h("button", {type: "button", class: "primary", text: "▶ Play"});
+      const scrub = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
+      const log = h("ol", {class: "feed replay-log"});
+      const slot = h("div", {class: "map-slot"});
+      root.append(h("div", {class: "grid-dash"}, h("div", {class: "stack"}, slot),
+        panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, h("label", {}, "From ", range), play, h("label", {}, "Speed ", speed), scrub,
+          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"})), log)));
+      slot.append($("map-shell"));
+      async function load() {
+        const hours = Number(range.value), now = Date.now() / 1000;
+        const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
+        if (!data) { log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded."}))); return; }
+        const evs = data.events.filter((e) => !project || !e.project || e.project === project);
+        const from = evs.length ? Math.max(now - hours * 3600, evs[0].ts - 30) : now - hours * 3600;
+        replay = {events: evs, from, to: now, t: from, playing: false};
+        log.replaceChildren(...(evs.length ? evs.map((e, i) => { const li = feedItem(e, false); li.dataset.i = i; return li; })
+          : [h("li", {}, h("span", {text: "No events recorded in this window. History starts when this host first observed the workforce."}))]));
+        $("replay-banner").hidden = false;
+        apply(replay.from);
+      }
+      function apply(t) {
+        replay.t = t;
+        const tasksAt = new Map(), agentsAt = new Map();
+        for (const e of replay.events) {
+          if (e.ts > t) break;
+          if (!e.kind.startsWith("stage.") || !e.task) continue;
+          const id = `task:${e.project}#${e.task}`;
+          const cur = tasksAt.get(id) || {id, number: e.task, project: e.project, peers: []};
+          cur.state = {"stage.started": "working", "stage.passed": "passed", "stage.rejected": "rejected", "stage.released": "released"}[e.kind];
+          cur.peer = e.agent;
+          if (!cur.peers.includes(e.agent)) cur.peers.push(e.agent);
+          if (e.kind === "stage.passed" && e.function === "verify") cur.state = "verified";
+          tasksAt.set(id, cur);
+          agentsAt.set(e.agent, {working: e.kind === "stage.started" ? id : null});
+        }
+        const nodes = [], edges = [];
+        for (const [id, a] of agentsAt) nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(), classes: a.working ? "working" : "idle"});
+        for (const x of tasksAt.values()) {
+          const live = state && state.tasks.find((y) => y.id === x.id);
+          nodes.push({id: x.id, kind: "task", project: x.project, label: "#" + x.number, sub: live ? live.title.slice(0, 26) : "", check: x.state === "verified",
+                      classes: `${x.state === "working" ? "working" : ""} ${x.state === "rejected" ? "blocked attention" : ""} ${x.state === "verified" ? "status-merged" : ""}`});
+          x.peers.forEach((p, i) => { edges.push({source: p, target: x.id, kind: "works", active: x.state === "working" && x.peer === p}); if (i) edges.push({source: x.peers[i - 1], target: p, kind: "handoff"}); });
+        }
+        map.setData(nodes, edges);
+        const empty = $("map-empty"); empty.hidden = nodes.length > 0;
+        empty.textContent = replay.events.length ? "No agent had started a stage yet at this point. Press Play or drag the timeline." : "";
+        if (!replay.fitted && nodes.length) { replay.fitted = true; setTimeout(() => map.fit(), 900); }
+        $("replay-clock").textContent = new Date(t * 1000).toLocaleString("en-GB");
+        scrub.value = Math.round(1000 * (t - replay.from) / Math.max(1, replay.to - replay.from));
+        log.querySelectorAll("li[data-i]").forEach((li) => li.classList.toggle("past", replay.events[Number(li.dataset.i)].ts <= t));
+      }
+      function tick(prev) {
+        if (!replay || !replay.playing) return;
+        requestAnimationFrame((now) => {
+          if (!replay) return;
+          const dt = prev ? (now - prev) / 1000 : 0, sp = Number(speed.value);
+          let t = Math.min(replay.to, replay.t + dt * sp);
+          const next = replay.events.find((e) => e.ts > replay.t);
+          if (next && next.ts - t > sp * 1.5) t = next.ts - sp * .5;
+          if (!next) t = replay.to;
+          for (const e of replay.events) if (e.ts > replay.t && e.ts <= t) setTimeout(() => animate(e), 30);
+          apply(t);
+          if (t >= replay.to) { replay.playing = false; play.textContent = "▶ Play"; return; }
+          tick(now);
+        });
+      }
+      play.addEventListener("click", async () => {
+        if (!replay) await load();
+        if (!replay) return;
+        replay.playing = !replay.playing;
+        play.textContent = replay.playing ? "❚❚ Pause" : "▶ Play";
+        if (replay.playing) { if (replay.t >= replay.to) apply(replay.from); tick(0); }
+      });
+      scrub.addEventListener("input", () => { if (replay) apply(replay.from + (replay.to - replay.from) * Number(scrub.value) / 1000); });
+      range.addEventListener("change", load);
+      map.setData([], []);
+      load();
+      return {leave() { replay = null; $("replay-banner").hidden = true; $("map-empty").hidden = true; map.setData([], []); renderMap.fitted = false; }};
+    },
+  };
+
+  // ---- Performance
+  PAGES.performance = {
+    title: "Performance", sub: "Measured from observed journal outcomes",
+    mount(root) {
+      const box = h("div", {class: "card-grid"});
+      root.append(h("p", {class: "lede", text: "Unknown values stay unknown. Single-agent baselines are not yet measured, so no comparison is claimed."}), box);
+      return {
+        update() {
+          if (!needState(box)) return;
+          box.replaceChildren();
+          const card = (title, big, note, ratio, href) => {
+            const c = h(href ? "a" : "article", {class: "glass stat", href, style: href ? "color:inherit" : null}, h("h3", {text: title}), h("div", {class: "big", text: big == null ? "unknown" : String(big)}));
+            if (ratio != null) c.append(h("div", {class: "meter"}, h("i", {style: `width:${Math.round(ratio * 100)}%`})));
+            c.append(h("small", {text: note})); box.append(c);
+          };
+          const j = journal();
+          const passed = j.filter((r) => r.action === "passed").length, rejected = j.filter((r) => r.action === "rejected").length, decided = passed + rejected;
+          card("Stage acceptance", decided ? Math.round(100 * passed / decided) + "%" : null, `${passed} passed of ${decided} decided stages observed.`, decided ? passed / decided : null, link("journal"));
+          card("Verified in 24 h", j.filter((r) => JOURNAL_FILTERS.verified[1](r) && within(r.ts, "24h")).length, "Passed independent verification.", null, link("journal", {f: "verified", w: "24h"}));
+          card("Merged in 24 h", tasks().filter(TASK_FILTERS["merged-24h"][1]).length, "Tasks whose pull request merged.", null, link("tasks", {f: "merged-24h"}));
+          card("Rejections in 24 h", j.filter((r) => JOURNAL_FILTERS.rejected[1](r) && within(r.ts, "24h")).length, "Independent reviewers rejecting work.", null, link("journal", {f: "rejected", w: "24h"}));
+          for (const a of state.performance.agents) {
+            const ag = agents().find((x) => x.id === a.agent);
+            card(ag ? ag.label : a.name, a.build_pass_rate == null ? `${a.passed} passed` : Math.round(a.build_pass_rate * 100) + "% first-pass builds",
+              `${a.starts} stage starts · ${a.passed} passed · ${a.rejected} rejected` + (a.samples ? ` · ${a.samples} build samples` : ""), a.build_pass_rate, agentHref(peerOf(a.agent)));
+          }
+          card("Token usage and cost", state.ledger && state.ledger.status === "connected" ? "see Ledger" : null,
+            state.ledger && state.ledger.status === "connected" ? "From the runtime ledger." : "Unknown: the runtime ledger has not been received by this host.", null, link("ledger"));
+        },
+      };
+    },
+  };
+
+  // ---- Collective memory
+  PAGES.memory = {
+    title: "Collective memory", sub: "Lessons validated against real outcomes",
+    mount(root, r) {
+      const f = ["all", "validated", "unverified"].includes(r.q.get("f")) ? r.q.get("f") : "all";
+      let q = (r.q.get("q") || "").toLowerCase();
+      const head = h("div", {class: "toolbar"}), body = h("div", {class: "stack"}, stateBox("Reading lessons from GitHub…"));
+      const tools = h("div", {class: "toolbar"}, searchBox("Search lessons…", q, (v) => { q = v; draw(); }));
+      root.append(h("p", {class: "lede", text: "The runtime records a candidate lesson only when a reviewer’s finding was corrected and the work then passed review, CI and the staging merge. Agents see a lesson only after a trusted person confirms it with a 👍 on GitHub."}),
+        head, tools, body);
+      async function load() { try { memory = await api("/api/jarvis/memory"); } catch (err) { memory = {status: "unavailable", reason: err.message, lessons: []}; } draw(); }
+      function draw() {
+        if (!memory) return;
+        const all = memory.lessons || [];
+        const counts = {all: all.length, validated: all.filter((l) => l.status === "validated").length, unverified: all.filter((l) => l.status !== "validated").length};
+        head.replaceChildren(filterChips("memory", {all: ["All"], validated: ["Validated"], unverified: ["Awaiting confirmation"]}, f, counts));
+        tools.hidden = head.hidden = memory.status !== "connected";
+        if (memory.status !== "connected") { body.replaceChildren(h("div", {class: "notice warn", text: memory.reason || "Memory is unavailable on this host."})); return; }
+        const list = all.filter((l) => f === "all" || (f === "validated" ? l.status === "validated" : l.status !== "validated"))
+          .filter((l) => !q || `${l.text} ${l.task} ${l.applies_to.join(" ")}`.toLowerCase().includes(q));
+        const repo = memory.repository;
+        body.replaceChildren(
+          h("p", {class: "muted"}, `${plural(all.length, "lesson")} on `, memory.volumes.length ? memory.volumes.map((v, i) => [i ? ", " : "", ext("volume #" + v, `https://github.com/${repo}/issues/${v}`)]) : "no memory volume yet",
+            memory.trusted_reviewers ? "" : ". No trusted reviewer ids are configured on this host, so every lesson shows as awaiting confirmation."),
+          list.length ? h("ul", {class: "items"}, list.map((l) => h("li", {}, h("div", {class: "item " + (l.status === "validated" ? "lvl-info" : "lvl-warning")},
+            h("div", {class: "btn-row"}, badge(l.status === "validated" ? "validated" : "awaiting confirmation", l.status === "validated" ? "good" : "warn"), badge(`confidence ${Math.round((l.confidence || 0) * 100)}%`)),
+            h("p", {style: "margin:6px 0", text: l.text}),
+            h("small", {}, "From ", l.evidence.issue ? h("a", {href: taskHrefN("Ledger’s Lab", l.evidence.issue), text: `#${l.evidence.issue}`}) : "unknown task",
+              l.task ? ` ${l.task}` : "", l.evidence.pr ? [" · ", ext(`PR #${l.evidence.pr}`, `https://github.com/${repo}/pull/${l.evidence.pr}`)] : "",
+              l.applies_to.length ? " · files: " + l.applies_to.join(", ") : ""))))) : stateBox(all.length ? "No lessons match." : "No lessons recorded yet. They appear after a corrected review passes all checks."));
+      }
+      load();
+      return {update: () => {}};
+    },
+  };
+
+  // ---- Settings
+  PAGES.settings = {
+    title: "Settings", sub: "Data sources, capabilities and your preferences",
+    mount(root) {
+      const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), session = h("div");
+      root.append(h("div", {class: "grid-2"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps)),
+        h("div", {class: "grid-2"}, panel("Preferences", {note: "kept in this browser"}, prefsBox), panel("Session", {}, session)));
+      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); if (onChange) onChange(e); }}}),
+        h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
+      prefsBox.append(pref("speak", "Speak replies", "JARVIS reads its answers aloud (ElevenLabs when configured, otherwise your browser’s voice)."),
+        pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
+        h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
+          h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))));
+      return {
+        update() {
+          if (!needState(sources)) return;
+          const s = state.sources, row = (name, level, status, help) => h("li", {}, h("b", {}, h("span", {class: "dot " + level}), name), h("span", {text: status}), h("span", {class: "muted", text: help}));
+          const actions = Object.values(s.actions || {});
+          sources.replaceChildren(
+            ...s.github.filter((g) => g.status !== "not authorised").map((g) => row("GitHub · " + g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", g.status, `Issues and pull requests, read ${ago(g.fetched_at)} via ${s.github_access}.`)),
+            row("Journal", s.journal.startsWith("signature") ? "ok" : "warn", s.journal.startsWith("signature") ? "verified" : "unverified", s.journal),
+            row("Runs", actions.length && actions.every((v) => v === "connected") ? "ok" : "warn", actions.length ? (actions.every((v) => v === actions[0]) ? actions[0] : Object.entries(s.actions).map(([k, v]) => `${k}: ${v}`).join(", ")) : "unknown", "GitHub Actions jobs per project."),
+            row("Ledger", s.ledger === "connected" ? "ok" : "warn", s.ledger || "unknown", "Spending and model usage from the runtime."),
+            row("Controls", s.controls === "confirmed" ? "ok" : "warn", s.controls || "unknown", "Whether Control Centre changes reach the hosted runners."),
+            row("Writes", s.writes === "enabled" ? "ok" : "warn", s.writes || "unknown", "Task creation, labels and replies on GitHub."),
+            row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", "Free-form questions beyond the built-in commands."));
+          caps.replaceChildren(dl([
+            ["You", state.operator ? "signed in as the administrator" : "read-only (not the administrator)"],
+            ["GitHub writes", state.capabilities.write_repository || "off: set LEDGERSLAB_JARVIS_TOKEN"],
+            ["Kill switch", state.capabilities.kill_switch ? "available (Control Centre configured)" : "unavailable"],
+            ["Voice", state.voice.provider === "elevenlabs" ? `ElevenLabs (${state.voice.speak_model || "default"} / ${state.voice.listen_model || "default"})` : "browser speech (ELEVENLABS_API_KEY not set)"],
+            ["Freshness", state.stale ? "stale" : "live", ],
+            ["Configuration guide", ext("docs/jarvis.md", "https://github.com/AJ78607860/ledgerslab/blob/staging/docs/jarvis.md")],
+          ]));
+          session.replaceChildren(h("p", {class: "muted", text: state.operator ? "You can act: every change asks you to confirm and is checked on GitHub." : "You can look but not act."}),
+            h("div", {class: "btn-row"}, h("a", {class: "btn", href: "/admin", text: "Control Centre"}), h("a", {class: "btn", href: "/tower", text: "Classic tables"}),
+              h("button", {class: "btn", type: "button", text: "Sign out", on: {click: async () => { try { await api("/logout", {}); } catch (_) { /* local mode has no session */ } window.location.assign("/login"); }}})));
+        },
+      };
+    },
+  };
+
+  // ---- Command workspace
+  PAGES.command = {
+    title: "Command", sub: "Talk to JARVIS: questions, instructions and navigation",
+    mount(root) {
+      const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
+      const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
+      root.append(h("div", {class: "command-shell"},
+        h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
+        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log)));
+      renderConvo();
+      setTimeout(() => $("ask-text").focus(), 50);
+      return {};
+    },
+  };
+
+  PAGES.notfound = {title: "Not found", mount(root) { root.append(stateBox("There is no page at this address.", "", h("a", {class: "btn", href: link("dashboard"), text: "Go to the dashboard"}))); return {}; }};
+
+  // ------------------------------------------------------------------ events
   function animate(e) {
     if (!map) return;
     const task = e.task && e.project ? `task:${e.project}#${e.task}` : null;
@@ -535,201 +1191,129 @@
     } else if (e.kind === "pr.merged" && task) map.shock(task, "pass");
     else if (e.kind === "job.started" && task) map.highlight(task);
   }
-
-  async function loadEvents(initial) {
-    const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null);
-    if (!data) return;
-    handleEvents(data.events, !initial);
-  }
-
-  function handleEvents(events, fresh) {
-    const feed = $("feed");
-    for (const e of events) {
+  function handleEvents(list, fresh) {
+    let added = 0;
+    for (const e of list) {
       if (e.seq <= lastSeq) continue;
-      lastSeq = e.seq;
-      if (project && e.project && e.project !== project) continue;
-      feed.prepend(feedItem(e, fresh));
+      lastSeq = e.seq; events.push(e); added++;
       if (fresh && !replay) animate(e);
+      if (fresh && current && current.onEvent && (!project || !e.project || e.project === project)) current.onEvent(e);
     }
-    while (feed.children.length > 150) feed.lastChild.remove();
-    $("event-count").textContent = `· ${lastSeq} recorded`;
-    if (fresh && events.length) setTimeout(refresh, 400);
+    if (events.length > 400) events.splice(0, events.length - 400);
+    if (fresh && added) setTimeout(refresh, 400);
   }
-
+  async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
   function connectStream() {
-    if (!window.EventSource) { setInterval(() => loadEvents(false), 15000); return; }
-    let src = null;
+    if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
     const open = () => {
-      src = new EventSource("/api/jarvis/stream?after=" + lastSeq);
-      src.addEventListener("jarvis", (m) => { try { handleEvents([JSON.parse(m.data)], true); } catch (_) { /* ignore */ } });
+      const src = new EventSource("/api/jarvis/stream?after=" + lastSeq);
+      src.addEventListener("jarvis", (m) => { try { handleEvents([JSON.parse(m.data)], true); } catch (_) { /* ignore a malformed event */ } });
       src.onerror = () => { src.close(); setTimeout(open, 4000); };
     };
     open();
   }
 
-  // ---------------------------------------------------------------- replay
-  async function loadReplay() {
-    const hours = Number($("replay-range").value);
-    const now = Date.now() / 1000;
-    const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => ({events: []}));
-    const events = data.events.filter((e) => !project || !e.project || e.project === project);
-    const from = events.length ? Math.max(now - hours * 3600, events[0].ts - 30) : now - hours * 3600;
-    replay = {events, from, to: now, t: from, playing: false, idx: 0};
-    closeInspector();
-    const log = $("replay-log"); log.replaceChildren();
-    if (!events.length) log.append(el("li", "No events recorded in this window. History starts when this host first observed the workforce."));
-    events.forEach((e, i) => { const li = feedItem(e, false); li.dataset.i = i; log.append(li); });
-    $("replay-banner").hidden = false;
-    applyReplayTime(replay.from);
-  }
-
-  function replayState(t) {
-    // Rebuild task phases and agent activity from recorded events up to time t.
-    const tasks = new Map(), agents = new Map();
-    for (const e of replay.events) {
-      if (e.ts > t) break;
-      if (!e.kind.startsWith("stage.") || !e.task) continue;
-      const id = `task:${e.project}#${e.task}`;
-      const cur = tasks.get(id) || {id, number: e.task, project: e.project, peers: []};
-      cur.state = {"stage.started": "working", "stage.passed": "passed", "stage.rejected": "rejected", "stage.released": "released"}[e.kind];
-      cur.fn = e.function; cur.peer = e.agent;
-      if (!cur.peers.includes(e.agent)) cur.peers.push(e.agent);
-      if (e.kind === "stage.passed" && e.function === "verify") cur.state = "verified";
-      tasks.set(id, cur);
-      agents.set(e.agent, {working: e.kind === "stage.started" ? id : null});
+  // ------------------------------------------------------------------ conversation
+  const messages = []; let pending = null, peekTimer = null;
+  function linkify(text) {
+    const out = []; let last = 0;
+    for (const m of text.matchAll(/#(\d{1,7})\b/g)) {
+      const n = Number(m[1]);
+      const t = state && state.tasks.find((x) => x.number === n && (!project || x.project === project));
+      if (!t) continue;
+      out.push(text.slice(last, m.index), h("a", {href: taskHref(t), text: m[0]}));
+      last = m.index + m[0].length;
     }
-    return {tasks, agents};
+    out.push(text.slice(last));
+    return out;
   }
-
-  function applyReplayTime(t) {
-    replay.t = t;
-    const {tasks, agents} = replayState(t);
-    const nodes = [], edges = [];
-    for (const [id, a] of agents) nodes.push({id, kind: "agent", label: id.replace("agent:peer-", "").replace("agent:", ""), initial: id.replace("agent:peer-", "")[0].toUpperCase(), classes: a.working ? "working" : "idle"});
-    for (const task of tasks.values()) {
-      const live = state && state.tasks.find((x) => x.id === task.id);
-      nodes.push({id: task.id, kind: "task", project: task.project, label: "#" + task.number, sub: live ? live.title.slice(0, 26) : "",
-                  check: task.state === "verified", classes: `${task.state === "working" ? "working" : ""} ${task.state === "rejected" ? "blocked attention" : ""} ${task.state === "verified" ? "status-merged" : ""}`});
-      task.peers.forEach((p, i) => {
-        edges.push({source: p, target: task.id, kind: "works", active: task.state === "working" && task.peer === p});
-        if (i) edges.push({source: task.peers[i - 1], target: p, kind: "handoff"});
-      });
+  function msgNode(m) {
+    const node = h("div", {class: `msg ${m.who}${m.err ? " err" : ""}${m.busy ? " busy" : ""}`});
+    if (m.who === "jarvis") node.append(h("b", {text: "JARVIS"}));
+    node.append(h("span", {}, m.who === "jarvis" ? linkify(m.text) : m.text));
+    if (m.proposal && pending === m.proposal) {
+      node.append(h("div", {}, h("span", {class: "needs", text: "NEEDS YOUR APPROVAL"})),
+        h("div", {class: "confirm"}, h("button", {class: "btn go", type: "button", text: "Confirm", on: {click: () => confirmPending(m.proposal)}}),
+          h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => cancelPending()}})));
     }
-    map.setData(nodes, edges);
-    if (!replay.fitted && nodes.length) { replay.fitted = true; setTimeout(() => map.fit(), 900); }
-    $("replay-clock").textContent = new Date(t * 1000).toLocaleString("en-GB");
-    $("replay-scrub").value = Math.round(1000 * (t - replay.from) / Math.max(1, replay.to - replay.from));
-    document.querySelectorAll("#replay-log li[data-i]").forEach((li) => {
-      const e = replay.events[Number(li.dataset.i)];
-      li.classList.toggle("past", e.ts <= t);
-    });
+    return node;
   }
-
-  function replayTick(prev) {
-    if (!replay || !replay.playing) return;
-    requestAnimationFrame((now) => {
-      const dt = prev ? (now - prev) / 1000 : 0;
-      const speed = Number($("replay-speed").value);
-      let t = Math.min(replay.to, replay.t + dt * speed);
-      // skip quiet stretches: jump to just before the next recorded event
-      const next = replay.events.find((e) => e.ts > replay.t);
-      if (next && next.ts - t > speed * 1.5) t = next.ts - speed * .5;
-      if (!next) t = replay.to;
-      for (const e of replay.events) if (e.ts > replay.t && e.ts <= t) setTimeout(() => animate(e), 30);
-      applyReplayTime(t);
-      if (t >= replay.to) { replay.playing = false; $("replay-play").textContent = "▶ Play"; return; }
-      replayTick(now);
-    });
+  function renderConvo() {
+    const full = $("convo-full");
+    if (full) { full.replaceChildren(...messages.map(msgNode)); full.scrollTop = full.scrollHeight; }
+    const peek = $("convo-peek");
+    const last = [...messages].reverse().find((m) => m.who === "jarvis");
+    const show = last && !full && (last.proposal === pending && pending || last.busy || Date.now() - last.at < 14000);
+    peek.replaceChildren(...(show ? [msgNode(last)] : []));
+    clearTimeout(peekTimer);
+    if (show && !(pending && last.proposal === pending) && !last.busy) peekTimer = setTimeout(renderConvo, 14500);
   }
-  $("replay-play").addEventListener("click", async () => {
-    if (!replay) await loadReplay();
-    replay.playing = !replay.playing;
-    $("replay-play").textContent = replay.playing ? "❚❚ Pause" : "▶ Play";
-    if (replay.playing) { if (replay.t >= replay.to) applyReplayTime(replay.from); replayTick(0); }
-  });
-  $("replay-scrub").addEventListener("input", (e) => { if (replay) applyReplayTime(replay.from + (replay.to - replay.from) * Number(e.target.value) / 1000); });
-  $("replay-range").addEventListener("change", loadReplay);
-  $("replay-exit").addEventListener("click", exitReplay);
-  function exitReplay() { show("command"); }
-
-  // ---------------------------------------------------------------- conversation
-  const convo = $("convo");
-  function say(who, text, extra) {
-    const m = el("div", null, "msg " + who);
-    if (who === "jarvis") m.append(el("b", "JARVIS"));
-    const span = el("span"); m.append(span);
-    if (who === "jarvis" && !reduced()) {
-      let i = 0; const words = text.split(" ");
-      const step = () => { span.textContent = words.slice(0, ++i).join(" "); convo.scrollTop = convo.scrollHeight; if (i < words.length) setTimeout(step, 22); else if (extra) m.append(extra); };
-      step();
-    } else { span.textContent = text; if (extra) m.append(extra); }
-    convo.append(m);
-    while (convo.children.length > 40) convo.firstChild.remove();
-    convo.scrollTop = convo.scrollHeight;
+  function say(who, text, extra = {}) {
+    const m = {who, text, at: Date.now(), ...extra};
+    messages.push(m); if (messages.length > 80) messages.shift();
+    renderConvo();
     return m;
   }
-
-  function confirmButtons(proposal) {
-    const box = el("span", null, "confirm");
-    const go = el("button", "Confirm", "go"); go.type = "button";
-    const no = el("button", "Cancel"); no.type = "button";
-    go.addEventListener("click", () => confirmPending(proposal)); no.addEventListener("click", () => cancelPending(box));
-    box.append(go, no); proposal.box = box;
-    return box;
-  }
-
   async function confirmPending(proposal) {
     proposal = proposal || pending;
     if (!proposal) return;
-    pending = null;
-    if (proposal.box) proposal.box.remove();
     let reason = "";
-    if (proposal.kind === "master_stop") reason = window.prompt("Reason for the emergency stop (recorded in the audit log):", "Emergency stop via JARVIS") || "";
-    if (proposal.kind === "master_stop" && !reason.trim()) { reply({reply: "Cancelled: a reason is required for the kill switch."}); return; }
+    if (proposal.kind === "master_stop") {
+      reason = window.prompt("Reason for the emergency stop (recorded in the audit log):", "Emergency stop via JARVIS") || "";
+      if (!reason.trim()) { say("jarvis", "Cancelled: a reason is required for the kill switch."); return; }
+    }
+    pending = null;
+    const busy = say("jarvis", "Working on it", {busy: true});
     try {
       const res = await api("/api/jarvis/confirm", {token: proposal.token, reason});
-      reply({reply: res.message});
-      if (res.number) setTimeout(() => focusNode(`task:Ledger’s Lab#${res.number}`), 2500);
+      Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message);
       setTimeout(refresh, 1500);
-    } catch (err) { reply({reply: "That didn't go through, so nothing changed. " + err.message}); }
+    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "That didn't go through, so nothing changed. " + err.message, at: Date.now()}); renderConvo(); }
+    if (current && current.update) current.update();
   }
-  function cancelPending(box) { pending = null; if (box) box.remove(); reply({reply: "Cancelled. Nothing was changed."}); }
-
-  function reply(res) {
-    const extra = res.proposal ? confirmButtons(res.proposal) : null;
+  function cancelPending() { pending = null; say("jarvis", "Cancelled. Nothing was changed."); if (current && current.update) current.update(); }
+  function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
-    say("jarvis", res.reply, extra);
-    speak(res.reply);
+    Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
+    renderConvo(); speak(res.reply);
     for (const d of res.ui || []) directive(d);
     if (res.subject) lastSubject = res.subject;
+    if (res.proposal && current && current.update) current.update();
   }
-
+  const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", roadmap: "memory"};
   function directive(d) {
-    if (d.do === "view") setView(d.view);
-    else if (d.do === "select") focusNode(d.id);
-    else if (d.do === "filter") { project = d.project; $("project").value = project; render(); }
-    else if (d.do === "section") { if (d.section === "missions") renderMissions.loaded = false; show(d.section); }
-    else if (d.do === "mission") openMission(d.installation, d.id);
+    if (d.do === "view") { go(link("map")); setTimeout(() => setView(d.view), 60); }
+    else if (d.do === "select") {
+      if (d.id.startsWith("task:")) { const t = state && state.tasks.find((x) => x.id === d.id); if (t) go(taskHref(t)); }
+      else if (d.id.startsWith("agent:")) go(agentHref(peerOf(d.id)));
+    } else if (d.do === "filter") { project = d.project; $("project").value = project; sessionStorage.setItem("jarvis.project", project); mount(); }
+    else if (d.do === "section") go(link(SECTION_ROUTES[d.section] || d.section));
+    else if (d.do === "mission") { go(link("missions")); setTimeout(() => PAGES.missions.open && PAGES.missions.open(d.installation, d.id), 300); }
     else if (d.do === "open") window.open(d.url, "_blank", "noopener");
     else if (d.do === "navigate") window.location.assign(d.href);
     else if (d.do === "fullscreen") enterFullscreen();
   }
-
+  let lastSubject = null;
   async function ask(text) {
     text = (text || "").trim();
     if (!text) return;
     stopSpeaking();
     say("you", text);
-    if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(text.replace(/^jarvis[,\s]*/i, ""))) return confirmPending();
-    if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(text.replace(/^jarvis[,\s]*/i, ""))) return cancelPending(pending.box);
+    const bare = text.replace(/^jarvis[,\s]*/i, "");
+    if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
+    if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
+    const busy = say("jarvis", "Thinking", {busy: true});
+    const r = route();
+    const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
+      : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
-      const res = await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}});
-      reply(res);
-    } catch (err) { say("jarvis", "I couldn't reach the command service: " + err.message); }
+      reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); }
   }
   $("ask").addEventListener("submit", (e) => { e.preventDefault(); const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
+  $("estop").addEventListener("click", () => ask("emergency stop"));
 
-  // ---------------------------------------------------------------- voice
+  // ------------------------------------------------------------------ voice
   let audio = null, recorder = null, recognition = null, audioCtx = null, analyser = null, level = 0, speaking = false;
   function ensureAudio() {
     if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); analyser = audioCtx.createAnalyser(); analyser.fftSize = 256; }
@@ -741,46 +1325,44 @@
     speaking = false;
   }
   async function speak(text) {
-    if (!$("speak-on").checked || !text) return;
+    if (!prefs.speak || !text) return;
     stopSpeaking();
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
         const url = URL.createObjectURL(await r.blob());
         audio = new Audio(url); speaking = true;
-        try { const ctx = ensureAudio(); const srcNode = ctx.createMediaElementSource(audio); srcNode.connect(analyser); analyser.connect(ctx.destination); } catch (_) { /* level falls back */ }
+        try { const ctx = ensureAudio(); const n = ctx.createMediaElementSource(audio); n.connect(analyser); analyser.connect(ctx.destination); } catch (_) { /* level falls back */ }
         audio.onended = () => { speaking = false; URL.revokeObjectURL(url); };
         await audio.play();
         return;
-      } catch (err) { /* fall back to the browser voice */ }
+      } catch (_) { /* fall back to the browser voice */ }
     }
     if (!window.speechSynthesis) return;
     const u = new SpeechSynthesisUtterance(text.replace(/#(\d+)/g, "number $1"));
     u.lang = "en-GB"; u.rate = 1.02;
-    const voice = window.speechSynthesis.getVoices().find((v) => v.lang === "en-GB" && /male|daniel|arthur|george|google uk english male/i.test(v.name))
-      || window.speechSynthesis.getVoices().find((v) => v.lang === "en-GB");
-    if (voice) u.voice = voice;
+    const voices = window.speechSynthesis.getVoices();
+    const v = voices.find((x) => x.lang === "en-GB" && /male|daniel|arthur|george|google uk english male/i.test(x.name)) || voices.find((x) => x.lang === "en-GB");
+    if (v) u.voice = v;
     u.onstart = () => { speaking = true; }; u.onend = () => { speaking = false; };
     window.speechSynthesis.speak(u);
   }
-
   async function startListening() {
     stopSpeaking();
     const mic = $("mic");
     if (state && state.voice.provider === "elevenlabs" && state.operator && window.MediaRecorder) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({audio: true});
-        const ctx = ensureAudio(); const srcNode = ctx.createMediaStreamSource(stream); srcNode.connect(analyser);
+        const ctx = ensureAudio(); ctx.createMediaStreamSource(stream).connect(analyser);
         const chunks = []; recorder = new MediaRecorder(stream);
         recorder.ondataavailable = (e) => chunks.push(e.data);
         recorder.onstop = async () => {
           stream.getTracks().forEach((t) => t.stop()); mic.setAttribute("aria-pressed", "false");
           const blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"}); recorder = null;
           try { const res = await api("/api/jarvis/voice/transcribe", blob); if (res.text) ask(res.text); else say("jarvis", "I didn't catch that."); }
-          catch (err) { say("jarvis", "Transcription failed: " + err.message); }
+          catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); }
         };
         recorder.start(); mic.setAttribute("aria-pressed", "true");
-        // stop after ~1.4 s of quiet, or 30 s
         const data = new Uint8Array(analyser.frequencyBinCount); let quiet = 0, heard = false; const began = performance.now();
         const watch = () => {
           if (!recorder) return;
@@ -792,7 +1374,7 @@
         };
         watch();
         return;
-      } catch (err) { say("jarvis", "Microphone unavailable: " + err.message); mic.setAttribute("aria-pressed", "false"); return; }
+      } catch (err) { say("jarvis", "Microphone unavailable: " + err.message, {err: true}); mic.setAttribute("aria-pressed", "false"); return; }
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { say("jarvis", "This browser has no speech recognition and ElevenLabs isn't configured. Typing works."); return; }
@@ -801,30 +1383,27 @@
     recognition.onend = () => { mic.setAttribute("aria-pressed", "false"); recognition = null; };
     recognition.start(); mic.setAttribute("aria-pressed", "true");
   }
-  function stopListening() { if (recorder) recorder.stop(); if (recognition) recognition.stop(); }
   $("mic").addEventListener("click", () => {
     if (speaking) { stopSpeaking(); return; }
-    if (recorder || recognition) stopListening(); else startListening();
+    if (recorder) recorder.stop(); else if (recognition) recognition.stop(); else startListening();
   });
-
-  // Wake word: browser recognition only, off unless the operator switches it on.
   let wake = null;
-  $("wake").addEventListener("change", (e) => {
+  function setWake(box) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (e.target.checked) {
-      if (!SR) { e.target.checked = false; say("jarvis", "Wake word needs browser speech recognition, which this browser lacks."); return; }
-      if (!window.confirm("Allow JARVIS to listen continuously for the word “Jarvis” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { e.target.checked = false; return; }
+    if (box.checked) {
+      if (!SR) { box.checked = false; say("jarvis", "Wake word needs browser speech recognition, which this browser lacks."); return; }
+      if (!window.confirm("Allow JARVIS to listen continuously for the word “Jarvis” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; return; }
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
         if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest); else startListening(); }
       };
-      wake.onend = () => { if ($("wake").checked && wake) try { wake.start(); } catch (_) { /* restarting */ } };
-      wake.start(); say("jarvis", "Listening for my name. Untick Wake word to stop.");
+      wake.onend = () => { if (wake) try { wake.start(); } catch (_) { /* restarting */ } };
+      wake.start(); say("jarvis", "Listening for my name. Switch Wake word off in Settings to stop.");
     } else if (wake) { const w = wake; wake = null; w.stop(); }
-  });
+  }
 
-  // ---------------------------------------------------------------- orb
+  // ------------------------------------------------------------------ orb
   function orb() {
     const c = $("orb"), g = c.getContext("2d"), dpr = window.devicePixelRatio || 1;
     c.width = 120 * dpr; c.height = 120 * dpr; g.scale(dpr, dpr);
@@ -854,7 +1433,7 @@
     frame();
   }
 
-  // ---------------------------------------------------------------- controls
+  // ------------------------------------------------------------------ map controls
   function setView(view) {
     document.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
     map.setView(view); renderMap(); setTimeout(() => map.fit(), 1200);
@@ -869,37 +1448,38 @@
     else shell.classList.toggle("fullscreen");
   }
   $("full").addEventListener("click", enterFullscreen);
-  $("project").addEventListener("change", (e) => { project = e.target.value; sessionStorage.setItem("jarvis.project", project); render(); });
-  $("estop").addEventListener("click", () => ask("emergency stop"));
   document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && document.activeElement.tagName !== "INPUT") { e.preventDefault(); $("ask-text").focus(); }
-    if (e.key === "Escape") { closeInspector(); stopSpeaking(); }
+    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); $("ask-text").focus(); }
+    if (e.key === "Escape") { stopSpeaking(); closeNav(); }
   });
 
-  // ---------------------------------------------------------------- boot
-  map = new window.JarvisMap($("map"), {
-    onSelect: (n) => { selected = n.id; lastSubject = n.id; openInspector(n.id, true); },
+  // ------------------------------------------------------------------ boot
+  const map = new window.JarvisMap($("map"), {
+    onSelect: (n) => {
+      if (replay) return;
+      if (n.kind === "task") { const t = state.tasks.find((x) => x.id === n.id); if (t) go(taskHref(t)); }
+      else if (n.kind === "agent") go(agentHref(peerOf(n.id)));
+      else if (n.kind === "pr") go(link("prs", {f: "all", q: "#" + n.id.split("#")[1]}));
+      else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); }
+    },
     onDropTask: (task, agent) => {
       say("you", `Assign ${task.label} to ${agent.label}`);
-      reply({reply: `I won't move ${task.label} onto ${agent.label}: the runtime allocates functions itself and rotates vendors so no model reviews its own work, and pinning a task to one agent isn't supported yet. I can prioritise it instead.`});
+      say("jarvis", `I won't move ${task.label} onto ${agent.label}: the runtime allocates functions itself and rotates vendors so no model reviews its own work, and pinning a task to one agent isn't supported. I can prioritise it instead.`);
     },
   });
   orb();
+  mount();
+  setInterval(renderChrome, 10000);
   (async () => {
     await refresh();
-    await loadEvents(true);
+    await loadEvents();
+    if (current && current.update) current.update();
     connectStream();
     setInterval(refresh, 30000);
-    const s = state && state.summary;
-    const hello = s ? `Good to see you. ${s.agents_working ? s.agents_working + " agent" + (s.agents_working === 1 ? " is" : "s are") + " working" : "No agent is mid-stage"}, and ${s.needs_you ? s.needs_you + (s.needs_you === 1 ? " item needs" : " items need") : "nothing needs"} you. Ask me anything, or say “brief me”.` : "Connecting to the workforce…";
-    say("jarvis", hello);
-    const daily = $("daily-brief");
-    daily.checked = localStorage.getItem("jarvis.dailyBrief") === "on";
-    daily.addEventListener("change", () => localStorage.setItem("jarvis.dailyBrief", daily.checked ? "on" : "off"));
+    const n = state ? tasks().filter(needsYou).length : 0;
+    const w = state ? agents().filter((a) => a.availability === "working").length : 0;
+    say("jarvis", state ? `Good to see you. ${w ? plural(w, "agent") + (w === 1 ? " is" : " are") + " working" : "No agent is mid-stage"}, and ${n ? plural(n, "item") + (n === 1 ? " needs" : " need") : "nothing needs"} you. Ask me anything, or say “brief me”.` : "I can't reach the workforce data yet; I'll keep trying.");
     const today = new Date().toISOString().slice(0, 10);
-    if (daily.checked && localStorage.getItem("jarvis.briefedOn") !== today) {
-      localStorage.setItem("jarvis.briefedOn", today);
-      setTimeout(() => ask("brief me"), 1500);
-    }
+    if (prefs.dailyBrief && localStorage.getItem("jarvis.briefedOn") !== today) { localStorage.setItem("jarvis.briefedOn", today); setTimeout(() => ask("brief me"), 1500); }
   })();
 })();

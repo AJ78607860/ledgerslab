@@ -23,6 +23,30 @@ Unknown values stay unknown. An agent exists on the map only because a journal
 record or ledger row names it; an animation plays only because an event was
 recorded. Replays are marked HISTORICAL REPLAY.
 
+## Pages
+
+Every page has its own address, so links, bookmarks and the browser’s back
+button work. Filters and searches are kept in the address (for example
+`#/tasks?f=blocked&q=ledger`).
+
+| Address | What it holds |
+|---|---|
+| `#/` | Dashboard. Each number links to the filtered records it counts |
+| `#/needs-you` | Decisions (tasks labelled `needs-human` or awaiting approval), warnings, security concerns and informational signals, kept apart. Decisions show the reason, the agent’s recommendation, issue and PR links, and the actions you are allowed to take |
+| `#/agents`, `#/agents/<peer>` | The workforce and each agent’s profile: assignment, model and provider, tests, budget, blockers and retries, recent activity |
+| `#/tasks`, `#/tasks/<n>` | Searchable tasks with filters; each task’s facts, blockers, PRs and journal |
+| `#/prs`, `#/runs`, `#/journal`, `#/ledger` | Evidence records |
+| `#/map`, `#/replay`, `#/performance` | Live map, Time Machine and outcomes |
+| `#/controls`, `#/missions`, `#/memory`, `#/settings` | Control Centre switches and audit trail, missions, collective memory, data sources and preferences |
+| `#/command` | The full conversation with JARVIS |
+
+**Actions on a decision.** *Approve: let it continue* removes the
+`needs-human` label (JARVIS may remove it but never add it). *Reject: keep it
+on hold* asks for a pause. *Reply* posts your answer as a comment the runtime
+reads on its next wake. Each is proposed first and runs only after you press
+Confirm, and only when `LEDGERSLAB_JARVIS_TOKEN` is set. Pausing an agent stays
+in the Control Centre.
+
 ## Talking to it
 
 Type, press the microphone, or switch on the wake word (off by default; it uses
@@ -82,6 +106,7 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
 | `ELEVENLABS_API_KEY` | secret | ElevenLabs key restricted to Text to Speech and Speech to Text |
 | `JARVIS_VOICE_ID`, `JARVIS_VOICE_TTS_MODEL`, `JARVIS_VOICE_STT_MODEL`, `JARVIS_VOICE_DAILY_LIMIT` | setting | Optional; default voice is George, a British voice |
 | `LEDGERSLAB_PILOT_HANDOVER_KEY` | secret | Optional. Same value as the runtime’s; journal signatures are then verified and shown as such |
+| `LEDGERSLAB_PILOT_BOT_LOGIN`, `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` | setting | Collective memory. With the handover key, JARVIS shows signed lessons from issues labelled `ll-memory`; a lesson counts as validated only after a 👍 from a trusted id. Without them the Memory page says what is missing |
 | `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act |
 | `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
 | `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
@@ -103,3 +128,12 @@ The classic tables remain at `/tower`; the Control Centre stays at `/admin`.
 - Control Centre changes reach hosted runners only when the control issue,
   signing key and publish token are configured; JARVIS shows that status in the
   **Controls** source pill and in the kill-switch confirmation.
+- The Runs page reads the 20 most recent workflow runs, and job detail only for
+  runs active or finished in the last three hours. The full history links to
+  GitHub Actions.
+- Spend and per-agent budget show as unknown until the runtime ledger is
+  ingested.
+- Security concerns are found by matching words in blockers and findings; they
+  are not the output of a security scan.
+- The Pull requests page lists PRs linked to tasks, not every PR in the
+  repository.
