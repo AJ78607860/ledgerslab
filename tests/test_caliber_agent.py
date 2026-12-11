@@ -375,3 +375,58 @@ def test_targeted_claim_respects_stage_then_project_priority():
     claim = store.claim("peer-1", "vendor", {"test/lab#1": 0, "test/lab#8": 1})
     assert claim.key == "test/lab#8"
     assert store.claim("peer-2", "vendor", {"test/lab#1": 0}).key == "test/lab#1"
+
+
+def test_multiline_markdown_writes_are_accepted_and_bad_replies_are_explained():
+    from runtime.agent import parse_action_detail
+    raw = '{"action":"write","path":"docs/x.md","content":"# Title\n\n- item"}'
+    assert parse_action(raw) == {"action": "write", "path": "docs/x.md",
+                                 "content": "# Title\n\n- item"}
+    assert parse_action_detail("")[1] == "the reply was empty"
+    assert parse_action_detail("thinking...")[1] == "no JSON object was found"
+    assert "could not be parsed" in parse_action_detail('{"action": "write",}')[1]
+    assert "not closed" in parse_action_detail('{"action":"write","content":"abc')[1]
+    secret_reply = '{"action": oops "sk-or-v1-secret"}'
+    assert "sk-or" not in parse_action_detail(secret_reply)[1]
+
+
+class Scripted:
+    name, vendor, model = "fake", "fake", "fake"
+
+    def __init__(self, replies):
+        self.replies, self.prompts = replies, []
+
+    def chat(self, system, messages, max_tokens, task):
+        from runtime.providers import Completion
+        self.prompts.append(messages[-1]["content"])
+        reply = self.replies[min(len(self.prompts) - 1, len(self.replies) - 1)]
+        return Completion("fake", "fake", "fake", reply, 1, 1, 0.0)
+
+
+def test_docs_task_with_literal_newlines_completes(remote):
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    ws.pilot_docs_only = True
+    try:
+        model = Scripted(['{"action":"write","path":"docs/checklist.md",'
+                          '"content":"# Checklist\n\n- [ ] Workflow run\n- [ ] Exact head"}',
+                          '{"action":"finish","summary":"Added the checklist"}'])
+        o = Agent(model, ws, "true", max_steps=20).run("build", "task")
+        assert o.status == "finished" and o.edits == 1 and o.steps == 2
+        assert (ws.root / "docs/checklist.md").read_text().startswith("# Checklist\n\n- [ ]")
+    finally:
+        ws.remove()
+
+
+def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Scripted(['{"action":"list","path":"."}', "not json at all"])
+        agent = Agent(model, ws, "true", max_steps=5)
+        o = agent.run("build", "task")
+        assert o.failure == "step limit reached" and o.edits == 0
+        assert "[Steps remaining: 4]" in model.prompts[1]
+        assert "no JSON object was found" in model.prompts[2]
+        assert "Write the change now" in model.prompts[-1]
+        assert agent.action_counts(o) == {"list": 1, "invalid": 4}
+    finally:
+        ws.remove()

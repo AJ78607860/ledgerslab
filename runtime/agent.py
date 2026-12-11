@@ -74,13 +74,25 @@ class AgentOutcome:
 
 
 def parse_action(text: str) -> dict | None:
-    text = text.strip()
+    return parse_action_detail(text)[0]
+
+
+def parse_action_detail(text: str) -> tuple[dict | None, str]:
+    """The first JSON object in a reply, and a short reason when there is none.
+
+    Strings may contain literal line breaks (``strict=False``): models writing
+    multi-line Markdown often emit them, and rejecting such writes silently
+    used up the step budget without a single edit. The reason never echoes the
+    reply itself."""
+    text = (text or "").strip()
+    if not text:
+        return None, "the reply was empty"
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
     if fenced:
         text = fenced.group(1)
     start = text.find("{")
     if start < 0:
-        return None
+        return None, "no JSON object was found"
     depth, in_str, esc = 0, False, False
     for i in range(start, len(text)):
         ch = text[i]
@@ -99,11 +111,14 @@ def parse_action(text: str) -> dict | None:
             depth -= 1
             if depth == 0:
                 try:
-                    obj = json.loads(text[start:i + 1])
-                except ValueError:
-                    return None
-                return obj if isinstance(obj, dict) else None
-    return None
+                    obj = json.loads(text[start:i + 1], strict=False)
+                except ValueError as exc:
+                    reason = str(exc).split(":")[0] if str(exc) else "invalid JSON"
+                    return None, f"the JSON object could not be parsed ({reason[:80]})"
+                if not isinstance(obj, dict):
+                    return None, "the reply was not a JSON object"
+                return obj, ""
+    return None, "the JSON object was not closed (reply may be truncated)"
 
 
 def tests_ok(code: int) -> bool:
@@ -144,12 +159,14 @@ class Agent:
             c = self.provider.chat(system, self._render(brief, turns), self.max_tokens,
                                    self.task_key)
             out.cost_usd += c.cost_usd or 0.0
-            action = parse_action(c.text)
+            action, problem = parse_action_detail(c.text)
             reply = c.text if c.text.strip() else "{}"
+            remaining = self.max_steps - step
             if action is None:
                 result = ("Output truncated; use smaller writes." if c.truncated else
-                          "Invalid reply: send exactly one JSON object.")
-                turns.append((reply, result))
+                          f"Invalid reply: {problem}. Send exactly one JSON object and nothing "
+                          "else; escape line breaks inside strings as \\n.")
+                turns.append((reply, result + self._budget_note(mode, remaining, out)))
                 out.log.append("invalid")
                 continue
             kind = str(action.get("action", ""))
@@ -198,6 +215,29 @@ class Agent:
                     result = f"Unknown or disallowed action {kind!r} in {mode} mode."
             except (WorkspaceError, KeyError, ValueError, TypeError, OSError) as exc:
                 result = f"Error: {exc}"
-            turns.append((reply, result[:MAX_RESULT]))
+            turns.append((reply, result[:MAX_RESULT] + self._budget_note(mode, remaining, out)))
         out.failure = "step limit reached"
         return out
+
+    @staticmethod
+    def _budget_note(mode: str, remaining: int, out: "AgentOutcome") -> str:
+        """Tell the model how many turns are left, and insist on a decision
+        before the budget runs out."""
+        note = f"\n\n[Steps remaining: {remaining}]"
+        if remaining <= 3:
+            if mode == "build" and out.edits == 0:
+                note += " Write the change now, then finish, or abandon with a reason."
+            else:
+                note += (" Finish now." if mode == "build"
+                         else " Give your verdict now.")
+        return note
+
+    def action_counts(self, out: "AgentOutcome") -> dict:
+        """Counts of action kinds only (no content), safe for public logs."""
+        known = {"list", "read", "search", "write", "replace", "run_tests", "finish",
+                 "abandon", "verdict", "invalid"}
+        counts: dict[str, int] = {}
+        for kind in out.log:
+            key = kind if kind in known else "other"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
