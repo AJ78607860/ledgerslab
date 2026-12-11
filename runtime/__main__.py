@@ -667,21 +667,12 @@ def cmd_tenants(args) -> int:
 
 
 def _mission_summary(result: dict) -> dict:
-    """Counts and booleans only, for public workflow logs."""
-    plan, prof, backlog = result["plan"], result["profile"], result["backlog"]
-    kinds: dict[str, int] = {}
-    for step in backlog["steps"]:
-        kinds[step["kind"]] = kinds.get(step["kind"], 0) + 1
-    return {"intents": plan["intents"], "planned_tasks": len(plan["tasks"]),
-            "eligible_steps": kinds, "skipped": len(backlog["skipped"]),
-            "stopped": backlog["stopped"], "trunk_red": backlog["trunk_red"],
-            "flow": prof["flow"], "development_branch_found": bool(prof["development_branch"]),
-            "instruction_files": len(prof["instruction_files"]),
-            "required_checks": len(prof["required_checks"]),
-            "required_checks_enforced": prof["required_checks_source"] == "branch protection",
-            "writes_allowed": plan["writes_allowed"], "merges_allowed": plan["merges_allowed"],
-            "governance_gaps": plan["governance_gaps"],
-            "open_pull_requests": prof["open_pull_requests"]}
+    """Booleans only, for public workflow logs: nothing about a customer's
+    backlog, security posture or governance gaps."""
+    prof = result["profile"]
+    return {"profile_built": True, "plan_built": True,
+            "development_branch_found": bool(prof["development_branch"]),
+            "instruction_files_found": bool(prof["instruction_files"])}
 
 
 @_tenant_errors
@@ -689,25 +680,12 @@ def cmd_mission(args) -> int:
     from .onboarding import submit_mission
     from .tenancy import CredentialBroker, registry_from_env
     registry = registry_from_env()
-    broker = CredentialBroker(_tenant_app(), registry)
-    if args.repo:
-        targets = [(args.installation or registry.installation_for(args.repo), args.repo)]
-    elif args.summary:
-        # Every repository every connected customer authorised: discovery
-        # without naming anything in the output.
-        targets = [(t.installation_id, r) for t in registry.tenants() if t.active
-                   for r in t.repositories]
-    else:
-        _emit({"error": "--repo required without --summary"})
-        return 2
-    out = {}
-    for i, (iid, repo) in enumerate(targets, 1):
-        result = submit_mission(broker.reader(iid, repo), registry, iid, repo, args.text,
-                                actor="cli", state_root=_tenant_root(),
-                                max_tasks=args.max_tasks)
-        out[f"repository_{i}"] = (_mission_summary(result) if args.summary else
-                                  {"mission": result["mission"], "plan": result["plan"]})
-    _emit(out if len(out) != 1 or not args.repo else next(iter(out.values())))
+    iid = args.installation or registry.installation_for(args.repo)
+    client = CredentialBroker(_tenant_app(), registry).reader(iid, args.repo)
+    result = submit_mission(client, registry, iid, args.repo, args.text,
+                            actor="cli", state_root=_tenant_root(), max_tasks=args.max_tasks)
+    _emit(_mission_summary(result) if args.summary
+          else {"mission": result["mission"], "plan": result["plan"]})
     return 0
 
 
@@ -780,9 +758,9 @@ def main(argv=None) -> int:
     s = sub.add_parser("mission", help="onboard an authorised repository and plan a mission")
     s.add_argument("--installation", type=int,
                    help="defaults to the one connected installation that authorised --repo")
-    s.add_argument("--repo", metavar="OWNER/NAME",
-                   help="omit with --summary to plan for every authorised repository")
-    s.add_argument("--summary", action="store_true", help="counts and booleans only")
+    s.add_argument("--repo", required=True, metavar="OWNER/NAME")
+    s.add_argument("--summary", action="store_true",
+                   help="booleans only, safe for public logs")
     s.add_argument("--text", required=True)
     s.add_argument("--max-tasks", type=int, default=10)
     s.set_defaults(fn=cmd_mission)

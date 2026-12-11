@@ -20,6 +20,7 @@ full names, actions) are read; free text is never interpreted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -30,9 +31,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .github_app import AppAuthError, GitHubApp, InstallationClient, write_client
+from .github_app import AppAuthError, GitHubApp, InstallationClient
 
 ACTIVE, SUSPENDED, REVOKED = "active", "suspended", "revoked"
+HUMAN = "human"
 REPO_NAME = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 SCHEMA = """
@@ -41,6 +43,7 @@ CREATE TABLE IF NOT EXISTS tenants (
   account_login TEXT NOT NULL,
   account_type TEXT NOT NULL,
   status TEXT NOT NULL,
+  revoked_by TEXT,
   created REAL NOT NULL,
   updated REAL NOT NULL
 );
@@ -76,6 +79,7 @@ class Tenant:
     account_type: str  # "User" or "Organization"
     status: str
     repositories: tuple[str, ...]
+    revoked_by: str | None = None
 
     @property
     def active(self) -> bool:
@@ -124,7 +128,11 @@ class TenantRegistry:
 
     # -- lifecycle -------------------------------------------------------
     def connect(self, installation_id, account_login: str, account_type: str,
-                repositories=(), actor: str = "github") -> Tenant:
+                repositories=(), actor: str = "github", reconnect: bool = False) -> Tenant:
+        """Record an installation as an active tenant. A tenant a person
+        disconnected stays revoked unless ``reconnect`` is set: a fresh
+        ``installation.created`` from GitHub (the customer installed the App
+        again) or an explicit human action."""
         iid = _iid(installation_id)
         login = str(account_login or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", login):
@@ -134,18 +142,27 @@ class TenantRegistry:
 
         def fn(db):
             now = self.clock()
-            row = db.execute("SELECT status FROM tenants WHERE installation_id=?",
+            row = db.execute("SELECT status, revoked_by FROM tenants WHERE installation_id=?",
                              (iid,)).fetchone()
+            if row is not None and row["revoked_by"] == HUMAN and not reconnect:
+                # A person disconnected this customer: a sync or GitHub
+                # replaying state never undoes that.
+                self._audit(db, iid, actor, "reactivation_refused")
+                return False
             if row is None:
-                db.execute("INSERT INTO tenants VALUES (?,?,?,?,?,?)",
-                           (iid, login, kind, ACTIVE, now, now))
+                db.execute("INSERT INTO tenants(installation_id, account_login, account_type, "
+                           "status, revoked_by, created, updated) VALUES (?,?,?,?,?,?,?)",
+                           (iid, login, kind, ACTIVE, None, now, now))
             else:
                 db.execute("UPDATE tenants SET account_login=?, account_type=?, status=?, "
-                           "updated=? WHERE installation_id=?", (login, kind, ACTIVE, now, iid))
+                           "revoked_by=NULL, updated=? WHERE installation_id=?",
+                           (login, kind, ACTIVE, now, iid))
             db.execute("DELETE FROM repositories WHERE installation_id=?", (iid,))
             db.executemany("INSERT INTO repositories VALUES (?,?,?)",
                            [(iid, r, now) for r in repos])
-            self._audit(db, iid, actor, "connect", repositories=len(repos))
+            self._audit(db, iid, actor, "reconnect" if reconnect else "connect",
+                        repositories=len(repos))
+            return True
         self._tx(fn)
         return self.tenant(iid)
 
@@ -171,19 +188,30 @@ class TenantRegistry:
             self._audit(db, iid, actor, "repositories_removed", count=len(repos))
         self._tx(fn)
 
-    def set_status(self, installation_id, status: str, actor="github") -> None:
-        if status not in (ACTIVE, SUSPENDED, REVOKED):
+    def set_status(self, installation_id, status: str, actor="github",
+                   by: str = "github") -> bool:
+        """Change a tenant's status. ``by`` is who decided: "human" or
+        "github". Only a human reconnect lifts a human revocation."""
+        if status not in (ACTIVE, SUSPENDED, REVOKED) or by not in (HUMAN, "github"):
             raise ValueError("invalid status")
         iid = _iid(installation_id)
 
         def fn(db):
             self._require(db, iid)
-            db.execute("UPDATE tenants SET status=?, updated=? WHERE installation_id=?",
-                       (status, self.clock(), iid))
+            row = db.execute("SELECT revoked_by FROM tenants WHERE installation_id=?",
+                             (iid,)).fetchone()
+            if row["revoked_by"] == HUMAN and status != REVOKED:
+                self._audit(db, iid, actor, "reactivation_refused")
+                return False
+            revoked_by = (HUMAN if by == HUMAN else row["revoked_by"] or "github") \
+                if status == REVOKED else row["revoked_by"]
+            db.execute("UPDATE tenants SET status=?, revoked_by=?, updated=? "
+                       "WHERE installation_id=?", (status, revoked_by, self.clock(), iid))
             if status == REVOKED:
                 db.execute("DELETE FROM repositories WHERE installation_id=?", (iid,))
-            self._audit(db, iid, actor, f"status_{status}")
-        self._tx(fn)
+            self._audit(db, iid, actor, f"status_{status}", by=by)
+            return True
+        return self._tx(fn)
 
     def disconnect(self, installation_id, actor="human", state_root: str | None = None,
                    purge: bool = False) -> None:
@@ -191,7 +219,7 @@ class TenantRegistry:
         customer reconnects. With ``purge`` its private state directory
         (ledger, memory, missions) is deleted; the audit trail is kept."""
         iid = _iid(installation_id)
-        self.set_status(iid, REVOKED, actor=actor)
+        self.set_status(iid, REVOKED, actor=actor, by=HUMAN)
         if purge and state_root:
             path = tenant_dir(state_root, iid, create=False)
             if path.exists():
@@ -215,7 +243,7 @@ class TenantRegistry:
                 "SELECT full_name FROM repositories WHERE installation_id=? ORDER BY full_name",
                 (iid,)))
         return Tenant(row["installation_id"], row["account_login"], row["account_type"],
-                      row["status"], repos)
+                      row["status"], repos, row["revoked_by"])
 
     def tenants(self) -> list[Tenant]:
         with self._lock:
@@ -263,8 +291,10 @@ class TenantRegistry:
         account = inst.get("account") or {}
         if event_type == "installation":
             if action == "created":
+                # A new installation is the customer's own explicit reconnect.
                 self.connect(iid, account.get("login"), account.get("type"),
-                             [r.get("full_name") for r in payload.get("repositories") or []])
+                             [r.get("full_name") for r in payload.get("repositories") or []],
+                             reconnect=True)
             elif action == "deleted" and self.tenant(iid):
                 self.set_status(iid, REVOKED)
             elif action == "suspend" and self.tenant(iid):
@@ -289,7 +319,7 @@ class TenantRegistry:
         repositories each customer authorised. Installations that disappeared
         are revoked. Returns counts only."""
         seen, repos = set(), 0
-        for inst in app.installations():
+        for inst in app.all_installations():
             iid = _iid(inst["id"])
             seen.add(iid)
             account = inst.get("account") or {}
@@ -297,6 +327,9 @@ class TenantRegistry:
                 if self.tenant(iid):
                     self.set_status(iid, SUSPENDED, actor="sync")
                 continue
+            known = self.tenant(iid)
+            if known and known.revoked_by == HUMAN:
+                continue  # disconnected by a person; only a reconnect lifts it
             names = [r["full_name"] for r in app.installation_repositories(inst)]
             repos += len(names)
             self.connect(iid, account.get("login"), account.get("type"), names, actor="sync")
@@ -321,6 +354,24 @@ def tenant_paths(state_root: str, installation_id) -> dict[str, str]:
     return {name: str(base / f"{name}.db") for name in ("ledger", "memory", "missions")}
 
 
+class TenantStores:
+    """One runtime ``Store`` per (tenant, repository), each in the tenant's
+    own directory. Pass ``stores.get`` as ``EventReceiver(store_for=...)``."""
+
+    def __init__(self, state_root: str):
+        self.root, self._open, self._lock = state_root, {}, threading.Lock()
+
+    def get(self, installation_id, repository: str):
+        from .store import Store
+        key = (_iid(installation_id), _repo(repository))
+        with self._lock:
+            if key not in self._open:
+                digest = hashlib.sha256(key[1].encode()).hexdigest()[:24]
+                path = tenant_dir(self.root, key[0]) / f"ledger-{digest}.db"
+                self._open[key] = Store(str(path))
+            return self._open[key]
+
+
 class CredentialBroker:
     """The only place tokens for customer repositories are minted.
 
@@ -334,7 +385,7 @@ class CredentialBroker:
         return "CredentialBroker(<redacted>)"
 
     def _installation(self, iid: int) -> dict:
-        for inst in self.app.installations():
+        for inst in self.app.all_installations():
             if int(inst.get("id", 0)) == iid:
                 return inst
         raise TenantError("installation no longer exists")
@@ -344,10 +395,10 @@ class CredentialBroker:
         return self.app.readonly_token(self._installation(tenant.installation_id), repository)
 
     def writer(self, installation_id, repository: str, merge_base: str | None = None):
-        tenant = self.registry.authorise(installation_id, repository)
-        client = write_client(self.app, self._installation(tenant.installation_id), repository)
-        client.merge_base = merge_base
-        return client
+        """Not enabled: writes to a customer repository go through the
+        reviewed execution path, which is not built yet. Fails closed."""
+        self.registry.authorise(installation_id, repository)
+        raise TenantError("writes to customer repositories are not enabled")
 
 
 def registry_from_env(env=os.environ) -> TenantRegistry:

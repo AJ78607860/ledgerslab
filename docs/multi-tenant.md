@@ -15,11 +15,12 @@ Status: implemented and tested (read-only onboarding and mission planning). Exec
 
 | What | How |
 | --- | --- |
-| Credentials | `CredentialBroker` mints a token per call, scoped to one repository of the tenant's own installation, read-only unless a write is needed. It refuses repositories the tenant did not authorise, suspended or disconnected tenants, and tokens GitHub did not restrict. |
+| Credentials | `CredentialBroker` mints a read-only token per call, scoped to one repository of the tenant's own installation. It refuses repositories the tenant did not authorise, suspended or disconnected tenants, and any token GitHub did not confirm as restricted to that repository. Writes through the broker are not enabled until the execution path is reviewed. |
 | State | `tenant_paths()` gives each tenant its own directory (ledger, collective memory, missions, profiles), named by installation id only. |
-| Events | Repository webhooks are applied only when the delivering installation authorised that repository. |
+| Events | Repository webhooks are applied only when the delivering installation authorised that repository, and only to that tenant's own store for that repository (`TenantStores`), so equal issue numbers or commits in two tenants never meet. |
 | Audit | Tenant and mission histories are append-only (database triggers refuse updates and deletes). |
-| Disconnect | `tenants disconnect --installation N [--purge]` revokes the tenant; `--purge` deletes only that tenant's state and keeps its audit trail. |
+| Disconnect | `tenants disconnect --installation N [--purge]` revokes the tenant; `--purge` deletes only that tenant's state and keeps its audit trail. A person's disconnect is never undone by `tenants sync` or an `unsuspend` webhook: only the customer installing the App again, or an explicit human reconnect, lifts it. |
+| Public logs | The `onboard` workflow mode is manual, needs `CALIBER_REPOSITORY`, and logs booleans only: no backlog, gaps or security posture of any customer. |
 
 ## Repository understanding
 

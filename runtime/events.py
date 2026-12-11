@@ -120,14 +120,19 @@ def apply(store: Store, events: list[Event], actor: str = "event") -> None:
 class EventReceiver:
     """Authenticates deliveries, deduplicates them and wakes the dispatcher."""
 
-    def __init__(self, store: Store, secret: bytes, wake=None, tenants=None):
+    def __init__(self, store: Store, secret: bytes, wake=None, tenants=None, store_for=None):
         if not secret:
             raise ValueError("webhook secret required")
         self.store, self.secret, self.wake = store, secret, wake
         # Optional ``tenancy.TenantRegistry``: installation lifecycle events
         # connect, change or revoke customers, and repository events are
-        # accepted only from an installation that authorised that repository.
-        self.tenants = tenants
+        # accepted only from an installation that authorised that repository
+        # and applied to that tenant's own store (``store_for(installation,
+        # repository)``), so issue numbers and commits never mix across
+        # tenants or repositories. ``self.store`` then only deduplicates.
+        if tenants is not None and store_for is None:
+            raise ValueError("a per-tenant store is required with tenants")
+        self.tenants, self.store_for = tenants, store_for
 
     def receive(self, delivery: str, event_type: str, body: bytes,
                 signature: str | None) -> bool:
@@ -142,12 +147,16 @@ class EventReceiver:
                 self.tenants.apply_webhook(event_type, payload)
                 return True
             from .tenancy import TenantError
+            iid = (payload.get("installation") or {}).get("id") or 0
+            repo = (payload.get("repository") or {}).get("full_name") or ""
             try:
-                self.tenants.authorise((payload.get("installation") or {}).get("id") or 0,
-                                       (payload.get("repository") or {}).get("full_name") or "")
+                tenant = self.tenants.authorise(iid, repo)
             except (TenantError, ValueError):
                 return False
-        apply(self.store, normalise(event_type, payload))
+            apply(self.store_for(tenant.installation_id, repo.lower()),
+                  normalise(event_type, payload))
+        else:
+            apply(self.store, normalise(event_type, payload))
         if self.wake:
             self.wake()
         return True

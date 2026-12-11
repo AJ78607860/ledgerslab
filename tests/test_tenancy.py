@@ -16,7 +16,7 @@ from runtime.onboarding import submit_mission
 from runtime.repo_profile import discover
 from runtime.store import Store
 from runtime.tenancy import (ACTIVE, REVOKED, SUSPENDED, CredentialBroker, TenantError,
-                             TenantRegistry, tenant_dir, tenant_paths)
+                             TenantRegistry, TenantStores, tenant_dir, tenant_paths)
 from tests.fake_github import PEM
 
 PERMS = {"metadata": "read", "contents": "write", "pull_requests": "write", "issues": "write",
@@ -116,9 +116,9 @@ def test_tokens_are_scoped_to_one_repository_of_the_tenants_own_installation(gh,
     reader.get(reader.repo_path("alpha-org/books"))
     with pytest.raises(AssertionError, match="outside its repositories"):
         reader.get(reader.repo_path("alpha-org/site"))
-    writer = broker.writer(101, "alpha-org/site", merge_base="staging")
-    assert writer.repo == "alpha-org/site" and writer.merge_base == "staging"
-    assert "ghs_" not in repr(broker) + repr(reader) + repr(writer)
+    with pytest.raises(TenantError, match="not enabled"):
+        broker.writer(101, "alpha-org/site", merge_base="staging")
+    assert "ghs_" not in repr(broker) + repr(reader)
 
 
 def test_a_token_github_did_not_restrict_is_refused(registry):
@@ -136,6 +136,44 @@ def test_a_token_github_did_not_restrict_is_refused(registry):
     broker = CredentialBroker(GitHubApp("1", PEM, transport=widened), registry)
     with pytest.raises(AppAuthError, match="not restricted"):
         broker.reader(101, "alpha-org/books")
+
+
+def test_a_token_response_without_its_repository_list_is_refused(registry):
+    loose = MultiTenantGitHub(restrict=False)
+    broker = CredentialBroker(GitHubApp("1", PEM, transport=loose), registry)
+    with pytest.raises(AppAuthError, match="not restricted"):
+        broker.reader(101, "alpha-org/books")
+
+
+def test_a_human_disconnect_is_not_undone_by_sync_or_github(gh, registry):
+    app = GitHubApp("1", PEM, transport=gh)
+    broker = CredentialBroker(app, registry)
+    registry.disconnect(101)
+    registry.sync(app)
+    assert registry.tenant(101).status == REVOKED
+    with pytest.raises(TenantError):
+        broker.reader(101, "alpha-org/books")
+    registry.disconnect(202)
+    assert registry.apply_webhook("installation", {
+        "action": "unsuspend", "installation": {"id": 202}}) == "installation.unsuspend"
+    assert registry.tenant(202).status == REVOKED
+    assert "reactivation_refused" in [a["action"] for a in registry.audit(202)]
+    # GitHub-side removal is different: an uninstall then a fresh install is
+    # the customer's own reconnect.
+    registry.apply_webhook("installation", {"action": "created", "installation": {
+        "id": 202, "account": {"login": "beta-user", "type": "User"}},
+        "repositories": [{"full_name": "beta-user/app"}]})
+    assert registry.tenant(202).status == ACTIVE
+    registry.connect(101, "alpha-org", "Organization", ["alpha-org/books"], actor="admin",
+                     reconnect=True)
+    assert registry.tenant(101).status == ACTIVE
+
+
+def test_github_suspension_is_lifted_by_github(registry):
+    registry.apply_webhook("installation", {"action": "suspend", "installation": {"id": 101}})
+    assert registry.tenant(101).status == SUSPENDED
+    registry.apply_webhook("installation", {"action": "unsuspend", "installation": {"id": 101}})
+    assert registry.tenant(101).status == ACTIVE
 
 
 def test_removed_repository_and_disconnected_tenant_get_nothing(gh, registry):
@@ -179,9 +217,12 @@ def _signed(secret, payload):
     return body, "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
 
 
-def test_webhooks_connect_change_and_revoke_customers_and_filter_events():
+def test_webhooks_connect_change_and_revoke_customers_and_filter_events(tmp_path):
     reg, store, secret = TenantRegistry(), Store(), b"s3cret"
-    rx = EventReceiver(store, secret, tenants=reg)
+    stores = TenantStores(str(tmp_path))
+    with pytest.raises(ValueError):
+        EventReceiver(store, secret, tenants=reg)
+    rx = EventReceiver(store, secret, tenants=reg, store_for=stores.get)
     inst = {"id": 303, "account": {"login": "gamma-org", "type": "Organization"}}
     body, sig = _signed(secret, {"action": "created", "installation": inst,
                                  "repositories": [{"full_name": "gamma-org/one"}]})
@@ -197,19 +238,42 @@ def test_webhooks_connect_change_and_revoke_customers_and_filter_events():
     issue = {"number": 5, "labels": [{"name": "ready"}], "body": ""}
     body, sig = _signed(secret, {"action": "opened", "installation": {"id": 303},
                                  "repository": {"full_name": "gamma-org/one"}, "issue": issue})
-    assert rx.receive("d3", "issues", body, sig) is False and store.tasks() == []
+    assert rx.receive("d3", "issues", body, sig) is False
     body, sig = _signed(secret, {"action": "opened", "installation": {"id": 999},
                                  "repository": {"full_name": "gamma-org/two"}, "issue": issue})
     assert rx.receive("d4", "issues", body, sig) is False
     body, sig = _signed(secret, {"action": "opened", "installation": {"id": 303},
                                  "repository": {"full_name": "gamma-org/two"}, "issue": issue})
-    assert rx.receive("d5", "issues", body, sig) is True and len(store.tasks()) == 1
+    assert rx.receive("d5", "issues", body, sig) is True
+    assert len(stores.get(303, "gamma-org/two").tasks()) == 1 and store.tasks() == []
     body, sig = _signed(secret, {"action": "deleted", "installation": inst})
     rx.receive("d6", "installation", body, sig)
     assert reg.tenant(303).status == REVOKED
     body, sig = _signed(secret, {"action": "labeled", "installation": {"id": 303},
                                  "repository": {"full_name": "gamma-org/two"}, "issue": issue})
     assert rx.receive("d7", "issues", body, sig) is False
+
+
+def test_same_issue_number_in_two_tenants_never_collides(tmp_path):
+    reg, secret = TenantRegistry(), b"s3cret"
+    reg.connect(1, "home-org", "Organization", ["home-org/app"])
+    reg.connect(2, "other-org", "Organization", ["other-org/app"])
+    stores = TenantStores(str(tmp_path))
+    rx = EventReceiver(Store(), secret, tenants=reg, store_for=stores.get)
+    ready = {"number": 5, "labels": [{"name": "ready"}], "body": ""}
+    body, sig = _signed(secret, {"action": "opened", "installation": {"id": 1},
+                                 "repository": {"full_name": "home-org/app"}, "issue": ready})
+    rx.receive("h1", "issues", body, sig)
+    held = {"number": 5, "labels": [{"name": "ready"}, {"name": "hold"}], "body": ""}
+    for n, (action, item) in enumerate((("labeled", held), ("closed", held))):
+        body, sig = _signed(secret, {"action": action, "installation": {"id": 2},
+                                     "repository": {"full_name": "other-org/app"},
+                                     "issue": item})
+        rx.receive(f"o{n}", "issues", body, sig)
+    home = stores.get(1, "home-org/app").task("issue#5")
+    assert home.stage == "ready" and not home.held
+    assert stores.get(2, "other-org/app").task("issue#5").stage == "done"
+    assert stores.get(1, "home-org/app") is not stores.get(2, "other-org/app")
 
 
 # --- repository understanding ---------------------------------------------

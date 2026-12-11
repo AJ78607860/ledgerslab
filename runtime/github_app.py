@@ -147,10 +147,19 @@ class GitHubApp:
         if writable:
             raise AppAuthError("token carries write permissions: " + ", ".join(writable))
         repos = resp.get("repositories")
-        if repository and repos is not None and [
-                r.get("full_name", "").lower() for r in repos] != [repository.lower()]:
+        if repository and (repos is None or [
+                r.get("full_name", "").lower() for r in repos] != [repository.lower()]):
             raise AppAuthError("token not restricted to the target repository")
         return InstallationClient(resp["token"], perms, self.transport)
+
+    def all_installations(self) -> list[dict]:
+        out, page = [], 1
+        while True:
+            batch = self._call("GET", f"/app/installations?per_page=100&page={page}", self._jwt())
+            out.extend(batch)
+            if len(batch) < 100 or page >= 100:
+                return out
+            page += 1
 
     def installation_repositories(self, installation: dict) -> list[dict]:
         """Repositories the customer authorised for one installation, read
