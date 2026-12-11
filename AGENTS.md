@@ -14,7 +14,7 @@ These proposed rules apply equally to human and AI contributors.
 
 ## Functional roles
 
-- **Human approver**: the one person who approves paid runs in the protected environment and approves and merges pull requests.
+- **Human approver**: the one person who switches autonomous execution on or off and approves and merges pull requests. The manual one-task pilot also needs their per-run approval.
 - **Builder**: the model peer that implements a task on an isolated branch and opens a draft pull request.
 - **AI reviewer**: an independent model peer from a different vendor that reviews and may improve the change.
 - **QA verifier**: an independent model peer from a third vendor that verifies the exact head read-only.

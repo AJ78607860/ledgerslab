@@ -1,0 +1,196 @@
+"""Continuous autonomous execution (Phase 1).
+
+When Ledger's Lab is switched on, GitHub is the task queue. ``discover``
+lists every eligible issue in priority order; the workflow then advances
+each one with the existing three-vendor cycle (build, independent
+improvement, independent verification, exact-head CI) without a manual
+dispatch per task. New issues, finished CI and closed dependencies wake it;
+when nothing is eligible it does nothing and costs nothing.
+
+One control: the repository variable ``LEDGERSLAB`` (JSON). Missing keys fall
+back to the existing pilot variables, so nothing has to be re-entered:
+
+    {"on": true, "weekly_usd": 250, "parallel": 2,
+     "models": ["openai/...", "anthropic/...", "x-ai/..."],
+     "trusted_ids": [218475713], "key_label": "..."}
+
+``on`` is the switch. ``weekly_usd`` is the only budget figure; the
+OpenRouter key's own limit must not exceed it and stays the hard outer cap,
+so raising the figure here never raises what the provider will charge.
+Emergency stops are unchanged: ``LEDGERSLAB_STOP``, an open ``team:stop``
+issue, the signed control issue, or ``"on": false``.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+
+from .caliber import BLOCKED_LABELS, TASK_LABEL
+from .handover import AUTHORS
+
+EXCLUDED_ISSUES = frozenset({8})
+MAX_PARALLEL = 5
+HANDOFF = "Signed independent QA and required CI passed at `{sha}`."
+DEPENDENCY = re.compile(r"\bdepends on #(\d+)", re.I)
+
+
+class SettingsError(ValueError):
+    pass
+
+
+def _ids(value) -> list[int]:
+    if isinstance(value, list):
+        items = value
+    else:
+        items = [part for part in re.split(r"[\s,]+", str(value or "")) if part]
+    try:
+        ids = sorted({int(item) for item in items})
+    except (TypeError, ValueError):
+        raise SettingsError("trusted_ids must be numeric GitHub user ids") from None
+    if any(i <= 0 for i in ids):
+        raise SettingsError("trusted_ids must be positive")
+    return ids
+
+
+def settings(env=os.environ) -> dict:
+    """Resolve the single control, falling back to the existing variables."""
+    raw = (env.get("LEDGERSLAB") or "").strip()
+    try:
+        control = json.loads(raw) if raw else {}
+    except ValueError:
+        raise SettingsError("LEDGERSLAB is not valid JSON") from None
+    if not isinstance(control, dict):
+        raise SettingsError("LEDGERSLAB must be a JSON object")
+    unknown = set(control) - {"on", "weekly_usd", "parallel", "models", "trusted_ids", "key_label"}
+    if unknown:
+        raise SettingsError("LEDGERSLAB has unknown keys: " + ", ".join(sorted(unknown)))
+
+    weekly = control.get("weekly_usd")
+    if weekly is None:
+        legacy = (env.get("LEDGERSLAB_PILOT_BUDGET") or "").strip()
+        try:
+            weekly = json.loads(legacy).get("weekly_usd") if legacy else None
+        except (ValueError, AttributeError):
+            raise SettingsError("LEDGERSLAB_PILOT_BUDGET is not valid JSON") from None
+    if weekly is not None and (type(weekly) not in (int, float) or not 0 < weekly < 1e6):
+        raise SettingsError("weekly_usd must be a positive number")
+
+    models = control.get("models")
+    if models is None:
+        models = [m.strip() for m in (env.get("LEDGERSLAB_PILOT_MODELS") or "").split(",") if m.strip()]
+    if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
+        raise SettingsError("models must be a list of model ids")
+
+    parallel = control.get("parallel", 2)
+    if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
+        raise SettingsError(f"parallel must be a whole number from 1 to {MAX_PARALLEL}")
+    on = control.get("on", False)
+    if type(on) is not bool:
+        raise SettingsError("on must be true or false")
+
+    return {
+        "on": on,
+        "weekly_usd": weekly,
+        "parallel": parallel,
+        "models": models,
+        "trusted_ids": _ids(control.get("trusted_ids",
+                                        env.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", ""))),
+        "key_label": control.get("key_label") or env.get("LEDGERSLAB_PILOT_KEY_LABEL") or "",
+    }
+
+
+def apply(resolved: dict, env=os.environ) -> None:
+    """Hand the resolved control to the existing pilot code, which reads these names."""
+    if resolved["weekly_usd"] is not None:
+        env["LEDGERSLAB_BUDGET"] = json.dumps({"weekly_usd": resolved["weekly_usd"]})
+    env["LEDGERSLAB_PILOT_MODELS"] = ",".join(resolved["models"])
+    env["LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS"] = ",".join(map(str, resolved["trusted_ids"]))
+    env["LEDGERSLAB_PILOT_KEY_LABEL"] = resolved["key_label"]
+
+
+def _labels(item: dict) -> set[str]:
+    return {label.get("name") for label in item.get("labels") or [] if isinstance(label, dict)}
+
+
+def _pages(gh, path: str, limit: int = 10) -> list[dict]:
+    items = []
+    for page in range(1, limit + 1):
+        batch = gh.get(f"{gh.base}{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
+        items += batch
+        if len(batch) < 100:
+            break
+    return items
+
+
+def why_ineligible(issue: dict, trusted: set[int]) -> str | None:
+    """A fixed reason string, or None when the issue may be worked on."""
+    labels = _labels(issue)
+    user = issue.get("user") or {}
+    if "pull_request" in issue:
+        return "pull request"
+    if issue.get("state") != "open":
+        return "closed"
+    if not {TASK_LABEL, "ready"} <= labels:
+        return "not labelled agent-task and ready"
+    if labels & BLOCKED_LABELS:
+        return "held"
+    if issue.get("number") in EXCLUDED_ISSUES:
+        return "excluded"
+    if (user.get("type") != "User" or user.get("id") not in trusted
+            or issue.get("author_association") not in AUTHORS):
+        return "author not trusted"
+    if len(issue.get("body") or "") > 8000:
+        return "description too long"
+    return None
+
+
+def agent_pr_state(gh, number: int) -> str | None:
+    """None (no PR yet or work in progress), or a reason to leave it alone."""
+    owner = gh.repo.split("/")[0]
+    prs = gh.get(f"{gh.base}/pulls?state=all&head={owner}:agent/issue-{number}&per_page=10")
+    open_prs = [p for p in prs if p.get("state") == "open"]
+    if not open_prs:
+        if any(p.get("merged_at") for p in prs):
+            return "merged"
+        return "PR closed by a maintainer" if prs else None
+    pr = open_prs[0]
+    author = (pr.get("user") or {}).get("login")
+    text = HANDOFF.format(sha=pr["head"]["sha"])
+    comments = _pages(gh, f"/issues/{pr['number']}/comments")
+    if any((c.get("user") or {}).get("login") == author and text in (c.get("body") or "")
+           for c in comments):
+        return "awaiting human approval"
+    return None
+
+
+def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
+    """Eligible issues in priority order: `priority` label first, then oldest."""
+    if stopped:
+        return {"tasks": [], "stopped": True}
+    issues = _pages(gh, f"/issues?state=open&labels={TASK_LABEL}")
+    if any("pull_request" not in i for i in _pages(gh, "/issues?state=open&labels=team:stop")):
+        return {"tasks": [], "stopped": True}
+    closed: dict[int, bool] = {}
+
+    def done(number: int) -> bool:
+        if number not in closed:
+            dep = gh.get(f"{gh.base}/issues/{number}")
+            closed[number] = dep.get("state") == "closed" and dep.get("state_reason") == "completed"
+        return closed[number]
+
+    tasks, skipped = [], {}
+    for issue in sorted(issues, key=lambda i: ("priority" not in _labels(i), i["number"])):
+        number = issue["number"]
+        reason = why_ineligible(issue, trusted)
+        if reason is None:
+            deps = sorted({int(n) for n in DEPENDENCY.findall(issue.get("body") or "")})
+            if not all(done(n) for n in deps):
+                reason = "waiting on a dependency"
+        if reason is None:
+            reason = agent_pr_state(gh, number)
+        if reason is None:
+            tasks.append(number)
+        elif reason != "pull request":
+            skipped[str(number)] = reason
+    return {"tasks": tasks, "skipped": skipped, "stopped": False}

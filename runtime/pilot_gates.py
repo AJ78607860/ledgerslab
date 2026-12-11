@@ -10,13 +10,21 @@ GITHUB_ACTIONS_APP_ID = 15368
 PILOT_PERMISSIONS = {key: level for key, level in WRITE_SCOPES.items() if key != "statuses"}
 
 
-def verify_workflow_context(env, repository: str) -> None:
+AUTONOMOUS_EVENTS = frozenset({"workflow_dispatch", "schedule", "issues", "workflow_run"})
+
+
+def verify_workflow_context(env, repository: str, autonomous: bool = False) -> None:
+    """Paid work runs only from a workflow definition on main, which agents
+    cannot change (they never write .github/ and their changes need a human merge)."""
     ref = "refs/heads/main"
-    workflow = f"{repository}/.github/workflows/project-dispatch.yml@{ref}"
-    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+    name = "ledgerslab.yml" if autonomous else "project-dispatch.yml"
+    workflow = f"{repository}/.github/workflows/{name}@{ref}"
+    events = AUTONOMOUS_EVENTS if autonomous else {"workflow_dispatch"}
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("GITHUB_EVENT_NAME") not in events
             or env.get("GITHUB_REF") != ref or env.get("GITHUB_REPOSITORY", "").lower() != repository.lower()
             or env.get("GITHUB_WORKFLOW_REF", "").lower() != workflow.lower()):
-        raise AppAuthError("paid execution requires the approved manual workflow on main")
+        raise AppAuthError("paid execution requires the approved "
+                           + ("autonomous" if autonomous else "manual") + " workflow on main")
 
 
 def verify_pilot_installation(app, installation: dict, repository: str) -> None:
@@ -50,7 +58,10 @@ def verify_environment_approval(gh, environment: str) -> None:
         raise AppAuthError("paid dispatch must require the human approver's environment approval with no bypass")
 
 
-def verify_github_gates(gh, project) -> None:
+def verify_github_gates(gh, project, per_run_approval: bool = True) -> None:
+    """The human merge gate is always required. Per-run environment approval is
+    required for the manual pilot only: autonomous runs replace it with the
+    single switch, the provider's spending cap and the stop controls."""
     branch = quote(project.base_branch, safe="")
     rules = gh.get(f"{gh.base}/rules/branches/{branch}")
     review_rules = [rule for rule in rules if rule["type"] == "pull_request"]
@@ -78,4 +89,5 @@ def verify_github_gates(gh, project) -> None:
         if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
             raise AppAuthError("required ruleset declares bypass actors")
 
-    verify_environment_approval(gh, PILOT_ENVIRONMENT)
+    if per_run_approval:
+        verify_environment_approval(gh, PILOT_ENVIRONMENT)
