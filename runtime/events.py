@@ -120,10 +120,14 @@ def apply(store: Store, events: list[Event], actor: str = "event") -> None:
 class EventReceiver:
     """Authenticates deliveries, deduplicates them and wakes the dispatcher."""
 
-    def __init__(self, store: Store, secret: bytes, wake=None):
+    def __init__(self, store: Store, secret: bytes, wake=None, tenants=None):
         if not secret:
             raise ValueError("webhook secret required")
         self.store, self.secret, self.wake = store, secret, wake
+        # Optional ``tenancy.TenantRegistry``: installation lifecycle events
+        # connect, change or revoke customers, and repository events are
+        # accepted only from an installation that authorised that repository.
+        self.tenants = tenants
 
     def receive(self, delivery: str, event_type: str, body: bytes,
                 signature: str | None) -> bool:
@@ -132,7 +136,18 @@ class EventReceiver:
             raise ValueError("missing delivery id")
         if not self.store.record_delivery(delivery):
             return False
-        apply(self.store, normalise(event_type, json.loads(body)))
+        payload = json.loads(body)
+        if self.tenants is not None:
+            if event_type in ("installation", "installation_repositories"):
+                self.tenants.apply_webhook(event_type, payload)
+                return True
+            from .tenancy import TenantError
+            try:
+                self.tenants.authorise((payload.get("installation") or {}).get("id") or 0,
+                                       (payload.get("repository") or {}).get("full_name") or "")
+            except (TenantError, ValueError):
+                return False
+        apply(self.store, normalise(event_type, payload))
         if self.wake:
             self.wake()
         return True

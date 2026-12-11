@@ -9,6 +9,8 @@
   provider-limits   check provider hard spending limits where readable
   run               autonomous execution: --discover (free) or --issue N (paid)
   stop / resume     set or clear a stop switch in the state database
+  tenants           multi-tenant GitHub App: sync, list or disconnect customers
+  mission           onboard an authorised repository and plan a mission (read-only)
 
 Output is JSON containing booleans, counts and costs only.
 """
@@ -622,6 +624,78 @@ def cmd_resume(args) -> int:
     return 0
 
 
+def _tenant_app() -> GitHubApp:
+    return GitHubApp(os.environ.get("LEDGERSLAB_APP_ID") or os.environ.get("CALIBER_APP_ID", ""),
+                     os.environ.get("LEDGERSLAB_APP_PRIVATE_KEY")
+                     or os.environ.get("CALIBER_APP_PRIVATE_KEY", ""))
+
+
+def _tenant_root() -> str:
+    return os.environ.get("LEDGERSLAB_TENANT_ROOT") or ".ledgerslab"
+
+
+def _tenant_errors(fn):
+    def run(args) -> int:
+        from .tenancy import TenantError
+        try:
+            return fn(args)
+        except (AppAuthError, TenantError, ValueError) as exc:
+            _emit({"error": str(exc) if isinstance(exc, (AppAuthError, TenantError))
+                   else type(exc).__name__})
+            return 2
+    return run
+
+
+@_tenant_errors
+def cmd_tenants(args) -> int:
+    from .tenancy import registry_from_env
+    registry = registry_from_env()
+    if args.action == "sync":
+        _emit(registry.sync(_tenant_app()))
+    elif args.action == "list":
+        _emit({"tenants": [{"installation": t.installation_id, "account_type": t.account_type,
+                            "status": t.status, "repositories": len(t.repositories)}
+                           for t in registry.tenants()]})
+    else:
+        if not args.installation:
+            _emit({"error": "--installation required"})
+            return 2
+        registry.disconnect(args.installation, actor="cli", state_root=_tenant_root(),
+                            purge=args.purge)
+        _emit({"disconnected": True, "purged": bool(args.purge)})
+    return 0
+
+
+@_tenant_errors
+def cmd_mission(args) -> int:
+    from .onboarding import submit_mission
+    from .tenancy import CredentialBroker, registry_from_env
+    registry = registry_from_env()
+    iid = args.installation or registry.installation_for(args.repo)
+    client = CredentialBroker(_tenant_app(), registry).reader(iid, args.repo)
+    result = submit_mission(client, registry, iid, args.repo, args.text,
+                            actor="cli", state_root=_tenant_root(), max_tasks=args.max_tasks)
+    if not args.summary:
+        _emit({"mission": result["mission"], "plan": result["plan"]})
+        return 0
+    # Counts and booleans only, for public workflow logs.
+    plan, prof, backlog = result["plan"], result["profile"], result["backlog"]
+    kinds: dict[str, int] = {}
+    for step in backlog["steps"]:
+        kinds[step["kind"]] = kinds.get(step["kind"], 0) + 1
+    _emit({"intents": plan["intents"], "planned_tasks": len(plan["tasks"]),
+           "eligible_steps": kinds, "skipped": len(backlog["skipped"]),
+           "stopped": backlog["stopped"], "trunk_red": backlog["trunk_red"],
+           "flow": prof["flow"], "development_branch_found": bool(prof["development_branch"]),
+           "instruction_files": len(prof["instruction_files"]),
+           "required_checks": len(prof["required_checks"]),
+           "required_checks_enforced": prof["required_checks_source"] == "branch protection",
+           "writes_allowed": plan["writes_allowed"], "merges_allowed": plan["merges_allowed"],
+           "governance_gaps": plan["governance_gaps"],
+           "open_pull_requests": prof["open_pull_requests"]})
+    return 0
+
+
 def main(argv=None) -> int:
     _setup_logging()
     ap = argparse.ArgumentParser(prog="python -m runtime")
@@ -683,6 +757,19 @@ def main(argv=None) -> int:
     s.add_argument("--reason", default="")
     s.add_argument("--expected-version", type=int, default=None)
     s.set_defaults(fn=cmd_control)
+    s = sub.add_parser("tenants", help="multi-tenant GitHub App installations")
+    s.add_argument("action", choices=("sync", "list", "disconnect"))
+    s.add_argument("--installation", type=int)
+    s.add_argument("--purge", action="store_true", help="also delete the tenant's private state")
+    s.set_defaults(fn=cmd_tenants)
+    s = sub.add_parser("mission", help="onboard an authorised repository and plan a mission")
+    s.add_argument("--installation", type=int,
+                   help="defaults to the one connected installation that authorised --repo")
+    s.add_argument("--repo", required=True, metavar="OWNER/NAME")
+    s.add_argument("--summary", action="store_true", help="counts and booleans only")
+    s.add_argument("--text", required=True)
+    s.add_argument("--max-tasks", type=int, default=10)
+    s.set_defaults(fn=cmd_mission)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")
