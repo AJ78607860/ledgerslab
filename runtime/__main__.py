@@ -339,7 +339,7 @@ def cmd_dispatch(args) -> int:
             raise ValueError("the pilot requires an issue number and approved SHA-256 task digest")
         if args.issue == 8:
             raise ValueError("issue #8 is excluded from paid dispatch")
-        if not 1 <= args.max_steps <= 30 or not 1 <= args.ci_timeout <= 1200:
+        if not 1 <= args.max_steps <= 40 or not 1 <= args.ci_timeout <= 1200:
             raise ValueError("pilot step or CI wait limit out of range")
         project = dispatch_project("ledgerslab")
         if project.repository.lower() != "aj78607860/ledgerslab":
@@ -960,7 +960,9 @@ def main(argv=None) -> int:
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list eligible issues (free)")
     g.add_argument("--issue", type=int, metavar="NUMBER", help="advance one issue (paid)")
-    s.add_argument("--max-steps", type=int, default=20)
+    # Autonomous code tasks get 40 steps per agent run. Spend stays capped by
+    # the task's own budget and the weekly ceiling, whatever the step count.
+    s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("tower", help="read-only engineering dashboard")

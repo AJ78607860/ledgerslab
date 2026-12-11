@@ -226,7 +226,8 @@ class PilotRunner(TaskRunner):
             findings = model_text(findings)[:MAX_FINDINGS]
             self.journal.write({**self.intent, "action": "rejected", "findings": findings,
                                 "tests_passed": outcome.tests_passed is True,
-                                "usd": round(outcome.cost_usd or 0.0, 6)})
+                                "usd": round(outcome.cost_usd or 0.0, 6),
+                                **reply_fields([vars(outcome)])})
             self.settled = True
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
@@ -247,7 +248,7 @@ class PilotRunner(TaskRunner):
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
         record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
-                  "usd": round(outcome.cost_usd or 0.0, 6)}
+                  "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
         if job.stage == READY and getattr(self, "lessons_used", None):
             record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
         self.journal.write(record)
@@ -444,6 +445,28 @@ def resume_if_recoverable(gh, issue: dict, digest: str, login: str, secret: byte
             f"Ledger's Lab is resuming this task by itself: {path}. The signed journal bounds "
             "how many builders may try and the task budget is checked first.")})
     return path
+
+
+def reply_fields(items: list[dict]) -> dict:
+    """Why replies were unreadable or actions refused, summed over agent runs,
+    as fixed codes only (never model text), for the signed journal and JARVIS.
+    Accepts agent events (``invalid_reasons``) or outcomes (``invalid``)."""
+    from .agent import INVALID_KINDS, REFUSAL_KINDS
+    out = {}
+    for field, keys, kinds in (("unreadable", ("invalid_reasons", "invalid"), INVALID_KINDS),
+                               ("refused", ("refused_reasons", "refused"), REFUSAL_KINDS)):
+        counts: dict[str, int] = {}
+        for item in items:
+            for key in keys:
+                for code, n in (item.get(key) or {}).items():
+                    if code in kinds and type(n) is int and n > 0:
+                        counts[code] = counts.get(code, 0) + n
+        if counts:
+            out[field] = counts
+    free = sum(int(item.get("free_retries") or 0) for item in items)
+    if free:
+        out["free_retries"] = free
+    return out
 
 
 def failure_summary(events: list[dict], vendor: str | None) -> str:
@@ -744,6 +767,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 runner.journal.write({**runner.intent, "action": "failed",
                                       "reason": failure_summary(mine, peer.vendor),
                                       "usd": round(sum(float(e.get("estimated_usd") or 0)
-                                                       for e in mine), 6)})
+                                                       for e in mine), 6),
+                                      **reply_fields(mine)})
             return out
     raise AppAuthError("pilot did not reach CI within the bounded stage count")

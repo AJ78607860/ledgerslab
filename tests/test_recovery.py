@@ -396,3 +396,94 @@ def test_live_failover_in_a_revision_round_starts_afresh_and_stays_independent(
     last_round = records[[r["action"] for r in records].index("failover") + 1:]
     reviewers = {r["vendor"] for r in last_round if r["stage"] != "ready"}
     assert reviewers == {"anthropic", "openai"} and "google" not in reviewers
+
+
+# -- unreadable replies do not use steps; refusals are recorded ------------------------
+
+class Replies:
+    """A fake provider with a fixed queue of (text, truncated) replies, each costing $0.01."""
+    name, vendor, model = "fake", "fake", "fake"
+
+    def __init__(self, replies):
+        self.replies, self.prompts = list(replies), []
+
+    def chat(self, system, messages, max_tokens, task):
+        from runtime.providers import Completion
+        self.prompts.append(messages[-1]["content"])
+        text, truncated = self.replies.pop(0) if self.replies else ('{"action":"list"}', False)
+        return Completion("fake", "fake", "fake", text, 1, 1, 0.01, truncated=truncated)
+
+
+def test_empty_cut_off_and_malformed_replies_are_retried_without_using_steps(remote):  # noqa: F811
+    from runtime.agent import MAX_FREE_RETRIES, Agent
+    from runtime.workspace import Workspace
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Replies([("", False), ('{"action":"write","path":"docs/a.md","content":"x', True),
+                         ("I think {oops}", False),
+                         ('{"action":"write","path":"docs/a.md","content":"done"}', False),
+                         ('{"action":"finish","summary":"Done"}', False)])
+        o = Agent(model, ws, "true", max_steps=2).run("build", "task")
+        # Three unreadable replies, then a write and a finish: only two steps used.
+        assert o.status == "finished" and o.steps == 2 and o.free_retries == 3
+        assert o.invalid == {"empty": 1, "truncated": 1, "unparsable": 1}
+        assert round(o.cost_usd, 2) == 0.05  # every call is still charged
+        assert "cut off" in model.prompts[2] and "did not use a step" in model.prompts[2]
+        assert "Your reply was empty" in model.prompts[1]
+    finally:
+        ws.remove()
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        # The retries are bounded: a model that never answers properly still stops.
+        model = Replies([("", False)] * 100)
+        o = Agent(model, ws, "true", max_steps=3).run("build", "task")
+        assert o.failure == "step limit reached" and o.steps == 3
+        assert len(model.prompts) == 3 + MAX_FREE_RETRIES
+    finally:
+        ws.remove()
+
+
+def test_refused_actions_are_recorded_by_fixed_reason(remote):  # noqa: F811
+    from runtime.agent import Agent
+    from runtime.workspace import Workspace, is_safeguard
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    ws.governance = is_safeguard
+    try:
+        model = Replies([('{"action":"write","path":"runtime/x.py","content":"x"}', False),
+                         ('{"action":"read"}', False), ('{"action":"fly"}', False),
+                         ('{"action":"finish","summary":"x"}', False)])
+        o = Agent(model, ws, "true", max_steps=4).run("build", "task")
+        assert o.refused == {"safeguard": 1, "missing_field": 1, "unknown_action": 1,
+                             "no_changes": 1}
+    finally:
+        ws.remove()
+
+
+def test_reply_and_refusal_reasons_are_signed_and_shown_by_jarvis(remote):  # noqa: F811
+    from runtime.handover import Journal
+    from runtime.jarvis import decode_journal
+    from runtime.live_pilot import reply_fields
+    events = [{"invalid_reasons": {"empty": 2, "truncated": 1, "made_up": 5},
+               "refused_reasons": {"safeguard": 1}, "free_retries": 3},
+              {"invalid_reasons": {"empty": 1, "unparsable": "x"}}]
+    fields = reply_fields(events)
+    # Fixed codes only, summed; anything else is dropped.
+    assert fields == {"unreadable": {"empty": 3, "truncated": 1},
+                      "refused": {"safeguard": 1}, "free_retries": 3}
+    api, gh = _staging(remote)
+    journal = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET)
+    journal.write({"action": "failed", "stage": "ready", "head": None, "attempt": 1,
+                   "vendor": "google", "peer": "peer-google",
+                   "reason": "step limit reached; 4 unreadable replies", "usd": 0.2, **fields})
+    [record] = decode_journal(api.comments[7], key=SECRET, issue=7, repo=REPO, bot=LOGIN)
+    assert record["action"] == "failed" and record["verified"] is True
+    assert record["reason"] == "step limit reached; 4 unreadable replies"
+    assert record["unreadable"] == {"empty": 3, "truncated": 1}
+    assert record["refused"] == {"safeguard": 1} and record["free_retries"] == 3
+    # The page renders them (labels for every code the runtime can emit).
+    from pathlib import Path
+    from runtime.agent import INVALID_KINDS, REFUSAL_KINDS
+    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    assert "function replyNote" in script and 'case "stage.failed"' in script
+    for code in (*INVALID_KINDS, *REFUSAL_KINDS):
+        assert f"{code}:" in script, code
