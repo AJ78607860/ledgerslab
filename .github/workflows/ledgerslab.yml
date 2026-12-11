@@ -25,6 +25,7 @@ on:
 permissions:
   contents: read
   issues: read
+  pull-requests: read  # discovery checks each task's existing agent pull request
 
 jobs:
   discover:
