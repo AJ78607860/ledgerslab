@@ -10,6 +10,9 @@ the work without anyone dispatching that task.
    `needs-aj`, `needs-human`, `design:needed`), with every `depends on #N`
    closed as completed. Issues labelled `priority` go first, then the oldest.
    Work already handed to a human, merged or closed by a maintainer is left alone.
+   When a task's agent PR has been merged into `staging` or `main` by anyone,
+   the runtime closes the issue as completed and removes `needs-human`, with a
+   comment naming the PR; no model is called.
 2. **Work.** Each eligible issue gets its own job; independent issues run in
    parallel. A job runs the existing three-vendor cycle: one model builds on
    `agent/issue-N` and opens a draft PR, a second model from a different vendor

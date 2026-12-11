@@ -171,6 +171,37 @@ def agent_pr_state(gh, number: int) -> str | None:
     return None
 
 
+def merged_agent_pr(gh, issue: dict, trusted: set[int]) -> dict | None:
+    """The merged agent PR of an open, trusted agent task, whoever merged it."""
+    user = issue.get("user") or {}
+    if ("pull_request" in issue or issue.get("state") != "open"
+            or TASK_LABEL not in _labels(issue) or user.get("type") != "User"
+            or user.get("id") not in trusted or issue.get("author_association") not in AUTHORS):
+        return None
+    owner = gh.repo.split("/")[0]
+    prs = gh.get(f"{gh.base}/pulls?state=closed&head={owner}:agent/issue-{issue['number']}"
+                  "&per_page=10")
+    return next((p for p in prs if p.get("merged_at")
+                 and (p.get("base") or {}).get("ref") in ("staging", "main")), None)
+
+
+def finalise(gh, issue: dict, trusted: set[int]) -> int | None:
+    """When a task's agent PR has been merged (by the runtime or by a person),
+    close the issue as completed and clear ``needs-human``. Returns the PR."""
+    pr = merged_agent_pr(gh, issue, trusted)
+    if pr is None:
+        return None
+    number = issue["number"]
+    if "needs-human" in _labels(issue):
+        gh.write("DELETE", f"/issues/{number}/labels/needs-human", {})
+    merged_by = ((pr.get("merged_by") or {}).get("login") or "a maintainer").replace("@", "")
+    gh.write("POST", f"/issues/{number}/comments", {"body": (
+        f"Its agent PR #{pr['number']} was merged into `{pr['base']['ref']}` by `{merged_by}`, "
+        "so Ledger's Lab closed this task as completed.")})
+    gh.write("PATCH", f"/issues/{number}", {"state": "closed", "state_reason": "completed"})
+    return pr["number"]
+
+
 def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
     """Eligible issues in priority order: `priority` label first, then oldest."""
     if stopped:
@@ -189,6 +220,11 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
     tasks, skipped, budgets = [], {}, {}
     for issue in sorted(issues, key=lambda i: ("priority" not in _labels(i), i["number"])):
         number = issue["number"]
+        if merged_agent_pr(gh, issue, trusted):
+            # Merged by anyone, even while held: the work job only closes it.
+            tasks.append(number)
+            budgets[str(number)] = 0.0
+            continue
         reason = why_ineligible(issue, trusted)
         if reason is None:
             deps = sorted({int(n) for n in DEPENDENCY.findall(issue.get("body") or "")})

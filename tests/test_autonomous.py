@@ -774,3 +774,47 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
         assert other.governance == ()
     finally:
         other.remove()
+
+
+class Finishing(Queue):
+    """Discovery double that also records the runtime's writes."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.writes = []
+
+    def write(self, method, rel, body):
+        self.writes.append((method, rel, body))
+        return {}
+
+
+def test_a_merged_agent_pr_closes_its_issue_whoever_merged_it():
+    from runtime.autonomous import finalise
+    merged = [{"number": 46, "state": "closed", "merged_at": "2026-12-11T08:45:38Z",
+               "base": {"ref": "staging"}, "merged_by": {"login": "@maintainer"}}]
+    gh = Finishing([task(43, "needs-human"), task(44, body="Depends on #43"), task(45)],
+                   prs={"43": merged})
+    # Discovery picks the merged task up even though it is held...
+    out = discover(gh, {TRUSTED})
+    assert out["tasks"][0] == 43 and out["budgets"]["43"] == 0.0
+    assert out["skipped"]["44"] == "waiting on a dependency"
+    # ...and its job closes it as completed and clears the hold, without any model call.
+    assert finalise(gh, gh.issues[43], {TRUSTED}) == 46
+    assert ("DELETE", "/issues/43/labels/needs-human", {}) in gh.writes
+    assert ("PATCH", "/issues/43", {"state": "closed", "state_reason": "completed"}) in gh.writes
+    comment = next(body["body"] for method, rel, body in gh.writes if rel.endswith("/comments"))
+    assert "#46" in comment and "@" not in comment
+    # Nothing happens for an unmerged, closed-unmerged, untrusted or non-agent task.
+    for issue, prs in ((task(45), {}),
+                       (task(45), {"45": [{"number": 9, "state": "closed", "merged_at": None}]}),
+                       (task(45, author=999), {"45": merged}),
+                       ({**task(45), "labels": [{"name": "ready"}]}, {"45": merged})):
+        other = Finishing([issue], prs=prs)
+        assert finalise(other, issue, {TRUSTED}) is None and other.writes == []
+
+
+def test_the_runtime_may_only_clear_the_needs_human_label(remote):  # noqa: F811
+    gh = writer(StagingAPI(remote))
+    for rel in ("/issues/7/labels/ready", "/issues/7/labels/agent-task", "/issues/7/labels"):
+        with pytest.raises(AppAuthError, match="not allowed"):
+            gh.write("DELETE", rel, {})

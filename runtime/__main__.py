@@ -321,8 +321,13 @@ def cmd_dispatch(args) -> int:
             gh.merge_base = STAGING
             ensure_staging(gh, project.base_branch)
             project = dataclasses.replace(project, base_branch=STAGING)
-            from .autonomous import why_ineligible
+            from .autonomous import finalise, why_ineligible
             current = gh.get(f"{gh.base}/issues/{args.issue}")
+            merged = finalise(gh, current, authors)
+            if merged:
+                # Someone merged the agent PR: the task is done, whatever its labels.
+                _emit({"finalised": args.issue, "merged_pr": merged})
+                return 0
             reason = why_ineligible(current, authors)
             if reason:
                 # Completed, held or relabelled since discovery: nothing to do.
