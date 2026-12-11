@@ -83,7 +83,9 @@ jobs:
           python -m runtime.annotate recon.json
           exit $rc
       - name: Onboard through the App and plan the mission
-        if: github.event_name == 'push' || inputs.mode == 'onboard'
+        # Independent of the single-repository checks above: repositories are
+        # discovered from the App's installations, not configured.
+        if: always() && (github.event_name == 'push' || inputs.mode == 'onboard')
         env:
           LEDGERSLAB_TENANT_ROOT: ${{ runner.temp }}/tenants
         run: |
@@ -91,7 +93,7 @@ jobs:
           python -m runtime --state :memory: tenants sync > tenants.json || rc=$?
           python -m runtime.annotate tenants.json
           [ $rc = 0 ] || exit $rc
-          python -m runtime --state :memory: mission --summary --repo "$CALIBER_REPOSITORY" \
+          python -m runtime --state :memory: mission --summary \
             --text "Continue building. Clear the existing eligible pull request backlog first, then continue with eligible development tasks." \
             > mission.json || rc=$?
           python -m runtime.annotate mission.json
