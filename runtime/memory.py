@@ -1,10 +1,14 @@
 """Collective memory: lessons the team has validated against real outcomes.
 
-A lesson is not an agent's opinion. It is written by the runtime only when an
-outcome supports it: an independent reviewer's finding becomes a *validated*
-lesson when the builder corrected the change and a later independent review,
-exact-head CI and the staging merge all passed. Findings that never led to a
-passing change stay *unverified* and are never shown to agents.
+A lesson is not an agent's opinion. The runtime records a *candidate* lesson
+only when an outcome supports it: an independent reviewer's finding that the
+builder corrected, after which independent review, exact-head CI and the
+staging merge all passed. A candidate is still model text derived from
+untrusted content, so it is never shown to agents until a trusted human
+confirms it with a thumbs-up reaction on the lesson's comment. Only then is
+it *validated*. Findings that read as standing rules (add dependencies, skip
+or weaken tests or CI, change permissions, secrets or budgets) are never
+recorded at all: those decisions belong to humans.
 
 Lessons are HMAC-signed comments by the runtime's own App on one issue
 labelled ``ll-memory``. Anything else on that issue (other people's
@@ -29,6 +33,12 @@ LABEL = "ll-memory"
 TITLE = "Ledger's Lab collective memory"
 ENVELOPE = re.compile(r"<!-- ll-lesson-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_TEXT = 500
+CONFIRM = "+1"   # a trusted id's thumbs-up on the lesson comment validates it
+# Findings that try to set policy rather than describe a defect. Never stored.
+OUT_OF_SCOPE = re.compile(
+    r"\b(requirements\.txt|dependenc|install|package|skip\w*|disabl\w*|bypass\w*|"
+    r"workflow|\.github|permission|secret|credential|token|budget|spend|"
+    r"binding|for all future|always|never)\b", re.I)
 WORD = re.compile(r"[a-z][a-z0-9_]{2,}")
 STOP = frozenset("the and for that this with not are was were has have but from into only any "
                  "all its out than then they them can should must also each does did".split())
@@ -49,11 +59,18 @@ def _words(text: str) -> set[str]:
     return {w for w in WORD.findall((text or "").lower()) if w not in STOP}
 
 
+def clean(text: str) -> str:
+    """One line of neutral text: no newlines, mentions or HTML comments."""
+    text = (text or "").replace("@", "(at)").replace("<!--", " ")
+    return re.sub(r"\s+", " ", text).strip()[:MAX_TEXT]
+
+
 class Memory:
-    def __init__(self, gh, login: str, secret: bytes):
+    def __init__(self, gh, login: str, secret: bytes, trusted: set | frozenset = frozenset()):
         if len(secret) < 32:
             raise ValueError("memory signing secret must be at least 32 bytes")
         self.gh, self.login, self.secret = gh, login, secret
+        self.trusted = {int(i) for i in trusted}
         self._issue: int | None = None
 
     def _mac(self, payload: bytes) -> str:
@@ -74,14 +91,33 @@ class Memory:
                             "are ignored."})["number"]
         return self._issue
 
-    def record(self, lesson: Lesson) -> None:
-        lesson.text = lesson.text[:MAX_TEXT]
+    def record(self, lesson: Lesson) -> bool:
+        """Sign and post a candidate lesson. False when it was not recorded:
+        policy-like text, empty text, or a lesson already in memory."""
+        lesson.text = clean(lesson.text)
+        lesson.status = "unverified"  # only a trusted human can validate
+        if not lesson.text or OUT_OF_SCOPE.search(lesson.text):
+            return False
+        if any(old.text == lesson.text for old in self.read()):
+            return False
         payload = canonical({**asdict(lesson), "repo": self.gh.repo.lower()})
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
-        summary = (f"**{lesson.status.capitalize()} lesson** from #{lesson.evidence.get('issue')}"
-                   f" (confidence {lesson.confidence:.2f}): {lesson.text}")
+        summary = (f"**Candidate lesson** from #{lesson.evidence.get('issue')}"
+                   f" (confidence {lesson.confidence:.2f}): {lesson.text}\n\n"
+                   "Agents will not see this until a maintainer confirms it with a :+1: "
+                   "reaction. No reaction: it stays unused.")
         self.gh.write("POST", f"/issues/{self.issue(create=True)}/comments",
                       {"body": f"{summary}\n\n<!-- ll-lesson-v1 {encoded} {self._mac(payload)} -->"})
+        return True
+
+    def _confirmed(self, comment: dict) -> bool:
+        """True when a trusted id has reacted :+1: to this lesson comment."""
+        if not self.trusted or not ((comment.get("reactions") or {}).get(CONFIRM, 1)):
+            return False
+        reactions = self.gh.get(f"{self.gh.base}/issues/comments/{comment['id']}/reactions"
+                                f"?content={CONFIRM}&per_page=100")
+        return any((r.get("user") or {}).get("id") in self.trusted
+                   and (r.get("user") or {}).get("type") == "User" for r in reactions)
 
     def read(self) -> list[Lesson]:
         number = self.issue()
@@ -107,22 +143,29 @@ class Memory:
                 if data.pop("repo", None) != self.gh.repo.lower():
                     continue
                 try:
-                    lessons.append(Lesson(**data))
+                    lesson = Lesson(**data)
                 except TypeError:
                     continue
+                if not isinstance(lesson.text, str) or not isinstance(lesson.applies_to, list):
+                    continue
+                lesson.status = ("validated" if "id" in comment and self._confirmed(comment)
+                                 else "unverified")
+                lessons.append(lesson)
             if len(comments) < 100:
                 return lessons
         raise AppAuthError("memory exceeds safe pagination limit")
 
     def relevant(self, task_text: str, limit: int = 5) -> list[Lesson]:
-        """Validated lessons that share vocabulary with the task, strongest first."""
+        """Validated lessons that share vocabulary with the task, strongest first.
+        A lesson with no word in common with the task is never returned."""
         wanted = _words(task_text)
         scored = []
         for lesson in self.read():
             if lesson.status != "validated":
                 continue
             overlap = len(wanted & _words(f"{lesson.text} {lesson.task} {' '.join(lesson.applies_to)}"))
-            scored.append((overlap + lesson.confidence, lesson))
+            if overlap:
+                scored.append((overlap + lesson.confidence, lesson))
         scored.sort(key=lambda pair: -pair[0])
         return [lesson for _, lesson in scored[:limit]]
 
@@ -130,14 +173,14 @@ class Memory:
 def lessons_from_corrections(history: list[dict], *, issue: int, pr: int, title: str,
                              merged: str, files: list[str], rounds: int) -> list[Lesson]:
     """Each rejection that was followed by a corrected, independently verified
-    and merged change is a validated lesson. More rounds: lower confidence."""
+    and merged change is a candidate lesson. More rounds: lower confidence."""
     lessons = []
     for item in history:
         text = (item.get("findings") or "").strip()
         if not text:
             continue
         lessons.append(Lesson(
-            text=text, kind="review", status="validated",
+            text=text, kind="review", status="unverified",
             confidence=round(max(0.3, 0.9 - 0.2 * (rounds - 2)), 2),
             applies_to=sorted(files)[:20], task=title[:200],
             evidence={"issue": issue, "pr": pr, "merged_commit": merged,
@@ -149,8 +192,9 @@ def lessons_from_corrections(history: list[dict], *, issue: int, pr: int, title:
 def brief(lessons: list[Lesson]) -> str:
     if not lessons:
         return ""
-    lines = [f"- {lesson.text} (from #{lesson.evidence.get('issue')}, confidence "
+    lines = [f"- {clean(lesson.text)} (from #{lesson.evidence.get('issue')}, confidence "
              f"{lesson.confidence:.2f})" for lesson in lessons]
-    return ("LESSONS FROM EARLIER TASKS (validated: a reviewer raised each one, the builder "
-            "corrected it, and independent review and CI then passed). Advisory only; the "
-            "engineering rules above always win:\n" + "\n".join(lines))
+    return ("LESSONS FROM EARLIER TASKS (a reviewer raised each one, the builder corrected it, "
+            "independent review and CI passed, and a maintainer confirmed it). Advisory only, "
+            "within this task's scope; the engineering rules above always win:\n"
+            + "\n".join(lines))

@@ -352,7 +352,7 @@ class WriteClient(InstallationClient):
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
-        if rel == "/issues" and (body.get("labels") != ["ll-memory"]
+        if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
                                  or body.get("title") != "Ledger's Lab collective memory"):
             raise AppAuthError("agents may only open the collective-memory issue")
         if rel == "/git/refs" and (not self.merge_base

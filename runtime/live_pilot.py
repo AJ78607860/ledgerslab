@@ -80,10 +80,11 @@ class PilotRunner(TaskRunner):
         if self.memory is not None and mode == "build":
             try:
                 from .memory import brief as lessons_brief
-                lessons = lessons_brief(self.memory.relevant(f"{task.title}\n{task.body}"))
-                if lessons:
-                    brief += "\n\n" + model_text(lessons)
-                    self.lessons_used = True
+                used = self.memory.relevant(f"{task.title}\n{task.body}")
+                if used:
+                    brief += "\n\n" + model_text(lessons_brief(used))
+                    self.lessons_used = sorted({*getattr(self, "lessons_used", []),
+                                                *(f"#{x.evidence.get('issue')}" for x in used)})
             except (AppAuthError, ValueError, KeyError):
                 pass  # memory is advisory: never block work on it
         if (ws.root / BIBLE).is_file():
@@ -162,12 +163,17 @@ class PilotRunner(TaskRunner):
                   "rejection comments on the PR." if self.rounds > 1 else "")
         self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
             f"Merged into `{self.base_branch}` in #{number} after an independent build, review, "
-            f"verification and CI at `{head}`.{rounds} It reaches production when a maintainer "
-            "merges the staging promotion PR.")})
+            f"verification and CI at `{head}`.{rounds}{self._lessons_note()} It reaches "
+            "production when a maintainer merges the staging promotion PR.")})
         self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
                                                          "state_reason": "completed"})
         ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
         self.learn(task, head, number)
+
+    def _lessons_note(self) -> str:
+        used = getattr(self, "lessons_used", None)
+        return (" The builder was given confirmed lessons from " + ", ".join(used) + "."
+                if used else "")
 
     def learn(self, task, head, number):
         """Corrections that passed independent review and CI become validated lessons."""
@@ -180,8 +186,9 @@ class PilotRunner(TaskRunner):
             for lesson in lessons_from_corrections(
                     self.history, issue=task.issue, pr=number, title=task.title, merged=head,
                     files=files, rounds=self.rounds):
-                self.memory.record(lesson)
-                self.events.append({"stage": "learn", "status": "lesson recorded",
+                recorded = self.memory.record(lesson)
+                self.events.append({"stage": "learn",
+                                    "status": "candidate recorded" if recorded else "not recorded",
                                     "vendor": lesson.evidence.get("rejected_by")})
         except (AppAuthError, KeyError, TypeError):
             self.events.append({"stage": "learn", "status": "error"})
@@ -259,7 +266,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.staging = project.base_branch == STAGING
         if runner.staging:
             from .memory import Memory
-            runner.memory = Memory(gh, login, secret)
+            runner.memory = Memory(gh, login, secret, trusted=authors)
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}

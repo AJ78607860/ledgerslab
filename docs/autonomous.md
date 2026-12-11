@@ -124,18 +124,28 @@ the autonomous workflow replaces it.
 
 ## Collective memory
 
-The team keeps lessons that real outcomes have confirmed. When an independent
-reviewer rejects a change, the builder corrects it, and a later independent
-review, exact-head CI and the staging merge all pass, each of the reviewer's
-findings becomes a **validated lesson**. The lesson records its source issue
-and PR, the merged commit, who raised it, how many rounds it took, the files
-involved and a confidence score. Before building a new task, the builder is
-given up to five validated lessons that share vocabulary with the task, as
-advisory context below the binding engineering rules.
+The team keeps lessons that real outcomes support and a human has confirmed.
+When an independent reviewer rejects a change, the builder corrects it, and a
+later independent review, exact-head CI and the staging merge all pass, each of
+the reviewer's findings is recorded as a **candidate lesson**. The lesson
+records its source issue and PR, the merged commit, who raised it, how many
+rounds it took, the files involved and a confidence score.
+
+A candidate is still model text, so agents never see it until a maintainer on
+the trusted list confirms it with a :+1: reaction on the lesson's comment. Only
+then is it **validated**. Before building a new task, the builder is given up
+to five validated lessons that share at least one meaningful word with the
+task, as advisory context below the binding engineering rules. The issue's
+merge comment names the tasks whose lessons were used.
+
+Findings that read like standing policy (dependencies, installing packages,
+skipping or disabling tests or CI, workflows, permissions, secrets, tokens,
+budgets, "always", "never", "for all future" rules) are never recorded:
+those decisions stay with humans. Duplicate lessons are recorded once.
 
 Lessons live as HMAC-signed comments by the runtime's App on one issue labelled
-`ll-memory`, which the runtime opens the first time it learns something.
-Unsigned, edited or third-party comments on that issue are ignored, findings
-that never led to a passing change are never shown to agents, and lessons
-cannot change rules, permissions or budgets. To retire a lesson, lock or close
-the issue and start a new one, or ask for a removal record (not yet built).
+`ll-memory`, which the runtime opens (in staging mode only) the first time it
+learns something. Unsigned, edited or third-party comments on that issue are
+ignored, and lessons cannot change rules, permissions or budgets. To retire a
+validated lesson, remove the :+1: reaction. For private repositories onboarded
+later, lessons must stay in that tenant's own repository.
