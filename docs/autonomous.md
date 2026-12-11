@@ -198,7 +198,7 @@ A candidate is still model text, so agents never see it until a maintainer on
 the trusted list confirms it with a :+1: reaction on the lesson's comment, and no trusted
 maintainer has given it a :-1: (a veto). Only then is it **validated**.
 Reactions from anyone else, and other reactions from maintainers, never count. Before building a new task, the builder is given up
-to five validated lessons that share at least one meaningful word with the
+to five validated lessons that share at least two meaningful words with the
 task, as advisory context below the binding engineering rules. The issue's
 merge comment names the tasks whose lessons were used.
 

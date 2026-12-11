@@ -33,6 +33,7 @@ LABEL = "ll-memory"
 TITLE = "Ledger's Lab collective memory"
 ENVELOPE = re.compile(r"<!-- ll-lesson-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_TEXT = 500
+MIN_OVERLAP = 2  # meaningful words a lesson must share with the task
 CONFIRM = "+1"   # a trusted id's thumbs-up on the lesson comment validates it
 VETO = "-1"      # a trusted id's thumbs-down keeps it unverified, whatever else
 
@@ -119,8 +120,15 @@ class Memory:
         read and filtered here: the API's ``content`` filter is not relied on."""
         if not self.trusted or (comment.get("reactions") or {}).get("total_count", 1) == 0:
             return False
-        reactions = self.gh.get(f"{self.gh.base}/issues/comments/{comment['id']}/reactions"
-                                "?per_page=100")
+        reactions = []
+        for page in range(1, 11):
+            batch = self.gh.get(f"{self.gh.base}/issues/comments/{comment['id']}/reactions"
+                                f"?per_page=100&page={page}")
+            reactions += batch
+            if len(batch) < 100:
+                break
+        else:
+            return False  # too many reactions to be sure no veto is hidden: fail closed
         trusted = {r.get("content") for r in reactions
                    if (r.get("user") or {}).get("id") in self.trusted
                    and (r.get("user") or {}).get("type") == "User"}
@@ -164,14 +172,14 @@ class Memory:
 
     def relevant(self, task_text: str, limit: int = 5) -> list[Lesson]:
         """Validated lessons that share vocabulary with the task, strongest first.
-        A lesson with no word in common with the task is never returned."""
+        A lesson sharing fewer than two meaningful words with the task is never returned."""
         wanted = _words(task_text)
         scored = []
         for lesson in self.read():
             if lesson.status != "validated":
                 continue
             overlap = len(wanted & _words(f"{lesson.text} {lesson.task} {' '.join(lesson.applies_to)}"))
-            if overlap:
+            if overlap >= MIN_OVERLAP:
                 scored.append((overlap + lesson.confidence, lesson))
         scored.sort(key=lambda pair: -pair[0])
         return [lesson for _, lesson in scored[:limit]]

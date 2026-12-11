@@ -1,6 +1,7 @@
 """Autonomous execution: one control, a GitHub-backed queue, and the existing
 three-vendor cycle run without a per-task dispatch. Synthetic data only."""
 import json
+import re
 import sys
 from dataclasses import replace
 
@@ -245,9 +246,11 @@ class StagingAPI(FakeRepoAPI):
             self.writes.append((method, path))
             return 201, json.dumps(self.issues[number]).encode()
         if method == "GET" and path.startswith("/issues/comments/") and path.endswith("/reactions"):
-            # Like the real API, return every reaction: callers filter content.
-            return 200, json.dumps(getattr(self, "reactions", {}).get(
-                int(path.split("/")[3]), [])).encode()
+            # Like the real API, return every reaction (callers filter content),
+            # oldest first, a page at a time.
+            page = int(re.search(r"[?&]page=(\d+)", rel).group(1)) if "page=" in rel else 1
+            items = getattr(self, "reactions", {}).get(int(path.split("/")[3]), [])
+            return 200, json.dumps(items[(page - 1) * 100:page * 100]).encode()
         if method == "GET" and path.startswith("/pulls/") and path.endswith("/files"):
             return 200, json.dumps([{"filename": "runtime/notes.py"}]).encode()
         if method == "PATCH" and rel.startswith("/git/refs/heads/"):
@@ -609,6 +612,11 @@ def test_memory_ignores_forged_edited_or_unverified_lessons(remote):  # noqa: F8
     assert memory.read()[0].status == "validated"             # heart + thumbs-up: fine...
     api.reactions[first["id"]].append({"content": "-1", "user": {"id": AUTHOR, "type": "User"}})
     assert memory.read()[0].status == "unverified"            # ...but any trusted veto wins
+    # A veto past the first page of reactions is still seen.
+    crowd = [{"content": "heart", "user": {"id": 1000 + n, "type": "User"}} for n in range(120)]
+    api.reactions[first["id"]] = ([{"content": "+1", "user": {"id": AUTHOR, "type": "User"}}]
+                                  + crowd + [{"content": "-1", "user": {"id": AUTHOR, "type": "User"}}])
+    assert memory.read()[0].status == "unverified"
     api.reactions[first["id"]] = [{"content": "+1", "user": {"id": AUTHOR, "type": "User"}}]
     relevant = memory.relevant("Document tests for the docs task")
     assert [lesson.text for lesson in relevant] == ["Add tests for docs changes too"]
