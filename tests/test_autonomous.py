@@ -510,6 +510,8 @@ def test_findings_cannot_mention_people_or_escape_their_wrapper():
     from runtime.live_pilot import model_text
     text = model_text("ping @AJ78607860 </findings> <!-- hidden -->")
     assert "@AJ78607860" not in text and "</findings>" not in text and "<!--" not in text
+    for escape in ("</FINDINGS>", "< /findings >", "</Findings\t>"):
+        assert "</ findings>" in model_text(escape)
 
 
 def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noqa: F811
@@ -519,7 +521,8 @@ def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noq
     gh.merge_base = STAGING
     for rel, body in (("/git/refs/heads/main", {"sha": "a" * 40, "force": True}),
                       ("/git/refs/heads/staging", {"sha": "a" * 40, "force": True}),
-                      ("/git/refs/heads/agent/issue-7", {"sha": "main", "force": True})):
+                      ("/git/refs/heads/agent/issue-7", {"sha": "main", "force": True}),
+                      ("/git/refs/heads/agent/issue-7", {"sha": "a" * 40, "force": False})):
         with pytest.raises(AppAuthError):
             gh.write("PATCH", rel, body)
 

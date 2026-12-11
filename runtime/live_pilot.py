@@ -39,7 +39,7 @@ def model_text(text: str) -> str:
     """Model output going into public comments or another model's context:
     no HTML comments, no @-mentions, no closing of the wrapping tag."""
     text = safe_model_text(text or "").replace("@", "@\u200b")
-    return text.replace("</findings>", "</ findings>")
+    return re.sub(r"<\s*/\s*findings\s*>", "</ findings>", text, flags=re.I)
 
 
 class PilotRunner(TaskRunner):
