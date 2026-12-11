@@ -25,6 +25,7 @@ import math
 import os
 import re
 import sys
+import time
 
 from .budget import Budget, BudgetPolicy, BudgetRefused
 from .github_app import AppAuthError, GitHubApp, verify_readonly
@@ -479,6 +480,26 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     return report
 
 
+def transient(exc: BaseException) -> bool:
+    """A GitHub outage or rate limit, or a network failure: worth retrying."""
+    import re
+
+    return isinstance(exc, OSError) or bool(
+        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)))
+
+
+def discover_with_retry(find, sleep=None, waits=(5, 20)):
+    """Discovery is read-only and free, so a transient failure is retried in
+    the run a bounded number of times before it is reported."""
+    for wait in (*waits, None):
+        try:
+            return find()
+        except Exception as exc:
+            if wait is None or not transient(exc):
+                raise
+            (sleep or time.sleep)(wait)
+
+
 def cmd_run(args) -> int:
     """Autonomous execution. ``--discover`` lists eligible work (free, read-only);
     ``--issue N`` advances one task with the three-vendor cycle (paid)."""
@@ -498,7 +519,8 @@ def cmd_run(args) -> int:
             reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
             reader.repo, reader.base = repo, reader.repo_path(repo)
             try:
-                out.update(discover(reader, set(control["trusted_ids"]), stopped=_env_stop()))
+                out.update(discover_with_retry(
+                    lambda: discover(reader, set(control["trusted_ids"]), stopped=_env_stop())))
                 # Elastic: as many teams as the queue needs, within the ceiling
                 # and what the weekly budget can reserve. Nothing runs when idle.
                 from .workforce import plan
@@ -508,8 +530,16 @@ def cmd_run(args) -> int:
                 if out["tasks"] and not out["workforce"]["teams"]:
                     out["deferred_for_budget"], out["tasks"] = out["tasks"], []
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
+                if transient(exc):
+                    # Still failing after the in-run retries: say so, so the
+                    # workflow schedules one bounded requeue instead of stalling.
+                    _emit({**out, "error": str(exc)[:120], "transient": True})
+                    return 3
                 _emit({**out, "error": str(exc)[:120]})
                 return 2
+            except OSError as exc:  # a network failure reaching GitHub
+                _emit({**out, "error": type(exc).__name__, "transient": True})
+                return 3
             except Exception as exc:  # report the type only
                 _emit({**out, "error": type(exc).__name__})
                 return 2

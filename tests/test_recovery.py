@@ -265,3 +265,45 @@ def test_discovery_sends_runtime_paused_tasks_and_retired_prs_to_the_work_job():
     assert out["skipped"] == {"2": "held", "3": "held", "4": "held"}
     gh.events[61] = [{"event": "closed", "actor": person}]
     assert discover(gh, {TRUSTED})["skipped"]["5"] == "PR closed by a maintainer"
+
+
+# -- discovery outages -------------------------------------------------------------
+
+def test_transient_discovery_failures_are_retried_then_requeued_not_stalled(monkeypatch, capsys):
+    import json as _json
+    from pathlib import Path
+
+    import runtime.autonomous as autonomous
+    from runtime.__main__ import discover_with_retry, main
+
+    calls, waits = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise AppAuthError("GitHub GET returned HTTP 502")
+        return {"tasks": [7]}
+    assert discover_with_retry(flaky, sleep=waits.append) == {"tasks": [7]} and waits == [5, 20]
+
+    def denied():
+        calls.append(1)
+        raise AppAuthError("GitHub GET returned HTTP 403")
+    calls.clear()
+    with pytest.raises(AppAuthError):
+        discover_with_retry(denied, sleep=waits.append)
+    assert len(calls) == 1  # not transient: no retry
+
+    def down(*_args, **_kwargs):
+        raise AppAuthError("GitHub GET returned HTTP 503")
+    monkeypatch.setattr(autonomous, "discover", down)
+    monkeypatch.setattr("runtime.__main__.time.sleep", lambda _: None)
+    monkeypatch.setenv("LEDGERSLAB", _json.dumps({"on": True, "trusted_ids": [503]}))
+    monkeypatch.setenv("LEDGERSLAB_REPOSITORY", REPO)
+    monkeypatch.delenv("LEDGERSLAB_STOP", raising=False)
+    assert main(["--state", ":memory:", "run", "--discover"]) == 3
+    assert '"transient": true' in capsys.readouterr().out
+    # The workflow turns exit 3 into an empty queue plus one bounded requeue.
+    text = Path(".github/workflows/ledgerslab.yml").read_text()
+    assert 'if [ "$code" = 3 ]' in text and "transient=1" in text
+    requeue = text.split("\n  requeue:\n", 1)[1]
+    assert "needs.discover.outputs.transient == '1'" in requeue and "!cancelled()" in requeue
