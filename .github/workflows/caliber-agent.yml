@@ -26,8 +26,10 @@ defaults:
   run:
     shell: bash
 
+# Shared with caliber-readonly's paid job: both reserve spend against the
+# same usage ledger (cache prefix `ledger-`), so they must never overlap.
 concurrency:
-  group: caliber-agent
+  group: caliber-paid-ledger
   cancel-in-progress: false
 
 jobs:
