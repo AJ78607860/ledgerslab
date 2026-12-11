@@ -143,13 +143,52 @@ def test_autonomous_runs_only_from_the_autonomous_workflow_on_main():
         verify_workflow_context({**env, "GITHUB_EVENT_NAME": "schedule"}, REPO)
 
 
+class Unattended(Gates):
+    def __init__(self, policy, listed=None):
+        super().__init__()
+        self.environment = {"can_admins_bypass": False, "protection_rules": [],
+                            "deployment_branch_policy": policy}
+        self.listed = listed
+
+    def get(self, path):
+        if path.endswith("/deployment-branch-policies?per_page=100"):
+            if self.listed is None:
+                raise AppAuthError("GitHub GET returned HTTP 403")
+            return {"branch_policies": self.listed}
+        return super().get(path)
+
+
+MAIN_ONLY = {"protected_branches": False, "custom_branch_policies": True}
+
+
+@pytest.mark.parametrize("policy, listed, ok", [
+    ({"protected_branches": True, "custom_branch_policies": False}, None, True),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "branch"}], True),
+    (None, None, False),
+    (MAIN_ONLY, None, False),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "branch"}, {"name": "agent/*", "type": "branch"}], False),
+    (MAIN_ONLY, [{"name": "*", "type": "branch"}], False),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "tag"}], False),
+])
+def test_unattended_runs_require_the_environment_to_deploy_only_from_the_base_branch(
+        policy, listed, ok):
+    gh = Unattended(policy, listed)
+    if ok:
+        verify_github_gates(gh, PROJECT, per_run_approval=False)
+    else:
+        with pytest.raises(AppAuthError, match="deploy only from"):
+            verify_github_gates(gh, PROJECT, per_run_approval=False)
+    gh.environment["can_admins_bypass"] = True
+    with pytest.raises(AppAuthError):
+        verify_github_gates(gh, PROJECT, per_run_approval=False)
+
+
 def test_autonomous_mode_keeps_the_human_merge_gate_without_per_run_approval():
-    unattended = Gates()
-    unattended.environment["protection_rules"] = []
+    unattended = Unattended({"protected_branches": True, "custom_branch_policies": False})
     verify_github_gates(unattended, PROJECT, per_run_approval=False)
     with pytest.raises(AppAuthError, match="environment approval"):
         verify_github_gates(unattended, PROJECT)
-    unsafe = Gates()
+    unsafe = Unattended({"protected_branches": True, "custom_branch_policies": False})
     unsafe.rules[0]["parameters"]["required_approving_review_count"] = 0
     with pytest.raises(AppAuthError, match="human approval"):
         verify_github_gates(unsafe, PROJECT, per_run_approval=False)
@@ -228,6 +267,11 @@ def test_failed_stages_retry_within_bound_then_hand_to_a_human():
     def outage():
         raise AppAuthError("GitHub GET returned HTTP 502")
     assert "needs_human" not in _advance_autonomously(gh, outage, 7) and gh.writes == []
+
+    def revoked():
+        raise AppAuthError("GitHub POST returned HTTP 403")
+    assert _advance_autonomously(gh, revoked, 7)["needs_human"] is True
+    gh.writes.clear()
     out = _advance_autonomously(gh, stuck, 7)
     assert out["needs_human"] is True
     assert gh.writes[0] == ("/issues/7/labels", {"labels": ["needs-human"]})

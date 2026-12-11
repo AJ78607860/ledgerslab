@@ -76,16 +76,23 @@ Add `hold` to an issue or its PR to pause just that task.
 
 The per-run environment approval of the manual pilot is the one gate removed:
 the switch, the provider's spending cap, the stops and the human merge replace it.
+Each run verifies that the paid environment deploys only from `main` and that
+administrators cannot bypass it.
 
 ## Switching on
 
 1. Merge the pull request that adds this page.
-2. In Settings → Environments → `ledgerslab-paid-dispatch`, remove **Required
-   reviewers** and keep the deployment branch limited to `main`. Without
-   this, every task still runs but waits for someone to approve it.
+2. In Settings → Environments → `ledgerslab-paid-dispatch`, first make sure
+   **Deployment branches and tags** allows only `main` (or only protected
+   branches) and administrators cannot bypass, then remove **Required
+   reviewers**. Each run checks this and refuses to start otherwise, because
+   with no reviewer that branch rule is what keeps the paid credentials away
+   from any other branch. Until reviewers are removed, every task still runs
+   but waits for someone to approve it.
 3. Create the `LEDGERSLAB` variable shown above.
 4. Label a small issue `agent-task` and `ready`. The run summary of the
    `ledgerslab` workflow in the Actions tab shows the queue and every task's report.
 
-The manual `project-dispatch` workflow still works for a single approved task.
-Do not use it on an issue that is also in the autonomous queue.
+Once required reviewers are removed, the manual `project-dispatch` workflow
+refuses to run, because it still requires per-run approval. That is intended:
+the autonomous workflow replaces it.

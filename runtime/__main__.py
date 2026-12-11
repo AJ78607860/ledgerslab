@@ -380,6 +380,8 @@ def cmd_dispatch(args) -> int:
 def _advance_autonomously(gh, advance, issue: int) -> dict:
     """Retry a failed stage within the journal's attempt bound, then hand the
     task to a human with a visible label instead of retrying forever."""
+    import re
+
     from .github_app import AppAuthError
     from .handover import MAX_ATTEMPTS
     report: dict = {}
@@ -391,7 +393,7 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     except AppAuthError as exc:
         # Runtime-generated reasons only; never model or issue text.
         report = {**report, "error": str(exc)}
-        if str(exc).startswith("GitHub "):
+        if re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)):
             return report  # a transient API failure: the next wake retries
         report["needs_human"] = True
         try:
