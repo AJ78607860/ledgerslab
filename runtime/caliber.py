@@ -185,6 +185,9 @@ class TaskRunner:
         self.gh, self.providers, self.store = gh, providers, store
         self.app_login, self.clone_url, self.max_steps = app_login, clone_url, max_steps
         self.events: list[dict] = []
+        # Spend is attributed to this key when set: a task's sub-lanes (competing
+        # entrants) share the parent task's budget and administrator limits.
+        self.budget_key: str | None = None
 
     def _ws(self, branch: str) -> Workspace:
         ws = Workspace.clone(self.clone_url, branch, self.gh.git_auth_header(),
@@ -257,7 +260,7 @@ class TaskRunner:
             else:
                 diff = ""
             agent = Agent(provider, ws, self._test_command(ws), self.max_steps,
-                          task_key=job.key)
+                          task_key=self.budget_key or job.key)
             version = hashlib.sha256(agent.system(mode).encode()).hexdigest()[:16]
             self.store._tx(lambda db: db.execute(
                 "UPDATE worker_runs SET prompt_version=? WHERE id=?", (version, run_id)))

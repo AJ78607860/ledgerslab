@@ -388,9 +388,12 @@ class WriteClient(InstallationClient):
         if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
                                  or body.get("title") != "Ledger's Lab collective memory"):
             raise AppAuthError("agents may only open the collective-memory issue")
-        if rel == "/git/refs" and (not self.merge_base
-                                   or body.get("ref") != f"refs/heads/{self.merge_base}"):
-            raise AppAuthError("agents may only create the staging branch")
+        if rel == "/git/refs" and (not self.merge_base or (
+                body.get("ref") != f"refs/heads/{self.merge_base}"
+                and not (re.fullmatch(r"refs/heads/agent/issue-\d+", str(body.get("ref")))
+                         and re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))))):
+            # Staging, or a task branch placed at a competition's signed winner.
+            raise AppAuthError("agents may only create the staging branch or a task branch")
         headers = {"Authorization": f"token {self._token}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",

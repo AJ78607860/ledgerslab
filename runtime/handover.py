@@ -62,11 +62,18 @@ def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
 
 
 class Journal:
-    def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes):
+    """Signed records on the issue. ``lane`` separates the records of one
+    competing entrant (see ``compete.py``) from the task's main cycle: each
+    journal reads only its own lane, and the main journal has none."""
+
+    def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes,
+                 lane: str | None = None):
         if len(secret) < 32:
             raise ValueError("pilot handover signing secret must be at least 32 bytes")
-        self.gh, self.login, self.secret = gh, login, secret
+        self.gh, self.login, self.secret, self.lane = gh, login, secret, lane
         self.context = {"repo": gh.repo.lower(), "issue": issue, "digest": digest}
+        if lane is not None:
+            self.context["lane"] = lane
         self.path = f"/issues/{issue}/comments"
 
     def _mac(self, payload: bytes) -> str:
@@ -97,7 +104,8 @@ class Journal:
                 if not hmac.compare_digest(signature, self._mac(payload)):
                     continue
                 data = json.loads(payload)
-                if any(data.get(key) != value for key, value in self.context.items()):
+                if (any(data.get(key) != value for key, value in self.context.items())
+                        or data.get("lane") != self.lane):
                     continue
                 records.append(data)
             if len(comments) < 100:
@@ -152,12 +160,17 @@ class Handover:
         # fresh start. None of them may review it.
         self.builders: set[str] = set()
         self.spent_usd = 0.0  # signed stage costs so far, across every run
+        self.competition: dict | None = None  # the signed result of a competition, if any
+        self.compete_usd = 0.0  # what both competing entrants and their judge cost
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
         for event in records:
             stage = event["stage"]
             if event.get("action") == "recruit":
                 self._recruit(event)
+                continue
+            if event.get("action") == "compete":
+                self._compete(event)
                 continue
             if event.get("action") == "failover":
                 self._failover(event)
@@ -231,7 +244,26 @@ class Handover:
         before there is one, so the task budget never undercounts them."""
         unsettled = max(0, self._starts - self._settled)
         average = self.spent_usd / self._settled if self._settled else UNSETTLED_STAGE_USD
-        return self.spent_usd + unsettled * max(average, UNSETTLED_STAGE_USD)
+        return (self.compete_usd + self.spent_usd
+                + unsettled * max(average, UNSETTLED_STAGE_USD))
+
+    def _compete(self, event: dict) -> None:
+        """A competition's winner enters the cycle as its builder: its signed
+        build, with test evidence, becomes the head, and the next stage is
+        the first independent review. Only as the task's first record."""
+        if (self.competition is not None or self.head is not None or self.round
+                or self.recruits or self.failovers or self.failures or self.stage != READY
+                or any(self.attempts[stage] for stage in STAGES)
+                or not SHA.fullmatch(event.get("result") or "")
+                or event.get("tests_passed") is not True
+                or not event.get("vendor") or not event.get("peer")):
+            raise AppAuthError("pilot journal contains an unexpected competition result")
+        self.compete_usd = _usd(event)
+        self.competition = event
+        self._builder = event["vendor"]
+        self.head = event["result"]
+        self.touches.append((event["peer"], event["vendor"], READY))
+        self.stage = STAGES[STAGES.index(READY) + 1]
 
     @property
     def stalled(self) -> bool:
@@ -337,6 +369,8 @@ class Handover:
 
     @property
     def builder(self) -> str | None:
+        """The recruited builder's vendor, or None for the team's usual builder."""
+        return self._builder
         """The recruited or failed-over builder's vendor, or None for the
         team's usual builder."""
         return self._builder
