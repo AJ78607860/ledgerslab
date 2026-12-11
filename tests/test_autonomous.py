@@ -15,6 +15,7 @@ from runtime.live_pilot import STAGING, PilotRunner, advance_pilot, ensure_stagi
 from runtime.pilot_gates import verify_github_gates, verify_workflow_context
 from runtime.store import Store
 from tests.test_caliber_agent import FakeRepoAPI, LOGIN, REPO, git, remote, team, writer  # noqa: F401
+from tests.fake_github import red_team_turn, reply
 from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, Gates, issue
 
 TRUSTED = 503
@@ -206,6 +207,11 @@ class Model:
 
     def __call__(self, method, url, headers, body, timeout):
         building = "You are the builder" in body.decode()
+        attack = red_team_turn(body.decode())
+        if attack is not None:
+            if "RESULT:" not in body.decode():
+                self.roles.append((self.vendor, "redteam"))
+            return reply(self.vendor, self.style, attack)
         if self.turn == 0:
             self.roles.append((self.vendor, "build" if building else "review"))
         actions = ([{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"},
@@ -271,10 +277,12 @@ def test_autonomous_cycle_rotates_builder_writes_beyond_docs_and_requests_review
         remote, monkeypatch):  # noqa: F811
     api = FakeRepoAPI(remote, checks=CI_GREEN)
     out, roles = cycle(api, remote, monkeypatch, PROJECT)
-    assert out["dispatched"] == 3 and out["ci"] == "success", out
+    assert out["dispatched"] == 4 and out["ci"] == "success", out
     assert out["ready_for_human_approver"] is True and "merged_to_staging" not in out
-    # Issue 7: the second peer builds (7 % 3 == 1), the others review in turn.
-    assert roles == [("anthropic", "build"), ("google", "review"), ("openai", "review")]
+    # Issue 7: the second peer builds (7 % 3 == 1), the others review in turn;
+    # the vendor that wrote nothing attacks the change, then verifies it.
+    assert roles == [("anthropic", "build"), ("google", "review"), ("openai", "redteam"),
+                     ("openai", "review")]
     assert ("POST", "/pulls/100/requested_reviewers") in api.writes
     assert not any(path.endswith("/merge") for _, path in api.writes)
 
@@ -359,6 +367,9 @@ class Scripted:
 
     def __call__(self, method, url, headers, body, timeout):
         self.seen.append((self.vendor, body.decode()))
+        attack = red_team_turn(body.decode())
+        if attack is not None:
+            return reply(self.vendor, self.style, attack)
         text = json.dumps(self.actions.pop(0))
         data = {"model": self.vendor + "/test-model"}
         if self.style:

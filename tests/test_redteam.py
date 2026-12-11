@@ -1,0 +1,246 @@
+"""The red team: tries to break each change before final verification, and a
+reproduced break blocks the merge."""
+import json
+import subprocess
+import sys
+from dataclasses import replace
+
+import pytest
+
+from runtime import redteam
+from runtime.budget import Budget
+from runtime.github_app import AppAuthError
+from runtime.handover import Handover, Journal, task_digest
+from runtime.live_pilot import STAGING, PilotRunner, advance_pilot, ensure_staging
+from runtime.store import Store
+from runtime.workspace import Workspace, WorkspaceError
+from tests.fake_github import reply
+from tests.test_autonomous import CI_GREEN, StagingAPI
+from tests.test_caliber_agent import LOGIN, REPO, git, remote, team, writer  # noqa: F401
+from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, issue
+
+A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+ATTACK = {"tests/redteam/test_edge.py": "def test_edge():\n    assert False\n"}
+TESTS = {"action": "run_tests"}
+PASSED = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+BREAKS = "import runtime.notes as n\n\n\ndef test_value_is_two():\n    assert n.X == 2\n"
+HOLDS = "import runtime.notes as n\n\n\ndef test_value_is_int():\n    assert isinstance(n.X, int)\n"
+
+
+class Scripted:
+    """Replays a fixed queue of actions per vendor, the red team included."""
+
+    def __init__(self, vendor, openai_style, actions, seen):
+        self.vendor, self.style, self.actions, self.seen = vendor, openai_style, actions, seen
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.seen.append((self.vendor, body.decode()))
+        return reply(self.vendor, self.style, self.actions.pop(0))
+
+
+def build(value):
+    return [{"action": "write", "path": "runtime/notes.py", "content": f"X = {value}\n"},
+            TESTS, {"action": "finish", "summary": "Done"}]
+
+
+def attack(content, verdict):
+    return [{"action": "write", "path": "tests/redteam/test_attack.py", "content": content},
+            {"action": "verdict", "verdict": verdict, "summary": "X must be 2 per the task"}]
+
+
+def setup(remote, scripts):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store, seen = Store(), []
+    providers = team(Budget(store, None, enabled=True, env={}))
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None)
+    return api, advance, seen
+
+
+def journal(api):
+    return Journal(writer(api), 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+
+
+@pytest.fixture
+def notes(monkeypatch):
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+
+
+def test_a_reproduced_break_blocks_the_merge_until_the_builder_fixes_it(remote, notes):  # noqa: F811
+    # Issue 7: anthropic builds, google reviews, openai (who wrote nothing)
+    # attacks and then verifies.
+    scripts = {"anthropic": build(1) + build(2),
+               "google": [TESTS, PASSED] * 2,
+               "openai": attack(BREAKS, "broken") + attack(HOLDS, "held") + [TESTS, PASSED]}
+    api, advance, seen = setup(remote, scripts)
+    out = advance()
+    assert out["stage_failed"] == "redteam" and not api.prs[100]["merged_at"], out
+    assert "merged_to_staging" not in out
+    broke = api.comments[100][-1]["body"]
+    assert "broke" in broke and "merge is blocked" in broke and "test_attack.py" in broke
+    rejected = [r for r in journal(api) if r.get("action") == "rejected"]
+    assert rejected[0]["stage"] == "redteam" and rejected[0]["attack"] == {
+        "tests/redteam/test_attack.py": BREAKS}
+    assert rejected[0]["usd"] > 0  # the red team's spend is charged to the task
+    # The attack never reached the branch: the red team does not push.
+    assert "tests/redteam" not in git("ls-tree", "-r", "--name-only", "agent/issue-7",
+                                      cwd=api.bare)
+
+    out = advance()
+    assert out["merged_to_staging"] is True and out["round"] == 2, out
+    assert out["merge_checks"]["red_team_could_not_break_head"] is True
+    assert all(not queue for queue in scripts.values())  # every scripted step was used
+    revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
+    assert revision and "RED-TEAM TESTS" in revision[0] and "test_value_is_two" in revision[0]
+    replays = [e for e in out["agent_events"] if e.get("status") == "replay"]
+    assert replays == [{"stage": "redteam", "status": "replay", "redteam": "held"}]
+    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+
+
+def test_an_earlier_break_is_replayed_first_and_blocks_without_a_model_call(remote, notes):  # noqa: F811
+    scripts = {"anthropic": build(1) + build(3),
+               "google": [TESTS, PASSED] * 2,
+               "openai": attack(BREAKS, "broken")}
+    api, advance, seen = setup(remote, scripts)
+    assert advance()["stage_failed"] == "redteam"
+    calls = sum(vendor == "openai" for vendor, _ in seen)
+    out = advance()  # the builder's revision (X = 3) still fails the earlier test
+    assert out["stage_failed"] == "redteam", out
+    assert sum(vendor == "openai" for vendor, _ in seen) == calls  # no paid red-team call
+    assert "again with an earlier test" in api.comments[100][-1]["body"]
+    rejected = [r for r in journal(api) if r.get("action") == "rejected"]
+    assert [r["stage"] for r in rejected] == ["redteam", "redteam"] and rejected[1]["usd"] == 0
+    assert all(not queue for queue in scripts.values())
+
+
+def test_a_claimed_break_that_does_not_reproduce_is_not_a_break(remote, notes):  # noqa: F811
+    scripts = {"anthropic": build(2), "google": [TESTS, PASSED],
+               "openai": attack(HOLDS, "broken") + [TESTS, PASSED]}
+    api, advance, _ = setup(remote, scripts)
+    out = advance()
+    assert out["merged_to_staging"] is True, out
+    passed = [r for r in journal(api) if r.get("stage") == "redteam" and r["action"] == "passed"]
+    assert passed[0]["redteam"] == "held"
+    assert any("could not break" in r["body"] for r in api.reviews[100])
+
+
+# -- the runtime's reproduction ------------------------------------------------
+
+@pytest.fixture
+def ws(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    subprocess.run("git init -q && echo x > a.txt && git add a.txt && git -c user.name=t "
+                   "-c user.email=t@t commit -qm init", shell=True, cwd=root, check=True)
+    return Workspace(root)
+
+
+def test_only_new_test_files_under_tests_redteam_can_be_written_or_run(ws):
+    for path in ("tests/test_x.py", "tests/redteam/x.py", "tests/redteam/../../a.txt",
+                 "runtime/live_pilot.py", ".github/workflows/x.yml", "tests/redteam/test_x.txt"):
+        with pytest.raises(WorkspaceError):
+            redteam.write(ws, path, "def test_x(): pass\n")
+    with pytest.raises(WorkspaceError, match="no attack"):
+        redteam.collect(ws)
+    redteam.write(ws, "tests/redteam/test_x.py", "def test_x():\n    assert True\n")
+    assert redteam.collect(ws) == {"tests/redteam/test_x.py": "def test_x():\n    assert True\n"}
+    (ws.root / "a.txt").write_text("changed")  # anything else in the checkout: refused
+    with pytest.raises(WorkspaceError, match="only add new test files"):
+        redteam.collect(ws)
+
+
+def test_the_runtime_counts_a_break_only_when_it_fails_twice(ws, tmp_path):
+    def verdict(text):
+        path = f"tests/redteam/test_{abs(hash(text)) % 10**6}.py"
+        redteam.write(ws, path, text)
+        return redteam.reproduce(ws, [path])[0]
+    assert verdict("def test_ok():\n    assert 1 == 1\n") == "held"
+    assert verdict("def test_bad():\n    assert 1 == 2\n") == "broken"
+    assert verdict("def test_syntax(:\n") == "invalid"  # not collected: no break
+    assert verdict("x = 1\n") == "invalid"  # no tests at all
+    flag = tmp_path / "flag"
+    flaky = (f"from pathlib import Path\n\n\ndef test_flaky():\n    p = Path({str(flag)!r})\n"
+             "    first = not p.exists()\n    p.write_text('x')\n    assert not first\n")
+    assert verdict(flaky) == "flaky"
+
+
+# -- the signed journal --------------------------------------------------------
+
+def _start(stage, vendor, head, attempt=1):
+    return {"action": "start", "stage": stage, "head": head, "attempt": attempt,
+            "vendor": vendor, "peer": f"peer-{vendor}"}
+
+
+def _pass(stage, vendor, head, result, **extra):
+    return {**_start(stage, vendor, head), "action": "passed", "result": result,
+            "tests_passed": True, "usd": 0.5, **extra}
+
+
+def _through_review():
+    return [_start("ready", "a", None), _pass("ready", "a", None, A),
+            _start("review:1", "b", A), _pass("review:1", "b", A, B)]
+
+
+def test_the_red_team_comes_after_review_and_before_verification():
+    h = Handover(_through_review())
+    assert h.stage == "redteam" and h.excluded("redteam") == {"a", "b"}
+    with pytest.raises(AppAuthError, match="independence"):
+        Handover(_through_review() + [_start("redteam", "a", B)])  # the builder may not attack
+    with pytest.raises(AppAuthError, match="involved vendor"):
+        h.next_intent("b", "peer-b")  # nor the reviewer who edited it
+    records = _through_review() + [_start("redteam", "c", B),
+                                   _pass("redteam", "c", B, B, redteam="held")]
+    h = Handover(records)
+    # It wrote nothing, so the same vendor still verifies the exact head it attacked.
+    assert h.stage == "review:2" and h.redteam_head == B and h.next_intent("c", "peer-c")
+    h = Handover(records + [_start("review:2", "c", B), _pass("review:2", "c", B, B)])
+    assert h.stage == "awaiting:ci" and h.charged_usd == 2.0  # red team charged to the task
+
+
+def test_the_red_team_cannot_change_the_head_or_break_without_its_tests():
+    with pytest.raises(AppAuthError):
+        Handover(_through_review() + [_start("redteam", "c", B),
+                                      _pass("redteam", "c", B, C, redteam="held")])
+    with pytest.raises(AppAuthError, match="test evidence"):
+        Handover(_through_review() + [_start("redteam", "c", B),
+                                      _pass("redteam", "c", B, B, redteam="broken")])
+    broke = {**_start("redteam", "c", B), "action": "rejected", "findings": "x", "usd": 0.4}
+    with pytest.raises(AppAuthError, match="lacks its tests"):
+        Handover(_through_review() + [_start("redteam", "c", B), broke])
+    with pytest.raises(AppAuthError, match="lacks its tests"):
+        Handover(_through_review() + [_start("redteam", "c", B),
+                                      {**broke, "attack": {"runtime/x.py": "boom"}}])
+    h = Handover(_through_review() + [_start("redteam", "c", B), {**broke, "attack": ATTACK}])
+    # A break is a rejection: the change goes back to its builder with the tests.
+    assert h.stage == "ready" and h.round == 1 and h.attacks == [ATTACK] and h.head == B
+
+
+def test_a_journal_signed_before_the_red_team_still_gets_one_before_ci():
+    legacy = _through_review() + [_start("review:2", "c", B), _pass("review:2", "c", B, B)]
+    h = Handover(legacy)
+    assert h.stage == "redteam" and h.excluded("redteam") == {"a", "b"}
+    assert [t[2] for t in h.store_touches()] == ["ready", "review:1"]
+    h = Handover(legacy + [_start("redteam", "c", B), _pass("redteam", "c", B, B, redteam="held")])
+    assert h.stage == "awaiting:ci"  # verified at this head already; not verified twice
+
+
+def test_valid_attacks_are_small_and_scoped():
+    assert redteam.valid_attack(ATTACK)
+    assert not redteam.valid_attack({})
+    assert not redteam.valid_attack({"tests/redteam/test_x.py": "x" * 9000})
+    assert not redteam.valid_attack({f"tests/redteam/test_{i}.py": "" for i in range(6)})
+    assert not redteam.valid_attack({"tests/test_x.py": ""})
+    assert json.loads(json.dumps(ATTACK)) == ATTACK

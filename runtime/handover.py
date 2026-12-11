@@ -9,9 +9,13 @@ import json
 import re
 
 from .github_app import AppAuthError
-from .store import AWAITING_CI, READY, REVIEW1, REVIEW2
+from .redteam import NOT_BROKEN, valid_attack
+from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
 
-STAGES = (READY, REVIEW1, REVIEW2)
+# Build, independent review, red team, final verification. The red team adds
+# no commit, so the verifier still checks the exact head the red team attacked.
+STAGES = (READY, REVIEW1, REDTEAM, REVIEW2)
+AUTHOR_STAGES = (READY, REVIEW1)  # the stages that write the change
 SHA = re.compile(r"[0-9a-f]{40}")
 AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
@@ -137,6 +141,9 @@ class Handover:
         self.recruits: list[str] = []  # vendors recruited as builder, in order
         self.exhausted = False  # rejected because every allowed round was used
         self.discarded = None  # set by a recruitment: the head it replaced
+        self.attacks: list[dict] = []  # red-team tests that broke a version, oldest first
+        self.redteam_head = None  # the head the red team last failed to break
+        self.verified_head = None  # the head the final verifier last passed
         self.spent_usd = 0.0  # signed stage costs so far, across every run
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
@@ -145,6 +152,11 @@ class Handover:
             if event.get("action") == "recruit":
                 self._recruit(event)
                 continue
+            if (stage == REVIEW2 and self.stage == REDTEAM and not self.attempts[REDTEAM]
+                    and not self.rejected):
+                # Journals signed before the red team existed went straight to
+                # verification; their red team runs after it, at the same head.
+                self.stage = REVIEW2
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
             attempts = self.attempts[stage]
@@ -154,7 +166,7 @@ class Handover:
                         or event["head"] != self.head
                         or not event["vendor"] or not event["peer"]
                         or (attempts and event["vendor"] != attempts[-1]["vendor"])
-                        or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
+                        or event["vendor"] in self.excluded(stage)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
                 self._starts += 1
@@ -170,6 +182,10 @@ class Handover:
                 self.spent_usd += _usd(event)
                 self._settled += 1
                 findings = str(event.get("findings") or "")[:MAX_FINDINGS]
+                if stage == REDTEAM:
+                    if not valid_attack(event.get("attack")):
+                        raise AppAuthError("pilot red-team break lacks its tests")
+                    self.attacks.append(event["attack"])
                 self.history.append({"stage": stage, "vendor": event["vendor"],
                                      "findings": findings})
                 if stage == READY or self.round + 1 >= self.round_limit:
@@ -185,13 +201,28 @@ class Handover:
                 self.spent_usd += _usd(event)
                 self._settled += 1
                 result = event["result"]
-                if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
+                if (not SHA.fullmatch(result or "")
+                        or (event.get("redteam") not in NOT_BROKEN if stage == REDTEAM
+                            else event["tests_passed"] is not True)
                         or (stage == REVIEW2 and result != self.head)):
                     raise AppAuthError("pilot handoff lacks exact-head test evidence")
+                if stage == REDTEAM and result != self.head:
+                    raise AppAuthError("pilot red team changed the head")
                 self.head = result
-                self.touches.append((event["peer"], event["vendor"], stage))
+                if stage == REDTEAM:
+                    # Not a touch: the red team writes nothing into the change,
+                    # so its vendor may still verify. It may never have authored.
+                    self.redteam_head = result
+                else:
+                    self.touches.append((event["peer"], event["vendor"], stage))
+                if stage == REVIEW2:
+                    self.verified_head = result
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
+                if self.stage == REVIEW2 and self.verified_head == self.head:
+                    self.stage = AWAITING_CI  # a legacy journal: verified before the red team
+                if self.stage == AWAITING_CI and self.redteam_head != self.head:
+                    self.stage = REDTEAM  # never to CI without a red team at this head
             else:
                 raise AppAuthError("pilot journal contains an unexpected event")
 
@@ -234,6 +265,18 @@ class Handover:
         self.touches = []
         self.attempts = {s: [] for s in STAGES}
 
+    def excluded(self, stage: str) -> set[str]:
+        """Vendors that may not take ``stage``: anyone involved so far, and for
+        the red team anyone who wrote the change (a legacy verifier may attack)."""
+        return {vendor for _, vendor, st in self.touches
+                if stage != REDTEAM or st in AUTHOR_STAGES}
+
+    def store_touches(self) -> list[tuple[str, str, str]]:
+        """Touches as the lease queue should see them for the current stage."""
+        if self.stage == REDTEAM:
+            return [t for t in self.touches if t[2] in AUTHOR_STAGES]
+        return list(self.touches)
+
     @property
     def builder(self) -> str | None:
         """The recruited builder's vendor, or None for the team's usual builder."""
@@ -244,7 +287,7 @@ class Handover:
         if self.rejected or len(attempts) >= MAX_ATTEMPTS:
             raise AppAuthError("pilot requires human intervention after rejection or retry limit")
         assigned = attempts[-1]["vendor"] if attempts else None
-        if (assigned and vendor != assigned) or vendor in {v for _, v, _ in self.touches}:
+        if (assigned and vendor != assigned) or vendor in self.excluded(self.stage):
             raise AppAuthError("pilot cannot reassign a review to an involved vendor")
         return {"action": "start", "stage": self.stage, "head": self.head,
                 "attempt": len(attempts) + 1, "vendor": vendor, "peer": peer}

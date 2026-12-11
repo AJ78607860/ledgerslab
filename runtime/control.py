@@ -41,7 +41,10 @@ from datetime import datetime, timedelta, timezone
 from .budget import BudgetRefused
 
 FUNCTIONS = ("build", "improve", "verify")
-FUNCTION_OF_STAGE = {"ready": "build", "review:1": "improve", "review:2": "verify"}
+# The red team is a read-only check before verification: switches and budgets
+# on function:verify cover it too.
+FUNCTION_OF_STAGE = {"ready": "build", "review:1": "improve", "redteam": "verify",
+                     "review:2": "verify"}
 WINDOWS = ("hour", "day", "week", "month")
 SCOPE = re.compile(r"(overall|provider:[\w.-]{1,60}|model:[\w./:@+-]{1,200}|project:[\w.-]{1,60}"
                    r"|agent:[\w.:-]{1,80}|function:(?:build|improve|verify))")

@@ -31,7 +31,7 @@ import random
 import re
 
 from .handover import MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
-from .store import AWAITING_CI, READY
+from .store import AWAITING_CI, READY, REDTEAM
 
 AGENTS_PER_TEAM = 3
 MAX_TEAMS = 16            # 48 agents; GitHub's concurrent-job limit is the outer bound
@@ -139,7 +139,7 @@ def synthetic_skill(seed: int = 7) -> dict:
 
 def vendor_next(h, team, first):
     builder = h.builder or first
-    used = {v for _, v, _ in h.touches}
+    used = h.excluded(h.stage)
     return next(v for v in [builder] + [v for v in team if v != builder] if v not in used)
 
 
@@ -175,6 +175,15 @@ def _run_task(task, team, skill, cost, elastic, rng, budget) -> dict:
             defects = sum(1 for _ in range(defects) if rng.random() >= p)
             head = _sha(task["id"], len(records))
             records.append({**intent, "action": "passed", "result": head, "tests_passed": True})
+        elif h.stage == REDTEAM:
+            # The red team breaks half of what slipped past the reviewer.
+            if defects and rng.random() < 0.5:
+                records.append({**intent, "action": "rejected", "tests_passed": False,
+                                "findings": f"{defects} defect(s)",
+                                "attack": {"tests/redteam/test_edge.py": "def test_edge(): ..."}})
+            else:
+                records.append({**intent, "action": "passed", "result": head,
+                                "tests_passed": True, "redteam": "held"})
         elif defects and rng.random() < 0.95:  # an independent reviewer finds it
             records.append({**intent, "action": "rejected", "findings": f"{defects} defect(s)"})
         else:

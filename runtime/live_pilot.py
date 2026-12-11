@@ -12,8 +12,10 @@ from .budget import BudgetPolicy
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
+from . import redteam
 from .handover import MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal, approved_issue
-from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
+from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW2
+from .workspace import WorkspaceError
 
 STAGING = "staging"
 BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
@@ -52,6 +54,7 @@ class PilotRunner(TaskRunner):
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
     rounds: int = 1
+    attacks: list = []  # red-team tests that broke earlier versions (signed)
     sleep = staticmethod(time.sleep)
     revision_branch: str | None = None
 
@@ -77,6 +80,8 @@ class PilotRunner(TaskRunner):
                           "Fix every valid finding on this branch, stay within the task's scope, "
                           "run the tests, then finish." if mode == "build" else
                           "Check that these findings are resolved, as well as the task itself."))
+            if mode == "build" and self.attacks:
+                brief += "\n\n" + model_text(redteam.brief(self.attacks))
         if (ws.root / BIBLE).is_file():
             brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
                       "Read the relevant part if the task touches product direction.")
@@ -88,10 +93,82 @@ class PilotRunner(TaskRunner):
                 or (job and not self.store.owns_lease(job.key, job.peer_id, job.fence))):
             raise AppAuthError("pilot task stopped, held or lease expired")
 
+    def _run_stage(self, provider, task, job):
+        if job.stage == REDTEAM and self.attacks:
+            replayed = self._replay(task, job, provider)
+            if replayed is not None:
+                return replayed  # an earlier break still reproduces: no model call
+        return super()._run_stage(provider, task, job)
+
+    def _replay(self, task, job, provider):
+        """Re-run every earlier red-team break against the revised head."""
+        ws = None
+        try:
+            ws = self._ws(task.branch)
+            if ws.head() != job.head_sha:
+                return Result(ERROR, summary="head moved")
+            for attack, paths in redteam.place(ws, self.attacks):
+                verdict, output = redteam.reproduce(ws, paths)
+                self.events.append({"stage": REDTEAM, "status": "replay", "redteam": verdict})
+                if verdict == "broken":
+                    return self._break(task, job, provider, attack, output, "", 0.0, replay=True)
+            return None
+        except WorkspaceError as exc:
+            self.events.append({"stage": REDTEAM, "status": "error", "error": type(exc).__name__})
+            return Result(ERROR, summary="red-team replay failed")
+        finally:
+            if ws is not None:
+                ws.remove()
+
+    def _break(self, task, job, provider, attack, output, summary, cost, replay=False):
+        """A reproduced break: signed as a rejection, so the merge is blocked
+        and the change goes back to its builder with the failing tests."""
+        self.check_live(task, job)
+        findings = model_text(redteam.findings(summary, output, attack, replay=replay))
+        self.journal.write({**self.intent, "action": "rejected", "findings": findings[:MAX_FINDINGS],
+                            "attack": attack, "tests_passed": False, "usd": round(cost or 0.0, 6)})
+        if task.pr:
+            self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
+                f"Red team `{provider.vendor}` broke `{job.head_sha}`"
+                f"{' again with an earlier test' if replay else ''}: "
+                f"{len(attack)} test file(s) failed on two runs in the offline sandbox. The merge "
+                "is blocked and the change goes back to its builder, who must make these tests "
+                f"pass.\n\n```\n{findings[-MAX_FINDINGS:].replace('```', '` ` `')}\n```")})
+        return Result(ERROR, summary="the red team broke the change")
+
+    def _publish_redteam(self, task, job, provider, ws, outcome):
+        try:
+            attack = redteam.collect(ws)
+        except WorkspaceError as exc:
+            return Result(ERROR, summary="the red team produced no valid attack")
+        if ws.head() != job.head_sha:
+            raise AppAuthError("red-team checkout differs from the signed head")
+        verdict, output = redteam.reproduce(ws, attack)
+        self.events.append({"stage": REDTEAM, "status": "attack", "redteam": verdict,
+                            "attack_files": len(attack), "claimed": outcome.status})
+        if verdict == "broken":
+            return self._break(task, job, provider, attack, output,
+                               "\n".join(p for p in (outcome.summary, outcome.uncertainty) if p),
+                               outcome.cost_usd)
+        self.check_live(task, job)
+        self.journal.write({**self.intent, "action": "passed", "result": job.head_sha,
+                            "tests_passed": verdict == "held", "redteam": verdict,
+                            "usd": round(outcome.cost_usd or 0.0, 6)})
+        what = {"held": "passed", "flaky": "failed on only one of two runs, so no break is counted",
+                "invalid": "could not be collected or run, so no break is counted"}[verdict]
+        if task.pr:
+            self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
+                "event": "COMMENT", "commit_id": job.head_sha,
+                "body": f"Red team `{provider.vendor}` could not break `{job.head_sha}`: its "
+                        f"{len(attack)} attack test file(s) {what}. Final verification is next."})
+        return Result(PASS, sha=job.head_sha, cost_usd=outcome.cost_usd)
+
     def _publish(self, task, job, provider, ws, outcome):
         self.check_live(task, job)
         if outcome.status in ("failed", "abandoned"):
             return Result(ERROR, summary=outcome.status)
+        if job.stage == REDTEAM:
+            return self._publish_redteam(task, job, provider, ws, outcome)
         if outcome.status == "reject":
             findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
             findings = model_text(findings)[:MAX_FINDINGS]
@@ -218,6 +295,17 @@ def _limit_task(budget, key: str, task_usd: float, signed_usd: float) -> None:
                                         per_task_usd=task_usd - carried)
 
 
+def _gate(gh, store, key, task, project, handoff) -> dict:
+    """The merge gate, plus: the red team attacked this exact head and its
+    attack did not reproduce. A reproduced break never reaches here (it is a
+    signed rejection), so this is a second, independent check."""
+    gate = merge_gate(gh, store, key, task, project)
+    gate["checks"]["red_team_could_not_break_head"] = (
+        handoff.redteam_head is not None and handoff.redteam_head == handoff.head)
+    gate["ready_for_human_approver"] = all(gate["checks"].values())
+    return gate
+
+
 def _team(load_providers, runner, task, rotate: int | None):
     providers = load_providers()
     if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
@@ -301,6 +389,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
+        runner.attacks = handoff.attacks
         current = branch_head(gh, task.branch)
         if (handoff.discarded and current == handoff.discarded and autonomous
                 and runner.staging and not handoff.touches):
@@ -324,7 +413,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.check_live(task)
         if handoff.head:
             runner.draft(task, handoff.head)
-        store.restore(key, handoff.stage, handoff.head, handoff.touches)
+        # The red team leases as the read-only stage it precedes.
+        store.restore(key, REVIEW2 if handoff.stage == REDTEAM else handoff.stage, handoff.head,
+                      handoff.store_touches())
         if handoff.stage == AWAITING_CI:
             store.record_ci(handoff.head, "ledgerslab:tests", "success")
             out["ci"] = wait_for_ci(gh, store, handoff.head, timeout=ci_timeout,
@@ -333,13 +424,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 runner.check_live(task)
                 if branch_head(gh, task.branch) != handoff.head:
                     raise AppAuthError("branch changed during CI")
-                gate = merge_gate(gh, store, key, task, project)
+                gate = _gate(gh, store, key, task, project, handoff)
                 for _ in range(3 if runner.staging else 1):
                     # GitHub computes mergeability lazily: ask again briefly.
                     if gate["checks"]["mergeable"] or not runner.staging:
                         break
                     (sleep or time.sleep)(10)
-                    gate = merge_gate(gh, store, key, task, project)
+                    gate = _gate(gh, store, key, task, project, handoff)
                 out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
                 if out["ready_for_human_approver"] and runner.staging:
@@ -352,7 +443,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             return out
         if not providers:
             providers = _team(load_providers, runner, task, number if autonomous else None)
-        used = {vendor for _, vendor, _ in handoff.touches}
+        used = handoff.excluded(handoff.stage)
         attempts = handoff.attempts[handoff.stage]
         assigned = attempts[-1]["vendor"] if attempts else None
         # A recruited builder builds first; the others review, as before.
@@ -382,7 +473,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         out["dispatched"] += 1
         try:
             result = runner._run_stage(provider, task, Job(
-                claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer))
+                claim.key, handoff.stage, claim.head_sha, claim.fence, claim.peer))
         except ControlBlocked as exc:
             # Refused at a model request, before anything was pushed: return
             # the attempt so the task resumes once the administrator clears it.
@@ -391,9 +482,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             out["paused_by_control"] = exc.reason
             return out
         except Exception as exc:
-            runner.events.append({"stage": claim.stage, "status": "error", "failure": type(exc).__name__})
+            runner.events.append({"stage": handoff.stage, "status": "error", "failure": type(exc).__name__})
             result = Result(ERROR, summary=type(exc).__name__)
         if result.outcome != PASS:
-            out["stage_failed"] = claim.stage
+            out["stage_failed"] = handoff.stage
             return out
     raise AppAuthError("pilot did not reach CI within the bounded stage count")

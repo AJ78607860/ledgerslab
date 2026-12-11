@@ -53,6 +53,9 @@ FINISH = {
                'your edits, is correct and complete)',
     "verify": '{"action":"verdict","verdict":"pass"|"reject","summary":"...",'
               '"uncertainty":"..."}  (read-only: you cannot edit)',
+    "redteam": '{"action":"verdict","verdict":"broken"|"held","summary":"the defect each '
+               'failing test exposes, or what you tried","uncertainty":"..."}  (the runtime '
+               'reruns your tests itself and decides; your verdict is advisory)',
 }
 
 ROLE = {
@@ -63,6 +66,15 @@ ROLE = {
     "verify": "You are the final independent verifier. You did not write or improve this "
               "change. Check correctness, tests and rules against the exact diff. Reject if "
               "anything is wrong or unproven.",
+    "redteam": "You are the red team. You did not write or improve this change. Try to break it: "
+               "write new pytest files under tests/redteam/ (named test_*.py) with failing tests "
+               "or edge cases the change should handle according to the task, such as boundary "
+               "values, malformed or hostile input, error paths, concurrency, regressions in "
+               "behaviour the change touches. Each test must assert behaviour the task or the "
+               "existing code clearly requires; a test that fails only because of its own bug or "
+               "the sandbox (no network, read-only source, writable /tmp only) is not a break. "
+               "You cannot change any other file and nothing you write is pushed. run_tests runs "
+               "only your tests. Write at least one test even if you expect it to pass.",
 }
 
 
@@ -140,12 +152,15 @@ class Agent:
 
     def system(self, mode: str) -> str:
         actions = (WRITE_ACTIONS + "\n" if mode != "verify" else "") + FINISH[mode]
+        if mode == "redteam":
+            return f"{ROLE[mode]}\n\n{RULES}\n\n{PROTOCOL % (actions, self.max_steps)}"
         scope = (f"\n\n{DOCS_ONLY}" if mode != "verify"
                  and getattr(self.ws, "pilot_docs_only", False) else "")
         return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
 
-    def _run_tests(self) -> tuple[bool, str]:
-        code, out = self.ws.run(self.test_command)
+    def _run_tests(self, mode: str = "") -> tuple[bool, str]:
+        from .redteam import AGENT_COMMAND
+        code, out = self.ws.run(AGENT_COMMAND if mode == "redteam" else self.test_command)
         return tests_ok(code), f"exit code {code}\n{out}"
 
     def _render(self, opening: str, turns: list[tuple[str, str]]) -> list[dict]:
@@ -188,6 +203,14 @@ class Agent:
                                           min(int(action.get("lines", 400)), 800))
                 elif kind == "search":
                     result = self.ws.search(str(action["pattern"]), action.get("path", "."))
+                elif kind in ("write", "replace") and mode == "redteam":
+                    from .redteam import write as attack_write
+                    result = (attack_write(self.ws, action["path"], str(action["content"]))
+                              if kind == "write" else
+                              attack_write(self.ws, action["path"], str(action["new"]),
+                                           old=str(action["old"])))
+                    out.edits += 1
+                    tested_since_edit = False
                 elif kind in ("write", "replace") and mode != "verify":
                     result = (self.ws.write(action["path"], str(action["content"]))
                               if kind == "write" else
@@ -196,7 +219,7 @@ class Agent:
                     out.edits += 1
                     tested_since_edit = False
                 elif kind == "run_tests":
-                    ok, result = self._run_tests()
+                    ok, result = self._run_tests(mode)
                     out.tests_passed, tested_since_edit = ok, True
                     out.test_output = result
                 elif kind == "abandon" and mode == "build":
@@ -207,8 +230,10 @@ class Agent:
                         raise WorkspaceError(f"use the {('finish' if mode == 'build' else 'verdict')} action")
                     if mode == "build" and not self.ws.changed():
                         raise WorkspaceError("no changes made; implement the task or abandon")
+                    if mode == "redteam" and not self.ws.changed():
+                        raise WorkspaceError("write at least one attack test under tests/redteam/")
                     if not tested_since_edit:
-                        ok, result = self._run_tests()
+                        ok, result = self._run_tests(mode)
                         out.tests_passed, out.test_output = ok, result
                     if not out.tests_passed and (mode == "build" or action.get("verdict") == "pass"):
                         raise WorkspaceError("tests are failing; fix them before finishing:\n"
@@ -217,6 +242,8 @@ class Agent:
                     out.uncertainty = str(action.get("uncertainty", ""))[:2000]
                     if mode == "build":
                         out.status = "finished"
+                    elif mode == "redteam":
+                        out.status = "broken" if action.get("verdict") == "broken" else "held"
                     else:
                         out.status = "pass" if action.get("verdict") == "pass" else "reject"
                     return out
