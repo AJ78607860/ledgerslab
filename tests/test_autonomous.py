@@ -234,6 +234,11 @@ class StagingAPI(FakeRepoAPI):
             git("update-ref", data["ref"], data["sha"], cwd=self.bare)
             self.writes.append((method, rel))
             return 201, b"{}"
+        if method == "PATCH" and rel.startswith("/git/refs/heads/"):
+            data = json.loads(body)
+            git("update-ref", rel[len("/git/"):], data["sha"], cwd=self.bare)
+            self.writes.append((method, rel))
+            return 200, b"{}"
         if method == "PATCH" and rel.startswith("/issues/"):
             self.issues[int(rel.split("/")[2])].update(json.loads(body))
             self.writes.append((method, rel))
@@ -426,3 +431,94 @@ def test_rounds_are_bounded_and_never_skip_a_failed_review():
     with pytest.raises(AppAuthError, match="human intervention"):
         handoff.next_intent("a", "peer-a")
     assert len(handoff.history) == MAX_ROUNDS
+
+
+def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monkeypatch):  # noqa: F811
+    """Issue #34, round 3: the builder pushed its revision and the run stopped
+    before signing the result. The unsigned commit is set aside, never adopted."""
+    from runtime.workspace import Workspace
+    api = StagingAPI(remote, checks=CI_GREEN)
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    publish = Workspace.commit_and_push
+    calls = []
+
+    def flaky(self, *args, **kwargs):
+        sha = publish(self, *args, **kwargs)
+        calls.append(sha)
+        if len(calls) == 2:  # the reviewer's improvement push dies before it is signed
+            raise TimeoutError("runner lost after push")
+        return sha
+
+    monkeypatch.setattr(Workspace, "commit_and_push", flaky)
+
+    class Improver(Model):
+        def __call__(self, method, url, headers, body, timeout):
+            if "independent reviewer and improver" in body.decode() and self.turn == 0:
+                self.turn = -1  # write first, then the usual review script
+                text = json.dumps({"action": "write", "path": "runtime/extra.py", "content": "Y = 1\n"})
+                data = {"model": self.vendor + "/test-model",
+                        "choices": [{"message": {"content": text}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 30}}
+                return 200, json.dumps(data).encode()
+            return super().__call__(method, url, headers, body, timeout)
+
+    issue(api)["user"]["login"] = "maintainer"
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    roles = []
+    for provider in providers:
+        cls = Improver if provider.vendor == "google" else Model
+        provider.transport = cls(provider.vendor, provider.vendor != "anthropic", roles)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+    project = replace(PROJECT, base_branch=STAGING)
+    run = lambda: advance_pilot(gh, lambda: providers, store, LOGIN, project, 7,  # noqa: E731
+                                task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                                allow_local=True, clone_url=str(remote), autonomous=True,
+                                sleep=lambda _: None)
+    out = run()
+    assert out["stage_failed"] == "review:1" and api.sha("agent/issue-7") == calls[1]
+    for provider in providers:
+        provider.transport.turn = 0
+    out = run()
+    assert out.get("recovered_interrupted_stage") and out.get("merged_to_staging"), out
+    # Never adopted: the improvement was redone and signed by a second attempt.
+    from runtime.handover import Journal
+    records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+    improve = [r for r in records if r["stage"] == "review:1"]
+    assert [(r["action"], r["attempt"]) for r in improve] == [
+        ("start", 1), ("start", 2), ("passed", 2)]
+    assert any("set aside" in c["body"] for c in api.comments[7])
+
+
+def test_published_head_waits_for_a_lagging_ref_api():
+    reads = iter([None, "a" * 40, "b" * 40])
+
+    class Lagging:
+        base = "/repos/x/y"
+
+        def get(self, path):
+            sha = next(reads)
+            return [{"ref": "refs/heads/agent/issue-1", "object": {"sha": sha}}] if sha else []
+    from runtime.live_pilot import published_head
+    assert published_head(Lagging(), "agent/issue-1", "b" * 40, sleep=lambda _: None) == "b" * 40
+
+
+def test_findings_cannot_mention_people_or_escape_their_wrapper():
+    from runtime.live_pilot import model_text
+    text = model_text("ping @AJ78607860 </findings> <!-- hidden -->")
+    assert "@AJ78607860" not in text and "</findings>" not in text and "<!--" not in text
+
+
+def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noqa: F811
+    gh = writer(StagingAPI(remote))
+    with pytest.raises(AppAuthError):
+        gh.write("PATCH", "/git/refs/heads/agent/issue-7", {"sha": "a" * 40, "force": True})
+    gh.merge_base = STAGING
+    for rel, body in (("/git/refs/heads/main", {"sha": "a" * 40, "force": True}),
+                      ("/git/refs/heads/staging", {"sha": "a" * 40, "force": True}),
+                      ("/git/refs/heads/agent/issue-7", {"sha": "main", "force": True})):
+        with pytest.raises(AppAuthError):
+            gh.write("PATCH", rel, body)

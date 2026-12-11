@@ -36,9 +36,18 @@ A failed stage is retried, up to three attempts, with the same model.
 When an independent reviewer rejects a change, the rejection and its findings
 are recorded (signed on the issue, and as a comment on the PR). The change goes
 back to its builder, who revises the same branch with those findings and
-reruns the tests. The revision is then reviewed and verified again from
-scratch by the other two vendors, and CI must pass on the new commit. A failed
-review is never skipped. After three rounds without a pass, if the stage still
+reruns the tests; a revision that changes nothing is refused. The revision is
+then reviewed and verified again from scratch by the other two vendors, and CI
+must pass on the new commit. Independence holds within every round: three
+distinct vendors build, review and verify, and nobody reviews their own work.
+Across rounds the same reviewer may check whether its findings were fixed. A
+failed review is never skipped. The issue's completion comment states how many
+rounds it took.
+
+If a runner dies after pushing a commit but before signing the result, the
+next pass sets that unsigned commit aside, restores the branch to the last
+verified commit and retries the stage within its attempt limit. Unsigned work
+is never adopted. After three rounds without a pass, if the stage still
 fails after its retries, or if someone pushes to or edits the task mid-flight,
 the issue gets `needs-human` and a comment saying why.
 

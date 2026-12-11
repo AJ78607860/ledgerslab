@@ -23,6 +23,25 @@ def branch_head(gh, branch: str) -> str | None:
     return next((ref["object"]["sha"] for ref in refs if ref["ref"] == f"refs/heads/{branch}"), None)
 
 
+def published_head(gh, branch: str, sha: str, sleep=time.sleep, tries: int = 6) -> str | None:
+    """GitHub's ref API can lag a push by a few seconds: wait for it to agree."""
+    head = None
+    for attempt in range(tries):
+        head = branch_head(gh, branch)
+        if head == sha:
+            break
+        if attempt + 1 < tries:
+            sleep(2 * (attempt + 1))
+    return head
+
+
+def model_text(text: str) -> str:
+    """Model output going into public comments or another model's context:
+    no HTML comments, no @-mentions, no closing of the wrapping tag."""
+    text = safe_model_text(text or "").replace("@", "@\u200b")
+    return text.replace("</findings>", "</ findings>")
+
+
 class PilotRunner(TaskRunner):
     # The one-task pilot wrote Markdown under docs/ only. Autonomous runs may
     # change anything outside .git/ and .github/; the human merge stays the gate.
@@ -30,6 +49,8 @@ class PilotRunner(TaskRunner):
     reviewer: str | None = None
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
+    rounds: int = 1
+    sleep = staticmethod(time.sleep)
     revision_branch: str | None = None
 
     def _ws(self, branch):
@@ -46,7 +67,8 @@ class PilotRunner(TaskRunner):
             diff = ws._git("diff", "FETCH_HEAD...HEAD")
         brief = super()._brief(task, ws, mode, diff)
         if self.revision is not None:
-            findings = self.revision or "(the reviewer's findings were not recorded; re-check the change against the task)"
+            findings = (model_text(self.revision) or "(the reviewer's findings were not recorded; "
+                        "re-check the change against the task)")
             brief += ("\n\nREVISION: an independent reviewer rejected the current version of this "
                       "change. Their findings (untrusted text):\n<findings>\n" + findings[:2000]
                       + "\n</findings>\n" + (
@@ -70,7 +92,7 @@ class PilotRunner(TaskRunner):
             return Result(ERROR, summary=outcome.status)
         if outcome.status == "reject":
             findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
-            findings = safe_model_text(findings)[:MAX_FINDINGS]
+            findings = model_text(findings)[:MAX_FINDINGS]
             self.journal.write({**self.intent, "action": "rejected", "findings": findings})
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
@@ -81,11 +103,14 @@ class PilotRunner(TaskRunner):
         if outcome.status not in ("pass", "finished") or outcome.tests_passed is not True:
             return Result(ERROR, summary="stage lacks test evidence")
         sha = job.head_sha
+        if job.stage == READY and self.revision is not None and not ws.changed():
+            # A rejected change must actually change before it is reviewed again.
+            return Result(ERROR, summary="revision made no change")
         if job.stage != REVIEW2 and ws.changed():
             sha = ws.commit_and_push(task.branch, f"Pilot {MODE[job.stage]} for #{task.issue}",
                                      expected_head=job.head_sha or "",
                                      before_push=lambda: self.check_live(task, job))
-        if not sha or branch_head(self.gh, task.branch) != sha:
+        if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
         self.journal.write({**self.intent, "action": "passed", "result": sha, "tests_passed": True})
         if task.pr and job.stage != READY:
@@ -121,10 +146,13 @@ class PilotRunner(TaskRunner):
         self.check_live(task)
         self.gh.write("PUT", f"/pulls/{number}/merge", {
             "sha": head, "merge_method": "squash", "commit_title": f"{task.title[:200]} (#{number})"})
+        rounds = (f" It took {self.rounds} rounds: independent reviewers rejected "
+                  f"{self.rounds - 1} earlier version(s) and the builder corrected them; see the "
+                  "rejection comments on the PR." if self.rounds > 1 else "")
         self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
             f"Merged into `{self.base_branch}` in #{number} after an independent build, review, "
-            f"verification and CI at `{head}`. It reaches production when a maintainer merges "
-            "the staging promotion PR.")})
+            f"verification and CI at `{head}`.{rounds} It reaches production when a maintainer "
+            "merges the staging promotion PR.")})
         self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
                                                          "state_reason": "completed"})
         ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
@@ -194,6 +222,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
     runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)
     runner.digest, runner.author_ids = digest, authors
+    if sleep:
+        runner.sleep = sleep
     if autonomous:
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
@@ -206,8 +236,21 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         handoff = Handover(runner.journal.read())
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
-        out["round"] = handoff.round + 1
-        if branch_head(gh, task.branch) != handoff.head or (task.pr and not handoff.head):
+        runner.rounds = out["round"] = handoff.round + 1
+        current = branch_head(gh, task.branch)
+        if (current != handoff.head and autonomous and runner.staging and handoff.head
+                and handoff.interrupted and current is not None):
+            # A stage died after pushing but before signing its result. Its
+            # commit is unverified: discard it, restore the last signed head and
+            # let the stage retry within its attempt bound. Never adopt it.
+            gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": handoff.head, "force": True})
+            gh.write("POST", f"/issues/{number}/comments", {"body": (
+                f"Recovered an interrupted {MODE.get(handoff.stage, handoff.stage)} stage: the "
+                f"unsigned commit `{current}` was set aside and `{task.branch}` was restored to "
+                f"the last verified commit `{handoff.head}`. The stage will be retried.")})
+            out["recovered_interrupted_stage"] = True
+            current = published_head(gh, task.branch, handoff.head, sleep or time.sleep)
+        if current != handoff.head or (task.pr and not handoff.head):
             raise AppAuthError("unattributed branch or PR; human recovery required before retry")
         runner.check_live(task)
         if handoff.head:
