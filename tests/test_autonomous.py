@@ -689,6 +689,14 @@ def test_task_spend_is_signed_and_carried_across_runs():
             record["usd"] = 0.5
     handoff = Handover(records)
     assert handoff.spent_usd == 3.0                            # six signed stage outcomes
+    assert handoff.charged_usd == 3.0                          # nothing unsigned yet
+    # An attempt that dies without a signed result is still charged to the task,
+    # at the average signed stage cost ($0.50 here).
+    retry = {"action": "start", "stage": "ready", "head": handoff.head, "attempt": 1,
+             "vendor": "a", "peer": "peer-a"}
+    crashed = Handover(records + [retry, {**retry, "attempt": 2}])
+    assert crashed.spent_usd == 3.0 and crashed.charged_usd == 4.0
+    assert Handover([{**retry, "head": None}]).charged_usd == 0.5  # before any signed cost
     with pytest.raises(AppAuthError, match="invalid cost"):
         Handover(records[:-1] + [{**records[-1], "usd": -1}])
     budget = Budget(Store(), None, enabled=True, env={})

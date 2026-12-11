@@ -108,9 +108,10 @@ this check cannot see what other runs spent this week: the OpenRouter key's
 own limit is the real weekly enforcement and stays the hard cap on every call.
 Parallel runs each check the key before every call, so at the limit the
 overshoot is bounded by requests already in flight. Task costs in the journal
-are the runtime's estimates from published prices, not the provider's bill. Not yet counted against a task: a stage that fails
-without a signed result (for example a crashed run); the weekly ceiling and
-key limit still cover it.
+are the runtime's estimates from published prices, not the provider's bill.
+A stage attempt that ends without a signed result (a crash or a failed stage)
+is still charged to its task, at the task's average signed stage cost or $0.50
+before there is one.
 
 **Recruitment when stuck.** A team gets three review rounds. If reviewers
 reject all three, the runtime may recruit one fresh builder: a reviewer who

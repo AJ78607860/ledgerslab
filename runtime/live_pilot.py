@@ -278,7 +278,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             vendor = choose_recruit(handoff.history, handoff.builder or providers[0].vendor,
                                     scores)
             needed = round(RECRUIT_SHARE * task_usd, 2)
-            left = round(task_usd - handoff.spent_usd, 2)
+            left = round(task_usd - handoff.charged_usd, 2)
             if vendor and left >= needed and reserve is not None and reserve(needed):
                 base = branch_head(gh, project.base_branch)
                 runner.journal.write(handoff.recruit_intent(vendor, base))
@@ -372,8 +372,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 out["paused_by_control"] = reason
                 return out
         if task_usd is not None:
-            out["task_spent_usd"] = round(handoff.spent_usd, 4)
-            _limit_task(getattr(provider, "budget", None), key, task_usd, handoff.spent_usd)
+            out["task_spent_usd"] = round(handoff.charged_usd, 4)
+            _limit_task(getattr(provider, "budget", None), key, task_usd, handoff.charged_usd)
         runner.intent = handoff.next_intent(peer.vendor, peer.id)
         claim = store.claim(peer.id, peer.vendor, {key: 0})
         if claim is None:

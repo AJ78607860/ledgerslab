@@ -26,6 +26,7 @@ MAX_ROUNDS = 3
 MAX_RECRUITS = 1
 RECRUIT_ROUNDS = 2
 MAX_FINDINGS = 2000
+UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
 
@@ -137,6 +138,7 @@ class Handover:
         self.exhausted = False  # rejected because every allowed round was used
         self.discarded = None  # set by a recruitment: the head it replaced
         self.spent_usd = 0.0  # signed stage costs so far, across every run
+        self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
         for event in records:
             stage = event["stage"]
@@ -155,6 +157,7 @@ class Handover:
                         or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
+                self._starts += 1
             elif (not attempts or any(attempts[-1][key] != event[key] for key in
                                       ("attempt", "vendor", "peer", "head"))):
                 raise AppAuthError("pilot handoff has no matching stage intent")
@@ -162,8 +165,10 @@ class Handover:
                 # An administrator control refused the stage before any
                 # change was pushed: the attempt is returned, not consumed.
                 attempts.pop()
+                self._starts -= 1
             elif event["action"] == "rejected":
                 self.spent_usd += _usd(event)
+                self._settled += 1
                 findings = str(event.get("findings") or "")[:MAX_FINDINGS]
                 self.history.append({"stage": stage, "vendor": event["vendor"],
                                      "findings": findings})
@@ -178,6 +183,7 @@ class Handover:
                     self.attempts = {s: [] for s in STAGES}
             elif event["action"] == "passed":
                 self.spent_usd += _usd(event)
+                self._settled += 1
                 result = event["result"]
                 if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
                         or (stage == REVIEW2 and result != self.head)):
@@ -188,6 +194,16 @@ class Handover:
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
             else:
                 raise AppAuthError("pilot journal contains an unexpected event")
+
+    @property
+    def charged_usd(self) -> float:
+        """Signed costs plus an estimate for every attempt that ended without
+        a signed result (a crash, a failed stage, an interrupted run): each is
+        charged at the task's average signed stage cost, or a fixed estimate
+        before there is one, so the task budget never undercounts them."""
+        unsettled = max(0, self._starts - self._settled)
+        average = self.spent_usd / self._settled if self._settled else UNSETTLED_STAGE_USD
+        return self.spent_usd + unsettled * max(average, UNSETTLED_STAGE_USD)
 
     def can_recruit(self) -> bool:
         return self.exhausted and len(self.recruits) < MAX_RECRUITS
