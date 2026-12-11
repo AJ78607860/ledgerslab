@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -30,6 +31,7 @@ HOLD = {"hold", "needs-aj", "needs-human", "design:needed"}
 TASK_LABELS = {"agent-task", "ready", "building", "hold", "design:needed"}
 GOOD_CHECKS = {"success", "neutral", "skipped"}
 HEARTBEAT_TTL = 90
+STREAMS = threading.BoundedSemaphore(8)  # concurrent JARVIS event streams
 TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})"
@@ -495,15 +497,20 @@ class Tower:
             blockers.append("No independent current-head GitHub approval observed")
 
 
-def make_handler(tower, allowed_hosts, centre=None, hosting=None):
+def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, voice=None):
     """``hosting`` (hosted mode): {"session": SessionAuth, "auth": AdminAuth,
     "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool}.
     Every page then requires a signed-in administrator."""
-    public = {"/login", "/login.js", "/admin.css", "/healthz"}
+    public = {"/login", "/login.js", "/admin.css", "/jarvis-mark.svg", "/healthz"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
         "/login.js": ("text/javascript; charset=utf-8", "login.js"),
-        "/": ("text/html; charset=utf-8", "index.html"),
+        "/": ("text/html; charset=utf-8", "jarvis.html" if jarvis is not None else "index.html"),
+        "/tower": ("text/html; charset=utf-8", "index.html"),
+        "/jarvis.css": ("text/css; charset=utf-8", "jarvis.css"),
+        "/jarvis.js": ("text/javascript; charset=utf-8", "jarvis.js"),
+        "/jarvis-map.js": ("text/javascript; charset=utf-8", "jarvis-map.js"),
+        "/jarvis-mark.svg": ("image/svg+xml", "jarvis-mark.svg"),
         "/tower.css": ("text/css; charset=utf-8", "tower.css"),
         "/tower.js": ("text/javascript; charset=utf-8", "tower.js"),
         "/admin": ("text/html; charset=utf-8", "admin.html"),
@@ -524,7 +531,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None):
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'self'; style-src 'self'; "
-                             "connect-src 'self'; img-src 'self'; base-uri 'none'; "
+                             "connect-src 'self'; img-src 'self'; media-src 'self' blob:; base-uri 'none'; "
                              "form-action 'none'; frame-ancestors 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
@@ -596,6 +603,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None):
             if parsed.path in assets:
                 kind, file = assets[parsed.path]
                 return self._reply(200, kind, (ASSETS / file).read_bytes())
+            if parsed.path.startswith("/api/jarvis/"):
+                return self._jarvis_get(parsed)
             if parsed.path == "/api/snapshot":
                 return self._json(200, tower.snapshot())
             if parsed.path == "/api/task":
@@ -619,6 +628,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None):
                 return self._ingest()
             if hosting is not None and path in ("/login", "/logout"):
                 return self._login(path)
+            if path.startswith("/api/jarvis/"):
+                return self._jarvis_post(path)
             if path != "/api/control/change" or centre is None:
                 return self._json(405, {"error": "read-only service"})
             if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
@@ -641,6 +652,140 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None):
             except (ValueError, TypeError):
                 return self._json(400, {"error": "malformed request"})
             return self._json(200, result)
+
+        # -- JARVIS ---------------------------------------------------------
+        def _operator(self):
+            """Writes need the signed-in administrator (hosted) or the
+            administrator token (local), exactly like the control centre."""
+            if centre is None:
+                return False
+            if self._signed_in():
+                return True
+            token = self.headers.get("X-Admin-Token")
+            # Only a presented token counts as an attempt, so polling cannot
+            # lock the administrator out of the control centre.
+            return bool(token) and centre.auth.check(token) == "ok"
+
+        def _jarvis_get(self, parsed):
+            if jarvis is None:
+                return self._json(404, {"error": "JARVIS not configured"})
+            query = parse_qs(parsed.query, max_num_fields=4)
+            if parsed.path == "/api/jarvis/state":
+                state = jarvis.state()
+                state["operator"] = self._operator()
+                state["voice"] = voice.status() if voice else {"provider": "browser"}
+                return self._json(200, state)
+            if parsed.path in ("/api/jarvis/events", "/api/jarvis/replay"):
+                try:
+                    if parsed.path.endswith("events"):
+                        after = int((query.get("after") or ["0"])[0])
+                        return self._json(200, {"events": jarvis.events.after(after)})
+                    since = float((query.get("since") or ["0"])[0])
+                    until = float((query.get("until") or ["1e12"])[0])
+                    return self._json(200, {"events": jarvis.events.window(since, until)})
+                except ValueError:
+                    return self._json(400, {"error": "bad cursor"})
+            if parsed.path == "/api/jarvis/stream":
+                return self._stream()
+            return self._json(404, {"error": "not found"})
+
+        def _stream(self):
+            if not STREAMS.acquire(blocking=False):
+                return self._json(503, {"error": "too many live streams"})
+            try:
+                return self._stream_events()
+            finally:
+                STREAMS.release()
+
+        def _stream_events(self):
+            """Server-sent events: resumes after Last-Event-ID, closes after
+            about a minute (the browser reconnects), heartbeats every 15 s."""
+            try:
+                last = int(self.headers.get("Last-Event-ID") or
+                           (parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0])
+            except ValueError:
+                last = 0
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            deadline = time.monotonic() + 60
+            try:
+                self.wfile.write(b"retry: 3000\n\n")
+                while time.monotonic() < deadline:
+                    batch = jarvis.events.after(last, 200)
+                    for event in batch:
+                        last = event["seq"]
+                        self.wfile.write(f"id: {last}\nevent: jarvis\ndata: ".encode()
+                                         + json.dumps(event, ensure_ascii=False).encode() + b"\n\n")
+                    if not batch:
+                        self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    with jarvis.events.changed:
+                        jarvis.events.changed.wait(15)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            self.close_connection = True
+            return None
+
+        def _jarvis_post(self, path):
+            if jarvis is None:
+                return self._json(404, {"error": "JARVIS not configured"})
+            if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
+                return self._json(403, {"error": "untrusted request origin"})
+            if hosting is not None and not self._signed_in():
+                return self._json(401, {"error": "sign in required"})
+            if path.startswith("/api/jarvis/voice/") and not self._operator():
+                return self._json(401, {"error": "administrator sign-in required for voice"})
+            if path == "/api/jarvis/voice/transcribe":
+                if voice is None:
+                    return self._json(409, {"error": "voice not configured"})
+                try:
+                    data = self._body(10 * 1024 * 1024 + 1)
+                    return self._json(200, {"text": voice.transcribe(self.headers.get("Content-Type"), data)})
+                except ValueError:
+                    return self._json(413, {"error": "clip too large"})
+                except Exception as exc:
+                    return self._json(getattr(exc, "status", 502), {"error": str(exc)[:200]})
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                return self._json(415, {"error": "JSON required"})
+            try:
+                body = json.loads(self._body(65536))
+                if not isinstance(body, dict):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                return self._json(400, {"error": "malformed request"})
+            if path == "/api/jarvis/voice/speak":
+                if voice is None:
+                    return self._json(409, {"error": "voice not configured"})
+                try:
+                    audio = voice.speak(str(body.get("text") or ""))
+                except Exception as exc:
+                    return self._json(getattr(exc, "status", 502), {"error": str(exc)[:200]})
+                return self._reply(200, "audio/mpeg", audio)
+            if path == "/api/jarvis/command":
+                from .jarvis_commands import respond
+                context = body.get("context") if isinstance(body.get("context"), dict) else {}
+                context = {k: str(v)[:200] for k, v in context.items()
+                           if k in ("selected", "last_subject", "project", "view") and v}
+                return self._json(200, respond(jarvis, str(body.get("text") or ""), context,
+                                               can_write=self._operator(),
+                                               name=os.environ.get("JARVIS_OPERATOR_NAME") or None))
+            if path == "/api/jarvis/confirm":
+                if not self._operator():
+                    return self._json(401, {"error": "administrator sign-in required"})
+                try:
+                    result = jarvis.execute(str(body.get("token") or ""), str(body.get("reason") or "")[:300])
+                except PermissionError as exc:
+                    return self._json(403, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    return self._json(502, {"ok": False, "error": "The action failed and was not confirmed: "
+                                            + type(exc).__name__ + " " + str(exc)[:160]})
+                threading.Thread(target=jarvis.poll, daemon=True).start()
+                return self._json(200, result)
+            return self._json(404, {"error": "not found"})
 
         def _login(self, path):
             if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
@@ -691,7 +836,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None):
 
 
 def serve_tower(tower, host="127.0.0.1", port=8080, centre=None, hosting=None,
-                public_host=None):
+                public_host=None, jarvis=None, voice=None):
     if host not in {"127.0.0.1", "localhost"} and hosting is None:
         raise ValueError("Control Tower must listen on loopback unless hosted with sign-in")
     # Exact Host allow-list protects against DNS rebinding. Hosted mode adds
@@ -700,7 +845,7 @@ def serve_tower(tower, host="127.0.0.1", port=8080, centre=None, hosting=None,
     if public_host:
         allowed_hosts.add(public_host.lower())
     with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre,
-                                                        hosting)) as server:
+                                                        hosting, jarvis, voice)) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:

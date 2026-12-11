@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>JARVIS · Ledger’s Lab</title>
+  <link rel="icon" href="/jarvis-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/jarvis.css">
+  <script src="/jarvis-map.js" defer></script>
+  <script src="/jarvis.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#stage">Skip to content</a>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <nav class="rail" aria-label="JARVIS sections">
+    <a class="rail-mark" href="/" title="JARVIS"><img src="/jarvis-mark.svg" alt="JARVIS" width="34" height="34"></a>
+    <button type="button" data-section="command" class="active" title="Command Centre"><span class="ico">◎</span><span class="lbl">Command</span></button>
+    <button type="button" data-section="map" title="Live Intelligence Map"><span class="ico">⬡</span><span class="lbl">Map</span></button>
+    <button type="button" data-section="workforce" title="Workforce"><span class="ico">◉</span><span class="lbl">Workforce</span></button>
+    <button type="button" data-section="tasks" title="Tasks and workflows"><span class="ico">☰</span><span class="lbl">Tasks</span></button>
+    <button type="button" data-section="replay" title="Time Machine: execution replay"><span class="ico">↺</span><span class="lbl">Replay</span></button>
+    <button type="button" data-section="performance" title="Performance"><span class="ico">∿</span><span class="lbl">Performance</span></button>
+    <button type="button" data-section="roadmap" title="Mission Control, Memory, Research, Simulation"><span class="ico">✦</span><span class="lbl">Next</span></button>
+    <span class="rail-gap"></span>
+    <a href="/admin" title="Control Centre (administrator)"><span class="ico">⏻</span><span class="lbl">Control</span></a>
+    <a href="/tower" title="Classic Tower tables"><span class="ico">▤</span><span class="lbl">Tables</span></a>
+  </nav>
+
+  <header class="top">
+    <div class="title"><strong>JARVIS</strong><span id="section-title">Command Centre</span></div>
+    <label class="project-pick"><span class="sr-only">Project</span>
+      <select id="project"><option value="">All projects</option></select>
+    </label>
+    <div id="sources" class="sources" aria-label="Data sources"></div>
+    <span id="freshness" class="freshness" role="status">Connecting…</span>
+    <button type="button" id="estop" class="estop" title="Emergency stop (confirmation required)">Emergency stop</button>
+  </header>
+
+  <main id="stage">
+    <!-- COMMAND CENTRE -->
+    <section id="sec-command" class="section active" aria-label="Command Centre">
+      <div class="pulse-strip" id="pulse-strip" aria-label="Workforce at a glance"></div>
+      <div class="command-grid">
+        <div class="map-shell glass" id="map-shell">
+          <div class="map-toolbar">
+            <div class="seg" role="group" aria-label="Map view">
+              <button type="button" data-view="execution" class="on">Execution</button>
+              <button type="button" data-view="dependencies">Dependencies</button>
+              <button type="button" data-view="collaboration">Collaboration</button>
+            </div>
+            <div class="agent-filter" id="agent-filter" aria-label="Filter by agent"></div>
+            <label class="toggle"><input type="checkbox" id="show-done"> Completed</label>
+            <button type="button" class="icon-btn" id="fit" title="Fit to screen">⤢</button>
+            <button type="button" class="icon-btn" id="full" title="Full screen">⛶</button>
+          </div>
+          <div class="map" id="map" tabindex="0" aria-label="Live intelligence map. Use the Tasks section for a table view."></div>
+          <div class="map-legend" aria-hidden="true">
+            <span><i class="lg agent"></i>Agent</span><span><i class="lg task"></i>Task</span><span><i class="lg pr"></i>Pull request</span>
+            <span><i class="lg flow"></i>Work flowing</span><span><i class="lg reject"></i>Rejected</span>
+          </div>
+          <div class="replay-banner" id="replay-banner" hidden>HISTORICAL REPLAY · <span id="replay-clock"></span></div>
+        </div>
+        <aside class="side">
+          <div class="glass replay-card" id="replay-side" hidden>
+        <div class="replay-head">
+          <h2>Time Machine</h2>
+          <p class="muted">Replays recorded runtime events on the map. Historical, not live.</p>
+        </div>
+        <div class="replay-controls">
+          <label>From <select id="replay-range"><option value="6">last 6 hours</option><option value="24" selected>last 24 hours</option><option value="72">last 3 days</option><option value="168">last 7 days</option></select></label>
+          <button type="button" id="replay-play" class="primary">▶ Play</button>
+          <label>Speed <select id="replay-speed"><option value="60" selected>60×</option><option value="300">300×</option><option value="1200">1200×</option><option value="3600">3600×</option></select></label>
+          <input type="range" id="replay-scrub" min="0" max="1000" value="0" aria-label="Timeline">
+          <button type="button" id="replay-exit">Back to live</button>
+        </div>
+        <ol id="replay-log" class="feed replay-log"></ol>
+      </div>
+          <div class="glass card live-card">
+            <h2>Needs you</h2>
+            <ul id="attention" class="list"></ul>
+          </div>
+          <div class="glass card live-card">
+            <h2>Live now</h2>
+            <ul id="live" class="list"></ul>
+          </div>
+          <div class="glass card grow live-card">
+            <h2>Event stream <span class="muted" id="event-count"></span></h2>
+            <ol id="feed" class="feed"></ol>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="sec-workforce" class="section" aria-label="Workforce">
+      <p class="lede">Agents are model peers identified by the runtime journal. Functions are allocated per task; nobody holds a permanent role.</p>
+      <div id="agents" class="agent-grid"></div>
+    </section>
+
+    <section id="sec-tasks" class="section" aria-label="Tasks and workflows">
+      <div class="glass table-card">
+        <div class="table-tools"><input type="search" id="task-search" placeholder="Search tasks…" aria-label="Search tasks">
+          <span class="muted" id="task-total"></span></div>
+        <div class="scroll"><table class="tasks">
+          <thead><tr><th>Task</th><th>Status</th><th>Stage</th><th>Agent</th><th>Pull request</th><th>Updated</th></tr></thead>
+          <tbody id="task-rows"></tbody></table></div>
+      </div>
+    </section>
+
+
+    <section id="sec-performance" class="section" aria-label="Performance">
+      <p class="lede">Measured from observed journal outcomes and the runtime ledger. Unknown values stay unknown.</p>
+      <div id="perf" class="perf-grid"></div>
+    </section>
+
+    <section id="sec-roadmap" class="section" aria-label="Coming next">
+      <div id="roadmap" class="roadmap"></div>
+    </section>
+  </main>
+
+  <aside class="inspector glass" id="inspector" hidden aria-labelledby="ins-title">
+    <button type="button" class="close" id="ins-close" aria-label="Close">×</button>
+    <div id="ins-body"></div>
+  </aside>
+
+  <!-- JARVIS dock -->
+  <section class="dock glass" id="dock" aria-label="Talk to JARVIS">
+    <div class="orb-wrap"><canvas id="orb" width="120" height="120" aria-hidden="true"></canvas></div>
+    <div class="dock-main">
+      <div id="convo" class="convo" aria-live="polite"></div>
+      <form id="ask" class="ask">
+        <input id="ask-text" autocomplete="off" placeholder="Ask JARVIS, or press the microphone…" aria-label="Message JARVIS" maxlength="500">
+        <button type="button" id="mic" class="mic" title="Speak (press again to stop)" aria-pressed="false">🎙</button>
+        <button type="submit" class="primary send">Send</button>
+      </form>
+      <div class="dock-meta">
+        <span id="voice-status" class="muted">Voice: checking…</span>
+        <label class="toggle"><input type="checkbox" id="speak-on" checked> Speak replies</label>
+        <label class="toggle" title="Listens continuously for the word “Jarvis” using your browser’s speech recognition. Off unless you switch it on."><input type="checkbox" id="wake"> Wake word</label>
+      </div>
+    </div>
+  </section>
+</body>
+</html>

@@ -469,7 +469,9 @@ def cmd_tower(args) -> int:
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
-    reader = InstallationClient(token, {}, urllib_transport) if token else None
+    from .jarvis import PublicReader
+    reader_kind = "token" if token else "anonymous (public repositories only, rate-limited)"
+    reader = InstallationClient(token, {}, urllib_transport) if token else PublicReader()
     pilot_run = os.environ.get("LEDGERSLAB_PILOT_RUN", "")
     if reader and pilot_run and projects["Ledger’s Lab"] and projects["Caliber"]:
         history["Caliber"] = caliber_pilot_usage(reader, projects["Ledger’s Lab"], pilot_run)
@@ -493,15 +495,44 @@ def cmd_tower(args) -> int:
                            or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
             if not public_host:
                 raise ValueError("hosted mode needs LEDGERSLAB_TOWER_HOST or RENDER_EXTERNAL_HOSTNAME")
-        serve_tower(Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
-                          budget_policy=policy, historical_usage=history), host, port,
-                    centre, hosting, public_host)
+        tower = Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
+                      budget_policy=policy, historical_usage=history,
+                      refresh_seconds=45 if token else 90)
+        jarvis, voice = _jarvis(args.state, tower, reader, reader_kind, centre, bool(token))
+        serve_tower(tower, host, port, centre, hosting, public_host, jarvis, voice)
     except KeyboardInterrupt:
         pass
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
     return 0
+
+
+def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
+    """JARVIS over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
+    control publish token): a fine-grained token with Issues read and write
+    on Ledger's Lab only. Voice needs ELEVENLABS_API_KEY. All optional."""
+    if os.environ.get("JARVIS", "on").lower() in ("off", "0", "false"):
+        return None, None
+    from .jarvis import EventLog, IssueWriter, Jarvis, configured_models, default_event_path
+    from .jarvis_commands import Assistant
+    from .jarvis_voice import Voice
+    from .providers import urllib_transport
+    writer = None
+    write_token = (os.environ.get("LEDGERSLAB_JARVIS_TOKEN")
+                   or os.environ.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN") or "")
+    repository = tower.projects.get("Ledger’s Lab")
+    if write_token and repository:
+        writer = IssueWriter(write_token, repository, urllib_transport)
+    key = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode() or None
+    jarvis = Jarvis(tower, EventLog(default_event_path(state_path)), reader=reader, writer=writer,
+                    centre=centre, handover_key=key if key and len(key) >= 32 else None,
+                    configured_models=configured_models(), reader_kind=reader_kind,
+                    poll_seconds=20 if has_token else 75,
+                    assistant=Assistant.from_env(urllib_transport),
+                    bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
+    jarvis.start()
+    return jarvis, Voice(urllib_transport)
 
 
 def _control_centre(state_path):
