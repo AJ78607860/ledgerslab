@@ -159,8 +159,9 @@ class Agent:
         return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
 
     def _run_tests(self, mode: str = "") -> tuple[bool, str]:
-        from .redteam import AGENT_COMMAND
-        code, out = self.ws.run(AGENT_COMMAND if mode == "redteam" else self.test_command)
+        from .redteam import agent_command
+        code, out = self.ws.run(agent_command(self.ws) if mode == "redteam"
+                                else self.test_command)
         return tests_ok(code), f"exit code {code}\n{out}"
 
     def _render(self, opening: str, turns: list[tuple[str, str]]) -> list[dict]:

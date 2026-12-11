@@ -53,7 +53,11 @@ can change nothing else and nothing it writes is pushed.
 
 The runtime, not the model, decides whether the change broke. It runs the
 attack tests itself in the same offline container as every other stage,
-twice. A **break** means the tests were collected cleanly and failed on both
+twice, and hermetically: no `conftest.py`, ini option or plugin from the head
+is loaded, and the checkout cannot shadow `pytest` or any installed module, so
+nothing a builder commits can skip, xfail or deselect an attack. Every
+collected attack test must actually run: a skip, xfail or xpass is never a
+clean pass. A **break** means the tests were collected cleanly and failed on both
 runs. Then:
 
 - the merge is blocked: the break is signed in the task's journal as a
@@ -75,7 +79,10 @@ until it passes cleanly. The final verifier then checks the same
 head the red team attacked, and the merge gate separately requires a red-team
 pass recorded at that exact head (`red_team_could_not_break_head`). A task
 already past review when this stage was added still gets its red team before
-CI. The red team is one of the task's three agents, not a fourth: its spend is
+CI. Any attack test that fails twice counts as a break; whether the test itself
+is right is enforced only by the red team's instructions, and a builder who
+disputes one goes to a human at the round limit. The red team is one of the
+task's three agents, not a fourth: its spend is
 charged to the task's budget through the signed journal like every stage, and
 the administrator's `function:verify` switches and budgets cover it. The
 attack tests are Python/pytest; a break that is only an artefact of the

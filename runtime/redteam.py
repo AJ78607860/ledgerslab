@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import sys
 
 from .workspace import Workspace, WorkspaceError
 
@@ -28,12 +29,51 @@ ATTACK_PATH = re.compile(r"tests/redteam/test_[A-Za-z0-9_]{1,60}\.py")
 MAX_ATTACK_FILES = 5
 MAX_ATTACK_CHARS = 8_000  # all attack files together: they travel in the signed journal
 MAX_ATTACKS_KEPT = 6  # earlier breaks replayed against a revision
-# Bytecode is neither written nor read from the checkout: a committed or stale
-# __pycache__ whose recorded source mtime and size happen to match (a same-size
-# edit within the same second) would otherwise run old code instead of the head.
-PYTEST = ("PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX=/tmp/ll-redteam-nopyc "
-          "python -m pytest -q -p no:cacheprovider -o addopts= -rfE")
-AGENT_COMMAND = f"{PYTEST} {ATTACK_DIR}"
+# The attack runs hermetically, so nothing the builder controls in the head can
+# neutralise it:
+# - ``python -I``: the checkout is not first on sys.path, so a committed
+#   ``pytest.py`` (or any module named like the standard library or an
+#   installed package) cannot stand in for the real one; the repository is
+#   appended last so the attack can still import the code under test;
+# - ``--noconftest -c /dev/null``, autoloaded plugins off, ``PYTEST_ADDOPTS``
+#   cleared: no conftest hook, ini option or plugin from the head (no skip,
+#   xfail or deselect injected at collection);
+# - ``--import-mode=importlib``: test directories are not put on sys.path;
+# - bytecode is neither written nor read from the checkout, so a committed or
+#   stale __pycache__ cannot run old code instead of the head;
+# - every collected attack test must actually run and pass for a clean pass:
+#   any skip, xfail or xpass turns a would-be pass into exit status UNCLEAN,
+#   which is inconclusive (a human reviews it), never a pass.
+UNCLEAN = 7
+RUNNER = r"""
+import os, sys
+import pytest
+sys.path.append(os.getcwd())
+class Strict:
+    unclean = 0
+    def pytest_runtest_logreport(self, report):
+        if report.skipped or hasattr(report, "wasxfail"):
+            self.unclean += 1
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        if self.unclean and session.exitstatus == 0:
+            session.exitstatus = %d
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "--noconftest", "-c", os.devnull,
+                      "--rootdir", os.getcwd(), "--import-mode=importlib", "-o", "addopts=",
+                      "-rfEsxX", *sys.argv[1:]], plugins=[Strict()]))
+""" % UNCLEAN
+
+
+def _runner(ws: Workspace | None = None) -> str:
+    # In the offline container the image's python; on a host runner this one.
+    python = "python" if ws is None or ws.test_image else shlex.quote(sys.executable)
+    return ("PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTEST_ADDOPTS= "
+            f"{python} -I -B -X pycache_prefix=/tmp/ll-redteam-nopyc -c {shlex.quote(RUNNER)}")
+
+
+def agent_command(ws: Workspace | None = None) -> str:
+    """What the red team's own run_tests action runs: everything it wrote."""
+    return f"{_runner(ws)} {ATTACK_DIR}"
 # Only a clean pass on both runs lets the task proceed. A flaky or invalid run
 # proves nothing either way, so it is inconclusive: the merge stays blocked
 # and a human reviews the evidence.
@@ -75,8 +115,8 @@ def write(ws: Workspace, path: str, content: str, old: str | None = None) -> str
     return f"wrote {len(content)} characters"
 
 
-def command(paths) -> str:
-    return f"{PYTEST} " + " ".join(shlex.quote(p) for p in sorted(paths))
+def command(paths, ws: Workspace | None = None) -> str:
+    return f"{_runner(ws)} " + " ".join(shlex.quote(p) for p in sorted(paths))
 
 
 def valid_attack(attack) -> bool:
@@ -113,9 +153,10 @@ def collect(ws: Workspace) -> dict[str, str]:
 
 def reproduce(ws: Workspace, paths) -> tuple[str, str]:
     """Run the attack twice. Returns (verdict, output) where verdict is
-    ``broken`` (failed both times), ``held`` (passed both times), ``flaky``
-    or ``invalid`` (not collected, no tests, timed out)."""
-    cmd = command(paths)
+    ``broken`` (failed both times), ``held`` (every test ran and passed both
+    times), ``flaky``, or ``invalid`` (not collected, no tests, a skip or xfail,
+    timed out)."""
+    cmd = command(paths, ws)
     first, out = ws.run(cmd)
     if first not in (PASSED, FAILED):
         return "invalid", out

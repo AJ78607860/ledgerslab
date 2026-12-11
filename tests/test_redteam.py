@@ -213,6 +213,59 @@ def test_the_runtime_counts_a_break_only_when_it_fails_twice(ws, tmp_path):
     assert verdict(flaky) == "flaky"
 
 
+BREAK = "def test_edge():\n    assert False\n"
+SKIP_HOOK = ("import pytest\n\n\ndef pytest_collection_modifyitems(items):\n"
+             "    for item in items:\n        item.add_marker(pytest.mark.{}('x'))\n")
+
+
+@pytest.mark.parametrize("path,text", [
+    # A builder's conftest that skips, xfails or deselects the attack.
+    ("tests/conftest.py", SKIP_HOOK.format("skip")),
+    ("tests/conftest.py", SKIP_HOOK.format("xfail")),
+    ("conftest.py", "def pytest_collection_modifyitems(items):\n    items.clear()\n"),
+    ("tests/redteam/conftest.py", SKIP_HOOK.format("skip")),
+    # Ini options from the head.
+    ("pytest.ini", "[pytest]\naddopts = -p no:python\n"),
+    ("pyproject.toml", "[tool.pytest.ini_options]\naddopts = '--co'\n"),
+    ("setup.cfg", "[tool:pytest]\naddopts = -k nothing\n"),
+    # A module shadowing pytest itself, or a plugin by name.
+    ("pytest.py", "import sys\nsys.exit(0)\n"),
+    ("tests/redteam/pytest.py", "import sys\nsys.exit(0)\n"),
+])
+def test_nothing_the_builder_commits_can_neutralise_a_break(ws, path, text):
+    (ws.root / path).parent.mkdir(parents=True, exist_ok=True)
+    (ws.root / path).write_text(text)
+    subprocess.run(["git", "add", "-A"], cwd=ws.root, check=True)
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "b"],
+                   cwd=ws.root, check=True)
+    redteam.write(ws, "tests/redteam/test_edge.py", BREAK)
+    assert redteam.reproduce(ws, ["tests/redteam/test_edge.py"])[0] == "broken"
+
+
+def test_a_skip_or_xfail_is_never_a_clean_pass(ws):
+    (ws.root / "lib.py").write_text("import pytest\npytest.skip('nope', allow_module_level=True)\n")
+    for name, text in [("skipped", "import lib\n\n\ndef test_x():\n    assert True\n"),
+                       ("xfailed", "import pytest\n\n\n@pytest.mark.xfail\n"
+                                   "def test_x():\n    assert False\n"),
+                       ("xpassed", "import pytest\n\n\n@pytest.mark.xfail\n"
+                                   "def test_x():\n    assert True\n")]:
+        path = f"tests/redteam/test_{name}.py"
+        redteam.write(ws, path, text)
+        assert redteam.reproduce(ws, [path])[0] == "invalid", name  # inconclusive
+    redteam.write(ws, "tests/redteam/test_mixed.py",
+                  "import pytest\n\n\ndef test_a():\n    assert False\n\n\n"
+                  "@pytest.mark.skip\ndef test_b():\n    pass\n")
+    assert redteam.reproduce(ws, ["tests/redteam/test_mixed.py"])[0] == "broken"
+
+
+def test_the_attack_still_imports_the_code_under_test(ws):
+    (ws.root / "pkg").mkdir()
+    (ws.root / "pkg" / "__init__.py").write_text("VALUE = 2\n")
+    redteam.write(ws, "tests/redteam/test_pkg.py",
+                  "from pkg import VALUE\n\n\ndef test_value():\n    assert VALUE == 2\n")
+    assert redteam.reproduce(ws, ["tests/redteam/test_pkg.py"])[0] == "held"
+
+
 # -- the signed journal --------------------------------------------------------
 
 def _start(stage, vendor, head, attempt=1):
