@@ -447,6 +447,7 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
     finally:
         ws.remove()
     assert "LESSONS FROM EARLIER TASKS" in text and "X must be 2, not 1" in text
+    assert runner.lessons_used == ["#7"]  # signed into the build's journal record
 
 
 def test_rounds_are_bounded_and_never_skip_a_failed_review():

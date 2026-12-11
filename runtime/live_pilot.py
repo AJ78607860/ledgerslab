@@ -124,7 +124,10 @@ class PilotRunner(TaskRunner):
                                      before_push=lambda: self.check_live(task, job))
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
-        self.journal.write({**self.intent, "action": "passed", "result": sha, "tests_passed": True})
+        record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True}
+        if job.stage == READY and getattr(self, "lessons_used", None):
+            record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
+        self.journal.write(record)
         if task.pr and job.stage != READY:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
                 "event": "COMMENT", "commit_id": sha,
