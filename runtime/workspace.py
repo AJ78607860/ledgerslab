@@ -15,6 +15,21 @@ import tempfile
 from pathlib import Path
 
 PROTECTED_PREFIXES = (".git/", ".github/")
+# Ledger's Lab's own safeguards. Autonomous agents working on this repository
+# may not change them: the rules, gates, budgets, journal, write allow-list,
+# kill switches and the tests that pin them change only through human-authored
+# pull requests. (Opt-in per workspace; other tenants' repositories differ.)
+GOVERNANCE_PATHS = (
+    "AGENTS.md", "docs/AGENTIC_PLATFORM_VISION.md", "requirements.txt",
+    "runtime/agent.py", "runtime/autonomous.py", "runtime/budget.py", "runtime/control.py",
+    "runtime/github_app.py", "runtime/handover.py", "runtime/live_pilot.py",
+    "runtime/memory.py", "runtime/pilot_gates.py", "runtime/pilot_spend.py",
+    "runtime/providers.py", "runtime/tenancy.py", "runtime/workforce.py",
+    "runtime/workspace.py", "runtime/caliber.py",
+    "tests/test_autonomous.py", "tests/test_live_pilot.py", "tests/test_pilot.py",
+    "tests/test_caliber_agent.py", "tests/test_control.py", "tests/test_github_app.py",
+    "tests/test_hygiene.py", "tests/test_providers.py", "tests/test_tenancy.py",
+)
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
 
@@ -31,6 +46,7 @@ class Workspace:
         self.auth_header = auth_header
         self.test_image: str | None = None
         self.pilot_docs_only = False
+        self.governance: tuple = ()  # paths agents may read but never change
 
     # -- process helpers --------------------------------------------------
     def mask(self, text: str) -> str:
@@ -85,6 +101,8 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
+        if write and relp.rstrip("/") in self.governance:
+            raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it")
         if write and self.pilot_docs_only and not self._pilot_path(relp):
             raise WorkspaceError("pilot writes are restricted to Markdown under docs/")
         return p
@@ -197,6 +215,8 @@ class Workspace:
         staged = [path for path in staged if path]
         if any(f.startswith(PROTECTED_PREFIXES) for f in staged):
             raise WorkspaceError("refusing to commit protected paths")
+        if any(path in self.governance for path in staged):
+            raise WorkspaceError("refusing to commit a Ledger's Lab safeguard")
         if self.pilot_docs_only and any(not self._pilot_path(path) for path in staged):
             raise WorkspaceError("refusing to commit outside approved pilot paths")
         if expected_head and self.head() != expected_head:

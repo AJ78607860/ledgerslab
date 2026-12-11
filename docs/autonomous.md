@@ -145,6 +145,17 @@ not real-world throughput, which needs live evidence. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
 
+## Safeguards agents cannot change
+
+Autonomous agents may change any code in this repository except
+`.github/` and Ledger's Lab's own safeguards: `AGENTS.md`, the Founding Bible,
+`requirements.txt`, the runtime modules that hold the gates, budgets, journal,
+write allow-list, recruitment, memory and kill switches, and the tests that pin
+them (the list is `GOVERNANCE_PATHS` in `runtime/workspace.py`). Writes to
+those paths are refused, and a commit containing them is refused even if a
+file was changed some other way. They change only through human-authored pull
+requests.
+
 ## Stopping
 
 Any one of these stops new model calls at the next stage boundary:

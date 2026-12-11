@@ -61,6 +61,9 @@ class PilotRunner(TaskRunner):
             branch = self.revision_branch
         ws = super()._ws(branch)
         ws.pilot_docs_only = self.docs_only
+        if self.staging:  # autonomous mode works on the runtime's own repository
+            from .workspace import GOVERNANCE_PATHS
+            ws.governance = GOVERNANCE_PATHS
         return ws
 
     def _brief(self, task, ws, mode, diff=""):

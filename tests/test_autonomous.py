@@ -747,3 +747,30 @@ def test_the_queue_keeps_moving_without_relying_on_the_schedule():
     assert "permissions:\n      actions: write" in requeue
     assert "secrets." not in requeue and "contents: write" not in requeue
     assert "gh workflow run ledgerslab.yml" in requeue and "--ref main" in requeue
+
+
+def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa: F811
+    from runtime.workspace import GOVERNANCE_PATHS, WorkspaceError
+    api = StagingAPI(remote)
+    runner = PilotRunner(writer(api), [], Store(), LOGIN, str(remote), 8, True, PROJECT)
+    runner.staging, runner.docs_only = True, False
+    ws = runner._ws("ledger/core")
+    try:
+        assert ws.governance == GOVERNANCE_PATHS
+        for path in ("runtime/pilot_gates.py", "AGENTS.md", "tests/test_autonomous.py"):
+            with pytest.raises(WorkspaceError, match="safeguard"):
+                ws._path(path, write=True)
+        ws._path("runtime/overview.py", write=True)            # ordinary code stays writable
+        # A file written some other way (for example by test code) is still refused at commit.
+        (ws.root / "runtime").mkdir(exist_ok=True)
+        (ws.root / "runtime" / "budget.py").write_text("WEEKLY = None\n")
+        with pytest.raises(WorkspaceError, match="safeguard"):
+            ws.commit_and_push("agent/issue-7", "x")
+    finally:
+        ws.remove()
+    runner.staging = False  # the manual pilot and other tenants: not applied
+    other = runner._ws("ledger/core")
+    try:
+        assert other.governance == ()
+    finally:
+        other.remove()
