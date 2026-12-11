@@ -353,6 +353,9 @@ class WriteClient(InstallationClient):
         ("PATCH", re.compile(r"^/issues/\d+$")),
         ("POST", re.compile(r"^/git/refs$")),
         ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
+        # Release Ledger's Lab's own claim label on a repository it joins as
+        # a peer, and nothing else.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/working%3Aledgerslab$")),
         ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
         # Clearing the hold once a task's agent PR has been merged.
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
