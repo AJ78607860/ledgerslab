@@ -31,7 +31,7 @@ Guarantees enforced in code and covered by `tests/`:
 - atomic, expiring leases with fencing tokens in SQLite; stale results and stale commit evidence are rejected;
 - priority finish-check, then improvement, then build; dependencies, holds and stops respected;
 - no peer, and no underlying model vendor, touches the same task twice; tasks block rather than relax this;
-- `merge:ready` requires two independent reviews plus green CI on the exact head commit; the runtime never merges;
+- `merge:ready` requires two independent reviews plus green CI on the exact head commit; the runtime merges only into `staging` (autonomous mode), never into `main`;
 - installation tokens are requested read-only and refused if they carry any write permission;
 - reports contain booleans, counts and costs only; secrets are masked in logs.
 

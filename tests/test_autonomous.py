@@ -2,6 +2,7 @@
 three-vendor cycle run without a per-task dispatch. Synthetic data only."""
 import json
 import sys
+from dataclasses import replace
 
 import pytest
 
@@ -10,10 +11,10 @@ from runtime.autonomous import SettingsError, apply, discover, settings
 from runtime.budget import Budget
 from runtime.github_app import AppAuthError
 from runtime.handover import task_digest
-from runtime.live_pilot import PilotRunner, advance_pilot
+from runtime.live_pilot import STAGING, PilotRunner, advance_pilot, ensure_staging
 from runtime.pilot_gates import verify_github_gates, verify_workflow_context
 from runtime.store import Store
-from tests.test_caliber_agent import FakeRepoAPI, LOGIN, REPO, remote, team, writer  # noqa: F401
+from tests.test_caliber_agent import FakeRepoAPI, LOGIN, REPO, git, remote, team, writer  # noqa: F401
 from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, Gates, issue
 
 TRUSTED = 503
@@ -196,52 +197,118 @@ def test_autonomous_mode_keeps_the_human_merge_gate_without_per_run_approval():
 
 # -- end to end ----------------------------------------------------------------
 
-def test_autonomous_cycle_rotates_builder_writes_beyond_docs_and_requests_review(
-        remote, monkeypatch):  # noqa: F811
-    api = FakeRepoAPI(remote, checks=[{"name": "tests", "status": "completed",
-                                       "conclusion": "success", "app": {"slug": "github-actions"}}])
+class Model:
+    """Builds when told it is the builder, otherwise runs the tests and passes."""
+
+    def __init__(self, vendor, openai_style, roles):
+        self.vendor, self.style, self.turn, self.roles = vendor, openai_style, 0, roles
+
+    def __call__(self, method, url, headers, body, timeout):
+        building = "You are the builder" in body.decode()
+        if self.turn == 0:
+            self.roles.append((self.vendor, "build" if building else "review"))
+        actions = ([{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"},
+                    {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
+                   if building else
+                   [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                              "summary": "Checked"}])
+        text = json.dumps(actions[self.turn])
+        self.turn += 1
+        data = {"model": self.vendor + "/test-model"}
+        if self.style:
+            data.update(choices=[{"message": {"content": text}}],
+                        usage={"prompt_tokens": 100, "completion_tokens": 30})
+        else:
+            data.update(content=[{"type": "text", "text": text}],
+                        usage={"input_tokens": 100, "output_tokens": 30})
+        return 200, json.dumps(data).encode()
+
+
+class StagingAPI(FakeRepoAPI):
+    """Adds the staging-mode endpoints: create a ref, close an issue."""
+
+    def __call__(self, method, url, headers, body, timeout):
+        rel = url.split(f"/repos/{REPO}", 1)[-1]
+        if method == "POST" and rel == "/git/refs":
+            data = json.loads(body)
+            git("update-ref", data["ref"], data["sha"], cwd=self.bare)
+            self.writes.append((method, rel))
+            return 201, b"{}"
+        if method == "PATCH" and rel.startswith("/issues/"):
+            self.issues[int(rel.split("/")[2])].update(json.loads(body))
+            self.writes.append((method, rel))
+            return 200, b"{}"
+        return super().__call__(method, url, headers, body, timeout)
+
+
+CI_GREEN = [{"name": "tests", "status": "completed", "conclusion": "success",
+             "app": {"slug": "github-actions"}}]
+
+
+def cycle(api, remote, monkeypatch, project, gh=None):  # noqa: F811
     issue(api)["user"]["login"] = "maintainer"
     store = Store()
     providers = team(Budget(store, None, enabled=True, env={}))
     roles = []
-
-    class Model:
-        def __init__(self, vendor, openai_style):
-            self.vendor, self.style, self.turn = vendor, openai_style, 0
-
-        def __call__(self, method, url, headers, body, timeout):
-            building = "You are the builder" in body.decode()
-            if self.turn == 0:
-                roles.append((self.vendor, "build" if building else "review"))
-            actions = ([{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"},
-                        {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
-                       if building else
-                       [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
-                                                  "summary": "Checked"}])
-            text = json.dumps(actions[self.turn])
-            self.turn += 1
-            data = {"model": self.vendor + "/test-model"}
-            if self.style:
-                data.update(choices=[{"message": {"content": text}}],
-                            usage={"prompt_tokens": 100, "completion_tokens": 30})
-            else:
-                data.update(content=[{"type": "text", "text": text}],
-                            usage={"input_tokens": 100, "output_tokens": 30})
-            return 200, json.dumps(data).encode()
-
     for provider in providers:
-        provider.transport = Model(provider.vendor, provider.vendor != "anthropic")
+        provider.transport = Model(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -c "import runtime.notes"')
-    out = advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+    out = advance_pilot(gh or writer(api), lambda: providers, store, LOGIN, project, 7,
                         task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
-                        allow_local=True, clone_url=str(remote), autonomous=True)
+                        allow_local=True, clone_url=str(remote), autonomous=True,
+                        sleep=lambda _: None)
+    return out, roles
+
+
+def test_autonomous_cycle_rotates_builder_writes_beyond_docs_and_requests_review(
+        remote, monkeypatch):  # noqa: F811
+    api = FakeRepoAPI(remote, checks=CI_GREEN)
+    out, roles = cycle(api, remote, monkeypatch, PROJECT)
     assert out["dispatched"] == 3 and out["ci"] == "success", out
-    assert out["ready_for_human_approver"] is True
+    assert out["ready_for_human_approver"] is True and "merged_to_staging" not in out
     # Issue 7: the second peer builds (7 % 3 == 1), the others review in turn.
     assert roles == [("anthropic", "build"), ("google", "review"), ("openai", "review")]
     assert ("POST", "/pulls/100/requested_reviewers") in api.writes
     assert not any(path.endswith("/merge") for _, path in api.writes)
+
+
+def test_staging_mode_merges_verified_work_closes_the_issue_and_opens_promotion(
+        remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    assert api.sha("staging") == api.sha("ledger/core")
+    ensure_staging(gh, "ledger/core")  # idempotent
+    assert api.writes.count(("POST", "/git/refs")) == 1
+    out, _ = cycle(api, remote, monkeypatch, replace(PROJECT, base_branch=STAGING), gh)
+    assert out["merged_to_staging"] is True, out
+    agent_pr = api.prs[100]
+    assert agent_pr["base"]["ref"] == STAGING and not agent_pr["draft"]
+    assert agent_pr["merged_at"] and api.issues[7]["state"] == "closed"
+    assert api.issues[7]["state_reason"] == "completed"
+    promotion = api.prs[101]
+    assert (promotion["head"]["ref"], promotion["base"]["ref"]) == (STAGING, "main")
+    assert not promotion["merged_at"]  # production stays with a human
+
+
+def test_the_write_client_merges_only_into_staging(remote):  # noqa: F811
+    api = StagingAPI(remote)
+    api.prs[5] = {"number": 5, "state": "open", "merged_at": None, "labels": [],
+                  "base": {"ref": "main"}, "head": {"ref": "ledger/core"}, "user": {"login": LOGIN}}
+    gh = writer(api)
+    with pytest.raises(AppAuthError, match="only verified heads into staging"):
+        gh.write("PUT", "/pulls/5/merge", {"sha": "a" * 40})  # no merge_base: never
+    gh.merge_base = STAGING
+    with pytest.raises(AppAuthError, match="only verified heads into staging"):
+        gh.write("PUT", "/pulls/5/merge", {"sha": "a" * 40})  # PR targets main
+    for rel, body in (("/issues/7", {"state": "open", "state_reason": "reopened"}),
+                      ("/issues/7", {"title": "x", "state": "closed", "state_reason": "completed"}),
+                      ("/git/refs", {"ref": "refs/heads/main", "sha": "a" * 40})):
+        with pytest.raises(AppAuthError):
+            gh.write("PATCH" if rel != "/git/refs" else "POST", rel, body)
+    assert not api.prs[5]["merged_at"]
 
 
 class Labels:

@@ -317,7 +317,13 @@ class WriteClient(InstallationClient):
         ("POST", re.compile(r"^/pulls/\d+/reviews$")),
         ("POST", re.compile(r"^/issues/\d+/labels$")),
         ("POST", re.compile(r"^/pulls/\d+/requested_reviewers$")),
+        # Autonomous staging mode only (see merge_base below).
+        ("PUT", re.compile(r"^/pulls/\d+/merge$")),
+        ("PATCH", re.compile(r"^/issues/\d+$")),
+        ("POST", re.compile(r"^/git/refs$")),
     )
+    # The one branch this client may merge into or create. None: no merges.
+    merge_base: str | None = None
 
     def __init__(self, token, permissions, transport, repo_full):
         super().__init__(token, permissions, transport)
@@ -332,6 +338,17 @@ class WriteClient(InstallationClient):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
         if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
             raise AppAuthError("agents may not approve or request changes as reviews")
+        if method == "PUT":
+            pr = self.get(f"{self.base}{rel[:-len('/merge')]}") if self.merge_base else {}
+            if (not self.merge_base or (pr.get("base") or {}).get("ref") != self.merge_base
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
+                raise AppAuthError("agents may merge only verified heads into staging")
+        if method == "PATCH" and (set(body) != {"state", "state_reason"}
+                                  or body["state"] != "closed"):
+            raise AppAuthError("agents may only close an issue as completed")
+        if rel == "/git/refs" and (not self.merge_base
+                                   or body.get("ref") != f"refs/heads/{self.merge_base}"):
+            raise AppAuthError("agents may only create the staging branch")
         headers = {"Authorization": f"token {self._token}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",

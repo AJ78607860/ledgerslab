@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import time
 from urllib.parse import quote
 
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, task_held, task_ref,
@@ -11,6 +12,10 @@ from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
 from .handover import Handover, Journal, approved_issue
 from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
+
+STAGING = "staging"
+BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
+PROMOTION_TITLE = "Promote staging to production"
 
 
 def branch_head(gh, branch: str) -> str | None:
@@ -23,6 +28,14 @@ class PilotRunner(TaskRunner):
     # change anything outside .git/ and .github/; the human merge stays the gate.
     docs_only = True
     reviewer: str | None = None
+    staging = False  # autonomous: verified work merges into staging by itself
+
+    def _brief(self, task, ws, mode, diff=""):
+        brief = super()._brief(task, ws, mode, diff)
+        if (ws.root / BIBLE).is_file():
+            brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
+                      "Read the relevant part if the task touches product direction.")
+        return brief
 
     def _ws(self, branch):
         ws = super()._ws(branch)
@@ -63,9 +76,13 @@ class PilotRunner(TaskRunner):
         if task.pr is None:
             task.pr = self.gh.write("POST", "/pulls", {
                 "title": task.title[:200], "head": task.branch, "base": self.base_branch,
-                "draft": True,
-                "body": f"Closes #{task.issue}\n\nKeep this draft until signed independent "
-                        "review and exact-head CI are recorded. A maintainer owns approval and merge.",
+                "draft": not self.staging,
+                "body": (f"For #{task.issue}. The runtime merges this into `{self.base_branch}` "
+                         "once two independent reviews and exact-head CI pass. Production "
+                         "(`main`) only changes when a maintainer merges the promotion PR."
+                         if self.staging else
+                         f"Closes #{task.issue}\n\nKeep this draft until signed independent "
+                         "review and exact-head CI are recorded. A maintainer owns approval and merge."),
             })
         pr = self.gh.get(f"{self.gh.base}/pulls/{task.pr['number']}")
         if (pr["state"] != "open" or pr["base"]["ref"] != self.base_branch
@@ -73,6 +90,21 @@ class PilotRunner(TaskRunner):
                 or (pr.get("user") or {}).get("login") != self.app_login):
             raise AppAuthError("existing PR does not match the signed pilot task")
         task.pr = pr
+
+    def merge_to_staging(self, task, head):
+        """Squash-merge the exact verified head into staging, close the issue,
+        and keep one staging-to-main promotion PR open for a human."""
+        number = task.pr["number"]
+        self.check_live(task)
+        self.gh.write("PUT", f"/pulls/{number}/merge", {
+            "sha": head, "merge_method": "squash", "commit_title": f"{task.title[:200]} (#{number})"})
+        self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
+            f"Merged into `{self.base_branch}` in #{number} after an independent build, review, "
+            f"verification and CI at `{head}`. It reaches production when a maintainer merges "
+            "the staging promotion PR.")})
+        self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
+                                                         "state_reason": "completed"})
+        ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
 
     def handoff_to_human(self, task, head):
         path = f"/issues/{task.pr['number']}/comments"
@@ -89,6 +121,34 @@ class PilotRunner(TaskRunner):
                                   {"reviewers": [self.reviewer]})
                 except AppAuthError:
                     pass
+
+
+def ensure_staging(gh, production: str = "main") -> None:
+    """Create staging from production the first time; never move it afterwards."""
+    if branch_head(gh, STAGING) is None:
+        sha = branch_head(gh, production)
+        if not sha:
+            raise AppAuthError("production branch not found")
+        gh.write("POST", "/git/refs", {"ref": f"refs/heads/{STAGING}", "sha": sha})
+
+
+def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None) -> None:
+    owner = gh.repo.split("/")[0]
+    if gh.get(f"{gh.base}/pulls?state=open&base=main&head={owner}:{staging}&per_page=5"):
+        return
+    try:
+        pr = gh.write("POST", "/pulls", {
+            "title": PROMOTION_TITLE, "head": staging, "base": "main",
+            "body": "Work merged into staging by the autonomous team after independent "
+                    "review and CI. Merging this PR promotes it to production. Only a human "
+                    "approves and merges it."})
+    except AppAuthError:
+        return  # nothing to promote yet
+    if reviewer:
+        try:
+            gh.write("POST", f"/pulls/{pr['number']}/requested_reviewers", {"reviewers": [reviewer]})
+        except AppAuthError:
+            pass
 
 
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
@@ -114,6 +174,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     if autonomous:
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
+        runner.staging = project.base_branch == STAGING
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
@@ -135,10 +196,21 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 if branch_head(gh, task.branch) != handoff.head:
                     raise AppAuthError("branch changed during CI")
                 gate = merge_gate(gh, store, key, task, project)
+                for _ in range(3 if runner.staging else 1):
+                    # GitHub computes mergeability lazily: ask again briefly.
+                    if gate["checks"]["mergeable"] or not runner.staging:
+                        break
+                    (sleep or time.sleep)(10)
+                    gate = merge_gate(gh, store, key, task, project)
                 out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
-                if out["ready_for_human_approver"]:
+                if out["ready_for_human_approver"] and runner.staging:
+                    runner.merge_to_staging(task, handoff.head)
+                    out["merged_to_staging"] = True
+                elif out["ready_for_human_approver"]:
                     runner.handoff_to_human(task, handoff.head)
+                elif runner.staging and gate["checks"]["mergeable"] is False:
+                    raise AppAuthError("the verified change conflicts with staging")
             return out
         if not providers:
             providers = load_providers()

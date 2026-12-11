@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import logging
 import math
@@ -255,7 +256,7 @@ def cmd_dispatch(args) -> int:
     from .caliber import issue_queue_blocked, open_flag
     from .github_app import select_installation, write_client
     from .handover import approved_issue, task_digest
-    from .live_pilot import advance_pilot
+    from .live_pilot import STAGING, advance_pilot, ensure_staging
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
     from .budget import WEEK_SECONDS
     from .pilot_spend import pilot_providers, weekly_aggregate
@@ -303,8 +304,13 @@ def cmd_dispatch(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        # Production (main) must keep its human merge gate in every mode.
         verify_github_gates(gh, project, per_run_approval=not autonomous)
         if autonomous:
+            # Verified work merges into staging without a human; main does not.
+            gh.merge_base = STAGING
+            ensure_staging(gh, project.base_branch)
+            project = dataclasses.replace(project, base_branch=STAGING)
             args.approved_digest = task_digest(gh.repo, gh.get(f"{gh.base}/issues/{args.issue}"))
         if args.preflight:
             issue = approved_issue(gh, args.issue, args.approved_digest, authors)
