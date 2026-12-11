@@ -65,7 +65,7 @@ Actions → Variables), holds JSON:
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
 | `weekly_usd` | Outer weekly safety ceiling; set once (spending is per task, see below) | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
-| `parallel` | Most agent teams (three agents each) at once, 1–16 | 16 |
+| `parallel` | Most agent teams (three agents each) at once, 1–16 | 3 |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
 
@@ -80,7 +80,9 @@ Unknown keys or malformed values stop all work rather than being ignored.
 There are no standing bots. Each eligible task gets a team of three agents
 (builder, independent improver, independent verifier) for as long as the task
 runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
-and the ceiling is 16 teams (48 agents). With nothing to do, nothing runs.
+up to the `parallel` ceiling: 3 teams (9 agents) by default, as the Founding
+Bible's staged rollout asks, and at most 16 teams (48 agents) when an
+administrator sets it. With nothing to do, nothing runs.
 GitHub's concurrent-job limit for the account is the outer bound (20 jobs on
 the free plan).
 
@@ -101,8 +103,12 @@ docs task cost about $0.30 live and a three-round API task about $5.40.
 
 `weekly_usd` is only an outer safety ceiling, set once: a team starts only
 when its task's budget fits under it next to the other teams starting with
-it, and tasks that do not fit wait. The OpenRouter key's own limit stays the
-hard cap on every call. Not yet counted against a task: a stage that fails
+it, and tasks that do not fit wait. Each hosted run keeps its own ledger, so
+this check cannot see what other runs spent this week: the OpenRouter key's
+own limit is the real weekly enforcement and stays the hard cap on every call.
+Parallel runs each check the key before every call, so at the limit the
+overshoot is bounded by requests already in flight. Task costs in the journal
+are the runtime's estimates from published prices, not the provider's bill. Not yet counted against a task: a stage that fails
 without a signed result (for example a crashed run); the weekly ceiling and
 key limit still cover it.
 
@@ -116,14 +122,18 @@ task's budget is unspent and that amount is still spendable under the weekly
 ceiling and the OpenRouter key's limit; otherwise nobody is recruited. Recruitment is a signed journal record, at
 most once per task. Every recruited round still needs two fresh independent
 passes from the other vendors and exact-head CI, and the recruit can never
-review its own work. After that a human decides.
+review its own work. The recruit starts afresh from `staging`: the stuck
+builder's rejected commits are set aside, so when the stuck builder reviews
+the new attempt it never reviews code it wrote. After that a human decides.
 
 **Evidence.** `python -m runtime.workforce` runs a reproducible simulation
 (synthetic tasks, fake models, the real round and recruitment state machine).
 Against 60 synthetic tasks with task budgets, the fixed three-agent pipeline
 merged 43 in 49.8 simulated hours. The elastic workforce at 48 agents merged
 59 in 4.5 hours, 16 of them rescued by a recruit, at a lower cost per merged
-task, and no task went over its own budget. A tight
+task, and no task went over its own budget. The skills and costs are
+synthetic: this shows the state machine is bounded and the mechanism helps,
+not real-world throughput, which needs live evidence. A tight
 budget defers tasks rather than overspending. `tests/test_autonomous.py`
 checks these properties.
 

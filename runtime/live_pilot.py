@@ -280,11 +280,16 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             needed = round(RECRUIT_SHARE * task_usd, 2)
             left = round(task_usd - handoff.spent_usd, 2)
             if vendor and left >= needed and reserve is not None and reserve(needed):
-                runner.journal.write(handoff.recruit_intent(vendor))
+                base = branch_head(gh, project.base_branch)
+                runner.journal.write(handoff.recruit_intent(vendor, base))
+                # Start afresh: the stuck builder's rejected commits leave the branch.
+                gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
                 gh.write("POST", f"/issues/{number}/comments", {"body": (
                     f"Every review round was used, so Ledger's Lab recruited `{vendor}`, one of "
                     f"the reviewers who found the defects, as a fresh builder for up to "
-                    f"{RECRUIT_ROUNDS} more rounds with the full review history. The task has "
+                    f"{RECRUIT_ROUNDS} more rounds with the full review history. It starts "
+                    f"afresh from `{project.base_branch}`: the rejected commits were set aside, so "
+                    "no reviewer reviews code they wrote. The task has "
                     f"${left:.2f} of its ${task_usd:.2f} budget left, and ${needed:.2f} was "
                     "confirmed spendable first. Its work still needs two fresh independent "
                     "reviews and CI.")})
@@ -297,6 +302,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
         current = branch_head(gh, task.branch)
+        if (handoff.discarded and current == handoff.discarded and autonomous
+                and runner.staging and not handoff.touches):
+            # A recruitment was signed but the branch was not yet reset.
+            gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": handoff.head, "force": True})
+            current = published_head(gh, task.branch, handoff.head, sleep or time.sleep)
         if (current != handoff.head and autonomous and runner.staging and handoff.head
                 and handoff.interrupted and current is not None):
             # A stage died after pushing but before signing its result. Its

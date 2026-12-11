@@ -135,6 +135,7 @@ class Handover:
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
         self.exhausted = False  # rejected because every allowed round was used
+        self.discarded = None  # set by a recruitment: the head it replaced
         self.spent_usd = 0.0  # signed stage costs so far, across every run
 
         for event in records:
@@ -191,18 +192,25 @@ class Handover:
     def can_recruit(self) -> bool:
         return self.exhausted and len(self.recruits) < MAX_RECRUITS
 
-    def recruit_intent(self, vendor: str) -> dict:
-        if not self.can_recruit() or vendor not in {h["vendor"] for h in self.history}:
+    def recruit_intent(self, vendor: str, base: str) -> dict:
+        """The recruit starts afresh from ``base`` (the integration branch's
+        head): the stuck builder's rejected code is discarded, so whoever
+        reviews the recruit's change never reviews code they wrote."""
+        if (not self.can_recruit() or vendor not in {h["vendor"] for h in self.history}
+                or not SHA.fullmatch(base or "")):
             raise AppAuthError("pilot cannot recruit for this task")
         return {"action": "recruit", "stage": READY, "vendor": vendor, "head": self.head,
-                "round": self.round + 1}
+                "base": base, "round": self.round + 1}
 
     def _recruit(self, event: dict) -> None:
         if (not self.can_recruit() or event.get("head") != self.head
+                or not SHA.fullmatch(event.get("base") or "")
                 or event.get("round") != self.round + 1
                 or event.get("vendor") not in {h["vendor"] for h in self.history}):
             raise AppAuthError("pilot journal contains an unexpected recruitment")
         self.recruits.append(event["vendor"])
+        self.discarded = self.head  # the stuck builder's last signed head
+        self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
         self.round += 1
         self.findings = consolidated(self.history)

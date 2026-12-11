@@ -27,9 +27,10 @@ def test_control_falls_back_to_existing_pilot_settings():
            "LEDGERSLAB_PILOT_MODELS": "openai/a, anthropic/b,x-ai/c",
            "LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS": "503,7", "LEDGERSLAB_PILOT_KEY_LABEL": "pilot"}
     resolved = settings(env)
-    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 16,
+    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 3,
                         "models": ["openai/a", "anthropic/b", "x-ai/c"],
                         "trusted_ids": [7, 503], "key_label": "pilot"}
+    assert settings({"LEDGERSLAB": '{"parallel": 16}'})["parallel"] == 16  # only when set
     env["LEDGERSLAB"] = '{"on": true, "weekly_usd": 40, "parallel": 3}'
     resolved = settings(env)
     assert resolved["on"] and resolved["weekly_usd"] == 40 and resolved["parallel"] == 3
@@ -529,6 +530,9 @@ def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noq
 
 # -- elastic workforce -----------------------------------------------------------
 
+BASE = "e" * 40
+
+
 def _exhausted_records(rounds, builder="a", critic="c", start_head=None):
     records, head = [], start_head
     for n in range(rounds):
@@ -551,13 +555,16 @@ def test_a_stuck_team_may_recruit_one_critic_as_builder_for_bounded_rounds():
     stuck = Handover(records)
     assert stuck.rejected and stuck.can_recruit()
     with pytest.raises(AppAuthError):
-        stuck.recruit_intent("z")  # only a reviewer who found the defects
+        stuck.recruit_intent("z", BASE)  # only a reviewer who found the defects
+    with pytest.raises(AppAuthError):
+        stuck.recruit_intent("c", "main")  # a fresh start needs an exact base commit
     with pytest.raises(AppAuthError, match="human intervention"):
         stuck.next_intent("a", "peer-a")  # no work without a signed recruitment
-    records.append(stuck.recruit_intent("c"))
+    records.append(stuck.recruit_intent("c", BASE))
     after = Handover(records)
     assert after.builder == "c" and after.stage == "ready" and not after.rejected
-    assert after.round == MAX_ROUNDS and after.head == stuck.head
+    # The recruit starts afresh from the base; the stuck builder's code is set aside.
+    assert after.round == MAX_ROUNDS and after.head == BASE and after.discarded == stuck.head
     assert all(f"defect {n}" in after.findings for n in range(MAX_ROUNDS))  # shared history
     built = {"action": "start", "stage": "ready", "head": after.head, "attempt": 1,
              "vendor": "c", "peer": "peer-c"}
@@ -570,10 +577,11 @@ def test_a_stuck_team_may_recruit_one_critic_as_builder_for_bounded_rounds():
     final = Handover(records + more)
     assert final.rejected and not final.can_recruit() and len(final.history) == MAX_ROUNDS + RECRUIT_ROUNDS
     with pytest.raises(AppAuthError):
-        final.recruit_intent("a")
+        final.recruit_intent("a", BASE)
     with pytest.raises(AppAuthError, match="recruitment"):
         Handover(records + more + [{**final.history[-1], "action": "recruit", "stage": "ready",
-                                    "vendor": "a", "head": final.head, "round": final.round + 1}])
+                                    "vendor": "a", "head": final.head, "base": BASE,
+                                    "round": final.round + 1}])
 
 
 def test_recruitment_is_refused_before_rounds_run_out_or_twice():
@@ -582,10 +590,10 @@ def test_recruitment_is_refused_before_rounds_run_out_or_twice():
     handoff = Handover(early)
     assert not handoff.can_recruit()
     with pytest.raises(AppAuthError, match="recruitment"):
-        Handover(early + [{"action": "recruit", "stage": "ready", "vendor": "c",
+        Handover(early + [{"action": "recruit", "stage": "ready", "vendor": "c", "base": BASE,
                            "head": handoff.head, "round": handoff.round + 1}])
     records = _exhausted_records(MAX_ROUNDS)
-    intent = Handover(records).recruit_intent("c")
+    intent = Handover(records).recruit_intent("c", BASE)
     with pytest.raises(AppAuthError, match="recruitment"):
         Handover(records + [intent, intent])
 
@@ -640,6 +648,11 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     brief = [body for vendor, body in seen if vendor == "openai" and "REVISION" in body]
     assert any("Round 3: review:2 by openai: X must be 2" in body for body in brief)
     assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+    # The recruit started afresh from the base: none of the stuck builder's
+    # rejected code is on the branch that anthropic (now a reviewer) passed.
+    history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
+    assert "X = 2" in history and not any(f"X = {n}" in history for n in (1, 3, 4))
+    assert any("starts afresh" in c["body"] for c in api.comments[7])
 
 
 def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():

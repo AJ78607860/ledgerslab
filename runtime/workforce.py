@@ -155,7 +155,7 @@ def _run_task(task, team, skill, cost, elastic, rng, budget) -> dict:
             if elastic and h.can_recruit():
                 vendor = choose_recruit(h.history, h.builder or first)
                 if vendor and task["budget"] - spent >= RECRUIT_SHARE * task["budget"]:
-                    records.append(h.recruit_intent(vendor))
+                    records.append(h.recruit_intent(vendor, _sha(task["id"], "base")))
                     continue
             return {"merged": False, "rounds": h.round + 1, "recruited": len(h.recruits),
                     "usd": spent, "minutes": minutes, "independent": True}
