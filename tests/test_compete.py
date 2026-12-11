@@ -152,7 +152,7 @@ PASSED = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
 
 
 def write(content):
-    return [{"action": "write", "path": "runtime/notes.py", "content": content}, TESTS,
+    return [{"action": "write", "path": "runtime/overview.py", "content": content}, TESTS,
             {"action": "finish", "summary": "Done"}]
 
 
@@ -171,7 +171,7 @@ def setup(remote, monkeypatch, scripts, labels=("compete",)):  # noqa: F811
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "import runtime.overview"')
 
     def advance():
         return advance_pilot(gh, lambda: providers, store, LOGIN,
@@ -208,10 +208,10 @@ def test_two_vendors_compete_the_scores_are_recorded_and_only_the_winner_merges(
     # Only the winner was opened as a PR and merged; the loser stays unmerged.
     assert [pr["head"]["ref"] for pr in api.prs.values() if pr["base"]["ref"] == STAGING] \
         == ["agent/issue-7"]
-    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 1"
+    assert git("show", "agent/issue-7:runtime/overview.py", cwd=api.bare) == "X = 1"
     assert api.prs[100]["merged_at"]
     loser = lane_branch(7, "anthropic", 1)
-    assert "Y = 2" in git("show", f"{loser}:runtime/notes.py", cwd=api.bare)
+    assert "Y = 2" in git("show", f"{loser}:runtime/overview.py", cwd=api.bare)
     # Scores are signed in the journal and posted on the issue.
     comments = [c["body"] for c in api.comments[7]]
     assert any("Competing implementations" in c and "(winner)" in c for c in comments)
