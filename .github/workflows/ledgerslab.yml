@@ -1,0 +1,139 @@
+name: ledgerslab
+
+# Autonomous execution. When the repository variable LEDGERSLAB has
+# "on": true, every eligible issue (labelled agent-task and ready, written by a
+# trusted id, not held, dependencies closed) is picked up and taken through
+# build, independent improvement, independent verification and exact-head
+# CI by three different model vendors, without a manual dispatch per task.
+# A human still approves and merges every pull request.
+#
+# Wakes on new or relabelled issues, on finished CI for agent branches, and
+# hourly. With nothing eligible, only the free discovery job runs.
+# Stop: set "on": false, set LEDGERSLAB_STOP=true, or open an issue labelled
+# team:stop. Logs hold stages, vendors, booleans, counts and costs only.
+
+on:
+  issues:
+    types: [opened, reopened, edited, labeled, unlabeled, closed]
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  discover:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) &&
+      (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'agent/issue-'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tasks: ${{ steps.queue.outputs.tasks }}
+      parallel: ${{ steps.queue.outputs.parallel }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Find eligible work
+        id: queue
+        env:
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+          LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
+          LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
+          LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
+          LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python -m runtime --state :memory: run --discover > queue.json || { cat queue.json; exit 1; }
+          python - <<'PY'
+          import json, os
+          q = json.load(open("queue.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tasks={json.dumps(q.get('tasks', []))}\nparallel={q['parallel']}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("## Ledger's Lab queue\n\n")
+              s.write(f"Switched on: **{q['on']}** · stopped: **{q.get('stopped', False)}** · "
+                      f"parallel: {q['parallel']}\n\n")
+              s.write("Next: " + (", ".join(f"#{n}" for n in q.get("tasks", [])) or "nothing eligible, idle") + "\n\n")
+              for n, why in sorted(q.get("skipped", {}).items(), key=lambda kv: int(kv[0])):
+                  s.write(f"- #{n}: {why}\n")
+          PY
+
+  work:
+    needs: discover
+    if: needs.discover.outputs.tasks != '' && needs.discover.outputs.tasks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    # Reuses the pilot's environment and credentials. For unattended runs the
+    # environment must not require a per-run reviewer (see docs/autonomous.md).
+    environment: ledgerslab-paid-dispatch
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.discover.outputs.parallel) }}
+      matrix:
+        issue: ${{ fromJSON(needs.discover.outputs.tasks) }}
+    concurrency:
+      group: ledgerslab-task-${{ matrix.issue }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Prepare reviewed test dependencies
+        id: test-image
+        run: |
+          context="$RUNNER_TEMP/test-image-context"
+          mkdir -p "$context/wheels"
+          python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
+          cp .github/pilot-requirements.txt "$context/requirements.txt"
+          python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
+          FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+          COPY requirements.txt /tmp/requirements.txt
+          COPY wheels /tmp/wheels/
+          RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
+          EOF
+          printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
+      - name: Advance the task
+        env:
+          ISSUE: ${{ matrix.issue }}
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+          LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
+          LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
+          LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
+          LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_TEST_IMAGE: ${{ steps.test-image.outputs.id }}
+          LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
+          LEDGERSLAB_PILOT_INSTALLATION_ID: ${{ vars.LEDGERSLAB_PILOT_INSTALLATION_ID }}
+          LEDGERSLAB_PILOT_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_PILOT_APP_PRIVATE_KEY }}
+          LEDGERSLAB_PILOT_HANDOVER_KEY: ${{ secrets.LEDGERSLAB_PILOT_HANDOVER_KEY }}
+          LEDGERSLAB_PILOT_OPENROUTER_KEY: ${{ secrets.LEDGERSLAB_PILOT_OPENROUTER_KEY || secrets.OPENROUTER_API_KEY }}
+          LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          LEDGERSLAB_CONTROL_REQUIRED: ${{ vars.LEDGERSLAB_CONTROL_REQUIRED }}
+          LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_PAID_CALLS: enabled
+        run: |
+          rc=0
+          python -m runtime --state "$RUNNER_TEMP/ledger.db" run --issue "$ISSUE" > report.json || rc=$?
+          python -m runtime.annotate report.json
+          { echo "## Task #$ISSUE"; echo; echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
