@@ -90,8 +90,11 @@ class ControlCentre:
         self.publication = {"status": "not configured" if publisher is None else "unknown",
                             "version": None, "at": None, "error": None}
         self._lock = threading.Lock()
-        if publisher is not None:
-            self._publish(*store.current(), "dashboard start: current state")
+        version, state = store.current()
+        # Only republish a state an administrator actually set: a fresh store
+        # must never overwrite the controls runners already follow.
+        if publisher is not None and version > 1:
+            self._publish(version, state, "dashboard start: current state")
 
     # -- changes ------------------------------------------------------------
     def change(self, change: dict, reason: str, expected_version, actor: str = "administrator"):

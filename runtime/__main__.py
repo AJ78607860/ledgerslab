@@ -20,6 +20,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 
 from .budget import Budget, BudgetPolicy, BudgetRefused
@@ -33,7 +34,8 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_APP_PRIVATE_KEY", "ARENA_APP_PRIVATE_KEY",
                "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
-               "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN")
+               "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
+               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET")
 
 
 def _setup_logging():
@@ -467,9 +469,24 @@ def cmd_tower(args) -> int:
                   "ARENA_REQUIRED_CHECKS", "").split(",") if part.strip()}}
     try:
         centre = _control_centre(args.state)
+        hosting, host, port, public_host = None, args.host, args.port, None
+        if args.hosted:
+            from .hosting import LedgerImporter, SessionAuth
+            if centre is None or not centre.auth.configured:
+                raise ValueError("hosted mode needs LEDGERSLAB_CONTROL_DB and an administrator "
+                                 "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters)")
+            secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
+            hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
+                       "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
+                       "ingest_secret": secret}
+            host, port = "0.0.0.0", int(os.environ.get("PORT", args.port))
+            public_host = (os.environ.get("LEDGERSLAB_TOWER_HOST")
+                           or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+            if not public_host:
+                raise ValueError("hosted mode needs LEDGERSLAB_TOWER_HOST or RENDER_EXTERNAL_HOSTNAME")
         serve_tower(Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
-                          budget_policy=policy, historical_usage=history), args.host, args.port,
-                    centre)
+                          budget_policy=policy, historical_usage=history), host, port,
+                    centre, hosting, public_host)
     except KeyboardInterrupt:
         pass
     except ValueError as exc:
@@ -498,9 +515,58 @@ def _control_centre(state_path):
     models = [f"{p}/{m}" for p, m in DEFAULT_PRICES]
     models += [f"openrouter/{m.strip()}" for m in os.environ.get(
         "LEDGERSLAB_PILOT_MODELS", "").split(",") if m.strip()]
-    return ControlCentre(LocalControlStore(path), state_path,
-                         AdminAuth(os.environ.get("LEDGERSLAB_ADMIN_TOKEN_SHA256")),
+    store = LocalControlStore(path)
+    if publisher is not None:
+        _restore_controls(store, publisher.repository, int(issue), key.encode(), token)
+    from .hosting import admin_secret_digest
+    return ControlCentre(store, state_path, AdminAuth(admin_secret_digest()),
                          publisher=publisher, known_models=models)
+
+
+def _restore_controls(store, repository, issue, key, token):
+    """A fresh control store (for example after a host restart without a
+    persistent disk) takes the newest signed record from the control issue,
+    so a restart never resets or relaxes the administrator's controls."""
+    from .control import ControlUnavailable, GitHubControlSource
+    from .github_app import InstallationClient
+    from .providers import urllib_transport
+    if store.current()[0] != 1:
+        return
+    ids = {int(x) for x in re.findall(r"\d+", os.environ.get("LEDGERSLAB_CONTROL_TRUSTED_IDS", ""))}
+    try:
+        source = GitHubControlSource(InstallationClient(token, {}, urllib_transport), repository,
+                                     issue, ids, key)
+        _, state = source.current()
+    except (ControlUnavailable, ValueError) as exc:
+        logging.getLogger("ledgerslab").warning("control restore skipped: %s", type(exc).__name__)
+        return
+    store.restore(state, "restore", "restored from the signed control issue")
+
+
+def cmd_ledger_push(args) -> int:
+    """Send this run's ledger to the hosted Control Tower (signed). Skipped
+    when no dashboard is configured; never sends credentials or prompts."""
+    from .hosting import push_ledger
+    from .providers import urllib_transport
+    url = os.environ.get("LEDGERSLAB_TOWER_INGEST_URL", "").strip()
+    if not url:
+        _emit({"skipped": "LEDGERSLAB_TOWER_INGEST_URL not configured"})
+        return 0
+    if not os.path.isfile(args.state):
+        _emit({"skipped": "no ledger for this run"})
+        return 0
+    source = "/".join(filter(None, (os.environ.get("GITHUB_WORKFLOW"),
+                                    os.environ.get("GITHUB_RUN_ID"),
+                                    os.environ.get("GITHUB_RUN_ATTEMPT"))))
+    try:
+        result = push_ledger(args.state, url,
+                             os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode(),
+                             source, urllib_transport)
+    except (ValueError, RuntimeError, OSError) as exc:
+        _emit({"pushed": False, "error": str(exc)[:200]})
+        return 2
+    _emit({"pushed": True, **result})
+    return 0
 
 
 def cmd_control(args) -> int:
@@ -587,7 +653,11 @@ def main(argv=None) -> int:
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=3000)
+    s.add_argument("--hosted", action="store_true",
+                   help="public host with administrator sign-in and signed run ingest")
     s.set_defaults(fn=cmd_tower)
+    sub.add_parser("ledger-push", help="send this run's ledger to the hosted Control Tower"
+                   ).set_defaults(fn=cmd_ledger_push)
     sub.add_parser("usage", help="usage and estimated cost report").set_defaults(fn=cmd_usage)
     sub.add_parser("provider-limits",
                    help="check provider hard spending limits").set_defaults(fn=cmd_limits)
