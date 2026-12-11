@@ -165,6 +165,7 @@ def setup(remote, monkeypatch, scripts, labels=("compete",)):  # noqa: F811
     ensure_staging(gh, "ledger/core")
     store = Store()
     providers = team(Budget(store, None, enabled=True, env={}))
+    api.budget = providers[0].budget
     seen = []
     for provider in providers:
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
@@ -220,6 +221,11 @@ def test_two_vendors_compete_the_scores_are_recorded_and_only_the_winner_merges(
     # The competition is charged to the task, within its share of the budget.
     assert 0 < record["usd"] <= COMPETE_SHARE * out["task_budget_usd"]
     assert out["task_spent_usd"] >= record["usd"]
+    # Every call, both entrants' included, is attributed to the parent task, so
+    # the task budget and any administrator per-task limit cover them together.
+    key = PROJECT.key(7)
+    assert api.budget.spent(task=key) == pytest.approx(api.budget.spent())
+    assert api.budget.spent(task=key + "~a") == api.budget.spent(task=key + "~b") == 0
 
 
 def test_without_a_qualifying_entrant_nothing_goes_forward(remote, monkeypatch):  # noqa: F811

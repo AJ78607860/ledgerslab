@@ -251,6 +251,7 @@ def run(gh, runner, store, project, task, key: str, providers: list, task_usd: f
     out: dict = {"competition_budget_usd": cap}
     main_journal = runner.journal
     runner.revision = None
+    runner.budget_key = key
     try:
         for _ in range(2 * 2 * MAX_ATTEMPTS + 1):
             entrants = {lane: Entrant(lanes[lane].read()) for lane in LANES}
@@ -310,7 +311,7 @@ def run(gh, runner, store, project, task, key: str, providers: list, task_usd: f
             return out
         raise AppAuthError("the competition did not settle within its bounded stage count")
     finally:
-        runner.journal = main_journal
+        runner.journal, runner.budget_key = main_journal, None
 
 
 def _stage(gh, runner, store, project, task, key, lane, journal, entrant, stage, provider, peer,
@@ -330,7 +331,10 @@ def _stage(gh, runner, store, project, task, key, lane, journal, entrant, stage,
         if reason:
             return reason
     # Charged to the task: the competition may spend only its share of it.
-    limit_task(getattr(provider, "budget", None), lane_key, cap, spent)
+    # Charged to the parent task, so its budget and any administrator per-task
+    # limit cover both entrants and the later cycle together. The lane key only
+    # separates the entrants' leases and independence.
+    limit_task(getattr(provider, "budget", None), key, cap, spent)
     branch = lane_branch(task.issue, provider.vendor, attempt) if stage == READY else entrant.branch
     intent = {"action": "start", "stage": stage, "head": entrant.head if stage == JUDGE else None,
               "attempt": attempt, "vendor": provider.vendor, "peer": peer.id}
