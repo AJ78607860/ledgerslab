@@ -107,7 +107,7 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
 | `JARVIS_VOICE_ID`, `JARVIS_VOICE_TTS_MODEL`, `JARVIS_VOICE_STT_MODEL`, `JARVIS_VOICE_DAILY_LIMIT` | setting | Optional; default voice is George, a British voice |
 | `LEDGERSLAB_PILOT_HANDOVER_KEY` | secret | Optional. Same value as the runtime’s; journal signatures are then verified and shown as such |
 | `LEDGERSLAB_PILOT_BOT_LOGIN`, `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` | setting | Collective memory. With the handover key, JARVIS shows signed lessons from issues labelled `ll-memory`; a lesson counts as validated only after a 👍 from a trusted id. Without them the Memory page says what is missing |
-| `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act |
+| `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act. Every call goes through the shared spend controls: it needs `LEDGERSLAB_PAID_CALLS=enabled`, stops on `LEDGERSLAB_STOP` and the Control Centre’s kill switches, must pass the model registry and budgets, and is recorded in the ledger as agent `jarvis-assistant`. A refused call never reaches OpenRouter |
 | `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
 | `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
 | `LEDGERSLAB_APP_ID`, `LEDGERSLAB_APP_PRIVATE_KEY` | setting, secret | The Ledger’s Lab GitHub App, for Missions. Without them the Missions section says the App is not configured |

@@ -14,6 +14,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from .budget import BudgetRefused
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
@@ -553,6 +554,11 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
             out["reply"] = jarvis.assistant.answer(text, state, context)
             out["assistant"] = True
             return out
+        except BudgetRefused as exc:
+            out["reply"] = (f"My language model is held by the spend controls ({str(exc)[:120]}), "
+                            "so I can only answer built-in commands. " + HELP)
+            out["assistant_refused"] = True
+            return out
         except Exception as exc:
             log.warning("assistant failed: %s", type(exc).__name__)
     out["reply"] = ("I didn't recognise an instruction I can carry out. " + HELP)
@@ -561,21 +567,37 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
 
 class Assistant:
     """Optional free-form answers from a language model through OpenRouter.
-    It sees a compact world model and the question; it cannot act."""
+    It sees a compact world model and the question; it cannot act.
 
-    def __init__(self, transport, key, model, clock=time.time):
-        self.transport, self._key, self.model, self.clock = transport, key, model, clock
+    Every call goes through the shared ``Budget``: the paid-calls flag,
+    ``LEDGERSLAB_STOP``, provider stops, the Control Centre's kill switches,
+    model registry and budgets, and the optional application limits. A
+    refused call never reaches the provider and is reported, not retried."""
+
+    AGENT = "jarvis-assistant"
+    MAX_TOKENS = 220
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.model = provider.model
 
     def __repr__(self):
         return "Assistant(<redacted>)"
 
     @classmethod
-    def from_env(cls, transport, env=os.environ):
+    def from_env(cls, transport, budget, env=os.environ):
+        """None unless a key and model are configured. ``budget`` is required:
+        without the shared controls the assistant is not built at all."""
         key = (env.get("JARVIS_OPENROUTER_KEY") or "").strip()
         model = (env.get("JARVIS_MODEL") or "").strip()
-        return cls(transport, key, model) if key and model else None
+        if not (key and model) or budget is None:
+            return None
+        from .providers import OpenRouterProvider
+        return cls(OpenRouterProvider(model, budget, api_key=key, transport=transport,
+                                      timeout=30.0))
 
     def answer(self, question, state, context):
+        from .budget import CALL_ATTRIBUTION
         compact = {
             "summary": state["summary"],
             "projects": [{k: p.get(k) for k in ("name", "status", "counts")} for p in state["projects"]],
@@ -590,13 +612,10 @@ class Assistant:
                   "Answer in at most three short spoken sentences, using only the JSON state provided. "
                   "If the state doesn't contain the answer, say you don't know. Never claim you performed an "
                   "action. Never invent numbers.")
-        body = json.dumps({"model": self.model, "max_tokens": 220, "temperature": 0.2,
-                           "messages": [{"role": "system", "content": system},
-                                        {"role": "user", "content": "STATE: " + json.dumps(compact)[:24000]
-                                         + "\n\nQUESTION: " + question}]}).encode()
-        status, raw = self.transport("POST", "https://openrouter.ai/api/v1/chat/completions",
-                                     {"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
-                                     body, 30.0)
-        if status != 200:
-            raise RuntimeError(f"assistant HTTP {status}")
-        return str(json.loads(raw)["choices"][0]["message"]["content"]).strip()[:900]
+        prompt = "STATE: " + json.dumps(compact)[:24000] + "\n\nQUESTION: " + question
+        token = CALL_ATTRIBUTION.set((self.AGENT, None))
+        try:
+            done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
+        finally:
+            CALL_ATTRIBUTION.reset(token)
+        return done.text.strip()[:900]
