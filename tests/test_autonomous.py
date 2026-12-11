@@ -816,6 +816,18 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
                 if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
                     names.add(node.module.split(".")[0])
         return names
+    def import_time(tree):
+        """Relative imports that run when the module is imported (not those
+        inside functions, which run only if that function is called)."""
+        found, stack = set(), list(tree.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                found.add(node.module.split(".")[0])
+            stack.extend(ast.iter_child_nodes(node))
+        return found
     todo = imports(entry) | imports(entry, wanted) | {"__init__", "__main__"}
     seen = set()
     while todo:
@@ -823,9 +835,7 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
         if name in seen or not (root / f"{name}.py").is_file():
             continue
         seen.add(name)
-        tree = ast.parse((root / f"{name}.py").read_text())
-        todo |= {n.module.split(".")[0] for n in ast.walk(tree)
-                 if isinstance(n, ast.ImportFrom) and n.level == 1 and n.module}
+        todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
 

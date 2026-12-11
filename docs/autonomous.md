@@ -3,6 +3,14 @@
 Give Ledger's Lab a task as a GitHub issue. When it is switched on, it does
 the work without anyone dispatching that task.
 
+## Giving it a task
+
+- Open an issue with a clear title, the change you want and the acceptance criteria.
+- Label it `agent-task` and `ready`.
+- Add `priority` to put it first.
+- Write `depends on #N` in the issue to order work; the task waits until #N is closed as completed.
+- Add `hold` to pause it.
+
 ## What happens
 
 1. **Discover.** The `ledgerslab` workflow lists open issues labelled

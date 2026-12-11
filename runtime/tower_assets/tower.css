@@ -21,19 +21,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 button:disabled { cursor: progress; opacity: .58; }
 .sr-only, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .skip-link:focus { position: fixed; z-index: 5; background: white; padding: 8px 18px; }
-.rail { width: 204px; padding: 30px 18px; background: var(--rail); color: #f3f1fa; position: fixed; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: 58px; }
+.rail { width: 204px; padding: 30px 18px; background: rgba(255, 255, 255, .7); backdrop-filter: blur(14px); border-right: 1px solid #e3e2f5; color: #262740; position: fixed; inset: 0 auto 0 0; display: flex; flex-direction: column; gap: 58px; }
 .brand { display: flex; align-items: center; gap: 12px; color: inherit; font-size: 17px; font-weight: 700; letter-spacing: -.03em; white-space: nowrap; padding: 0 7px; }
 .brand:hover { text-decoration: none; }
-.brand small { display: block; color: #a9a7bf; font: 9px/1.9 ui-monospace, monospace; letter-spacing: .13em; }
-.brand-mark { display: flex; align-items: center; justify-content: center; gap: 2px; width: 32px; height: 32px; background: #b8a9ff; border-radius: 9px; transform: rotate(-8deg); }
-.brand-mark i { display: block; width: 3px; height: 11px; background: #2c2353; transform: skewY(-21deg); border-radius: 1px; }
+.brand small { display: block; color: #6a6d8c; font: 9px/1.9 ui-monospace, monospace; letter-spacing: .13em; }
+.brand-mark { display: flex; align-items: center; justify-content: center; gap: 2px; width: 32px; height: 32px; background: url(/jarvis-mark.svg) center / cover; border-radius: 9px; }
+.brand-mark i { display: none; width: 3px; height: 11px; background: #2c2353; transform: skewY(-21deg); border-radius: 1px; }
 .brand-mark i:nth-child(2) { height: 16px; }
 .brand-mark i:nth-child(3) { height: 9px; }
 .rail nav { display: grid; gap: 5px; }
-.rail nav a { display: flex; align-items: center; gap: 12px; color: #c3c2d7; border-radius: 7px; padding: 10px 13px; font-weight: 550; }
-.rail nav a:hover, .rail nav a.selected { color: #fff; background: #393455; text-decoration: none; }
-.rail nav a span { color: #c3b7fb; font-size: 18px; line-height: 1; width: 17px; text-align: center; }
-.rail-bottom { display: flex; align-items: center; gap: 8px; font-size: 11px; color: #c2bfd3; margin: auto 7px 0; }
+.rail nav a { display: flex; align-items: center; gap: 12px; color: #55587a; border-radius: 7px; padding: 10px 13px; font-weight: 550; }
+.rail nav a:hover, .rail nav a.selected { color: #5b5bd6; background: #eeecff; text-decoration: none; }
+.rail nav a span { color: #8b5cf6; font-size: 18px; line-height: 1; width: 17px; text-align: center; }
+.rail-bottom { display: flex; align-items: center; gap: 8px; font-size: 11px; color: #6a6d8c; margin: auto 7px 0; }
 .quiet-dot, .signal, .source-dot { width: 7px; height: 7px; border-radius: 100%; background: #a5a2ba; flex: none; }
 .signal, .quiet-dot, .source-dot.connected { background: #9be6c6; }
 .source-dot.stale { background: #edbe80; }
@@ -44,7 +44,7 @@ main { margin-left: 204px; padding: 0 34px; max-width: 1720px; }
 .controls { display: flex; gap: 12px; align-items: center; color: var(--muted); font-size: 12px; }
 .controls button, .table-footer button { border: 1px solid #dcddec; background: white; border-radius: 8px; padding: 6px 12px; font-weight: 650; }
 .controls button span { color: var(--purple); font-size: 15px; margin-right: 3px; }
-.hero { color: white; padding: 27px 33px 30px; min-height: 178px; border-radius: 16px; background: radial-gradient(ellipse at 90% -35%, #7560b9 4%, transparent 67%), linear-gradient(108deg, #282440, #372d5b); display: flex; align-items: end; justify-content: space-between; gap: 20px; overflow: hidden; position: relative; }
+.hero { color: white; padding: 27px 33px 30px; min-height: 178px; border-radius: 16px; background: radial-gradient(ellipse at 90% -35%, #a855f7 4%, transparent 67%), linear-gradient(108deg, #3b6cf6, #6d5dfc); display: flex; align-items: end; justify-content: space-between; gap: 20px; overflow: hidden; position: relative; }
 .hero::after { position: absolute; inset: -120px -40px -100px auto; width: 60%; opacity: .23; content: ""; background: repeating-radial-gradient(ellipse at 77% 0%, transparent 0 24px, #a995ef 25px, transparent 26px 42px); pointer-events: none; }
 .hero > div { position: relative; z-index: 1; }
 .kicker, .eyebrow { color: #c3b8f4; font: 10px/1.5 ui-monospace, monospace; font-weight: 650; letter-spacing: .13em; margin: 0 0 7px; }
