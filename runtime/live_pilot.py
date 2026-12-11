@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
                       task_ref, wait_for_ci)
+from . import compete
 from .budget import BudgetPolicy
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
@@ -96,6 +97,7 @@ class PilotRunner(TaskRunner):
             findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
             findings = model_text(findings)[:MAX_FINDINGS]
             self.journal.write({**self.intent, "action": "rejected", "findings": findings,
+                                "tests_passed": outcome.tests_passed is True,
                                 "usd": round(outcome.cost_usd or 0.0, 6)})
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
@@ -270,6 +272,20 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
 
     for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())
+        if autonomous and runner.staging and compete.pending(handoff) and compete.requested(issue):
+            # Two vendors build separately; only the scored winner enters the cycle.
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            out.update(compete.run(gh, runner, store, project, task, key, providers, task_usd,
+                                   runner.journal))
+            if "paused_by_control" in out:
+                return out
+            continue
+        if handoff.competition:
+            out["competition_winner"] = handoff.competition["vendor"]
+            out["competition"] = handoff.competition.get("scores")
+            if autonomous and runner.staging:
+                compete.place_winner(gh, task, handoff, sleep or time.sleep)
         if handoff.rejected and autonomous and runner.staging and handoff.can_recruit():
             from .workforce import RECRUIT_SHARE, choose_recruit
             if not providers:
