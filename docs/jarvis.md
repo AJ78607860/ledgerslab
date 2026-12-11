@@ -1,0 +1,105 @@
+# JARVIS command centre
+
+JARVIS (internal name, pending naming clearance) is the human interface to the
+Ledger’s Lab workforce. It replaces the Control Tower’s front page and keeps the
+existing Tower, ledger and Control Centre underneath it. It serves the human
+oversight principles of the [Founding Bible](AGENTIC_PLATFORM_VISION.md):
+evidence before claims, independent verification and human authority over
+consequential actions.
+
+## What it shows, and where each fact comes from
+
+| On screen | Source | Live? |
+|---|---|---|
+| Agents, their function, current task, outcomes | Signed `ll-pilot-v1` journal comments the runtime writes on each task issue | Every 20 s with a token, 75 s without |
+| Run activity (“run active”) | GitHub Actions jobs named `work (N)` | Same |
+| Tasks, dependencies, pull requests, blockers | Existing Tower snapshot (issues, PRs, checks, reviews) | Same |
+| Rejections and reviewer findings | `rejected` journal records, including the signed `findings` field | Same |
+| Models | Runtime ledger when a run has sent it; otherwise the configured model, labelled “configured” | When ingested |
+| Spend and tokens | Runtime ledger (Control Centre) | When ingested |
+| Event stream and Time Machine | JARVIS event log: one row per observed event, deduplicated by a stable id | Server-sent events |
+
+Unknown values stay unknown. An agent exists on the map only because a journal
+record or ledger row names it; an animation plays only because an event was
+recorded. Replays are marked HISTORICAL REPLAY.
+
+## Talking to it
+
+Type, press the microphone, or switch on the wake word (off by default; it uses
+the browser’s speech recognition and asks first). Replies are spoken in a
+British voice: ElevenLabs when `ELEVENLABS_API_KEY` is set, otherwise the
+browser’s own voice. Pressing the microphone while JARVIS speaks interrupts it.
+
+Questions it answers from live data: “What’s happening with Caliber?”, “Why is
+#34 blocked?”, “What is this?” (the selected node), “Show me what the agents
+completed overnight”, “Compare the performance of these models”, “Brief me”,
+“Show me the dependency graph”, “Ask the OpenAI peer for a progress report”,
+“Show me the associated pull request”.
+
+Actions (administrator only, each confirmed, each reported only after GitHub or
+the control store reads back the change):
+
+| Say | What really happens |
+|---|---|
+| “Create a task: …” / “Investigate …” | Opens an issue on Ledger’s Lab labelled `agent-task` and `ready`; the autonomous queue assigns builder, challenger and verifier from three vendors |
+| “Pause this” / “Resume #34” | Adds or removes `hold` |
+| “Prioritise #34” / “Lower its priority” | Adds or removes `priority` |
+| “Emergency stop” | Turns on the master kill switch in the Control Centre. Resuming needs the Control Centre and the word RESUME; voice cannot resume |
+
+Things it will tell you it cannot do yet, rather than pretend: pin a task to a
+particular agent (the runtime rotates vendors so nobody reviews their own work),
+change workforce size (the `parallel` value in the `LEDGERSLAB` repository
+variable), or act on Caliber or Arena.
+
+## Missions on connected repositories
+
+The **Missions** section, and the voice command “Plan a mission on
+owner/repo: clear the pull request backlog, then build the next feature”, use
+the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
+`runtime/missions.py`):
+
+- **Connections** lists the GitHub App installations recorded on this host and
+  the repositories each customer chose. *Refresh connections* re-reads them
+  from GitHub. *Connect a repository on GitHub* opens the App’s install page;
+  installing and choosing repositories happens on GitHub, never in JARVIS.
+- **New mission** reads the chosen repository through a read-only installation
+  token, builds its profile and backlog, and stores a bounded plan in that
+  customer’s private mission store. The plan shows the tasks, their order,
+  questions that block writes, and the merge policy.
+- Planning is all that works today. Running a plan on a connected repository
+  needs write access there, and `CredentialBroker.writer` stays switched off
+  until the reviewed execution path is built. JARVIS says so on every plan.
+- The emergency stop also stops every planned or active mission.
+- Repository names and plans are shown only to the signed-in administrator;
+  the shared event stream records counts only.
+
+## Configuration (host environment)
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `LEDGERSLAB_TOWER_TOKEN` | secret | Fine-grained token, **read** access to Issues, Pull requests, Checks and **Actions** on the configured repositories. Without it JARVIS falls back to anonymous reads of public repositories, which GitHub rate-limits per IP |
+| `LEDGERSLAB_JARVIS_TOKEN` | secret | Fine-grained token, Issues **read and write** on Ledger’s Lab only. Enables task creation and labels. Falls back to `LEDGERSLAB_CONTROL_PUBLISH_TOKEN` |
+| `ELEVENLABS_API_KEY` | secret | ElevenLabs key restricted to Text to Speech and Speech to Text |
+| `JARVIS_VOICE_ID`, `JARVIS_VOICE_TTS_MODEL`, `JARVIS_VOICE_STT_MODEL`, `JARVIS_VOICE_DAILY_LIMIT` | setting | Optional; default voice is George, a British voice |
+| `LEDGERSLAB_PILOT_HANDOVER_KEY` | secret | Optional. Same value as the runtime’s; journal signatures are then verified and shown as such |
+| `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act |
+| `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
+| `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
+| `LEDGERSLAB_APP_ID`, `LEDGERSLAB_APP_PRIVATE_KEY` | setting, secret | The Ledger’s Lab GitHub App, for Missions. Without them the Missions section says the App is not configured |
+| `LEDGERSLAB_APP_SLUG` | setting | Optional. The App’s URL name, for the *Connect a repository* link |
+| `LEDGERSLAB_TENANT_ROOT` | setting | Where connections and missions are stored (default `.ledgerslab`). On Render’s free plan use `/tmp/tenants`; it is lost on redeploy |
+| `JARVIS_MISSIONS=off` | setting | Hide Missions |
+| `JARVIS=off` | setting | Serve the classic Tower instead |
+
+The classic tables remain at `/tower`; the Control Centre stays at `/admin`.
+
+## Limitations (Phase 1)
+
+- Missions are planned, not run, on connected repositories. Memory, simulation
+  and research missions are not built; the “Next” section says so.
+- On Render’s free plan the event history lives in `/tmp` and is lost on
+  redeploy. Journal, job and merge events are re-read from GitHub, so the map
+  and recent history recover; older audit rows do not.
+- Control Centre changes reach hosted runners only when the control issue,
+  signing key and publish token are configured; JARVIS shows that status in the
+  **Controls** source pill and in the kill-switch confirmation.

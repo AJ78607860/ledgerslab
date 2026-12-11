@@ -1,0 +1,950 @@
+"""JARVIS: the conversational command centre over the Control Tower.
+
+JARVIS adds three things to the existing Control Tower, and reuses everything
+else (GitHub snapshot, runtime ledger, administrator controls):
+
+* **Live workforce telemetry.** Every stage the runtime runs is recorded on
+  its issue as a signed ``ll-pilot-v1`` journal comment (start, passed,
+  rejected, released) naming the peer, vendor, stage, head and test outcome.
+  JARVIS reads those records, the GitHub Actions jobs that execute them and
+  the Tower snapshot, and turns them into a world model (projects, tasks,
+  agents, pull requests and the edges between them) plus an append-only event
+  history. Nothing is invented: an agent exists because a journal record or a
+  ledger row names it; an animation plays because an event was observed.
+* **Commands.** Text (typed or spoken) is parsed into a fixed set of intents.
+  Questions are answered from the world model. Actions are executed through
+  real APIs only (GitHub issue labels and issues on Ledger's Lab, and the
+  existing control centre for the kill switch), are confirmed by the operator
+  first, and are reported as done only after GitHub shows the change.
+* **Durable event history** in a small SQLite file, deduplicated by a stable
+  id per event, served incrementally and over server-sent events, so the page
+  can reconnect without losing or double-counting events.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+log = logging.getLogger("ledgerslab.jarvis")
+
+API = "https://api.github.com"
+ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
+FUNCTIONS = {"ready": "build", "review:1": "challenge", "review:2": "verify"}
+FUNCTION_LABEL = {"build": "Builder", "challenge": "Challenger", "verify": "Verifier"}
+ACTIVE_WINDOW = 55 * 60          # a stage with no outcome is "working" at most this long
+STALE_AFTER = 180                # seconds without a successful poll before data is stale
+JOB_ISSUE = re.compile(r"\((?:issue[: ]*)?#?([1-9][0-9]{0,6})\)")
+SAFE_TEXT = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+TOKEN = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
+HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
+WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
+
+
+def _safe(value, limit=300):
+    return TOKEN.sub("[redacted]", SAFE_TEXT.sub(" ", str(value or "")))[:limit]
+
+
+def _iso(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# GitHub access
+# --------------------------------------------------------------------------
+
+class PublicReader:
+    """Anonymous GET client for public repositories, used only when no
+    ``LEDGERSLAB_TOWER_TOKEN`` is configured. Conditional requests (ETag) do
+    not count against GitHub's anonymous rate limit, so unchanged lists are
+    nearly free. It refuses to spend the last few requests of the hour and
+    raises instead, which the Tower shows as stale rather than wrong."""
+
+    def __init__(self, opener=None, clock=time.time, reserve=3):
+        self._opener = opener or self._urlopen
+        self._cache: dict[str, tuple[str, object]] = {}
+        self.remaining = None
+        self.reset_at = None
+        self.clock = clock
+        self.reserve = reserve
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _urlopen(url, headers):
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()) as r:
+                return r.status, dict(r.headers), r.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers or {}), exc.read()
+
+    def get(self, path):
+        with self._lock:
+            cached = self._cache.get(path)
+            if (self.remaining is not None and self.remaining <= self.reserve
+                    and (self.reset_at or 0) > self.clock() and cached is None):
+                raise LookupError("anonymous GitHub rate limit reserve reached")
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "ledgerslab-jarvis",
+                       "X-GitHub-Api-Version": "2022-11-28"}
+            if cached:
+                headers["If-None-Match"] = cached[0]
+        status, response_headers, raw = self._opener(API + path, headers)
+        lower = {k.lower(): v for k, v in response_headers.items()}
+        with self._lock:
+            if "x-ratelimit-remaining" in lower:
+                try:
+                    self.remaining = int(lower["x-ratelimit-remaining"])
+                    self.reset_at = float(lower.get("x-ratelimit-reset") or 0)
+                except ValueError:
+                    pass
+            if status == 304 and cached:
+                return cached[1]
+            if status >= 400:
+                raise LookupError(f"GitHub GET returned HTTP {status}")
+            value = json.loads(raw) if raw else None
+            if lower.get("etag"):
+                self._cache[path] = (lower["etag"], value)
+                if len(self._cache) > 500:
+                    self._cache.pop(next(iter(self._cache)))
+            return value
+
+
+class IssueWriter:
+    """The only writes JARVIS can make on GitHub: create a task issue, add or
+    remove one of a few workflow labels, and comment. One repository only.
+    Anything else is refused before a request is sent."""
+
+    def __init__(self, token: str, repository: str, transport):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository or ""):
+            raise ValueError("invalid repository")
+        self._token, self.repository, self.transport = token, repository, transport
+        owner, name = repository.split("/", 1)
+        self.base = f"/repos/{quote(owner)}/{quote(name)}"
+
+    def __repr__(self):
+        return "IssueWriter(<redacted>)"
+
+    def _call(self, method, rel, body=None):
+        allowed = (
+            (method == "POST" and rel == "/issues"),
+            (method == "POST" and re.fullmatch(r"/issues/\d+/(labels|comments)", rel)),
+            (method == "DELETE" and re.fullmatch(r"/issues/\d+/labels/[a-z:-]+", rel)),
+            (method == "GET" and re.fullmatch(r"/issues/\d+", rel)),
+        )
+        if not any(allowed):
+            raise PermissionError(f"JARVIS may not {method} {rel.split('/')[1]}")
+        if method in ("POST", "DELETE") and "/labels" in rel:
+            names = body["labels"] if body else [rel.rsplit("/", 1)[1]]
+            if not set(names) <= WRITE_LABELS:
+                raise PermissionError("JARVIS may only change workflow labels")
+        headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        status, raw = self.transport(method, API + self.base + rel, headers, data, 30.0)
+        if status >= 400 and not (method == "DELETE" and status == 404):
+            raise RuntimeError(f"GitHub {method} returned HTTP {status}")
+        return json.loads(raw) if raw else {}
+
+    def issue(self, number):
+        return self._call("GET", f"/issues/{int(number)}")
+
+    def create(self, title, body, labels):
+        return self._call("POST", "/issues", {"title": title, "body": body, "labels": list(labels)})
+
+    def add_label(self, number, label):
+        return self._call("POST", f"/issues/{int(number)}/labels", {"labels": [label]})
+
+    def remove_label(self, number, label):
+        return self._call("DELETE", f"/issues/{int(number)}/labels/{label}")
+
+    def comment(self, number, body):
+        return self._call("POST", f"/issues/{int(number)}/comments", {"body": body})
+
+
+# --------------------------------------------------------------------------
+# Journal records
+# --------------------------------------------------------------------------
+
+def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
+                   repo: str | None = None, bot: str | None = None):
+    """Signed ``ll-pilot-v1`` records from issue comments written by a bot.
+    With the hand-over key the signature is checked and failures are dropped;
+    without it records are kept and marked unverified. A record must name the
+    issue (and repository) it was read from, so a copy on another issue is
+    ignored; ``bot`` restricts records to the runtime's own App login."""
+    records = []
+    for comment in comments or []:
+        user = comment.get("user") or {}
+        login = str(user.get("login", ""))
+        if user.get("type") != "Bot" and not login.endswith("[bot]"):
+            continue
+        if bot and login != bot:
+            continue
+        match = ENVELOPE.fullmatch((comment.get("body") or "").strip())
+        if not match:
+            continue
+        encoded, signature = match.groups()
+        try:
+            payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+            data = json.loads(payload)
+        except (binascii.Error, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("stage") not in FUNCTIONS:
+            continue
+        if issue is not None and data.get("issue") != issue:
+            continue
+        if repo and str(data.get("repo") or "").lower() != repo.lower():
+            continue
+        verified = None
+        if key:
+            mac = hmac.new(key, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
+            if not hmac.compare_digest(mac, signature):
+                continue
+            verified = True
+        records.append({
+            "comment": comment.get("id") or "h" + hashlib.sha256(payload).hexdigest()[:16], "ts": _iso(comment.get("created_at")),
+            "action": _safe(data.get("action"), 20), "stage": data["stage"],
+            "function": FUNCTIONS[data["stage"]], "peer": _safe(data.get("peer"), 60),
+            "vendor": _safe(data.get("vendor"), 40), "attempt": data.get("attempt"),
+            "head": _safe(data.get("head"), 64) or None, "result": _safe(data.get("result"), 64) or None,
+            "tests_passed": data.get("tests_passed"), "issue": data.get("issue"),
+            "findings": _safe(data.get("findings"), 600) or None, "verified": verified,
+            "bot": _safe(user.get("login"), 60),
+        })
+    records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
+    return records
+
+
+def task_phase(records):
+    """Where a task is in the cycle according to its journal."""
+    phase = {"stage": None, "function": None, "state": "not started", "peer": None,
+             "since": None, "rounds": 0, "rejections": 0}
+    for r in records:
+        if r["action"] == "start":
+            if r["stage"] == "ready" and phase["stage"] is not None:
+                phase["rounds"] += 1
+            phase.update(stage=r["stage"], function=r["function"], state="working",
+                         peer=r["peer"], since=r["ts"])
+        elif r["action"] == "passed":
+            phase.update(state="passed", since=r["ts"])
+        elif r["action"] == "rejected":
+            phase["rejections"] += 1
+            phase.update(state="rejected", since=r["ts"])
+        elif r["action"] == "released":
+            phase.update(state="released", since=r["ts"])
+    if phase["state"] == "passed" and phase["stage"] == "review:2":
+        phase["state"] = "verified"
+    return phase
+
+
+# --------------------------------------------------------------------------
+# Durable event history
+# --------------------------------------------------------------------------
+
+class EventLog:
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS jarvis_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, ts REAL NOT NULL,
+      observed REAL NOT NULL, kind TEXT NOT NULL, project TEXT, task INTEGER, agent TEXT,
+      data TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS jarvis_events_ts ON jarvis_events(ts);
+    CREATE TABLE IF NOT EXISTS jarvis_memory (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    """
+
+    def __init__(self, path=":memory:", clock=time.time):
+        self.clock = clock
+        self._lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(self.SCHEMA)
+        self.changed = threading.Condition()
+
+    def add(self, event_id, ts, kind, data, project=None, task=None, agent=None):
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO jarvis_events(id,ts,observed,kind,project,task,agent,data)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (event_id, ts or self.clock(), self.clock(), kind, project, task, agent,
+                 json.dumps(data, ensure_ascii=False)))
+            added = cur.rowcount == 1
+        if added:
+            with self.changed:
+                self.changed.notify_all()
+        return added
+
+    def after(self, seq=0, limit=500):
+        with self._lock:
+            rows = self.db.execute("SELECT * FROM jarvis_events WHERE seq>? ORDER BY seq LIMIT ?",
+                                   (int(seq), int(limit))).fetchall()
+        return [self._row(r) for r in rows]
+
+    def window(self, since=0, until=None, limit=2000):
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM jarvis_events WHERE ts>=? AND ts<=? ORDER BY ts, seq LIMIT ?",
+                (since, until if until is not None else 1e12, int(limit))).fetchall()
+        return [self._row(r) for r in rows]
+
+    def last_seq(self):
+        with self._lock:
+            return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM jarvis_events").fetchone()[0]
+
+    def get(self, k, default=None):
+        with self._lock:
+            row = self.db.execute("SELECT v FROM jarvis_memory WHERE k=?", (k,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+    def put(self, k, v):
+        with self._lock:
+            self.db.execute("INSERT OR REPLACE INTO jarvis_memory(k,v) VALUES (?,?)", (k, json.dumps(v)))
+
+    @staticmethod
+    def _row(r):
+        return {"seq": r["seq"], "id": r["id"], "ts": r["ts"], "observed": r["observed"],
+                "kind": r["kind"], "project": r["project"], "task": r["task"], "agent": r["agent"],
+                **json.loads(r["data"])}
+
+
+# --------------------------------------------------------------------------
+# The world model
+# --------------------------------------------------------------------------
+
+class Jarvis:
+    def __init__(self, tower, events: EventLog, *, reader=None, writer: IssueWriter | None = None,
+                 centre=None, handover_key: bytes | None = None, configured_models=(),
+                 clock=time.time, poll_seconds=20, journal_limit=25, assistant=None,
+                 reader_kind="unavailable", bot_login=None):
+        self.tower, self.events, self.reader, self.writer = tower, events, reader, writer
+        self.centre, self.key, self.clock = centre, handover_key, clock
+        self.poll_seconds, self.journal_limit = poll_seconds, journal_limit
+        self.assistant = assistant
+        self.reader_kind = reader_kind
+        self.bot = bot_login
+        self.missions = None  # jarvis_missions.Missions, set by the host when available
+        self._pending_lock = threading.Lock()
+        self.configured = {}
+        for model in configured_models:
+            vendor = model.split("/")[0].lower() if "/" in model else None
+            if vendor:
+                self.configured.setdefault({"x-ai": "xai"}.get(vendor, vendor), model)
+        self._journal_cache: dict[tuple, tuple] = {}
+        self._jobs: list = []
+        self._state = None
+        self._state_lock = threading.Lock()
+        self._poll_lock = threading.Lock()
+        self._last_ok = None
+        self._last_error = None
+        self._thread = None
+        self._pending: dict[str, dict] = {}
+
+    # -- polling -------------------------------------------------------------
+    def start(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, name="jarvis-poll", daemon=True)
+            self._thread.start()
+
+    def _loop(self):
+        while True:
+            try:
+                self.poll()
+            except Exception as exc:  # keep polling; surface the type only
+                self._last_error = type(exc).__name__
+                log.warning("jarvis poll failed: %s", type(exc).__name__)
+            time.sleep(self.poll_seconds)
+
+    def _repo_get(self, project, suffix):
+        reader = self.reader.get(project) if isinstance(self.reader, dict) else self.reader
+        if reader is None:
+            raise LookupError("no GitHub reader")
+        return reader.get("/repos/" + self.tower.projects[project] + suffix)
+
+    def _journals(self, project, tasks):
+        """Journal records for tasks the runtime has touched, re-read only
+        when the issue changed (its updated_at moved)."""
+        out = {}
+        candidates = [t for t in tasks if "agent-task" in t["labels"] or
+                      any(p["branch"].startswith("agent/issue-") for p in t["prs"])]
+        candidates.sort(key=lambda t: t.get("updated_at") or "", reverse=True)
+        for task in candidates[: self.journal_limit]:
+            key = (project, task["number"])
+            cached = self._journal_cache.get(key)
+            if cached and cached[0] == task.get("updated_at"):
+                out[task["number"]] = cached[1]
+                continue
+            try:
+                comments = []
+                for page in range(1, 11):
+                    batch = self._repo_get(project, f"/issues/{task['number']}/comments?per_page=100&page={page}")
+                    comments += batch or []
+                    if len(batch or []) < 100:
+                        break
+                records = decode_journal(comments, self.key, task["number"],
+                                         self.tower.projects.get(project), self.bot)
+                self._journal_cache[key] = (task.get("updated_at"), records)
+                out[task["number"]] = records
+            except Exception:
+                if cached:
+                    out[task["number"]] = cached[1]
+        return out
+
+    def _actions(self, project):
+        """In-progress and recent workflow jobs that run the agents."""
+        try:
+            runs = self._repo_get(project, "/actions/runs?per_page=20").get("workflow_runs", [])
+        except Exception:
+            return None
+        jobs = []
+        for run in runs:
+            if run.get("name") not in ("ledgerslab", "caliber-agent", "project-dispatch"):
+                continue
+            recent = (self.clock() - (_iso(run.get("updated_at")) or 0)) < 3 * 3600
+            if run.get("status") != "completed" or recent:
+                try:
+                    batch = self._repo_get(project, f"/actions/runs/{run['id']}/jobs?per_page=50")
+                except Exception:
+                    continue
+                for job in batch.get("jobs", []):
+                    match = JOB_ISSUE.search(job.get("name") or "")
+                    jobs.append({
+                        "id": job.get("id"), "run": run.get("id"), "workflow": _safe(run.get("name"), 60),
+                        "name": _safe(job.get("name"), 120), "status": job.get("status"),
+                        "conclusion": job.get("conclusion"), "started": _iso(job.get("started_at")),
+                        "completed": _iso(job.get("completed_at")),
+                        "issue": int(match[1]) if match else None,
+                        "url": _safe(job.get("html_url"), 300), "event": _safe(run.get("event"), 40),
+                    })
+        return jobs
+
+    def poll(self):
+        with self._poll_lock:
+            now = self.clock()
+            snapshot = self.tower.snapshot()
+            journals, jobs = {}, {}
+            for view in snapshot["projects"]:
+                if not view.get("repository") or view.get("status") == "unavailable":
+                    continue
+                journals[view["name"]] = self._journals(view["name"], view["tasks"])
+                jobs[view["name"]] = self._actions(view["name"])
+            state = self._build(snapshot, journals, jobs, now)
+            self._record_events(state, snapshot, journals, jobs)
+            with self._state_lock:
+                self._state = state
+            if any(p["status"] in ("connected",) for p in state["projects"]):
+                self._last_ok = now
+            return state
+
+    def state(self):
+        with self._state_lock:
+            state = self._state
+        if state is None:
+            state = self.poll()
+        now = self.clock()
+        state = dict(state)
+        state["now"] = now
+        state["age_seconds"] = round(now - state["observed_at"], 1)
+        state["stale"] = self._last_ok is None or now - self._last_ok > STALE_AFTER
+        state["last_seq"] = self.events.last_seq()
+        state["poll_error"] = self._last_error
+        return state
+
+    # -- model ----------------------------------------------------------------
+    def _build(self, snapshot, journals, jobs, now):
+        projects, tasks, agents, edges, prs = [], [], {}, [], {}
+        for view in snapshot["projects"]:
+            name = view["name"]
+            project_jobs = jobs.get(name)
+            running_jobs = {j["issue"]: j for j in (project_jobs or []) if j["status"] in
+                            ("in_progress", "queued") and j["issue"]}
+            finished_jobs = defaultdict(list)
+            for j in project_jobs or []:
+                if j["issue"] and j["completed"]:
+                    finished_jobs[j["issue"]].append(j["completed"])
+            projects.append({
+                "id": f"project:{name}", "name": name, "repository": view.get("repository"),
+                "status": view.get("status"), "fetched_at": view.get("fetched_at"),
+                "actions": "connected" if project_jobs is not None else "unavailable",
+                "counts": dict(Counter(t["status"] for t in view.get("tasks", []))),
+            })
+            for t in view.get("tasks", []):
+                records = journals.get(name, {}).get(t["number"], [])
+                phase = task_phase(records)
+                job = running_jobs.get(t["number"])
+                working = phase["state"] == "working" and phase["since"] and now - phase["since"] < ACTIVE_WINDOW
+                if phase["state"] == "working" and "needs-human" in t["labels"] and not job:
+                    phase["state"], working = "halted", False
+                if (working and project_jobs is not None and not job and
+                        any(c >= (phase["since"] or 0) for c in finished_jobs.get(t["number"], []))):
+                    # The run that owned this stage has ended without an outcome record.
+                    phase["state"], working = "stalled", False
+                if phase["state"] == "working" and not working:
+                    phase["state"] = "stalled"
+                node = {
+                    "id": f"task:{name}#{t['number']}", "project": name, "number": t["number"],
+                    "title": t["title"], "url": t["url"], "status": t["status"], "labels": t["labels"],
+                    "blockers": t["blockers"], "dependencies": t["dependencies"],
+                    "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
+                    "phase": phase, "job": job, "journal": records[-30:],
+                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged")}
+                            for p in t["prs"]],
+                    "agent_task": "agent-task" in t["labels"],
+                }
+                node["attention"] = self._attention(node)
+                tasks.append(node)
+                for dep in t["dependencies"]:
+                    edges.append({"source": f"task:{name}#{dep}", "target": node["id"], "kind": "depends"})
+                edges.append({"source": f"project:{name}", "target": node["id"], "kind": "contains"})
+                for pr in node["prs"][:2]:
+                    pid = f"pr:{name}#{pr['number']}"
+                    prs[pid] = {**pr, "id": pid, "project": name}
+                    edges.append({"source": node["id"], "target": pid, "kind": "delivers"})
+                touched = []
+                for r in records:
+                    agent = agents.setdefault(r["peer"], self._agent_stub(r))
+                    agent["projects"].add(name)
+                    agent["history"].append({**r, "project": name, "task": t["number"],
+                                             "title": t["title"]})
+                    if r["peer"] not in touched:
+                        touched.append(r["peer"])
+                for i, peer in enumerate(touched):
+                    fn = next((r["function"] for r in records if r["peer"] == peer), None)
+                    edges.append({"source": f"agent:{peer}", "target": node["id"], "kind": "works",
+                                  "function": fn,
+                                  "active": bool(working and phase["peer"] == peer)})
+                    if i:
+                        edges.append({"source": f"agent:{touched[i - 1]}", "target": f"agent:{peer}",
+                                      "kind": "handoff", "task": node["id"]})
+                if working:
+                    a = agents[phase["peer"]]
+                    a["current"] = {"task": node["id"], "number": t["number"], "project": name,
+                                    "title": t["title"], "function": phase["function"],
+                                    "since": phase["since"], "job": job}
+            for w in view.get("workers", []):
+                aid = w.get("agent_id") or "unknown"
+                peer = agents.setdefault(aid, {
+                    "id": f"agent:{aid}", "peer": aid, "vendor": w.get("vendor"), "projects": set(),
+                    "history": [], "current": None, "models": set(), "ledger_runs": []})
+                peer["projects"].add(name)
+                peer.setdefault("models", set()).update(
+                    m for m in [w.get("model")] + list(w.get("response_models") or []) if m)
+                peer.setdefault("ledger_runs", []).append({k: w.get(k) for k in (
+                    "task", "function", "provider", "model", "started_at", "finished_at",
+                    "availability", "outcome", "tests_passed", "usage")})
+        agent_list = [self._agent_view(a, now) for a in agents.values()]
+        attention = [t for t in tasks if t["attention"]]
+        attention.sort(key=lambda t: {"critical": 0, "warning": 1, "info": 2}[t["attention"]["level"]])
+        return {
+            "observed_at": now, "projects": projects, "tasks": tasks, "agents": agent_list,
+            "prs": list(prs.values()), "edges": edges, "attention": attention[:20],
+            "signals": self._signals(tasks, agent_list, jobs, now),
+            "summary": self._summary(tasks, agent_list, now),
+            "performance": self._performance(agent_list),
+            "sources": self._sources(snapshot, journals, jobs),
+            "capabilities": self.capabilities(),
+            "ledger": snapshot.get("ledger"),
+        }
+
+    def _agent_stub(self, record):
+        return {"id": f"agent:{record['peer']}", "peer": record["peer"], "vendor": record["vendor"],
+                "projects": set(), "history": [], "current": None, "models": set(), "ledger_runs": []}
+
+    def _agent_view(self, a, now):
+        history = sorted(a["history"], key=lambda r: r["ts"] or 0)
+        outcomes = [r for r in history if r["action"] in ("passed", "rejected")]
+        by_fn = defaultdict(Counter)
+        for r in outcomes:
+            by_fn[r["function"]][r["action"]] += 1
+        last = history[-1]["ts"] if history else max(
+            [r.get("started_at") or 0 for r in a.get("ledger_runs", [])] or [0]) or None
+        busy_ledger = any(r.get("availability") == "busy" for r in a.get("ledger_runs", []))
+        availability = ("working" if a["current"] or busy_ledger else
+                        "idle" if last and now - last < 7 * 86400 else "dormant" if last else "unknown")
+        models = sorted(a.get("models") or [])
+        configured = self.configured.get((a.get("vendor") or "").lower())
+        return {
+            "id": a["id"], "peer": a["peer"], "vendor": a.get("vendor"),
+            "name": self._agent_name(a["peer"], a.get("vendor")),
+            "models": models, "configured_model": configured,
+            "model_source": "observed" if models else ("configured" if configured else "unknown"),
+            "projects": sorted(a["projects"]), "availability": availability,
+            "current": a["current"], "last_active": last,
+            "function": a["current"]["function"] if a["current"] else None,
+            "stats": {fn: dict(c) for fn, c in by_fn.items()},
+            "completed": sum(1 for r in outcomes if r["action"] == "passed"),
+            "rejected": sum(1 for r in outcomes if r["action"] == "rejected"),
+            "history": history[-40:], "ledger_runs": a.get("ledger_runs", [])[:20],
+        }
+
+    @staticmethod
+    def _agent_name(peer, vendor):
+        base = (vendor or peer or "agent").replace("peer-", "")
+        return {"anthropic": "Anthropic peer", "openai": "OpenAI peer", "google": "Google peer",
+                "xai": "xAI peer", "x-ai": "xAI peer"}.get(base.lower(), _safe(peer, 60))
+
+    @staticmethod
+    def _attention(task):
+        phase = task["phase"]
+        if task["status"] in ("merged", "closed"):
+            return None
+        if phase["state"] in ("rejected", "halted") or "needs-human" in task["labels"]:
+            last = next((r for r in reversed(task["journal"]) if r["action"] == "rejected"), None)
+            why = ("Rejected by an independent verifier" if phase["state"] == "rejected" else
+                   f"Runtime stopped after {phase['rejections']} rejection(s) and asked for a human"
+                   if phase["rejections"] else "Runtime asked for a human")
+            return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
+        if phase["state"] == "stalled":
+            return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
+        if task["status"] == "failed":
+            return {"level": "critical", "reason": "Retry limit reached"}
+        if task["status"] == "awaiting approval":
+            return {"level": "warning", "reason": "Verified work awaiting your approval"}
+        if task["status"] == "blocked" and task["agent_task"]:
+            return {"level": "warning", "reason": "; ".join(task["blockers"][:2]) or "Blocked"}
+        if task["agent_task"] and "ready" not in task["labels"]:
+            return {"level": "info", "reason": "Labelled agent-task but not ready"}
+        return None
+
+    def _signals(self, tasks, agents, jobs, now):
+        """Proactive observations, each backed by the records it cites.
+        Nothing here is predicted; every signal names its evidence."""
+        out = []
+
+        def add(kind, level, text, task=None, evidence=None):
+            out.append({"id": f"{kind}:{task['id'] if task else '-'}", "kind": kind, "level": level,
+                        "text": text, "task": task["id"] if task else None,
+                        "number": task["number"] if task else None,
+                        "project": task["project"] if task else None, "evidence": evidence or []})
+
+        live = [t for t in tasks if t["status"] not in ("merged", "closed")]
+        for t in live:
+            ph = t["phase"]
+            if ph["state"] == "stalled":
+                add("stalled", "critical", f"#{t['number']} has a {ph['function']} stage with no outcome and "
+                    "no active run.", t, [f"stage started {int((now - (ph['since'] or now)) // 60)} min ago"])
+            if ph["state"] == "verified" and t["status"] not in ("merged",):
+                hours = (now - (ph["since"] or now)) / 3600
+                if hours >= 1:
+                    add("review_bottleneck", "warning", f"#{t['number']} passed independent verification "
+                        f"{hours:.0f} h ago and is still not merged.", t, [f"verified at {ph['since']}"])
+        for project, project_jobs in jobs.items():
+            failed = [j for j in project_jobs or [] if j["issue"] and j["conclusion"] == "failure"
+                      and (j["completed"] or 0) >= now - 86400]
+            for j in failed:
+                t = next((x for x in live if x["project"] == project and x["number"] == j["issue"]), None)
+                if t and not any(r["ts"] and r["ts"] > j["completed"] for r in t["journal"]):
+                    add("run_failed", "warning", f"The run for #{j['issue']} failed and nothing has run since.",
+                        t, [j["url"]])
+        # Repeated mistakes: the same rejection reason more than once.
+        reasons = defaultdict(list)
+        for t in tasks:
+            for r in t["journal"]:
+                if r["action"] == "rejected" and r.get("findings"):
+                    words = frozenset(w for w in re.findall(r"[a-z]{4,}", r["findings"].lower())[:40])
+                    reasons[words].append((t, r))
+        groups = []
+        for words, hits in reasons.items():
+            merged = next((g for g in groups if len(g[0] & words) >= 0.5 * max(1, min(len(g[0]), len(words)))), None)
+            if merged:
+                merged[1].extend(hits)
+            else:
+                groups.append([words, list(hits)])
+        for _, hits in groups:
+            if len(hits) >= 2:
+                t, r = hits[-1]
+                numbers = sorted({f"#{x['number']}" for x, _ in hits})
+                add("repeated_rejection", "warning", f"The same rejection reason has come up {len(hits)} times "
+                    f"({', '.join(numbers)}): “{r['findings'][:140]}”", t,
+                    [f"{x['peer']} at {x['ts']}" for _, x in hits])
+        working = sum(a["availability"] == "working" for a in agents)
+        queued = [t for t in live if t["agent_task"] and "ready" in t["labels"] and t["phase"]["state"]
+                  in ("not started",) and not set(t["labels"]) & set(HOLD_LABELS) and t["status"] != "blocked"]
+        held = [t for t in live if t["agent_task"] and set(t["labels"]) & set(HOLD_LABELS)]
+        if agents and not working:
+            if queued:
+                add("idle_with_queue", "warning", f"No agent is working, yet {len(queued)} ready task(s) are "
+                    "queued. The autonomous queue may be switched off or waiting for its hourly wake.",
+                    queued[0], [f"#{t['number']}" for t in queued])
+            elif held:
+                add("idle_held", "info", f"The workforce is idle; {len(held)} task(s) are held for a human.",
+                    held[0], [f"#{t['number']}" for t in held])
+            else:
+                add("idle_empty", "info", "The workforce is idle and the queue is empty: give it a task.")
+        if len(queued) >= 2 and working <= 1:
+            numbers = {t["number"] for t in queued}
+            independent = [t for t in queued if not set(t["dependencies"]) & numbers]
+            if len(independent) >= 2:
+                add("parallel", "info", f"{len(independent)} independent ready tasks could run in parallel; "
+                    "raise `parallel` in the LEDGERSLAB variable if capacity allows.", independent[0],
+                    [f"#{t['number']}" for t in independent])
+        by_number = {(t["project"], t["number"]): t for t in tasks}
+        for t in live:
+            for dep in t["dependencies"]:
+                d = by_number.get((t["project"], dep))
+                if d and d["status"] not in ("merged", "closed") and (
+                        set(d["labels"]) & set(HOLD_LABELS) or d["phase"]["state"] in ("halted", "rejected")):
+                    add("blocked_chain", "warning", f"#{t['number']} waits on #{dep}, which is itself waiting "
+                        "for a human.", t, [f"#{dep}: {', '.join(sorted(set(d['labels']) & set(HOLD_LABELS))) or d['phase']['state']}"])
+        rank = {"critical": 0, "warning": 1, "info": 2}
+        out.sort(key=lambda x: rank[x["level"]])
+        return out
+
+    def _summary(self, tasks, agents, now):
+        day = now - 86400
+        recent = [r for t in tasks for r in t["journal"] if (r["ts"] or 0) >= day]
+        merged = [t for t in tasks if any(p["state"] == "merged" and (_iso(p.get("merged")) or 0) >= day
+                                          for p in t["prs"])]
+        return {
+            "agents_working": sum(a["availability"] == "working" for a in agents),
+            "agents_known": len(agents),
+            "tasks_in_flight": sum(t["phase"]["state"] == "working" for t in tasks),
+            "tasks_open": sum(t["status"] not in ("merged", "closed") for t in tasks),
+            "blocked": sum(t["status"] == "blocked" or t["phase"]["state"] in ("rejected", "stalled")
+                           for t in tasks if t["status"] not in ("merged", "closed")),
+            "needs_you": sum(1 for t in tasks if t["attention"] and t["attention"]["level"] != "info"),
+            "stages_passed_24h": sum(r["action"] == "passed" for r in recent),
+            "rejections_24h": sum(r["action"] == "rejected" for r in recent),
+            "verified_24h": sum(r["action"] == "passed" and r["stage"] == "review:2" for r in recent),
+            "merged_24h": len(merged),
+        }
+
+    @staticmethod
+    def _performance(agents):
+        vendors = []
+        for a in agents:
+            stats = a["stats"]
+            starts = sum(1 for r in a["history"] if r["action"] == "start")
+            built = stats.get("build", {})
+            done = built.get("passed", 0) + built.get("rejected", 0)
+            vendors.append({
+                "agent": a["id"], "name": a["name"], "vendor": a["vendor"], "starts": starts,
+                "passed": a["completed"], "rejected": a["rejected"],
+                "by_function": stats,
+                "build_pass_rate": round(built.get("passed", 0) / done, 3) if done else None,
+                "samples": done,
+            })
+        return {"agents": vendors, "note": "Counts are journal records observed by this dashboard;"
+                " rates are shown only where there is at least one sample."}
+
+    def _sources(self, snapshot, journals, jobs):
+        return {
+            "github": [{"project": p["name"], "status": p.get("status"), "fetched_at": p.get("fetched_at")}
+                       for p in snapshot["projects"]],
+            "github_access": self.reader_kind,
+            "journal": "signature verified" if self.key else "read (signatures not verified on this host)",
+            "actions": {k: ("connected" if v is not None else "unavailable") for k, v in jobs.items()},
+            "ledger": snapshot.get("ledger", {}).get("status"),
+            "writes": "enabled" if self.writer else "not configured",
+            "controls": (self.centre.publication.get("status") if self.centre else "not configured"),
+            "assistant": "language model" if self.assistant else "built-in commands only",
+        }
+
+    def capabilities(self):
+        return {
+            "write_repository": self.writer.repository if self.writer else None,
+            "kill_switch": self.centre is not None,
+            "assistant": self.assistant is not None,
+        }
+
+    # -- events ----------------------------------------------------------------
+    def _record_events(self, state, snapshot, journals, jobs):
+        add = self.events.add
+        for project, by_task in journals.items():
+            for number, records in by_task.items():
+                for r in records:
+                    kind = {"start": "stage.started", "passed": "stage.passed",
+                            "rejected": "stage.rejected", "released": "stage.released"}.get(r["action"])
+                    if not kind:
+                        continue
+                    add(f"journal:{project}#{number}:{r['comment']}", r["ts"], kind, {
+                        "function": r["function"], "stage": r["stage"], "vendor": r["vendor"],
+                        "attempt": r["attempt"], "tests_passed": r["tests_passed"],
+                        "head": r["result"] or r["head"], "findings": r["findings"],
+                        "verified": r["verified"]}, project, number, f"agent:{r['peer']}")
+        for project, project_jobs in jobs.items():
+            for job in project_jobs or []:
+                if not job["issue"]:
+                    continue  # queue discovery jobs are housekeeping, not agent work
+                if job["started"]:
+                    add(f"job:{job['id']}:start", job["started"], "job.started",
+                        {"name": job["name"], "workflow": job["workflow"], "url": job["url"]},
+                        project, job["issue"])
+                if job["completed"]:
+                    add(f"job:{job['id']}:done", job["completed"], "job.completed",
+                        {"name": job["name"], "conclusion": job["conclusion"], "url": job["url"]},
+                        project, job["issue"])
+        for sig in state.get("signals", []):
+            if sig["level"] != "info":
+                add(f"signal:{sig['id']}:{int(state['observed_at'] // 86400)}", state["observed_at"],
+                    "signal.raised", {"text": sig["text"], "level": sig["level"], "signal": sig["kind"]},
+                    sig["project"], sig["number"])
+        previous = self.events.get("task_status", {})
+        current = {}
+        for t in state["tasks"]:
+            current[t["id"]] = t["status"]
+            old = previous.get(t["id"])
+            if old is not None and old != t["status"]:
+                add(f"status:{t['id']}:{old}>{t['status']}:{int(state['observed_at'])}",
+                    state["observed_at"], "task.status", {"from": old, "to": t["status"],
+                                                           "title": t["title"]}, t["project"], t["number"])
+            for pr in t["prs"]:
+                if pr["state"] == "merged":
+                    add(f"merged:{t['project']}#{pr['number']}", _iso(pr.get("merged")) or state["observed_at"],
+                        "pr.merged", {"pr": pr["number"], "title": pr["title"], "url": pr["url"]},
+                        t["project"], t["number"])
+        self.events.put("task_status", current)
+        for e in snapshot.get("events", [])[:200]:
+            m = re.fullmatch(r"(.+)#(\d+)", e.get("key") or "")
+            add("audit:" + hashlib.sha256(json.dumps([e.get("ts"), e.get("key"), e.get("action"),
+                                                      e.get("actor")]).encode()).hexdigest()[:24],
+                e.get("ts"), "runtime.audit", {"action": e.get("action"), "actor": e.get("actor")},
+                None, int(m[2]) if m else None)
+
+    # -- lookups ----------------------------------------------------------------
+    def find_task(self, state, project=None, number=None, node_id=None):
+        for t in state["tasks"]:
+            if node_id and t["id"] == node_id:
+                return t
+            if number is not None and t["number"] == number and (project is None or t["project"] == project):
+                return t
+        return None
+
+    def find_agent(self, state, ref):
+        ref = (ref or "").lower().replace("agent:", "")
+        for a in state["agents"]:
+            if ref and (ref == a["peer"].lower() or ref == (a["vendor"] or "").lower()
+                        or ref in a["name"].lower()):
+                return a
+        return None
+
+    # -- actions -----------------------------------------------------------------
+    def propose(self, action, summary, owner=None):
+        token = secrets.token_urlsafe(18)
+        with self._pending_lock:
+            self._pending = {k: v for k, v in self._pending.items() if v["expires"] > self.clock()}
+            self._pending[token] = {"action": action, "expires": self.clock() + 300, "summary": summary,
+                                    "owner": owner}
+        return {"token": token, "summary": summary, "kind": action["kind"]}
+
+    def execute(self, token, reason="", owner=None):
+        with self._pending_lock:
+            pending = self._pending.get(token or "")
+            if pending and pending.get("owner") is not None and pending["owner"] != owner:
+                pending = None  # another session's confirmation: refuse, leave it in place
+            else:
+                self._pending.pop(token or "", None)
+        if not pending or pending["expires"] < self.clock():
+            raise PermissionError("That confirmation has expired or belongs to another session. Ask again.")
+        action = pending["action"]
+        kind = action["kind"]
+        if kind == "master_stop":
+            if self.centre is None:
+                raise PermissionError("The control centre is not configured on this host")
+            view = self.centre.view()
+            result = self.centre.change({"master_stop": True}, reason or "JARVIS emergency stop",
+                                        view["control"]["version"], actor="administrator via JARVIS")
+            after = self.centre.view()["control"]["state"]
+            if not after or not after.get("master_stop"):
+                raise RuntimeError("The kill switch did not read back as on")
+            pub = result.get("publication", {}).get("status")
+            reach = ("and published to hosted runners" if pub == "confirmed" else
+                     "but it is NOT published to hosted runners (" + str(pub) + ")")
+            missions = ""
+            if self.missions is not None:
+                try:
+                    n = self.missions.stop_all("administrator via JARVIS")
+                    missions = f" {n} planned mission{'s' if n != 1 else ''} stopped."
+                except Exception as exc:
+                    missions = f" Stopping missions failed ({type(exc).__name__}); check them."
+            self._log_action(action, "done")
+            return {"ok": True, "message": f"Master kill switch is on, version {result['version']}, "
+                                          f"{reach}.{missions}"}
+        if self.writer is None:
+            raise PermissionError("GitHub writes are not configured on this host")
+        number = action.get("number")
+        if kind == "create_task":
+            issue = self.writer.create(action["title"], action["body"], action["labels"])
+            number = issue.get("number")
+            try:
+                check = self.writer.issue(number)
+                labels = {l.get("name") for l in check.get("labels", [])}
+            except Exception:
+                check, labels = {}, set()
+            if not set(action["labels"]) <= labels:
+                # Never invite a retry that would open a duplicate issue.
+                self._log_action(action, "created, labels unverified", number)
+                return {"ok": False, "number": number, "url": issue.get("html_url"),
+                        "message": f"Issue #{number} was created, but I could not confirm its labels "
+                                   "(agent-task, ready), so the queue may not pick it up. Check it on "
+                                   "GitHub rather than asking me again."}
+            self._log_action(action, "done", number)
+            return {"ok": True, "number": number, "url": check.get("html_url"),
+                    "message": f"Created task #{number}, labelled {', '.join(sorted(labels))}. "
+                               "The autonomous queue picks it up on its next wake."}
+        if kind in ("add_label", "remove_label"):
+            label = action["label"]
+            if kind == "add_label":
+                self.writer.add_label(number, label)
+            else:
+                self.writer.remove_label(number, label)
+            check = self.writer.issue(number)
+            labels = {l.get("name") for l in check.get("labels", [])}
+            if (label in labels) != (kind == "add_label"):
+                raise RuntimeError("GitHub did not show the label change")
+            if action.get("note"):
+                self.writer.comment(number, action["note"])
+            self._log_action(action, "done", number)
+            verb = "added to" if kind == "add_label" else "removed from"
+            return {"ok": True, "number": number,
+                    "message": f"Verified on GitHub: `{label}` {verb} #{number}."}
+        raise PermissionError("Unknown action")
+
+    def _log_action(self, action, outcome, number=None):
+        self.events.add(f"command:{secrets.token_hex(8)}", self.clock(), "command." + action["kind"],
+                        {"outcome": outcome, "summary": action.get("summary_text", "")},
+                        action.get("project"), number or action.get("number"))
+
+
+def configured_models(env=os.environ):
+    raw = (env.get("LEDGERSLAB") or "").strip()
+    models = []
+    if raw:
+        try:
+            models = list(json.loads(raw).get("models") or [])
+        except (ValueError, AttributeError):
+            models = []
+    if not models:
+        models = [m.strip() for m in env.get("LEDGERSLAB_PILOT_MODELS", "").split(",") if m.strip()]
+    return [str(m) for m in models]
+
+
+def default_event_path(state_path):
+    explicit = os.environ.get("LEDGERSLAB_JARVIS_DB")
+    if explicit:
+        return explicit
+    base = Path(state_path)
+    return str(base.with_name(base.stem + "-jarvis.db")) if str(state_path) != ":memory:" else ":memory:"

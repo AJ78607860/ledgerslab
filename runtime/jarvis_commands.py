@@ -1,0 +1,570 @@
+"""What JARVIS understands, and how it answers.
+
+Text (typed or transcribed) is matched against a fixed set of intents. Every
+answer is composed from the live world model; every action becomes a proposal
+the operator confirms, and is executed by ``Jarvis.execute`` through a real
+API. Unmatched questions go to an optional language model that is given the
+same world model and may only answer, never act.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone
+
+log = logging.getLogger("ledgerslab.jarvis.commands")
+
+WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?jarvis[\s,.:!-]*", re.I)
+NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b", re.I)
+THIS = re.compile(r"\b(this|that|it|selected|current one)\b", re.I)
+PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "Ledger’s Lab",
+                 "ledger's": "Ledger’s Lab", "lab": "Ledger’s Lab", "arena": "Arena"}
+FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "verify": "verifying"}
+
+
+def _ago(ts, now):
+    if not ts:
+        return "at an unknown time"
+    s = max(0, now - ts)
+    if s < 90:
+        return "just now"
+    if s < 5400:
+        return f"{int(s // 60)} minutes ago"
+    if s < 2 * 86400:
+        return f"{int(s // 3600)} hours ago"
+    return f"{int(s // 86400)} days ago"
+
+
+def _plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def _project(text, context, state):
+    low = text.lower()
+    for word, name in PROJECT_WORDS.items():
+        if re.search(rf"\b{re.escape(word)}\b", low):
+            return name if any(p["name"] == name for p in state["projects"]) else name
+    return context.get("project") if context.get("project") in {p["name"] for p in state["projects"]} else None
+
+
+def _subject(jarvis, state, text, context):
+    """Resolve 'this', '#12', an agent name, or the last thing discussed."""
+    m = NUMBER.search(text)
+    project = _project(text, context, state)
+    if m:
+        task = jarvis.find_task(state, project, int(m[1])) or jarvis.find_task(state, None, int(m[1]))
+        if task:
+            return "task", task
+    for agent in state["agents"]:
+        names = {agent["peer"].lower(), (agent["vendor"] or "").lower(), agent["name"].lower()}
+        if any(n and re.search(rf"\b{re.escape(n)}\b", text.lower()) for n in names):
+            return "agent", agent
+    for ref in (context.get("selected"), context.get("last_subject")):
+        if not ref:
+            continue
+        if ref.startswith("task:"):
+            task = jarvis.find_task(state, node_id=ref)
+            if task:
+                return "task", task
+        if ref.startswith("agent:"):
+            agent = jarvis.find_agent(state, ref)
+            if agent:
+                return "agent", agent
+        if ref.startswith("project:"):
+            return "project", next((p for p in state["projects"] if p["id"] == ref), None)
+        if ref.startswith("pr:"):
+            pr = next((p for p in state["prs"] if p["id"] == ref), None)
+            if pr:
+                task = next((t for t in state["tasks"] if any(x["number"] == pr["number"] for x in t["prs"])
+                             and t["project"] == pr["project"]), None)
+                if task:
+                    return "task", task
+    return None, None
+
+
+def project_filter(signal, text, context, state):
+    """True when the signal is outside the project the operator is asking about."""
+    project = _project(text, context, state)
+    return bool(project and signal.get("project") and signal["project"] != project)
+
+
+def describe_task(task, now):
+    phase = task["phase"]
+    parts = [f"#{task['number']}, “{task['title']}”, in {task['project']}, is {task['status']}."]
+    if phase["state"] == "working":
+        parts.append(f"The {phase['peer']} agent has been {FUNCTION_TEXT.get(phase['function'], phase['function'])}"
+                     f" it since {_ago(phase['since'], now)}.")
+    elif phase["state"] == "rejected":
+        last = next((r for r in reversed(task["journal"]) if r["action"] == "rejected"), None)
+        who = last["peer"] if last else "an independent reviewer"
+        parts.append(f"{who} rejected it during {FUNCTION_TEXT.get(phase['function'], 'review')} "
+                     f"{_ago(phase['since'], now)}.")
+        if last and last.get("findings"):
+            parts.append("Findings: " + last["findings"])
+    elif phase["state"] == "verified":
+        parts.append("All three stages have passed independent verification.")
+    elif phase["state"] == "halted":
+        last = next((r for r in reversed(task["journal"]) if r["action"] == "rejected"), None)
+        parts.append(f"The runtime stopped it after {_plural(phase['rejections'], 'rejection')} and labelled it "
+                     "needs-human, so it waits for you.")
+        if last and last.get("findings"):
+            parts.append("Latest findings: " + last["findings"])
+    elif phase["state"] == "stalled":
+        parts.append(f"Its last stage started {_ago(phase['since'], now)} and has not reported an outcome.")
+    elif phase["state"] == "passed":
+        parts.append(f"Its {phase['function']} stage passed {_ago(phase['since'], now)}.")
+    if phase["rounds"]:
+        parts.append(f"It has gone back for correction {_plural(phase['rounds'], 'time')}.")
+    if task["blockers"]:
+        parts.append("Blockers: " + "; ".join(task["blockers"][:3]) + ".")
+    if task["prs"]:
+        pr = task["prs"][0]
+        parts.append(f"Pull request #{pr['number']} is {pr['state']}{' (draft)' if pr['draft'] else ''}.")
+    return " ".join(parts)
+
+
+def describe_agent(agent, now):
+    model = (", ".join(agent["models"]) if agent["models"] else
+             f"{agent['configured_model']} (configured; not yet reported by a run)" if agent["configured_model"]
+             else "an unreported model")
+    parts = [f"{agent['name']} ({agent['peer']}) runs {model}."]
+    cur = agent["current"]
+    if cur:
+        parts.append(f"It is currently {FUNCTION_TEXT.get(cur['function'], cur['function'])} #{cur['number']}, "
+                     f"“{cur['title']}”, since {_ago(cur['since'], now)}.")
+    else:
+        parts.append(f"It is {agent['availability']}; last active {_ago(agent['last_active'], now)}.")
+    parts.append(f"Observed outcomes: {agent['completed']} passed, {agent['rejected']} rejected.")
+    return " ".join(parts)
+
+
+def overview(state, project=None):
+    now = state["now"]
+    tasks = [t for t in state["tasks"] if project is None or t["project"] == project]
+    working = [t for t in tasks if t["phase"]["state"] == "working"]
+    attention = [t for t in state["attention"] if project is None or t["project"] == project]
+    open_tasks = [t for t in tasks if t["status"] not in ("merged", "closed")]
+    scope = project or "the workforce"
+    p = next((x for x in state["projects"] if x["name"] == project), None)
+    if project and (p is None or p["status"] in ("not authorised", "unavailable")):
+        return (f"I can't see {project} at the moment: its source is "
+                f"{p['status'] if p else 'not configured'}, so I won't guess.")
+    lines = []
+    if working:
+        lines.append("Right now " + "; ".join(
+            f"{t['phase']['peer']} is {FUNCTION_TEXT.get(t['phase']['function'])} #{t['number']}" for t in working[:4]) + ".")
+    else:
+        lines.append(f"No agent is mid-stage on {scope} at the moment.")
+    lines.append(f"There are {_plural(len(open_tasks), 'open task')}.")
+    if attention:
+        lines.append(f"{_plural(len(attention), 'item')} need{'s' if len(attention) == 1 else ''} attention, "
+                     f"starting with #{attention[0]['number']}: {attention[0]['attention']['reason']}.")
+    s = state["summary"]
+    if project is None:
+        lines.append(f"In the last 24 hours I observed {_plural(s['stages_passed_24h'], 'stage')} passed, "
+                     f"{_plural(s['rejections_24h'], 'rejection')} and {_plural(s['merged_24h'], 'merge')}.")
+    if state.get("stale"):
+        lines.append("Note: my data is stale; the last successful refresh was "
+                     f"{_ago(state['observed_at'], now)}.")
+    return " ".join(lines)
+
+
+def completed(state, hours=16):
+    now = state["now"]
+    since = now - hours * 3600
+    done = []
+    for t in state["tasks"]:
+        for r in t["journal"]:
+            if r["action"] == "passed" and r["stage"] == "review:2" and (r["ts"] or 0) >= since:
+                done.append((r["ts"], f"#{t['number']} “{t['title']}” passed verification by {r['peer']}"))
+        for pr in t["prs"]:
+            merged_at = datetime_ts(pr.get("merged"))
+            if pr["state"] == "merged" and (merged_at or 0) >= since:
+                done.append((merged_at, f"pull request #{pr['number']} merged for #{t['number']}"))
+    rejected = [(r["ts"], t) for t in state["tasks"] for r in t["journal"]
+                if r["action"] == "rejected" and (r["ts"] or 0) >= since]
+    if not done and not rejected:
+        return f"I observed no completed or rejected work in the last {hours} hours."
+    done.sort(reverse=True)
+    text = f"In the last {hours} hours: " + "; ".join(d for _, d in done[:6]) + "." if done else \
+        f"Nothing completed verification in the last {hours} hours."
+    if rejected:
+        text += f" {_plural(len(rejected), 'stage')} {'was' if len(rejected) == 1 else 'were'} rejected, on " + \
+            ", ".join(sorted({f'#{t["number"]}' for _, t in rejected})) + "."
+    return text
+
+
+def datetime_ts(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def briefing(state, name=None):
+    now = state["now"]
+    hour = datetime.fromtimestamp(now, timezone.utc).hour
+    greeting = "Good morning" if hour < 12 else "Good afternoon" if hour < 18 else "Good evening"
+    parts = [f"{greeting}{', ' + name if name else ''}. Here is the verified picture."]
+    parts.append(completed(state, 24))
+    rounds = [t for t in state["tasks"] if t["phase"]["rounds"]]
+    if rounds:
+        parts.append("Recovered after rejection: " + ", ".join(f"#{t['number']}" for t in rounds[:5]) + ".")
+    att = [t for t in state["attention"] if t["attention"]["level"] != "info"]
+    if att:
+        parts.append("Blocked or waiting on you: " + "; ".join(
+            f"#{t['number']} ({t['attention']['reason']})" for t in att[:4]) + ".")
+    else:
+        parts.append("Nothing is waiting on you.")
+    signals = [x for x in state.get("signals", []) if x["kind"] not in ("stalled",)]
+    if signals:
+        parts.append("I've also noticed: " + " ".join(x["text"] for x in signals[:3]))
+    parts.append("Recommended next: " + recommend(state))
+    parts.append("Validated lessons are not yet recorded; collective memory arrives in a later phase.")
+    return " ".join(parts)
+
+
+def recommend(state):
+    att = [t for t in state["attention"] if t["attention"]["level"] == "critical"]
+    if att:
+        t = att[0]
+        return f"review #{t['number']} first, since {t['attention']['reason'].lower()}."
+    waiting = [t for t in state["attention"] if t["attention"]["level"] == "warning"]
+    if waiting:
+        return f"look at #{waiting[0]['number']}: {waiting[0]['attention']['reason'].lower()}."
+    if not any(t["phase"]["state"] == "working" for t in state["tasks"]):
+        return "the workforce is idle, so give it a well-scoped task."
+    return "let the current stages finish."
+
+
+def performance(state):
+    rows = [a for a in state["performance"]["agents"] if a["starts"]]
+    if not rows:
+        return "I have no observed stage outcomes yet, so there is nothing honest to compare."
+    out = []
+    for a in sorted(rows, key=lambda r: -r["passed"]):
+        rate = f", build first-pass {round(a['build_pass_rate'] * 100)}% of {a['samples']}" \
+            if a["build_pass_rate"] is not None else ""
+        out.append(f"{a['name']}: {a['passed']} passed, {a['rejected']} rejected from {a['starts']} starts{rate}")
+    return "Observed so far — " + "; ".join(out) + ". Samples are small; treat these as indications, not conclusions."
+
+
+HELP = ("I can tell you what the workforce is doing, explain a task or agent, show what was completed, "
+        "brief you, compare agents, and show the dependency, collaboration or execution views. "
+        "I can create a task, pause or resume a task, change its priority, and engage the emergency stop, "
+        "each after you confirm. On a connected repository I can plan a mission (read-only). Try: “What's happening with Caliber?”, “Why is #34 blocked?”, "
+        "“Create a task: document the JARVIS voice commands”, “Plan a mission on owner/repo: clear the "
+        "pull request backlog”.")
+
+
+def _mission(jarvis, out, ui, repository, goal, can_write):
+    from .jarvis_missions import MissionsError, TenantError
+    if getattr(jarvis, "missions", None) is None:
+        out["reply"] = "Missions are switched off on this host."
+        return out
+    if not can_write:
+        out["reply"] = "I'm afraid you need to be signed in as the administrator to plan a mission."
+        return out
+    if not goal.strip():
+        out["reply"] = (f"What should the mission on {repository} do? For example: clear the pull "
+                        "request backlog, then build the next feature.")
+        return out
+    try:
+        result = jarvis.missions.plan(None, repository, goal, "administrator via JARVIS")
+    except (MissionsError, TenantError) as exc:
+        out["reply"] = f"I couldn't plan that: {exc}"
+        return out
+    except Exception as exc:
+        out["reply"] = f"I couldn't read {repository} from GitHub ({type(exc).__name__}), so there is no plan."
+        return out
+    plan = result["plan"]
+    n = len(plan.get("tasks", []))
+    parts = [f"Mission planned for {repository}: {n} task{'s' if n != 1 else ''}"
+             + (f" across {', '.join(i.replace('_', ' ') for i in plan['intents'])}." if plan.get("intents") else ".")]
+    if plan.get("clarifications"):
+        parts.append("It needs answers first: " + " ".join(plan["clarifications"][:2]))
+    parts.append(result["execution"])
+    ui("section", section="missions")
+    ui("mission", installation=result["installation"], id=result["mission"])
+    out["reply"] = " ".join(parts)
+    return out
+
+
+def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
+    context = context or {}
+    raw = (text or "").strip()[:500]
+    text = WAKE.sub("", raw).strip()
+    low = text.lower()
+    state = jarvis.state()
+    now = state["now"]
+    out = {"reply": "", "ui": [], "proposal": None, "subject": None, "heard": raw}
+
+    def ui(kind, **kw):
+        out["ui"].append({"do": kind, **kw})
+
+    def propose(action, summary):
+        if not can_write:
+            out["reply"] = "I'm afraid you need to be signed in as the administrator for me to do that."
+            return out
+        action["summary_text"] = summary
+        out["proposal"] = jarvis.propose(action, summary, owner)
+        out["reply"] = summary + " Shall I proceed?"
+        return out
+
+    if not text:
+        out["reply"] = "Yes?"
+        return out
+    if re.fullmatch(r"(help|what can you do\??|commands)", low):
+        out["reply"] = HELP
+        return out
+
+    # -- navigation ---------------------------------------------------------
+    for pattern, view in ((r"dependenc", "dependencies"), (r"collaborat", "collaboration"),
+                          (r"execution|workstream|parallel", "execution")):
+        if re.search(r"\b(show|open|switch|display|view)\b", low) and re.search(pattern, low):
+            ui("view", view=view)
+            out["reply"] = f"Showing the {view} view."
+            return out
+    if re.search(r"\b(full ?screen|immersive)\b", low):
+        ui("fullscreen")
+        out["reply"] = "Going full screen."
+        return out
+    if re.search(r"\b(control cent(re|er)|kill switch panel|admin)\b", low) and re.search(r"\b(open|show|go)\b", low):
+        ui("navigate", href="/admin")
+        out["reply"] = "Opening the Control Centre."
+        return out
+    if re.search(r"\b(replay|time machine|history)\b", low) and re.search(r"\b(show|open|start|play)\b", low):
+        ui("section", section="replay")
+        out["reply"] = "Opening the execution replay. Replayed events are historical, not live."
+        return out
+
+    # -- emergency stop (confirmation required; resume only in the Control Centre)
+    if re.search(r"\b(emergency stop|stop all (development|work|agents)|kill switch|halt everything)\b", low):
+        if not jarvis.centre:
+            out["reply"] = "The control centre isn't configured on this host, so I can't engage the kill switch."
+            return out
+        return propose({"kind": "master_stop"}, "This engages the master kill switch: no dispatch and no model "
+                       "requests on any project. Resuming needs the Control Centre and the word RESUME.")
+
+    # -- missions on connected repositories (read-only planning) -------------
+    if re.search(r"\b(show|open|list)\b.*\b(missions?|connections?|connected repos|repositories)\b", low):
+        ui("section", section="missions")
+        out["reply"] = ("Opening missions." if getattr(jarvis, "missions", None) is not None
+                        else "Missions are switched off on this host.")
+        return out
+    m = re.search(r"\b(?:plan|start|new|run|begin)\b.{0,20}\bmission\s+(?:on|for|in)\s+"
+                  r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})\s*[:,.-]?\s*(.*)", text, re.I)
+    if m:
+        return _mission(jarvis, out, ui, m.group(1), m.group(2), can_write)
+
+    kind, subject = _subject(jarvis, state, text, context)
+    if subject is not None:
+        out["subject"] = subject["id"]
+
+    # -- create a task --------------------------------------------------------
+    m = re.match(r"(?:please\s+)?(?:create|add|start|open|give (?:it|them|the workforce)|assign)"
+                 r"(?:\s+(?:a|an|another|new|the))*\s+(task|issue|investigation|research mission|mission)"
+                 r"(?:\s+(?:to|for|on|about))?\s*[:,-]?\s*(.+)", text, re.I)
+    m2 = re.match(r"(?:investigate|look into)\s+(.+)", text, re.I) or \
+        re.match(r"assign (?:two|2|some|more)? ?agents? to investigate\s+(.+)", text, re.I)
+    if m or m2:
+        investigation = bool(m2) or (m and m[1].lower() in ("investigation", "research mission", "mission"))
+        what = (m[2] if m else m2[1]).strip().rstrip(".")
+        if THIS.fullmatch(what.split()[-1] if what else "") or what.lower() in ("this", "this issue", "it"):
+            if kind == "task":
+                what = f"the problem in #{subject['number']} ({subject['title']})"
+        if len(what) < 8:
+            out["reply"] = "What should the task be? Give me a sentence I can turn into an issue."
+            return out
+        project = _project(text, context, state) or "Ledger’s Lab"
+        repo = jarvis.writer.repository if jarvis.writer else None
+        if repo is None:
+            out["reply"] = "GitHub writes aren't configured on this host, so I can't create tasks yet."
+            return out
+        if project != "Ledger’s Lab":
+            out["reply"] = (f"I can only create tasks on Ledger's Lab for now; {project} has its own dispatch "
+                            "with separate approval.")
+            return out
+        title = ("Investigate: " if investigation else "") + what[0].upper() + what[1:]
+        title = title[:110]
+        body = (f"{'Investigate and report findings on' if investigation else 'Task'}: {what}.\n\n"
+                "## Acceptance criteria\n"
+                + ("- A Markdown report under `docs/` that states the question, the evidence gathered, "
+                   "competing explanations and a recommendation.\n- Unverified claims are marked as such.\n"
+                   if investigation else
+                   "- The change is limited to what is described above.\n- Tests pass.\n")
+                + "\n_Created through JARVIS by the administrator._")
+        labels = ["agent-task", "ready"] + (["documentation"] if investigation else [])
+        note = (" Two agents" if re.search(r"\b(two|2)\b", low) else "")
+        summary = (f"I'll open an issue on {repo} titled “{title}”, labelled {', '.join(labels)}, so the "
+                   "autonomous queue assigns a builder, an independent challenger and a verifier from "
+                   "three different vendors.")
+        if note:
+            summary += " Every task already gets two independent reviewers besides its builder."
+        return propose({"kind": "create_task", "project": project, "title": title, "body": body,
+                        "labels": labels}, summary)
+
+    # -- task controls -----------------------------------------------------------
+    control = None
+    if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
+        control = ("add_label", "hold", "pause")
+    elif re.search(r"\b(resume|unpause|release the hold|take .* off hold|continue)\b", low):
+        control = ("remove_label", "hold", "resume")
+    elif re.search(r"\b(lower|reduce|drop|remove) (the )?priority\b|\bdeprioriti[sz]e\b", low):
+        control = ("remove_label", "priority", "deprioritise")
+    elif re.search(r"\b(prioriti[sz]e|raise (the )?priority|make .* (a )?priority|urgent|increase priority)\b", low):
+        control = ("add_label", "priority", "prioritise")
+    if control:
+        if kind != "task":
+            out["reply"] = "Which task? Select it on the map or say its number."
+            return out
+        action, label, verb = control
+        has = label in subject["labels"]
+        if (action == "add_label") == has:
+            out["reply"] = f"#{subject['number']} {'already has' if has else 'does not have'} the `{label}` label."
+            return out
+        if subject["status"] in ("merged", "closed"):
+            out["reply"] = f"#{subject['number']} is {subject['status']}; there is nothing to {verb}."
+            return out
+        if jarvis.writer is None or subject["project"] != "Ledger’s Lab":
+            out["reply"] = "I can change task labels on Ledger's Lab only, and only when writes are configured."
+            return out
+        effect = {"pause": "The queue skips held tasks; a stage already running finishes its current step.",
+                  "resume": "The queue may pick it up again on its next wake.",
+                  "prioritise": "Priority tasks are taken first.",
+                  "deprioritise": "It returns to oldest-first order."}[verb]
+        ui("select", id=subject["id"])
+        return propose({"kind": action, "label": label, "number": subject["number"],
+                        "project": subject["project"]},
+                       f"I'll {verb} #{subject['number']} by {'adding' if action == 'add_label' else 'removing'} "
+                       f"the `{label}` label. {effect}")
+
+    if re.search(r"\b(increase|scale|more|add|request)\b.*\b(workforce|agents|capacity|parallel)\b", low):
+        out["reply"] = ("Parallel capacity is the `parallel` value (1 to 5) in the LEDGERSLAB repository variable, "
+                        "and only an administrator can change it: GitHub → Settings → Secrets and variables → "
+                        "Actions → Variables. I can't change it from here, and I won't pretend to.")
+        return out
+    if re.search(r"\breassign\b|\bassign\b.*\bto (the )?(openai|anthropic|google|xai)", low):
+        out["reply"] = ("The runtime assigns functions itself, rotating vendors so no model reviews its own work; "
+                        "pinning a task to a particular agent isn't supported yet. I can pause it, prioritise it, "
+                        "or open a new task instead.")
+        return out
+
+    # -- questions ------------------------------------------------------------------
+    if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):
+        out["reply"] = briefing(state, name)
+        return out
+    if re.search(r"\b(overnight|completed|finished|delivered|done)\b", low) and not THIS.search(low):
+        hours = 24 if "today" in low or "day" in low else 16
+        out["reply"] = completed(state, hours)
+        return out
+    if re.search(r"\b(compare|performance|which model|best model|how are the models)\b", low):
+        ui("section", section="performance")
+        out["reply"] = performance(state)
+        return out
+    if re.search(r"\b(pull request|pr)\b", low) and kind == "task":
+        if subject["prs"]:
+            pr = subject["prs"][0]
+            ui("open", url=pr["url"])
+            out["reply"] = f"Opening pull request #{pr['number']}, which is {pr['state']}."
+        else:
+            out["reply"] = f"#{subject['number']} has no linked pull request yet."
+        return out
+    if re.search(r"\b(progress report|status report|report)\b", low) and kind == "agent":
+        ui("select", id=subject["id"])
+        out["reply"] = describe_agent(subject, now)
+        return out
+    if kind == "task" and re.search(r"\b(what|why|explain|tell me|status|stopped|blocked|fail|progress|report|how)\b", low):
+        ui("select", id=subject["id"])
+        out["reply"] = describe_task(subject, now)
+        return out
+    if kind == "agent":
+        ui("select", id=subject["id"])
+        out["reply"] = describe_agent(subject, now)
+        return out
+    if re.search(r"\b(anything (i should|to) know|worry|noticed|signals?|risks?|bottlenecks?|"
+                 r"what should i (look at|know))\b", low):
+        sig = [x for x in state.get("signals", []) if not project_filter(x, text, context, state)]
+        out["reply"] = ("Nothing unusual: no stalls, failed runs, bottlenecks or repeated rejections." if not sig
+                        else " ".join(x["text"] for x in sig[:4]))
+        if sig and sig[0]["task"]:
+            ui("select", id=sig[0]["task"])
+        return out
+    if re.search(r"\b(attention|needs me|need me|waiting on me|blocked|stuck|problems?)\b", low):
+        att = state["attention"]
+        out["reply"] = ("Nothing needs you right now." if not att else
+                        "Needing attention: " + "; ".join(f"#{t['number']}: {t['attention']['reason']}" for t in att[:5]) + ".")
+        if att:
+            ui("select", id=att[0]["id"])
+        return out
+    if re.search(r"\b(who|which agents?)\b.*\b(working|active|busy)\b|\bagents?\b.*\b(doing|working)\b", low):
+        busy = [a for a in state["agents"] if a["availability"] == "working"]
+        out["reply"] = ("No agent is mid-stage right now." if not busy else "; ".join(
+            f"{a['name']} is {FUNCTION_TEXT.get(a['function'], a['function'])} #{a['current']['number']}" for a in busy) + ".")
+        return out
+    if re.search(r"\b(what'?s|what is|how'?s|status|happening|going on|update)\b", low):
+        project = _project(text, context, state)
+        if project:
+            ui("filter", project=project)
+        if kind == "project" and subject:
+            project = subject["name"]
+        out["reply"] = overview(state, project)
+        return out
+
+    if jarvis.assistant is not None:
+        try:
+            out["reply"] = jarvis.assistant.answer(text, state, context)
+            out["assistant"] = True
+            return out
+        except Exception as exc:
+            log.warning("assistant failed: %s", type(exc).__name__)
+    out["reply"] = ("I didn't recognise an instruction I can carry out. " + HELP)
+    return out
+
+
+class Assistant:
+    """Optional free-form answers from a language model through OpenRouter.
+    It sees a compact world model and the question; it cannot act."""
+
+    def __init__(self, transport, key, model, clock=time.time):
+        self.transport, self._key, self.model, self.clock = transport, key, model, clock
+
+    def __repr__(self):
+        return "Assistant(<redacted>)"
+
+    @classmethod
+    def from_env(cls, transport, env=os.environ):
+        key = (env.get("JARVIS_OPENROUTER_KEY") or "").strip()
+        model = (env.get("JARVIS_MODEL") or "").strip()
+        return cls(transport, key, model) if key and model else None
+
+    def answer(self, question, state, context):
+        compact = {
+            "summary": state["summary"],
+            "projects": [{k: p.get(k) for k in ("name", "status", "counts")} for p in state["projects"]],
+            "tasks": [{"number": t["number"], "project": t["project"], "title": t["title"],
+                       "status": t["status"], "phase": t["phase"], "blockers": t["blockers"][:3]}
+                      for t in state["tasks"][:40]],
+            "agents": [{k: a.get(k) for k in ("name", "peer", "vendor", "models", "availability",
+                                                "completed", "rejected")} for a in state["agents"]],
+            "selected": context.get("selected"),
+        }
+        system = ("You are JARVIS, the British-voiced command centre for Ledger's Lab's AI engineering workforce. "
+                  "Answer in at most three short spoken sentences, using only the JSON state provided. "
+                  "If the state doesn't contain the answer, say you don't know. Never claim you performed an "
+                  "action. Never invent numbers.")
+        body = json.dumps({"model": self.model, "max_tokens": 220, "temperature": 0.2,
+                           "messages": [{"role": "system", "content": system},
+                                        {"role": "user", "content": "STATE: " + json.dumps(compact)[:24000]
+                                         + "\n\nQUESTION: " + question}]}).encode()
+        status, raw = self.transport("POST", "https://openrouter.ai/api/v1/chat/completions",
+                                     {"Authorization": f"Bearer {self._key}", "Content-Type": "application/json"},
+                                     body, 30.0)
+        if status != 200:
+            raise RuntimeError(f"assistant HTTP {status}")
+        return str(json.loads(raw)["choices"][0]["message"]["content"]).strip()[:900]
