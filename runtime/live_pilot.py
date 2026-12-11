@@ -10,7 +10,7 @@ from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, 
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
-from .handover import MAX_FINDINGS, MAX_ROUNDS, Handover, Journal, approved_issue
+from .handover import MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal, approved_issue
 from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
 
 STAGING = "staging"
@@ -202,9 +202,25 @@ def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None)
             pass
 
 
+def _team(load_providers, runner, task, rotate: int | None):
+    providers = load_providers()
+    if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
+        raise AppAuthError("pilot requires three distinct underlying model vendors")
+    if rotate is not None:
+        # Flat team: which model builds, improves or verifies rotates
+        # with the task rather than being a fixed assignment.
+        shift = rotate % len(providers)
+        providers = providers[shift:] + providers[:shift]
+    runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
+                    for p in providers]
+    return providers
+
+
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
-                  autonomous=False):
+                  autonomous=False, reserve=None, scores=None):
+    """``reserve(usd)`` says whether that much weekly budget is still
+    spendable; without it no builder is ever recruited."""
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -234,6 +250,24 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
 
     for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())
+        if handoff.rejected and autonomous and runner.staging and handoff.can_recruit():
+            from .workforce import RECRUIT_RESERVE_USD, choose_recruit
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            # The team's builder (first after rotation) is the one that is stuck.
+            vendor = choose_recruit(handoff.history, handoff.builder or providers[0].vendor,
+                                    scores)
+            if vendor and reserve is not None and reserve(RECRUIT_RESERVE_USD):
+                runner.journal.write(handoff.recruit_intent(vendor))
+                gh.write("POST", f"/issues/{number}/comments", {"body": (
+                    f"Every review round was used, so Ledger's Lab recruited `{vendor}`, one of "
+                    f"the reviewers who found the defects, as a fresh builder for up to "
+                    f"{RECRUIT_ROUNDS} more rounds with the full review history. "
+                    f"${RECRUIT_RESERVE_USD:.0f} of the weekly budget was confirmed spendable "
+                    "first. Its work still needs two fresh independent reviews and CI.")})
+                out["recruited"] = vendor
+                continue
+            out["recruit_declined"] = "no budget reserve" if vendor else "no eligible recruit"
         runner.revision = handoff.findings if handoff.round else None
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
@@ -282,20 +316,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     raise AppAuthError("the verified change conflicts with staging")
             return out
         if not providers:
-            providers = load_providers()
-            if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
-                raise AppAuthError("pilot requires three distinct underlying model vendors")
-            if autonomous:
-                # Flat team: which model builds, improves or verifies rotates
-                # with the task rather than being a fixed assignment.
-                shift = number % len(providers)
-                providers = providers[shift:] + providers[:shift]
-            runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
-                            for p in providers]
+            providers = _team(load_providers, runner, task, number if autonomous else None)
         used = {vendor for _, vendor, _ in handoff.touches}
         attempts = handoff.attempts[handoff.stage]
         assigned = attempts[-1]["vendor"] if attempts else None
-        pair = next(((p, model) for p, model in zip(runner.peers, providers)
+        # A recruited builder builds first; the others review, as before.
+        team = sorted(zip(runner.peers, providers), key=lambda pair: pair[0].vendor != handoff.builder)
+        pair = next(((p, model) for p, model in team
                      if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
         if pair is None:
             raise AppAuthError("the assigned independent vendor is unavailable")

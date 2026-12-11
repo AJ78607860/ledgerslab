@@ -65,7 +65,7 @@ Actions → Variables), holds JSON:
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
 | `weekly_usd` | Weekly budget for model calls | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
-| `parallel` | Tasks running at once (1–5) | 2 |
+| `parallel` | Most agent teams (three agents each) at once, 1–16 | 16 |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
 
@@ -74,6 +74,37 @@ is configured. The OpenRouter key's own limit must not be above `weekly_usd`
 and stays the hard ceiling across every run, so changing the figure here can
 make spending stricter but can never raise what the provider will charge.
 Unknown keys or malformed values stop all work rather than being ignored.
+
+## Elastic workforce
+
+There are no standing bots. Each eligible task gets a team of three agents
+(builder, independent improver, independent verifier) for as long as the task
+runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
+and the ceiling is 16 teams (48 agents). Discovery reserves a worst-case
+$10 per team against `weekly_usd` before starting it, so the weekly figure
+also limits how many teams start; tasks that cannot be reserved wait. With
+nothing to do, nothing runs. GitHub's concurrent-job limit for the account is
+the outer bound (20 jobs on the free plan).
+
+**Recruitment when stuck.** A team gets three review rounds. If reviewers
+reject all three, the runtime may recruit one fresh builder: a reviewer who
+found the defects (by track record where there is one, otherwise the most
+recent critic), never the stuck builder. The recruit gets the whole review
+history from every round, which is how agents pass knowledge to each other,
+and has two more rounds. The runtime first confirms that $5 is still
+spendable this week, by its own ledger and by the OpenRouter key's limit;
+otherwise nobody is recruited. Recruitment is a signed journal record, at
+most once per task. Every recruited round still needs two fresh independent
+passes from the other vendors and exact-head CI, and the recruit can never
+review its own work. After that a human decides.
+
+**Evidence.** `python -m runtime.workforce` runs a reproducible simulation
+(synthetic tasks, fake models, the real round and recruitment state machine).
+Against 60 synthetic tasks, the fixed three-agent pipeline merged 47 in 51.5
+simulated hours. The elastic workforce at 48 agents merged 59 in 4.8 hours,
+13 of them rescued by a recruit, at a lower cost per merged task. A tight
+budget defers tasks rather than overspending. `tests/test_autonomous.py`
+checks these properties.
 
 ## Stopping
 

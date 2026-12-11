@@ -8,6 +8,11 @@ name: ledgerslab
 # Verified work is merged into `staging` automatically; production (`main`)
 # changes only when a human merges the staging promotion PR.
 #
+# Elastic: one team of three agents per eligible task, up to the "parallel"
+# ceiling (default 16 teams, 48 agents) and only as many as the weekly budget
+# can reserve. A team that uses every review round may recruit one critic as a
+# fresh builder (see runtime/workforce.py). Idle queue: nothing runs.
+#
 # Wakes on new or relabelled issues, on finished CI for agent branches, and
 # hourly. With nothing eligible, only the free discovery job runs.
 # Stop: set "on": false, set LEDGERSLAB_STOP=true, or open an issue labelled
@@ -69,6 +74,13 @@ jobs:
               s.write("## Ledger's Lab queue\n\n")
               s.write(f"Switched on: **{q['on']}** · stopped: **{q.get('stopped', False)}** · "
                       f"parallel: {q['parallel']}\n\n")
+              w = q.get("workforce") or {}
+              if w:
+                  s.write(f"Workforce: **{w['teams']} team(s), {w['agents']} agents** for "
+                          f"{w['queued']} queued task(s); ${w['reserved_usd']} reserved"
+                          + (" (limited by the weekly budget)" if w.get("budget_limited") else "") + "\n\n")
+              if q.get("deferred_for_budget"):
+                  s.write("Deferred until budget frees up: " + ", ".join(f"#{n}" for n in q["deferred_for_budget"]) + "\n\n")
               s.write("Next: " + (", ".join(f"#{n}" for n in q.get("tasks", [])) or "nothing eligible, idle") + "\n\n")
               for n, why in sorted(q.get("skipped", {}).items(), key=lambda kv: int(kv[0])):
                   s.write(f"- #{n}: {why}\n")

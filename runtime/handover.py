@@ -19,6 +19,12 @@ MAX_ATTEMPTS = 3
 # A rejected change goes back to its builder with the reviewer's findings and
 # is reviewed again from scratch. Rounds are bounded; then a human decides.
 MAX_ROUNDS = 3
+# When every round is used up, the runtime may recruit one fresh builder (a
+# different vendor, chosen from the reviewers who found the defects) for a
+# bounded number of extra rounds, with the whole review history. Every round
+# still needs two fresh independent passes and exact-head CI. Then a human.
+MAX_RECRUITS = 1
+RECRUIT_ROUNDS = 2
 MAX_FINDINGS = 2000
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
@@ -92,6 +98,15 @@ class Journal:
         raise AppAuthError("pilot journal exceeds safe pagination limit")
 
 
+def consolidated(history: list[dict]) -> str:
+    """Every earlier review, oldest first, for a recruited builder: the team's
+    shared record of what was tried and what was wrong."""
+    parts = [f"Round {i}: {item['stage']} by {item['vendor']}: {item['findings']}"
+             for i, item in enumerate(history, 1)]
+    text = "\n".join(parts)
+    return text[-MAX_FINDINGS * 2:]
+
+
 class Handover:
     """Replay attempts and handoffs. Unattributed branch changes stop the pilot.
 
@@ -110,9 +125,15 @@ class Handover:
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
         self.interrupted = False  # the last record is a stage intent with no outcome
+        self.round_limit = MAX_ROUNDS
+        self.recruits: list[str] = []  # vendors recruited as builder, in order
+        self.exhausted = False  # rejected because every allowed round was used
 
         for event in records:
             stage = event["stage"]
+            if event.get("action") == "recruit":
+                self._recruit(event)
+                continue
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
             attempts = self.attempts[stage]
@@ -136,8 +157,9 @@ class Handover:
                 findings = str(event.get("findings") or "")[:MAX_FINDINGS]
                 self.history.append({"stage": stage, "vendor": event["vendor"],
                                      "findings": findings})
-                if stage == READY or self.round + 1 >= MAX_ROUNDS:
+                if stage == READY or self.round + 1 >= self.round_limit:
                     self.rejected = True
+                    self.exhausted = stage != READY
                 else:
                     self.round += 1
                     self.findings = findings
@@ -155,6 +177,33 @@ class Handover:
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
             else:
                 raise AppAuthError("pilot journal contains an unexpected event")
+
+    def can_recruit(self) -> bool:
+        return self.exhausted and len(self.recruits) < MAX_RECRUITS
+
+    def recruit_intent(self, vendor: str) -> dict:
+        if not self.can_recruit() or vendor not in {h["vendor"] for h in self.history}:
+            raise AppAuthError("pilot cannot recruit for this task")
+        return {"action": "recruit", "stage": READY, "vendor": vendor, "head": self.head,
+                "round": self.round + 1}
+
+    def _recruit(self, event: dict) -> None:
+        if (not self.can_recruit() or event.get("head") != self.head
+                or event.get("round") != self.round + 1
+                or event.get("vendor") not in {h["vendor"] for h in self.history}):
+            raise AppAuthError("pilot journal contains an unexpected recruitment")
+        self.recruits.append(event["vendor"])
+        self.round_limit += RECRUIT_ROUNDS
+        self.round += 1
+        self.findings = consolidated(self.history)
+        self.stage, self.rejected, self.exhausted, self.interrupted = READY, False, False, False
+        self.touches = []
+        self.attempts = {s: [] for s in STAGES}
+
+    @property
+    def builder(self) -> str | None:
+        """The recruited builder's vendor, or None for the team's usual builder."""
+        return self.recruits[-1] if self.recruits else None
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]
