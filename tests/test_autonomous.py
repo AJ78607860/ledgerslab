@@ -133,10 +133,11 @@ def test_team_stop_or_stop_variable_empties_the_queue():
 def test_autonomous_runs_only_from_the_autonomous_workflow_on_main():
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
            "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/ledgerslab.yml@refs/heads/main"}
-    for event in ("schedule", "issues", "workflow_run", "workflow_dispatch"):
+    for event in ("schedule", "issues", "workflow_run", "workflow_dispatch", "push"):
         verify_workflow_context({**env, "GITHUB_EVENT_NAME": event}, REPO, autonomous=True)
     for change in ({"GITHUB_EVENT_NAME": "pull_request"},
                    {"GITHUB_EVENT_NAME": "issues", "GITHUB_REF": "refs/heads/agent/issue-7"},
+                   {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/staging"},
                    {"GITHUB_EVENT_NAME": "issues", "GITHUB_WORKFLOW_REF":
                     f"{REPO}/.github/workflows/ci.yml@refs/heads/main"}):
         with pytest.raises(AppAuthError, match="autonomous workflow"):
@@ -728,3 +729,19 @@ def test_simulated_elastic_workforce_outperforms_the_fixed_three_agent_pipeline(
     assert all(r["tasks_over_their_budget"] == 0 for r in (fixed, *runs.values()))
     tight = simulate(60, weekly_usd=40)
     assert tight["within_budget"] and tight["deferred_for_budget"] > 0
+
+
+def test_the_queue_keeps_moving_without_relying_on_the_schedule():
+    """Text checks on the workflow (no YAML parser in the test image): a
+    finished task wakes the next, merges to main re-sweep, and a run whose
+    work did not all succeed requeues itself a bounded number of times with
+    no more permission than starting the workflow."""
+    from pathlib import Path
+    text = Path(".github/workflows/ledgerslab.yml").read_text()
+    assert "types: [opened, reopened, edited, labeled, unlabeled, closed]" in text
+    assert "  push:\n    branches: [main]" in text
+    requeue = text.split("\n  requeue:\n", 1)[1]
+    assert "needs.work.result == 'failure'" in requeue and "< 12" in requeue
+    assert "permissions:\n      actions: write" in requeue
+    assert "secrets." not in requeue and "contents: write" not in requeue
+    assert "gh workflow run ledgerslab.yml" in requeue and "--ref main" in requeue

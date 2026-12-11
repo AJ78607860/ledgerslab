@@ -13,8 +13,12 @@ name: ledgerslab
 # only while their task budgets fit under the weekly ceiling. A team that uses every review round may recruit one critic as a
 # fresh builder (see runtime/workforce.py). Idle queue: nothing runs.
 #
-# Wakes on new or relabelled issues, on finished CI for agent branches, and
-# hourly. With nothing eligible, only the free discovery job runs.
+# Wakes on new or relabelled issues, on closed issues (a finished task wakes
+# the next one), on finished CI for agent branches, on merges to main, and
+# hourly. GitHub's schedule is best effort, so a run whose work did not all
+# succeed (or that had to defer work) requeues itself after a pause, a bounded
+# number of times. With nothing eligible, only the free discovery job runs and
+# nothing is requeued.
 # Stop: set "on": false, set LEDGERSLAB_STOP=true, or open an issue labelled
 # team:stop. Logs hold stages, vendors, booleans, counts and costs only.
 
@@ -26,7 +30,15 @@ on:
     types: [completed]
   schedule:
     - cron: "17 * * * *"
+  # A merge to main (code, or the approver's fixes) re-sweeps the queue.
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      chain:
+        description: "Requeue count (set by the runtime; leave 0)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -44,6 +56,7 @@ jobs:
     outputs:
       tasks: ${{ steps.queue.outputs.tasks }}
       parallel: ${{ steps.queue.outputs.parallel }}
+      deferred: ${{ steps.queue.outputs.deferred }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -69,7 +82,8 @@ jobs:
           import json, os
           q = json.load(open("queue.json"))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"tasks={json.dumps(q.get('tasks', []))}\nparallel={q['parallel']}\n")
+              out.write(f"tasks={json.dumps(q.get('tasks', []))}\nparallel={q['parallel']}\n"
+                        f"deferred={len(q.get('deferred_for_budget', []))}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
               s.write("## Ledger's Lab queue\n\n")
               s.write(f"Switched on: **{q['on']}** · stopped: **{q.get('stopped', False)}** · "
@@ -161,3 +175,30 @@ jobs:
           LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
           LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
         run: python -m runtime --state "$RUNNER_TEMP/ledger.db" ledger-push
+
+  # Retry without waiting for GitHub's best-effort schedule: when work did not
+  # all succeed (a gate refused, a stage failed within its bound, a run was
+  # cancelled) or work was deferred, sweep again after a pause. Bounded by the
+  # chain count; idle or held queues are not requeued. Each sweep re-checks
+  # every gate, stop switch and budget from scratch.
+  requeue:
+    needs: [discover, work]
+    if: >-
+      always() && needs.discover.result == 'success' &&
+      (needs.work.result == 'failure' || needs.work.result == 'cancelled' ||
+       (needs.discover.outputs.deferred != '' && needs.discover.outputs.deferred != '0')) &&
+      fromJSON(github.event.inputs.chain || '0') < 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: write  # only to start this workflow again
+    steps:
+      - name: Pause, then sweep the queue again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHAIN: ${{ github.event.inputs.chain || '0' }}
+        run: |
+          NEXT=$((CHAIN + 1))
+          sleep 1200
+          gh workflow run ledgerslab.yml --repo "$GITHUB_REPOSITORY" --ref main -f chain="$NEXT"
+          echo "Requeued the queue sweep ($NEXT of 12)." >> "$GITHUB_STEP_SUMMARY"
