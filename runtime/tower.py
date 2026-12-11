@@ -703,6 +703,9 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                     return self._json(400, {"error": "bad cursor"})
             if parsed.path == "/api/jarvis/stream":
                 return self._stream()
+            if parsed.path == "/api/jarvis/memory":
+                ids = re.findall(r"\d+", os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", ""))
+                return self._json(200, jarvis.memory({int(i) for i in ids}))
             if parsed.path in ("/api/jarvis/missions", "/api/jarvis/mission"):
                 if not self._operator():
                     return self._json(401, {"error": "administrator sign-in required"})

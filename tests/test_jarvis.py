@@ -104,6 +104,7 @@ class Writer:
 
     def comment(self, number, body):
         self.calls.append(("comment", number))
+        return {"id": 9001, "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-9001"}
 
 
 def make_jarvis(tmp_path, writer=None, centre=None, key=KEY):
@@ -519,3 +520,97 @@ def test_missions_http_is_operator_only(server, tmp_path):
     assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}',
                  {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})[0] == 401
     assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}', full)[0] == 404
+
+
+# ---- command centre overhaul: runs, human decisions, memory -----------------
+
+def test_state_lists_runs_newest_first(tmp_path):
+    j, _ = make_jarvis(tmp_path)
+    state = j.poll()
+    assert state["runs"] and state["runs"][0]["name"] == "work (34)"
+    assert state["runs"][0]["issue"] == 34 and state["runs"][0]["project"] == PROJECT
+
+
+def test_record_without_peer_is_not_shown_as_a_known_agent(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    reader.journal.append(record("start", "review:1", "", "google", 7))
+    state = j.poll()
+    names = {a["peer"]: a["name"] for a in state["agents"]}
+    assert names["unidentified-google"] == "Unidentified google"
+    assert "" not in names and names["peer-google"] == "Google peer"
+
+
+def test_writer_may_remove_but_never_add_needs_human():
+    calls = []
+    w = IssueWriter("secret-token", REPO, lambda *a: (calls.append(a), (200, b"{}"))[1])
+    w.remove_label(34, "needs-human")
+    assert calls[0][0] == "DELETE" and calls[0][1].endswith("/issues/34/labels/needs-human")
+    with pytest.raises(PermissionError):
+        w.add_label(34, "needs-human")
+
+
+def test_human_decision_commands_need_confirmation(tmp_path):
+    writer = Writer()
+    j, reader = make_jarvis(tmp_path, writer=writer)
+    reader.issue["labels"].append({"name": "needs-human"})
+    j.poll()
+    r = respond(j, "let #34 continue", can_write=True)
+    assert r["proposal"] and writer.calls == []
+    assert "needs-human" in r["reply"]
+    done = j.execute(r["proposal"]["token"])
+    assert writer.calls == [("remove", 34, "needs-human")] and done["ok"]
+    r = respond(j, "reply to #34: split the tests into a second task", can_write=True)
+    assert r["proposal"]["kind"] == "comment" and ("comment", 34) not in writer.calls
+    done = j.execute(r["proposal"]["token"])
+    assert ("comment", 34) in writer.calls and done["ok"] and "#34" in done["message"]
+    assert respond(j, "reply to #34: hello there", can_write=False)["proposal"] is None
+
+
+def test_let_continue_refuses_a_task_not_waiting_for_a_human(tmp_path):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, "let #34 continue", can_write=True)
+    assert r["proposal"] is None and "isn't waiting for a human" in r["reply"]
+
+
+def test_memory_needs_the_signing_key_and_bot(tmp_path):
+    j, _ = make_jarvis(tmp_path, key=None)
+    out = j.memory()
+    assert out["status"] == "unavailable" and out["lessons"] == []
+    assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in out["reason"]
+
+
+def test_memory_shows_signed_lessons_only(tmp_path):
+    from runtime.handover import canonical
+    from runtime.memory import Lesson
+    from dataclasses import asdict
+    j, reader = make_jarvis(tmp_path)
+    j.bot = "lab-pilot[bot]"
+    lesson = Lesson(text="Add a test for every new endpoint", kind="review", status="unverified",
+                    confidence=.8, applies_to=["runtime/tower.py"], evidence={"issue": 34, "pr": 36}, task="Explain tasks")
+    payload = canonical({**asdict(lesson), "repo": REPO.lower()})
+    enc = base64.urlsafe_b64encode(payload).decode().rstrip("=")
+    mac = hmac.new(KEY, b"ledgerslab-lesson-v1\0" + payload, "sha256").hexdigest()
+    good = {"id": 5, "user": {"login": "lab-pilot[bot]"}, "body": f"x <!-- ll-lesson-v1 {enc} {mac} -->",
+            "reactions": {"total_count": 0}}
+    forged = {**good, "id": 6, "user": {"login": "mallory"}}
+    orig = reader.get
+
+    def get(path):
+        if "labels=ll-memory" in path:
+            return [{"number": 70, "user": {"login": "lab-pilot[bot]"}}]
+        if "/issues/70/comments" in path:
+            return [good, forged]
+        return orig(path)
+    reader.get = get
+    out = j.memory()
+    assert out["status"] == "connected" and out["volumes"] == [70]
+    assert [l["text"] for l in out["lessons"]] == ["Add a test for every new endpoint"]
+    assert out["lessons"][0]["status"] == "unverified"        # no trusted thumbs-up configured
+
+
+def test_memory_endpoint_is_served(server):
+    base, cookie = server
+    status, raw = _call(base, "/api/jarvis/memory", headers=cookie)
+    assert status == 200 and json.loads(raw)["status"] in ("connected", "unavailable")
