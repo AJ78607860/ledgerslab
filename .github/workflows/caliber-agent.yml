@@ -75,6 +75,15 @@ jobs:
           python -m runtime --state ledger.db agent > report.json || rc=$?
           python -m runtime.annotate report.json
           exit $rc
+      # Send the usage ledger to the hosted Control Tower (rows already
+      # received are ignored). Skipped when no dashboard is configured.
+      - name: Report to the Control Tower
+        if: always() && vars.LEDGERSLAB_TOWER_INGEST_URL != '' && hashFiles('ledger.db') != ''
+        continue-on-error: true
+        env:
+          LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
+          LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
+        run: python -m runtime --state ledger.db ledger-push
       - name: Save usage ledger
         if: always() && hashFiles('ledger.db') != ''
         uses: actions/cache/save@v4

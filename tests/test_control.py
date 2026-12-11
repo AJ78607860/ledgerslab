@@ -488,17 +488,36 @@ def test_failed_publication_is_retried_until_confirmed(tmp_path):
             if len(self.calls) == 1:
                 raise OSError("offline")
     pub = Flaky()
-    centre = ControlCentre(control(tmp_path), None, AdminAuth(DIGEST), REPOS, publisher=pub,
-                           clock=lambda: now[0])
+    centre = ControlCentre(control(tmp_path, {"llm_stop": True}), None, AdminAuth(DIGEST), REPOS,
+                           publisher=pub, clock=lambda: now[0])
     # Initial publish at start-up failed.
     assert centre.publication["status"] == "failed"
     centre.view()
-    assert centre.publication["status"] == "failed" and pub.calls == [1]  # within 30 s
+    assert centre.publication["status"] == "failed" and pub.calls == [2]  # within 30 s
     now[0] += 31
     view = centre.view()
-    assert view["publication"] == {"status": "confirmed", "version": 1, "at": now[0], "error": None}
+    assert view["publication"] == {"status": "confirmed", "version": 2, "at": now[0], "error": None}
     centre.view()
-    assert pub.calls == [1, 1]  # confirmed: no further republication
+    assert pub.calls == [2, 2]  # confirmed: no further republication
+
+
+def test_fresh_store_is_never_published_over_the_runners_controls(tmp_path):
+    calls = []
+
+    class Pub:
+        def publish(self, state, version, reason):
+            calls.append(version)
+    ControlCentre(control(tmp_path), None, AdminAuth(DIGEST), REPOS, publisher=Pub())
+    assert calls == []
+
+
+def test_restore_adopts_a_verified_state_as_the_next_version(tmp_path):
+    store = control(tmp_path)
+    assert store.restore({"master_stop": True}, "restore", "from issue") == 2
+    version, state = store.current()
+    assert version == 2 and state["master_stop"] is True
+    with pytest.raises(Exception):
+        store.restore({"nonsense": 1}, "restore", "bad")
 
 
 def test_request_level_refusal_does_not_hang_the_dispatcher(tmp_path):

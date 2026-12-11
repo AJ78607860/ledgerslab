@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Sign in · Ledger’s Lab Control Tower</title>
+  <link rel="stylesheet" href="/admin.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><div><strong>Ledger’s Lab</strong><small>CONTROL TOWER</small></div></div>
+  </header>
+  <section class="login" aria-labelledby="login-title">
+    <h1 id="login-title">Administrator sign-in</h1>
+    <p>This control tower shows live engineering activity, spending and the emergency controls. Only the administrator can open it.</p>
+    <form id="login-form">
+      <label for="token">Administrator password</label>
+      <input id="token" type="password" autocomplete="current-password" required>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </section>
+</body>
+</html>

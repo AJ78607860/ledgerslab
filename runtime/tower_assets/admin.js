@@ -4,6 +4,7 @@
   let token = "";
   let view = null;
   let pending = null;
+  let signedIn = false;
   const $ = (id) => document.getElementById(id);
   const FUNCTIONS = ["build", "improve", "verify"];
 
@@ -31,7 +32,8 @@
   }
 
   async function api(path, body) {
-    const opts = {cache: "no-store", headers: {"X-Admin-Token": token}};
+    const opts = {cache: "no-store", credentials: "same-origin",
+                  headers: token ? {"X-Admin-Token": token} : {}};
     if (body) {
       opts.method = "POST";
       opts.headers["Content-Type"] = "application/json";
@@ -368,5 +370,15 @@
       render();
     } catch (err) { lock(err.message); }
   });
-  setInterval(() => { if (token && !$("confirm").open) refresh(); }, 10000);
+  // Hosted mode: a signed-in session unlocks the controls without the token.
+  (async () => {
+    try {
+      view = await api("/api/control");
+      token = token || "";
+      $("login").hidden = true; $("app").hidden = false;
+      signedIn = true;
+      render();
+    } catch (err) { /* not signed in: use the token form */ }
+  })();
+  setInterval(() => { if ((token || signedIn) && !$("confirm").open) refresh(); }, 10000);
 })();
