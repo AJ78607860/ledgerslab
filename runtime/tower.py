@@ -666,6 +666,17 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             # lock the administrator out of the control centre.
             return bool(token) and centre.auth.check(token) == "ok"
 
+        def _caller(self):
+            """A stable, non-secret identity for this caller's session, so a
+            confirmation can only be used by the session that asked for it."""
+            import hashlib
+            raw = self.headers.get("X-Admin-Token") or ""
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == SESSION_COOKIE:
+                    raw = "s:" + value
+            return hashlib.sha256(raw.encode()).hexdigest()[:32] if raw else None
+
         def _jarvis_get(self, parsed):
             if jarvis is None:
                 return self._json(404, {"error": "JARVIS not configured"})
@@ -772,12 +783,14 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                            if k in ("selected", "last_subject", "project", "view") and v}
                 return self._json(200, respond(jarvis, str(body.get("text") or ""), context,
                                                can_write=self._operator(),
-                                               name=os.environ.get("JARVIS_OPERATOR_NAME") or None))
+                                               name=os.environ.get("JARVIS_OPERATOR_NAME") or None,
+                                               owner=self._caller()))
             if path == "/api/jarvis/confirm":
                 if not self._operator():
                     return self._json(401, {"error": "administrator sign-in required"})
                 try:
-                    result = jarvis.execute(str(body.get("token") or ""), str(body.get("reason") or "")[:300])
+                    result = jarvis.execute(str(body.get("token") or ""), str(body.get("reason") or "")[:300],
+                                            owner=self._caller())
                 except PermissionError as exc:
                     return self._json(403, {"ok": False, "error": str(exc)})
                 except Exception as exc:
@@ -846,6 +859,61 @@ def serve_tower(tower, host="127.0.0.1", port=8080, centre=None, hosting=None,
         allowed_hosts.add(public_host.lower())
     with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre,
                                                         hosting, jarvis, voice)) as server:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+SETUP_PAGE = """<!doctype html><html lang="en-GB"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>JARVIS · setup needed</title>
+<link rel="stylesheet" href="/admin.css"></head><body><header class="bar"><div class="brand">
+<span class="mark" aria-hidden="true"></span><div><strong>Ledger’s Lab</strong><small>JARVIS</small></div></div></header>
+<section class="login"><h1>Setup needed</h1><p>This JARVIS host is running but locked: it shows no data and accepts
+no commands until the administrator adds these settings to the host environment, then redeploys.</p>
+<ul>{items}</ul><p class="hint">Values are never shown here. See docs/jarvis.md and docs/hosting.md.</p></section></body></html>"""
+
+
+def serve_setup(port, missing, public_host=None):
+    """Hosted mode without its required settings: instead of exiting (and
+    crash-looping), serve one static page naming the missing settings.
+    No data, no APIs, no controls."""
+    allowed = {"localhost", "127.0.0.1"} | ({public_host.lower()} if public_host else set())
+    items = "".join(f"<li><code>{re.sub(r'[^A-Z0-9_]', '', name)}</code></li>" for name in missing)
+    page = SETUP_PAGE.replace("{items}", items).encode()
+
+    class Setup(BaseHTTPRequestHandler):
+        server_version = "ControlTower"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def _send(self, status, kind, body):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; "
+                             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if self.headers.get("Host", "").partition(":")[0].lower() not in allowed:
+                return self._send(403, "application/json", b'{"error": "untrusted host"}')
+            if path == "/healthz":
+                return self._send(200, "application/json", json.dumps(
+                    {"ok": False, "setup_needed": list(missing)}).encode())
+            if path in ("/admin.css", "/jarvis-mark.svg"):
+                kind = "text/css; charset=utf-8" if path.endswith("css") else "image/svg+xml"
+                return self._send(200, kind, (ASSETS / path.lstrip("/")).read_bytes())
+            return self._send(503, "text/html; charset=utf-8", page)
+
+        do_POST = do_GET
+
+    with ThreadingHTTPServer(("0.0.0.0", port), Setup) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:
