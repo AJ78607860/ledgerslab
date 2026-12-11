@@ -24,7 +24,8 @@ the work without anyone dispatching that task.
 2. **Work.** Each eligible issue gets its own job; independent issues run in
    parallel. A job runs the existing three-vendor cycle: one model builds on
    `agent/issue-N` and opens a draft PR, a second model from a different vendor
-   challenges and improves it, a third verifies the exact head read-only. The
+   challenges and improves it, the third red-teams it (see below) and then
+   verifies the exact head read-only. The
    runtime runs the tests itself in an offline container at every stage. Which
    model builds rotates from task to task; no model has a fixed role.
 3. **Verify and merge to staging.** Agent PRs target the `staging` branch,
@@ -50,6 +51,59 @@ the work without anyone dispatching that task.
    in the run summary.
 
 A failed stage is retried, up to three attempts, with the same model.
+
+## Red team
+
+Before final verification, every change faces a red team that tries to break
+it. The red team is the vendor that wrote none of the change (neither the
+builder nor the reviewer who may have edited it). It writes new pytest files
+under `tests/redteam/`: failing tests or edge cases the change should handle
+according to the task. It works in a scratch checkout of the exact head; it
+can change nothing else and nothing it writes is pushed.
+
+The runtime, not the model, decides whether the change broke. It runs the
+attack tests itself in the same offline container as every other stage,
+twice, and hermetically: no `conftest.py`, ini option or plugin from the head
+is loaded, and the checkout cannot shadow `pytest` or any installed module, so
+nothing a builder commits can skip, xfail or deselect an attack. Every
+collected attack test must actually run: a skip, xfail or xpass is never a
+clean pass. Known limit: the attack has to import the head's code, which then
+runs inside the same test process, so deliberately malicious production code
+(for example code that exits early or patches pytest when it detects a test
+run) could still fake a pass. That would be plainly visible in the diff to the
+final verifier and the human promotion review; reading positive evidence from
+a report written outside the checkout is a possible follow-up. A **break** means the tests were collected cleanly and failed on both
+runs. Then:
+
+- the merge is blocked: the break is signed in the task's journal as a
+  rejection, with the attack tests, and posted on the PR;
+- the change goes back to its builder with the failing tests, exactly like a
+  review rejection, and counts as a round (three rounds, then a recruit or a
+  human, as above);
+- every later red-team stage first re-runs every earlier break against the
+  revised head, without a model call. If one still fails, the merge stays
+  blocked. Only when all pass does a fresh red-team attack follow.
+
+Only tests that pass cleanly on both runs let the task proceed. Tests that
+fail on only one run (flaky) or cannot be collected are **inconclusive**:
+neither a pass nor a break. The result is signed as inconclusive, the merge
+stays blocked, nothing is counted as resolved, and the task gets `needs-human`
+for a maintainer to review the evidence on the PR. The same applies when an
+earlier break cannot be re-checked at the revised head: it stays unresolved
+until it passes cleanly. The final verifier then checks the same
+head the red team attacked, and the merge gate separately requires a red-team
+pass recorded at that exact head (`red_team_could_not_break_head`). A task
+already past review when this stage was added still gets its red team before
+CI. Any attack test that fails twice counts as a break; whether the test itself
+is right is enforced only by the red team's instructions, and a builder who
+disputes one goes to a human at the round limit. The red team is one of the
+task's three agents, not a fourth: its spend is
+charged to the task's budget through the signed journal like every stage, and
+the administrator's `function:verify` switches and budgets cover it. The
+attack tests are Python/pytest; a break that is only an artefact of the
+sandbox (no network, read-only source) is still counted, and a builder who
+disputes a test says so in its summary for the human to decide after the round
+limit.
 
 When an independent reviewer rejects a change, the rejection and its findings
 are recorded (signed on the issue, and as a comment on the PR). The change goes
@@ -185,8 +239,8 @@ the new attempt it never reviews code it wrote. After that a human decides.
 **Evidence.** `python -m runtime.workforce` runs a reproducible simulation
 (synthetic tasks, fake models, the real round and recruitment state machine).
 Against 60 synthetic tasks with task budgets, the fixed three-agent pipeline
-merged 43 in 49.8 simulated hours. The elastic workforce at 48 agents merged
-59 in 4.5 hours, 16 of them rescued by a recruit, at a lower cost per merged
+merged 43 in 57.0 simulated hours. The elastic workforce at 48 agents merged
+59 in 5.2 hours, 16 of them rescued by a recruit, at a lower cost per merged
 task, and no task went over its own budget. The skills and costs are
 synthetic: this shows the state machine is bounded and the mechanism helps,
 not real-world throughput, which needs live evidence. A tight
@@ -283,6 +337,8 @@ Add `hold` to an issue or its PR to pause just that task.
   Agents cannot write `.git/` or `.github/`.
 - Three distinct vendors; nobody reviews their own stage; signed hand-offs on the
   issue; an unattributed branch or edited task stops the work.
+- A red team that wrote none of the change attacks every head before final
+  verification; a break the runtime reproduces blocks the merge.
 - The pilot App must see only this repository, have exactly its scoped
   permissions and no ruleset bypass. `main` must require a human approval of
   the latest push and the `tests` check.

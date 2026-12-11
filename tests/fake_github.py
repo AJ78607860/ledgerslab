@@ -80,3 +80,28 @@ class FakeGitHub:
 def pr(n, sha, created="2026-11-01T00:00:00Z", updated="2026-12-01T00:00:00Z", draft=False):
     return {"number": n, "head": {"sha": sha}, "created_at": created, "updated_at": updated,
             "draft": draft, "body": "", "labels": []}
+
+
+def red_team_turn(body: str):
+    """A red team that writes one passing attack test and reports it held.
+    Stateless: the first turn has no RESULT yet. None when not the red team."""
+    if "You are the red team" not in body:
+        return None
+    if "RESULT:" not in body:
+        return {"action": "write", "path": "tests/redteam/test_probe.py",
+                "content": "def test_probe():\n    assert True\n"}
+    return {"action": "verdict", "verdict": "held", "summary": "Could not break it"}
+
+
+def reply(vendor: str, openai_style: bool, action: dict):
+    """A provider HTTP response carrying one agent action."""
+    import json
+    text = json.dumps(action)
+    data = {"model": vendor + "/test-model"}
+    if openai_style:
+        data.update(choices=[{"message": {"content": text}}],
+                    usage={"prompt_tokens": 100, "completion_tokens": 30})
+    else:
+        data.update(content=[{"type": "text", "text": text}],
+                    usage={"input_tokens": 100, "output_tokens": 30})
+    return 200, json.dumps(data).encode()

@@ -21,6 +21,7 @@ from runtime.store import READY, REVIEW1, Store
 from runtime.tower import serve_tower
 from runtime.workspace import Workspace, WorkspaceError
 from tests.test_caliber_agent import FakeRepoAPI, LOGIN, REPO, git, remote, team, writer
+from tests.fake_github import red_team_turn, reply
 
 AUTHOR = 503
 SECRET = bytes(range(32))
@@ -107,6 +108,9 @@ def pilot(api, store, remote, monkeypatch, ci_timeout=0, billing_available=True,
             self.vendor, self.style, self.calls = vendor, style, 0
 
         def __call__(self, method, url, headers, body, timeout):
+            attack = red_team_turn(body.decode())
+            if attack is not None:
+                return reply(self.vendor, self.style, attack)
             actions = [{"action": "write", "path": "docs/handoff.md", "content": "# Pilot\n"},
                        {"action": "run_tests"}, {"action": "finish", "summary": "Documented"}]
             if self.vendor != "openai":
@@ -143,12 +147,12 @@ def test_live_cycle_resumes_ci_on_fresh_runner_without_paid_reexecution(remote, 
     issue(api)
     store = Store()
     out = pilot(api, store, remote, monkeypatch)
-    assert out["dispatched"] == 3 and out["ci"] == "pending", out
-    assert store.db.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 7
+    assert out["dispatched"] == 4 and out["ci"] == "pending", out
+    assert store.db.execute("SELECT COUNT(*) FROM invocations").fetchone()[0] == 9  # build 3, review 2, red team 2, verify 2
     pr = api.prs[100]
     assert pr["draft"]
     assert len({v for _, v, _ in store.touches(PROJECT.key(7))}) == 3
-    assert len(api.reviews[100]) == 2
+    assert len(api.reviews[100]) == 3  # review, red team, verify
     api.checks = [{"name": "tests", "status": "completed", "conclusion": "success",
                    "app": {"slug": "github-actions"}}]
     out = pilot(api, Store(), remote, monkeypatch, billing_available=False)
@@ -549,7 +553,7 @@ def test_verification_cannot_attest_to_a_different_commit():
 def test_manually_closed_draft_is_not_reopened(remote, monkeypatch):
     api = FakeRepoAPI(remote, checks=[])
     issue(api)
-    assert pilot(api, Store(), remote, monkeypatch)["dispatched"] == 3
+    assert pilot(api, Store(), remote, monkeypatch)["dispatched"] == 4
     api.prs[100]["state"] = "closed"
     with pytest.raises(AppAuthError, match="closed the pilot PR"):
         pilot(api, Store(), remote, monkeypatch)
@@ -592,7 +596,7 @@ def test_paused_pilot_uses_no_attempts_and_resumes(remote, monkeypatch, tmp_path
         assert pilot(api, Store(), remote, monkeypatch, control=gate)["dispatched"] == 0
     controls.update({"llm_stop": False, "confirm": "RESUME"}, "admin", "resume", None)
     out = pilot(api, Store(), remote, monkeypatch, control=gate)
-    assert out["dispatched"] == 3 and out["ci"] == "pending", out
+    assert out["dispatched"] == 4 and out["ci"] == "pending", out
 
 
 def test_mid_stage_control_refusal_returns_the_attempt(remote, monkeypatch, tmp_path):
@@ -616,7 +620,7 @@ def test_mid_stage_control_refusal_returns_the_attempt(remote, monkeypatch, tmp_
     assert Handover(records).attempts["ready"] == []  # nothing consumed
     controls.update({"master_stop": False, "confirm": "RESUME"}, "admin", "resume", None)
     out = pilot(api, Store(), remote, monkeypatch, control=gate)
-    assert out["dispatched"] == 3 and out["ci"] == "pending", out
+    assert out["dispatched"] == 4 and out["ci"] == "pending", out
 
 
 def test_every_paid_workflow_job_receives_administrator_controls():

@@ -19,6 +19,7 @@ These proposed rules apply equally to human and AI contributors.
 - **Human approver**: the one person who switches autonomous execution on or off and approves and merges every change to `main` (production), including the staging promotion PR. Verified agent work merges into `staging` without them. The manual one-task pilot also needs their per-run approval.
 - **Builder**: the model peer that implements a task on an isolated branch and opens a draft pull request.
 - **AI reviewer**: an independent model peer from a different vendor that reviews and may improve the change.
+- **Red team**: before final verification, a model peer that wrote none of the change tries to break it with failing tests or edge cases. The runtime reruns the attack itself; a reproduced break blocks the merge and returns the change to its builder.
 - **QA verifier**: an independent model peer from a third vendor that verifies the exact head read-only.
 - **Administrator**: whoever holds repository settings, secrets and budget configuration; the runtime never changes them.
 

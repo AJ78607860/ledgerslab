@@ -17,6 +17,10 @@ from typing import Callable, Iterable
 READY, REVIEW1, REVIEW2 = "ready", "review:1", "review:2"
 AWAITING_CI, MERGE_READY, DONE = "awaiting:ci", "merge:ready", "done"
 ACTIVE_STAGES = (READY, REVIEW1, REVIEW2)
+# The pilot's red-team stage sits between review:1 and review:2. It lives in
+# the signed journal (runtime/handover.py), not in this queue: here it leases
+# as review:2, the read-only stage it precedes.
+REDTEAM = "redteam"
 PRIORITY = {REVIEW2: 3, REVIEW1: 2, READY: 1}
 NEXT_STAGE = {READY: REVIEW1, REVIEW1: REVIEW2, REVIEW2: AWAITING_CI}
 

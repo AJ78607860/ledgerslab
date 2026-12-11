@@ -25,8 +25,8 @@ from .dispatcher import Dispatcher, Job, Peer, Result
 from .github_app import AppAuthError, WriteClient
 from .projects import CALIBER_CHECKS, Project
 from .providers import Provider
-from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REJECT, REVIEW1,
-                    REVIEW2, Store)
+from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REDTEAM, REJECT,
+                    REVIEW1, REVIEW2, Store)
 from .telemetry import WORKER_RUN_ID
 from .workspace import Workspace, WorkspaceError, default_test_command
 
@@ -34,7 +34,7 @@ SAFE_FAILURES = frozenset({"step limit reached"})
 TASK_LABEL = "agent-task"
 CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
-MODE = {READY: "build", REVIEW1: "improve", REVIEW2: "verify"}
+MODE = {READY: "build", REVIEW1: "improve", REDTEAM: "redteam", REVIEW2: "verify"}
 OK_CHECKS = {"success", "neutral", "skipped"}
 REQUIRED_CHECKS = CALIBER_CHECKS
 BLOCKED_LABELS = {"hold", "needs-aj", "needs-human", "design:needed"}

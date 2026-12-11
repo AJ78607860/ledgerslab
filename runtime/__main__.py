@@ -480,6 +480,8 @@ def cmd_dispatch(args) -> int:
 def pause_class(report: dict) -> str:
     """A fixed code for why a task stopped, for people and the Control Tower."""
     error = str(report.get("error") or "")
+    if "inconclusive" in error:
+        return "redteam-inconclusive"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
     if "retry limit" in error:
@@ -493,6 +495,11 @@ def pause_class(report: dict) -> str:
 
 def pause_advice(report: dict) -> str:
     kind = pause_class(report)
+    if kind == "redteam-inconclusive":
+        return ("The red team's tests were flaky or could not run, so nothing was counted as "
+                "passed or resolved and removing `needs-human` alone will not restart it. A "
+                "maintainer can read the red-team evidence on the PR, then close the PR to "
+                "start afresh, or narrow the issue.")
     if kind == "builders-exhausted":
         return ("A maintainer can narrow or split the issue, or raise its budget with a "
                 "`Budget: $N` line, then remove `needs-human`.")
