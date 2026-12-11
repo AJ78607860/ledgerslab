@@ -63,10 +63,10 @@ def test_malformed_control_fails_closed(raw):
 class Queue:
     """Read-only GitHub double for discovery."""
 
-    def __init__(self, issues, prs=None, comments=None):
+    def __init__(self, issues, prs=None, comments=None, events=None):
         self.repo, self.base = REPO, "/repos/" + REPO
         self.issues = {i["number"]: i for i in issues}
-        self.prs, self.comments = prs or {}, comments or {}
+        self.prs, self.comments, self.events = prs or {}, comments or {}, events or {}
 
     def get(self, path):
         rel, _, query = path[len(self.base):].partition("?")
@@ -77,6 +77,8 @@ class Queue:
                     and (not want or want in {lbl["name"] for lbl in i["labels"]})]
         if rel.startswith("/issues/") and rel.endswith("/comments"):
             return self.comments.get(int(rel.split("/")[2]), [])
+        if rel.startswith("/issues/") and rel.endswith("/events"):
+            return self.events.get(int(rel.split("/")[2]), [])
         if rel.startswith("/issues/"):
             return self.issues[int(rel.split("/")[2])]
         if rel == "/pulls":
@@ -134,10 +136,11 @@ def test_team_stop_or_stop_variable_empties_the_queue():
 def test_autonomous_runs_only_from_the_autonomous_workflow_on_main():
     env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
            "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/ledgerslab.yml@refs/heads/main"}
-    for event in ("schedule", "issues", "workflow_run", "workflow_dispatch"):
+    for event in ("schedule", "issues", "workflow_run", "workflow_dispatch", "push"):
         verify_workflow_context({**env, "GITHUB_EVENT_NAME": event}, REPO, autonomous=True)
     for change in ({"GITHUB_EVENT_NAME": "pull_request"},
                    {"GITHUB_EVENT_NAME": "issues", "GITHUB_REF": "refs/heads/agent/issue-7"},
+                   {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/staging"},
                    {"GITHUB_EVENT_NAME": "issues", "GITHUB_WORKFLOW_REF":
                     f"{REPO}/.github/workflows/ci.yml@refs/heads/main"}):
         with pytest.raises(AppAuthError, match="autonomous workflow"):
@@ -214,7 +217,7 @@ class Model:
             return reply(self.vendor, self.style, attack)
         if self.turn == 0:
             self.roles.append((self.vendor, "build" if building else "review"))
-        actions = ([{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"},
+        actions = ([{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"},
                     {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
                    if building else
                    [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
@@ -234,6 +237,16 @@ class Model:
 class StagingAPI(FakeRepoAPI):
     """Adds the staging-mode endpoints: create a ref, close an issue."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.events = {}
+
+    def _pr(self, p):
+        out = super()._pr(p)
+        if "frozen_sha" in p:  # a closed PR keeps the head it was closed at
+            out["head"] = {**out["head"], "sha": p["frozen_sha"]}
+        return {k: v for k, v in out.items() if k != "frozen_sha"}
+
     def __call__(self, method, url, headers, body, timeout):
         rel = url.split(f"/repos/{REPO}", 1)[-1]
         if method == "POST" and rel == "/git/refs":
@@ -245,7 +258,23 @@ class StagingAPI(FakeRepoAPI):
             data = json.loads(body)
             git("update-ref", rel[len("/git/"):], data["sha"], cwd=self.bare)
             self.writes.append((method, rel))
+            branch = rel[len("/git/refs/heads/"):]
+            for pr in self.prs.values():
+                # Like GitHub: a PR whose branch now equals its base is closed.
+                if (pr["state"] == "open" and pr["head"]["ref"] == branch
+                        and data["sha"] == self.sha(pr["base"]["ref"])):
+                    pr.update(state="closed", frozen_sha=data["sha"])
+                    self.events.setdefault(pr["number"], []).append(
+                        {"event": "closed", "actor": {"login": LOGIN, "type": "Bot"}})
             return 200, b"{}"
+        if method == "DELETE" and rel.startswith("/issues/") and "/labels/" in rel:
+            n, name = int(rel.split("/")[2]), rel.rsplit("/", 1)[1]
+            self.issues[n]["labels"] = [label for label in self.issues[n]["labels"]
+                                        if label["name"] != name]
+            self.writes.append((method, rel))
+            return 200, b"[]"
+        if method == "GET" and rel.startswith("/issues/") and rel.split("?")[0].endswith("/events"):
+            return 200, json.dumps(self.events.get(int(rel.split("/")[2]), [])).encode()
         if method == "PATCH" and rel.startswith("/issues/"):
             self.issues[int(rel.split("/")[2])].update(json.loads(body))
             self.writes.append((method, rel))
@@ -265,7 +294,7 @@ def cycle(api, remote, monkeypatch, project, gh=None):  # noqa: F811
     for provider in providers:
         provider.transport = Model(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     out = advance_pilot(gh or writer(api), lambda: providers, store, LOGIN, project, 7,
                         task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
@@ -392,9 +421,9 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
     tests = {"action": "run_tests"}
     passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
     scripts = {  # issue 7: anthropic builds, google improves, openai verifies
-        "anthropic": [{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"}, tests,
+        "anthropic": [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"}, tests,
                       {"action": "finish", "summary": "Done"},
-                      {"action": "write", "path": "runtime/notes.py", "content": "X = 2\n"}, tests,
+                      {"action": "write", "path": "docs/notes.md", "content": "X = 2\n"}, tests,
                       {"action": "finish", "summary": "Fixed the value"}],
         "google": [tests, passed, tests, passed],
         "openai": [tests, {"action": "verdict", "verdict": "reject",
@@ -405,7 +434,7 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
                         7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
@@ -420,7 +449,7 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
     assert all(not queue for queue in scripts.values())  # every scripted step was used
     revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
     assert revision and "X must be 2, not 1" in revision[0]
-    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 2"
 
 
 def test_rounds_are_bounded_and_never_skip_a_failed_review():
@@ -469,7 +498,7 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
         def __call__(self, method, url, headers, body, timeout):
             if "independent reviewer and improver" in body.decode() and self.turn == 0:
                 self.turn = -1  # write first, then the usual review script
-                text = json.dumps({"action": "write", "path": "runtime/extra.py", "content": "Y = 1\n"})
+                text = json.dumps({"action": "write", "path": "runtime/tower_assets/extra.css", "content": "a { color: red; }\n"})
                 data = {"model": self.vendor + "/test-model",
                         "choices": [{"message": {"content": text}}],
                         "usage": {"prompt_tokens": 100, "completion_tokens": 30}}
@@ -484,7 +513,7 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
         cls = Improver if provider.vendor == "google" else Model
         provider.transport = cls(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     project = replace(PROJECT, base_branch=STAGING)
     run = lambda: advance_pilot(gh, lambda: providers, store, LOGIN, project, 7,  # noqa: E731
                                 task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
@@ -500,8 +529,9 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
     from runtime.handover import Journal
     records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
     improve = [r for r in records if r["stage"] == "review:1"]
+    # The failure in-process is signed; a killed runner would leave only "start".
     assert [(r["action"], r["attempt"]) for r in improve] == [
-        ("start", 1), ("start", 2), ("passed", 2)]
+        ("start", 1), ("failed", 1), ("start", 2), ("passed", 2)]
     assert any("set aside" in c["body"] for c in api.comments[7])
 
 
@@ -622,7 +652,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     reject = {"action": "verdict", "verdict": "reject", "summary": "X must be 2"}
 
     def build(value):
-        return [{"action": "write", "path": "runtime/notes.py", "content": f"X = {value}\n"},
+        return [{"action": "write", "path": "docs/notes.md", "content": f"X = {value}\n"},
                 tests, {"action": "finish", "summary": "Done"}]
     scripts = {  # issue 7: anthropic builds, google improves, openai verifies and rejects
         "anthropic": build(1) + build(3) + build(4) + [tests, passed],
@@ -634,7 +664,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
         provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
-                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     reserved = []
 
     def advance(budget_ok):
@@ -658,12 +688,17 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     assert all(not queue for queue in scripts.values())
     brief = [body for vendor, body in seen if vendor == "openai" and "REVISION" in body]
     assert any("Round 3: review:2 by openai: X must be 2" in body for body in brief)
-    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 2"
     # The recruit started afresh from the base: none of the stuck builder's
     # rejected code is on the branch that anthropic (now a reviewer) passed.
     history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
     assert "X = 2" in history and not any(f"X = {n}" in history for n in (1, 3, 4))
     assert any("starts afresh" in c["body"] for c in api.comments[7])
+    # GitHub closed the stuck builder's PR when its branch was reset (#58).
+    # That retired PR must not block the recruit: a new PR carries its work.
+    assert api.prs[100]["state"] == "closed" and not api.prs[100]["merged_at"]
+    assert [n for n, p in api.prs.items() if p["merged_at"]] == [101]
+    assert api.prs[101]["head"]["ref"] == "agent/issue-7"
 
 
 def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
@@ -739,3 +774,202 @@ def test_simulated_elastic_workforce_outperforms_the_fixed_three_agent_pipeline(
     assert all(r["tasks_over_their_budget"] == 0 for r in (fixed, *runs.values()))
     tight = simulate(60, weekly_usd=40)
     assert tight["within_budget"] and tight["deferred_for_budget"] > 0
+
+
+def test_the_queue_keeps_moving_without_relying_on_the_schedule():
+    """Text checks on the workflow (no YAML parser in the test image): a
+    finished task wakes the next, merges to main re-sweep, and a run whose
+    work did not all succeed requeues itself a bounded number of times with
+    no more permission than starting the workflow."""
+    from pathlib import Path
+    text = Path(".github/workflows/ledgerslab.yml").read_text()
+    assert "types: [opened, reopened, edited, labeled, unlabeled, closed]" in text
+    assert "  push:\n    branches: [main]" in text
+    requeue = text.split("\n  requeue:\n", 1)[1]
+    assert "needs.work.result == 'failure'" in requeue and "< 12" in requeue
+    assert "!cancelled()" in requeue and "'cancelled'" not in requeue  # cancel means stop
+    assert "group: ledgerslab-requeue\n      cancel-in-progress: true" in requeue
+    assert "permissions:\n      actions: write" in requeue
+    assert "secrets." not in requeue and "contents: write" not in requeue
+    assert "gh workflow run ledgerslab.yml" in requeue and "--ref main" in requeue
+
+
+def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa: F811
+    from runtime.workspace import WorkspaceError, is_safeguard
+    api = StagingAPI(remote)
+    runner = PilotRunner(writer(api), [], Store(), LOGIN, str(remote), 8, True, PROJECT)
+    runner.staging, runner.docs_only = True, False
+    ws = runner._ws("ledger/core")
+    try:
+        assert ws.governance is is_safeguard
+        for path in ("runtime/pilot_gates.py", "runtime/__init__.py", "runtime/__main__.py",
+                     "runtime/tower.py",
+                     "runtime/store.py", "runtime/new_module.py", "AGENTS.md",
+                     "tests/test_autonomous.py", "tests/conftest.py", "docs/conftest.py",
+                     "requirements-dev.txt", "pytest.ini",
+                     # B1: anything that could shadow the standard library
+                     "hmac.py", "json.py", "subprocess/__init__.py", "newpkg/x.py", "x.pth",
+                     "docs/tool.py", "setup.cfg", "pyproject.toml", "sitecustomize.py",
+                     # B2: the JARVIS control plane and everything run in the admin session
+                     "runtime/jarvis.py", "runtime/jarvis_commands.py",
+                     "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
+                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/tower.js",
+                     "runtime/tower_assets/admin.html", "runtime/tower_assets/index.html",
+                     "runtime/tower_assets/jarvis-mark.svg",
+                     "tests/test_jarvis.py", ".env", "docs/.hidden.md",
+                     # B3: the overview API runs inside the Tower server process
+                     "runtime/overview.py", "CLAUDE.md", "CONTRIBUTING.md"):
+            with pytest.raises(WorkspaceError, match="safeguard"):
+                ws._path(path, write=True)
+        for path in ("runtime/tower_assets/tower.css",
+                     "runtime/tower_assets/mark.png", "tests/test_overview.py",
+                     "docs/guide.md", "README.md"):
+            ws._path(path, write=True)                      # product features stay writable
+        # A file changed some other way (for example by test code) is refused at commit...
+        (ws.root / "runtime").mkdir(exist_ok=True)
+        (ws.root / "runtime" / "budget.py").write_text("WEEKLY = None\n")
+        with pytest.raises(WorkspaceError, match="safeguard"):
+            ws.commit_and_push("agent/issue-7", "x")
+    finally:
+        ws.remove()
+    runner.staging = False  # the manual pilot and other tenants: not applied
+    other = runner._ws("ledger/core")
+    try:
+        assert other.governance is None
+    finally:
+        other.remove()
+
+
+def test_the_runtime_refuses_to_run_beside_a_standard_library_shadow(tmp_path):
+    """B1: a root hmac.py would be imported by `python -m runtime` ahead of the
+    real module and defeat every signature check. The runtime refuses to start."""
+    import shutil
+    import subprocess
+    from pathlib import Path
+    shutil.copytree(Path("runtime"), tmp_path / "runtime",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / "hmac.py").write_text("print('SHADOW-HMAC-LOADED')\n"
+                                      "compare_digest = lambda a, b: True\n")
+    out = subprocess.run([sys.executable, "-B", "-m", "runtime", "--help"], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert out.returncode != 0 and "shadow the Python standard library: hmac.py" in out.stderr
+    (tmp_path / "hmac.py").unlink()
+    out = subprocess.run([sys.executable, "-B", "-m", "runtime", "--help"], cwd=tmp_path,
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+
+
+def test_a_move_away_from_a_safeguard_is_refused(remote):  # noqa: F811
+    from runtime.workspace import Workspace, WorkspaceError, is_safeguard
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        ws.governance = is_safeguard
+        (ws.root / "runtime").mkdir(exist_ok=True)
+        (ws.root / "runtime" / "store.py").write_text("x = 1\n")
+        ws._git("add", "-A")
+        ws._git("commit", "-qm", "seed")
+        (ws.root / "runtime" / "store.py").rename(ws.root / "docs_store.py")
+        with pytest.raises(WorkspaceError, match="safeguard"):
+            ws.commit_and_push("agent/issue-7", "move")
+    finally:
+        ws.remove()
+
+
+def test_every_module_the_paid_runtime_imports_is_a_safeguard():
+    """Walk what `run`/`dispatch` can import: none of it may be agent-writable."""
+    import ast
+    from pathlib import Path
+    from runtime.workspace import is_safeguard
+    root = Path("runtime")
+    entry = ast.parse((root / "__main__.py").read_text())
+    wanted = {"cmd_dispatch", "cmd_run", "_advance_autonomously", "_emit", "_env_stop", "main"}
+
+    def imports(tree, scope=None):
+        nodes = (tree.body if scope is None else
+                 [n for n in tree.body if getattr(n, "name", None) in scope])
+        names = set()
+        for top in nodes:
+            for node in ast.walk(top) if scope is not None else [top]:
+                if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                    names.add(node.module.split(".")[0])
+        return names
+    def import_time(tree):
+        """Relative imports that run when the module is imported (not those
+        inside functions, which run only if that function is called)."""
+        found, stack = set(), list(tree.body)
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                found.add(node.module.split(".")[0])
+            stack.extend(ast.iter_child_nodes(node))
+        return found
+    todo = imports(entry) | imports(entry, wanted) | {"__init__", "__main__"}
+    seen = set()
+    while todo:
+        name = todo.pop()
+        if name in seen or not (root / f"{name}.py").is_file():
+            continue
+        seen.add(name)
+        todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
+    assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
+    assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
+    # The Tower and JARVIS servers and everything served to the admin session:
+    # of the runtime, only the overview API and static styles and images are
+    # agent-writable, and the paid runtime never imports the overview API.
+    writable = sorted(str(p) for p in root.rglob("*") if p.is_file()
+                      and "__pycache__" not in p.parts and not is_safeguard(str(p)))
+    assert all(p.endswith((".css", ".png", ".md")) for p in writable), writable
+
+
+class Finishing(Queue):
+    """Discovery double that also records the runtime's writes."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.writes = []
+
+    def write(self, method, rel, body):
+        self.writes.append((method, rel, body))
+        return {}
+
+
+def test_a_merged_agent_pr_closes_its_issue_whoever_merged_it():
+    from runtime.autonomous import finalise
+    merged = [{"number": 46, "state": "closed", "merged_at": "2026-12-11T08:45:38Z",
+               "base": {"ref": "staging"}, "merged_by": {"login": "@maintainer"}}]
+    gh = Finishing([task(43, "needs-human"), task(44, body="Depends on #43"), task(45)],
+                   prs={"43": merged})
+    # Discovery picks the merged task up even though it is held...
+    out = discover(gh, {TRUSTED})
+    assert out["tasks"][0] == 43 and out["budgets"]["43"] == 0.0
+    assert out["skipped"]["44"] == "waiting on a dependency"
+    # ...and its job closes it as completed and clears the hold, without any model call.
+    assert finalise(gh, gh.issues[43], {TRUSTED}) == 46
+    assert ("DELETE", "/issues/43/labels/needs-human", {}) in gh.writes
+    assert ("PATCH", "/issues/43", {"state": "closed", "state_reason": "completed"}) in gh.writes
+    comment = next(body["body"] for method, rel, body in gh.writes if rel.endswith("/comments"))
+    assert "#46" in comment and "@" not in comment
+    # Nothing happens for an unmerged, closed-unmerged, untrusted or non-agent task.
+    for issue, prs in ((task(45), {}),
+                       (task(45), {"45": [{"number": 9, "state": "closed", "merged_at": None}]}),
+                       (task(45, author=999), {"45": merged}),
+                       ({**task(45), "labels": [{"name": "ready"}]}, {"45": merged})):
+        other = Finishing([issue], prs=prs)
+        assert finalise(other, issue, {TRUSTED}) is None and other.writes == []
+    # A person who reopens the task after the merge is never overruled...
+    reopened = Finishing([task(43, "needs-human")], prs={"43": merged}, events={43: [
+        {"event": "reopened", "created_at": "2026-12-11T09:00:00Z"}]})
+    assert finalise(reopened, reopened.issues[43], {TRUSTED}) is None and reopened.writes == []
+    # ...but a reopen before a later merge does not stop the later merge closing it.
+    earlier = Finishing([task(43)], prs={"43": merged}, events={43: [
+        {"event": "reopened", "created_at": "2026-12-11T08:00:00Z"}]})
+    assert finalise(earlier, earlier.issues[43], {TRUSTED}) == 46
+
+
+def test_the_runtime_may_only_clear_the_needs_human_label(remote):  # noqa: F811
+    gh = writer(StagingAPI(remote))
+    for rel in ("/issues/7/labels/ready", "/issues/7/labels/agent-task", "/issues/7/labels"):
+        with pytest.raises(AppAuthError, match="not allowed"):
+            gh.write("DELETE", rel, {})

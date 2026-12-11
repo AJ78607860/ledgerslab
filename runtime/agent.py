@@ -90,54 +90,97 @@ class AgentOutcome:
     failure: str | None = None
     edits: int = 0
     log: list = field(default_factory=list)
+    invalid: dict = field(default_factory=dict)  # INVALID_KINDS code -> count
 
 
 def parse_action(text: str) -> dict | None:
     return parse_action_detail(text)[0]
 
 
-def parse_action_detail(text: str) -> tuple[dict | None, str]:
-    """The first JSON object in a reply, and a short reason when there is none.
+# Why a reply could not be read, as fixed codes that are safe to publish.
+INVALID_KINDS = ("empty", "no_json", "unparsable", "unclosed", "no_action", "truncated")
+_ESCAPE = re.compile(r'\\(["\\/bfnrtu]|$)?')
 
-    Strings may contain literal line breaks (``strict=False``): models writing
-    multi-line Markdown often emit them, and rejecting such writes silently
-    used up the step budget without a single edit. The reason never echoes the
-    reply itself."""
+
+def _objects(text: str):
+    """Every balanced ``{...}`` span, in order, each with how it ended."""
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            return
+        depth, in_str, esc, end = 0, False, False, None
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        yield text[start:end] if end else None
+        pos = start + 1
+
+
+def _load(candidate: str):
+    try:
+        return json.loads(candidate, strict=False), None
+    except ValueError as exc:
+        first = exc
+    # Models often leave regex and code escapes such as \d, \s or \' unescaped
+    # inside JSON strings. Keep the backslash literally rather than failing.
+    try:
+        return json.loads(_ESCAPE.sub(
+            lambda m: m.group(0) if m.group(1) is not None else "\\\\", candidate), strict=False), None
+    except ValueError:
+        return None, first
+
+
+def parse_action_detail(text: str) -> tuple[dict | None, str]:
+    """The first JSON action object in a reply, and a short reason when there is none.
+
+    Strings may contain literal line breaks (``strict=False``) and stray
+    backslashes: models writing multi-line Markdown, regexes or code often
+    emit them, and rejecting such replies silently used up the step budget.
+    Prose or several fenced blocks around the action are tolerated. The
+    reason never echoes the reply itself."""
+    return _parse(text)[:2]
+
+
+def _parse(text: str) -> tuple[dict | None, str, str]:
     text = (text or "").strip()
     if not text:
-        return None, "the reply was empty"
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if fenced:
-        text = fenced.group(1)
-    start = text.find("{")
-    if start < 0:
-        return None, "no JSON object was found"
-    depth, in_str, esc = 0, False, False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    obj = json.loads(text[start:i + 1], strict=False)
-                except ValueError as exc:
-                    reason = str(exc).split(":")[0] if str(exc) else "invalid JSON"
-                    return None, f"the JSON object could not be parsed ({reason[:80]})"
-                if not isinstance(obj, dict):
-                    return None, "the reply was not a JSON object"
-                return obj, ""
-    return None, "the JSON object was not closed (reply may be truncated)"
+        return None, "the reply was empty", "empty"
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    first = None  # the first problem met: (reason, code)
+    for source in [*blocks, text]:
+        for candidate in _objects(source):
+            if candidate is None:
+                first = first or ("the JSON object was not closed (reply may be truncated)",
+                                  "unclosed")
+                continue
+            obj, error = _load(candidate)
+            if error is not None:
+                reason = str(error).split(":")[0] or "invalid JSON"
+                first = first or (f"the JSON object could not be parsed ({reason[:80]})",
+                                  "unparsable")
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("action"), str):
+                return obj, "", ""
+            first = first or ('the JSON object has no "action"', "no_action")
+    if first:
+        return None, *first
+    return None, "no JSON object was found", "no_json"
 
 
 def tests_ok(code: int) -> bool:
@@ -184,7 +227,7 @@ class Agent:
             c = self.provider.chat(system, self._render(brief, turns), self.max_tokens,
                                    self.task_key)
             out.cost_usd += c.cost_usd or 0.0
-            action, problem = parse_action_detail(c.text)
+            action, problem, kind_code = _parse(c.text)
             reply = c.text if c.text.strip() else "{}"
             remaining = self.max_steps - step
             if action is None:
@@ -193,6 +236,8 @@ class Agent:
                           "else; escape line breaks inside strings as \\n.")
                 turns.append((reply, result + self._budget_note(mode, remaining, out)))
                 out.log.append("invalid")
+                code = "truncated" if c.truncated else kind_code
+                out.invalid[code] = out.invalid.get(code, 0) + 1
                 continue
             kind = str(action.get("action", ""))
             out.log.append(kind)
