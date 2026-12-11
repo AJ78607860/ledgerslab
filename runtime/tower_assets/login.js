@@ -10,7 +10,7 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
     body: JSON.stringify({token: field.value}),
   }).catch(() => null);
   field.value = "";
-  if (response && response.ok) { window.location.assign("/admin"); return; }
+  if (response && response.ok) { window.location.assign("/"); return; }
   error.textContent = response && response.status === 429
     ? "Too many attempts. Try again in a few minutes." : "Sign-in refused.";
   error.hidden = false;
