@@ -1,0 +1,98 @@
+# Autonomous execution (Phase 1)
+
+Give Ledger's Lab a task as a GitHub issue. When it is switched on, it does
+the work without anyone dispatching that task.
+
+## What happens
+
+1. **Discover.** The `ledgerslab` workflow lists open issues labelled
+   `agent-task` and `ready`, written by a trusted id, not held (`hold`,
+   `needs-aj`, `needs-human`, `design:needed`), with every `depends on #N`
+   closed as completed. Issues labelled `priority` go first, then the oldest.
+   Work already handed to a human, merged or closed by a maintainer is left alone.
+2. **Work.** Each eligible issue gets its own job; independent issues run in
+   parallel. A job runs the existing three-vendor cycle: one model builds on
+   `agent/issue-N` and opens a draft PR, a second model from a different vendor
+   challenges and improves it, a third verifies the exact head read-only. The
+   runtime runs the tests itself in an offline container at every stage. Which
+   model builds rotates from task to task; no model has a fixed role.
+3. **Verify.** Repository CI must pass on the verified commit. The runtime then
+   comments on the PR and requests a review from the person who wrote the issue.
+   A human approves and merges; the runtime never does.
+4. **Next.** When the job ends, the next queued issue starts. New or relabelled
+   issues, finished CI on an agent branch, a closed dependency and an hourly
+   sweep all wake the queue. With nothing eligible only the free discovery
+   job runs.
+
+A failed stage is retried, up to three attempts, with the same model. If it
+still fails, if a reviewer rejects the change, or if someone pushes to or edits
+the task mid-flight, the issue gets `needs-human` and a comment saying why.
+
+## The control
+
+One repository variable, `LEDGERSLAB` (Settings → Secrets and variables →
+Actions → Variables), holds JSON:
+
+```json
+{"on": true, "trusted_ids": [218475713]}
+```
+
+| Key | Meaning | If missing |
+| --- | --- | --- |
+| `on` | The switch | `false` |
+| `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
+| `weekly_usd` | Weekly budget for model calls | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
+| `parallel` | Tasks running at once (1–5) | 2 |
+| `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
+| `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
+
+There is no budget figure in code. Paid calls are refused when no weekly budget
+is configured. The OpenRouter key's own limit must not be above `weekly_usd`
+and stays the hard ceiling across every run, so changing the figure here can
+make spending stricter but can never raise what the provider will charge.
+Unknown keys or malformed values stop all work rather than being ignored.
+
+## Stopping
+
+Any one of these stops new model calls at the next stage boundary:
+
+- set `"on": false`;
+- set the variable `LEDGERSLAB_STOP` to `true`;
+- open any issue labelled `team:stop`;
+- the signed control issue's master stop, if configured.
+
+Add `hold` to an issue or its PR to pause just that task.
+
+## Safeguards kept
+
+- Paid work runs only from `.github/workflows/ledgerslab.yml` on `main`.
+  Agents cannot write `.git/` or `.github/`.
+- Three distinct vendors; nobody reviews their own stage; signed hand-offs on the
+  issue; an unattributed branch or edited task stops the work.
+- The pilot App must see only this repository, have exactly its scoped
+  permissions and no ruleset bypass. `main` must require a human approval of
+  the latest push and the `tests` check.
+- Logs and summaries contain stages, vendors, booleans, counts and costs only.
+
+The per-run environment approval of the manual pilot is the one gate removed:
+the switch, the provider's spending cap, the stops and the human merge replace it.
+Each run verifies that the paid environment deploys only from `main` and that
+administrators cannot bypass it.
+
+## Switching on
+
+1. Merge the pull request that adds this page.
+2. In Settings → Environments → `ledgerslab-paid-dispatch`, first make sure
+   **Deployment branches and tags** allows only `main` (or only protected
+   branches) and administrators cannot bypass, then remove **Required
+   reviewers**. Each run checks this and refuses to start otherwise, because
+   with no reviewer that branch rule is what keeps the paid credentials away
+   from any other branch. Until reviewers are removed, every task still runs
+   but waits for someone to approve it.
+3. Create the `LEDGERSLAB` variable shown above.
+4. Label a small issue `agent-task` and `ready`. The run summary of the
+   `ledgerslab` workflow in the Actions tab shows the queue and every task's report.
+
+Once required reviewers are removed, the manual `project-dispatch` workflow
+refuses to run, because it still requires per-run approval. That is intended:
+the autonomous workflow replaces it.

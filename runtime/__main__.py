@@ -7,6 +7,7 @@
   serve             webhook endpoint feeding the dispatcher (no paid peers)
   usage             usage and estimated cost from the local ledger
   provider-limits   check provider hard spending limits where readable
+  run               autonomous execution: --discover (free) or --issue N (paid)
   stop / resume     set or clear a stop switch in the state database
 
 Output is JSON containing booleans, counts and costs only.
@@ -244,12 +245,14 @@ def cmd_agent(args) -> int:
 
 
 def cmd_dispatch(args) -> int:
+    """One Ledger's Lab task. Manual: an approved issue and digest. Autonomous
+    (``run --issue``): the issue's own digest, pinned for the whole pass."""
     import fcntl
     import re
 
     from .caliber import issue_queue_blocked, open_flag
     from .github_app import select_installation, write_client
-    from .handover import approved_issue
+    from .handover import approved_issue, task_digest
     from .live_pilot import advance_pilot
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
     from .budget import WEEK_SECONDS
@@ -259,13 +262,15 @@ def cmd_dispatch(args) -> int:
     if _env_stop():
         _emit({"stopped": True})
         return 3
+    autonomous = getattr(args, "autonomous", False)
     if not args.preflight and (os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled"
-                               or os.environ.get("LEDGERSLAB_DISPATCH_ENABLED") != "true"):
+                               or (not autonomous
+                                   and os.environ.get("LEDGERSLAB_DISPATCH_ENABLED") != "true")):
         _emit({"error": "paid pilot disabled"})
         return 2
     store = lock = None
     try:
-        if args.issue <= 0 or not re.fullmatch(r"[a-f0-9]{64}", args.approved_digest):
+        if args.issue <= 0 or not (autonomous or re.fullmatch(r"[a-f0-9]{64}", args.approved_digest)):
             raise ValueError("the pilot requires an issue number and approved SHA-256 task digest")
         if args.issue == 8:
             raise ValueError("issue #8 is excluded from paid dispatch")
@@ -275,7 +280,7 @@ def cmd_dispatch(args) -> int:
         if project.repository.lower() != "aj78607860/ledgerslab":
             raise ValueError("the paid pilot is restricted to Ledger’s Lab")
         if not args.preflight:
-            verify_workflow_context(os.environ, project.repository)
+            verify_workflow_context(os.environ, project.repository, autonomous)
         policy = BudgetPolicy.from_env()
         if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
             raise ValueError("project dispatch requires a positive weekly_usd budget")
@@ -296,7 +301,9 @@ def cmd_dispatch(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
-        verify_github_gates(gh, project)
+        verify_github_gates(gh, project, per_run_approval=not autonomous)
+        if autonomous:
+            args.approved_digest = task_digest(gh.repo, gh.get(f"{gh.base}/issues/{args.issue}"))
         if args.preflight:
             issue = approved_issue(gh, args.issue, args.approved_digest, authors)
             if issue_queue_blocked(issue):
@@ -335,9 +342,15 @@ def cmd_dispatch(args) -> int:
             return loaded
 
         try:
-            report = advance_pilot(gh, load_providers, store, login, project, args.issue,
-                                   args.approved_digest, authors, secret, args.max_steps,
-                                   args.ci_timeout)
+            if autonomous:
+                report = _advance_autonomously(
+                    gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
+                                              args.approved_digest, authors, secret, args.max_steps,
+                                              args.ci_timeout, autonomous=True), args.issue)
+            else:
+                report = advance_pilot(gh, load_providers, store, login, project, args.issue,
+                                       args.approved_digest, authors, secret, args.max_steps,
+                                       args.ci_timeout)
         finally:
             if loaded:
                 try:
@@ -350,7 +363,7 @@ def cmd_dispatch(args) -> int:
                              "runtime_estimated_usd": round(
                                  budget.spent(since=store.clock() - WEEK_SECONDS), 6)}
         _emit(report)
-        return 2 if report.get("stage_failed") else 0
+        return 2 if report.get("stage_failed") or report.get("error") else 0
     except (AppAuthError, ValueError, ProviderError) as exc:
         _emit({"error": str(exc)})
         return 2
@@ -362,6 +375,68 @@ def cmd_dispatch(args) -> int:
             store.db.close()
         if lock:
             lock.close()
+
+
+def _advance_autonomously(gh, advance, issue: int) -> dict:
+    """Retry a failed stage within the journal's attempt bound, then hand the
+    task to a human with a visible label instead of retrying forever."""
+    import re
+
+    from .github_app import AppAuthError
+    from .handover import MAX_ATTEMPTS
+    report: dict = {}
+    try:
+        for _ in range(MAX_ATTEMPTS):
+            report = advance()
+            if not report.get("stage_failed"):
+                break
+    except AppAuthError as exc:
+        # Runtime-generated reasons only; never model or issue text.
+        report = {**report, "error": str(exc)}
+        if re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)):
+            return report  # a transient API failure: the next wake retries
+        report["needs_human"] = True
+        try:
+            gh.write("POST", f"/issues/{issue}/labels", {"labels": ["needs-human"]})
+            gh.write("POST", f"/issues/{issue}/comments", {"body": (
+                f"Ledger's Lab paused this task: {exc}. A maintainer can review the branch and "
+                "PR, then remove `needs-human` (or close the PR) to let it continue.")})
+        except AppAuthError:
+            report["needs_human_label_failed"] = True
+    return report
+
+
+def cmd_run(args) -> int:
+    """Autonomous execution. ``--discover`` lists eligible work (free, read-only);
+    ``--issue N`` advances one task with the three-vendor cycle (paid)."""
+    from .autonomous import SettingsError, apply, discover, settings
+    from .github_app import InstallationClient
+    from .providers import urllib_transport
+    try:
+        control = settings()
+    except SettingsError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    if args.discover:
+        out = {"on": control["on"], "parallel": control["parallel"], "tasks": [],
+               "trusted_ids_configured": bool(control["trusted_ids"])}
+        if control["on"]:
+            repo = os.environ.get("LEDGERSLAB_REPOSITORY", "")
+            reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
+            reader.repo, reader.base = repo, reader.repo_path(repo)
+            try:
+                out.update(discover(reader, set(control["trusted_ids"]), stopped=_env_stop()))
+            except Exception as exc:  # report the type only
+                _emit({**out, "error": type(exc).__name__})
+                return 2
+        _emit(out)
+        return 0
+    if not control["on"]:
+        _emit({"switched_off": True})
+        return 0
+    apply(control)
+    args.autonomous, args.preflight, args.approved_digest = True, False, None
+    return cmd_dispatch(args)
 
 
 def cmd_tower(args) -> int:
@@ -502,6 +577,13 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_dispatch)
+    s = sub.add_parser("run", help="autonomous execution: discover work or advance one issue")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--discover", action="store_true", help="list eligible issues (free)")
+    g.add_argument("--issue", type=int, metavar="NUMBER", help="advance one issue (paid)")
+    s.add_argument("--max-steps", type=int, default=20)
+    s.add_argument("--ci-timeout", type=int, default=900)
+    s.set_defaults(fn=cmd_run)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=3000)

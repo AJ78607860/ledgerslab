@@ -1,0 +1,278 @@
+"""Autonomous execution: one control, a GitHub-backed queue, and the existing
+three-vendor cycle run without a per-task dispatch. Synthetic data only."""
+import json
+import sys
+
+import pytest
+
+from runtime.__main__ import _advance_autonomously
+from runtime.autonomous import SettingsError, apply, discover, settings
+from runtime.budget import Budget
+from runtime.github_app import AppAuthError
+from runtime.handover import task_digest
+from runtime.live_pilot import PilotRunner, advance_pilot
+from runtime.pilot_gates import verify_github_gates, verify_workflow_context
+from runtime.store import Store
+from tests.test_caliber_agent import FakeRepoAPI, LOGIN, REPO, remote, team, writer  # noqa: F401
+from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, Gates, issue
+
+TRUSTED = 503
+
+
+# -- the single control --------------------------------------------------------
+
+def test_control_falls_back_to_existing_pilot_settings():
+    env = {"LEDGERSLAB_PILOT_BUDGET": '{"weekly_usd": 250}',
+           "LEDGERSLAB_PILOT_MODELS": "openai/a, anthropic/b,x-ai/c",
+           "LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS": "503,7", "LEDGERSLAB_PILOT_KEY_LABEL": "pilot"}
+    resolved = settings(env)
+    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 2,
+                        "models": ["openai/a", "anthropic/b", "x-ai/c"],
+                        "trusted_ids": [7, 503], "key_label": "pilot"}
+    env["LEDGERSLAB"] = '{"on": true, "weekly_usd": 40, "parallel": 3}'
+    resolved = settings(env)
+    assert resolved["on"] and resolved["weekly_usd"] == 40 and resolved["parallel"] == 3
+    apply(resolved, env)
+    assert json.loads(env["LEDGERSLAB_BUDGET"]) == {"weekly_usd": 40}
+    assert env["LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS"] == "7,503"
+
+
+def test_switch_is_off_and_no_budget_is_invented_by_default():
+    resolved = settings({})
+    assert resolved["on"] is False and resolved["weekly_usd"] is None
+    env = {}
+    apply(resolved, env)
+    assert "LEDGERSLAB_BUDGET" not in env  # paid runs then refuse: no weekly budget
+
+
+@pytest.mark.parametrize("raw", [
+    "not json", "[]", '{"on": "yes"}', '{"weekly_usd": -1}', '{"weekly_usd": "250"}',
+    '{"parallel": 0}', '{"parallel": 99}', '{"trusted_ids": ["x"]}', '{"budget": 5}',
+    '{"models": "openai/a"}',
+])
+def test_malformed_control_fails_closed(raw):
+    with pytest.raises(SettingsError):
+        settings({"LEDGERSLAB": raw})
+
+
+# -- discovering work ----------------------------------------------------------
+
+class Queue:
+    """Read-only GitHub double for discovery."""
+
+    def __init__(self, issues, prs=None, comments=None):
+        self.repo, self.base = REPO, "/repos/" + REPO
+        self.issues = {i["number"]: i for i in issues}
+        self.prs, self.comments = prs or {}, comments or {}
+
+    def get(self, path):
+        rel, _, query = path[len(self.base):].partition("?")
+        params = dict(part.split("=", 1) for part in query.split("&") if part)
+        if rel == "/issues":
+            want = params.get("labels")
+            return [i for i in self.issues.values() if i["state"] == "open"
+                    and (not want or want in {lbl["name"] for lbl in i["labels"]})]
+        if rel.startswith("/issues/") and rel.endswith("/comments"):
+            return self.comments.get(int(rel.split("/")[2]), [])
+        if rel.startswith("/issues/"):
+            return self.issues[int(rel.split("/")[2])]
+        if rel == "/pulls":
+            return self.prs.get(params["head"].split("issue-")[1], [])
+        raise AssertionError(path)
+
+
+def task(number, *labels, author=TRUSTED, body="", state="open", reason=None):
+    return {"number": number, "state": state, "state_reason": reason, "body": body,
+            "title": f"Task {number}", "author_association": "OWNER",
+            "user": {"id": author, "type": "User"},
+            "labels": [{"name": name} for name in ("agent-task", "ready", *labels)]}
+
+
+def test_discovery_orders_by_priority_and_respects_holds_authors_and_dependencies():
+    gh = Queue([
+        task(3), task(4, "priority"), task(5, "hold"), task(6, author=999),
+        task(7, body="Depends on #2"), task(8), task(9, body="depends on #10"),
+        task(10, state="closed", reason="completed"),
+        {**task(11), "labels": [{"name": "agent-task"}]},
+        task(2),
+    ])
+    out = discover(gh, {TRUSTED})
+    assert out["tasks"] == [4, 2, 3, 9]
+    assert out["skipped"] == {"5": "held", "6": "author not trusted",
+                              "7": "waiting on a dependency", "8": "excluded",
+                              "11": "not labelled agent-task and ready"}
+
+
+def test_discovery_leaves_finished_or_handed_off_work_alone():
+    sha = "a" * 40
+    bot = {"login": "ledger-s-lab-pilot[bot]"}
+    handoff = {"user": bot, "body": f"Signed independent QA and required CI passed at `{sha}`. ..."}
+    stale = {"user": bot, "body": f"Signed independent QA and required CI passed at `{'b' * 40}`."}
+    gh = Queue([task(1), task(2), task(3), task(4)], prs={
+        "1": [{"number": 20, "state": "open", "user": bot, "head": {"sha": sha}}],
+        "2": [{"number": 21, "state": "closed", "merged_at": None}],
+        "3": [{"number": 22, "state": "closed", "merged_at": "2026-12-01T00:00:00Z"}],
+        "4": [{"number": 23, "state": "open", "user": bot, "head": {"sha": sha}}],
+    }, comments={20: [handoff], 23: [stale]})
+    out = discover(gh, {TRUSTED})
+    assert out["tasks"] == [4]  # new commits after the handoff: back in the queue
+    assert out["skipped"] == {"1": "awaiting human approval", "2": "PR closed by a maintainer",
+                              "3": "merged"}
+
+
+def test_team_stop_or_stop_variable_empties_the_queue():
+    stop = {**task(50), "labels": [{"name": "team:stop"}]}
+    assert discover(Queue([task(1), stop]), {TRUSTED}) == {"tasks": [], "stopped": True}
+    assert discover(Queue([task(1)]), {TRUSTED}, stopped=True)["tasks"] == []
+
+
+# -- gates ---------------------------------------------------------------------
+
+def test_autonomous_runs_only_from_the_autonomous_workflow_on_main():
+    env = {"GITHUB_ACTIONS": "true", "GITHUB_REF": "refs/heads/main", "GITHUB_REPOSITORY": REPO,
+           "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/ledgerslab.yml@refs/heads/main"}
+    for event in ("schedule", "issues", "workflow_run", "workflow_dispatch"):
+        verify_workflow_context({**env, "GITHUB_EVENT_NAME": event}, REPO, autonomous=True)
+    for change in ({"GITHUB_EVENT_NAME": "pull_request"},
+                   {"GITHUB_EVENT_NAME": "issues", "GITHUB_REF": "refs/heads/agent/issue-7"},
+                   {"GITHUB_EVENT_NAME": "issues", "GITHUB_WORKFLOW_REF":
+                    f"{REPO}/.github/workflows/ci.yml@refs/heads/main"}):
+        with pytest.raises(AppAuthError, match="autonomous workflow"):
+            verify_workflow_context({**env, **change}, REPO, autonomous=True)
+    with pytest.raises(AppAuthError, match="manual workflow"):
+        verify_workflow_context({**env, "GITHUB_EVENT_NAME": "schedule"}, REPO)
+
+
+class Unattended(Gates):
+    def __init__(self, policy, listed=None):
+        super().__init__()
+        self.environment = {"can_admins_bypass": False, "protection_rules": [],
+                            "deployment_branch_policy": policy}
+        self.listed = listed
+
+    def get(self, path):
+        if path.endswith("/deployment-branch-policies?per_page=100"):
+            if self.listed is None:
+                raise AppAuthError("GitHub GET returned HTTP 403")
+            return {"branch_policies": self.listed}
+        return super().get(path)
+
+
+MAIN_ONLY = {"protected_branches": False, "custom_branch_policies": True}
+
+
+@pytest.mark.parametrize("policy, listed, ok", [
+    ({"protected_branches": True, "custom_branch_policies": False}, None, True),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "branch"}], True),
+    (None, None, False),
+    (MAIN_ONLY, None, False),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "branch"}, {"name": "agent/*", "type": "branch"}], False),
+    (MAIN_ONLY, [{"name": "*", "type": "branch"}], False),
+    (MAIN_ONLY, [{"name": "ledger/core", "type": "tag"}], False),
+])
+def test_unattended_runs_require_the_environment_to_deploy_only_from_the_base_branch(
+        policy, listed, ok):
+    gh = Unattended(policy, listed)
+    if ok:
+        verify_github_gates(gh, PROJECT, per_run_approval=False)
+    else:
+        with pytest.raises(AppAuthError, match="deploy only from"):
+            verify_github_gates(gh, PROJECT, per_run_approval=False)
+    gh.environment["can_admins_bypass"] = True
+    with pytest.raises(AppAuthError):
+        verify_github_gates(gh, PROJECT, per_run_approval=False)
+
+
+def test_autonomous_mode_keeps_the_human_merge_gate_without_per_run_approval():
+    unattended = Unattended({"protected_branches": True, "custom_branch_policies": False})
+    verify_github_gates(unattended, PROJECT, per_run_approval=False)
+    with pytest.raises(AppAuthError, match="environment approval"):
+        verify_github_gates(unattended, PROJECT)
+    unsafe = Unattended({"protected_branches": True, "custom_branch_policies": False})
+    unsafe.rules[0]["parameters"]["required_approving_review_count"] = 0
+    with pytest.raises(AppAuthError, match="human approval"):
+        verify_github_gates(unsafe, PROJECT, per_run_approval=False)
+
+
+# -- end to end ----------------------------------------------------------------
+
+def test_autonomous_cycle_rotates_builder_writes_beyond_docs_and_requests_review(
+        remote, monkeypatch):  # noqa: F811
+    api = FakeRepoAPI(remote, checks=[{"name": "tests", "status": "completed",
+                                       "conclusion": "success", "app": {"slug": "github-actions"}}])
+    issue(api)["user"]["login"] = "maintainer"
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    roles = []
+
+    class Model:
+        def __init__(self, vendor, openai_style):
+            self.vendor, self.style, self.turn = vendor, openai_style, 0
+
+        def __call__(self, method, url, headers, body, timeout):
+            building = "You are the builder" in body.decode()
+            if self.turn == 0:
+                roles.append((self.vendor, "build" if building else "review"))
+            actions = ([{"action": "write", "path": "runtime/notes.py", "content": "X = 1\n"},
+                        {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
+                       if building else
+                       [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                                  "summary": "Checked"}])
+            text = json.dumps(actions[self.turn])
+            self.turn += 1
+            data = {"model": self.vendor + "/test-model"}
+            if self.style:
+                data.update(choices=[{"message": {"content": text}}],
+                            usage={"prompt_tokens": 100, "completion_tokens": 30})
+            else:
+                data.update(content=[{"type": "text", "text": text}],
+                            usage={"input_tokens": 100, "output_tokens": 30})
+            return 200, json.dumps(data).encode()
+
+    for provider in providers:
+        provider.transport = Model(provider.vendor, provider.vendor != "anthropic")
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+    out = advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+                        task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                        allow_local=True, clone_url=str(remote), autonomous=True)
+    assert out["dispatched"] == 3 and out["ci"] == "success", out
+    assert out["ready_for_human_approver"] is True
+    # Issue 7: the second peer builds (7 % 3 == 1), the others review in turn.
+    assert roles == [("anthropic", "build"), ("google", "review"), ("openai", "review")]
+    assert ("POST", "/pulls/100/requested_reviewers") in api.writes
+    assert not any(path.endswith("/merge") for _, path in api.writes)
+
+
+class Labels:
+    def __init__(self):
+        self.writes = []
+
+    def write(self, method, rel, body):
+        self.writes.append((rel, body))
+
+
+def test_failed_stages_retry_within_bound_then_hand_to_a_human():
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        return {"stage_failed": "ready"} if len(calls) < 2 else {"ci": "pending"}
+    gh = Labels()
+    assert _advance_autonomously(gh, flaky, 7) == {"ci": "pending"} and len(calls) == 2
+    assert gh.writes == []
+
+    def stuck():
+        raise AppAuthError("pilot requires human intervention after rejection or retry limit")
+    def outage():
+        raise AppAuthError("GitHub GET returned HTTP 502")
+    assert "needs_human" not in _advance_autonomously(gh, outage, 7) and gh.writes == []
+
+    def revoked():
+        raise AppAuthError("GitHub POST returned HTTP 403")
+    assert _advance_autonomously(gh, revoked, 7)["needs_human"] is True
+    gh.writes.clear()
+    out = _advance_autonomously(gh, stuck, 7)
+    assert out["needs_human"] is True
+    assert gh.writes[0] == ("/issues/7/labels", {"labels": ["needs-human"]})
+    assert "retry limit" in gh.writes[1][1]["body"]

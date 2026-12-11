@@ -19,9 +19,14 @@ def branch_head(gh, branch: str) -> str | None:
 
 
 class PilotRunner(TaskRunner):
+    # The one-task pilot wrote Markdown under docs/ only. Autonomous runs may
+    # change anything outside .git/ and .github/; the human merge stays the gate.
+    docs_only = True
+    reviewer: str | None = None
+
     def _ws(self, branch):
         ws = super()._ws(branch)
-        ws.pilot_docs_only = True
+        ws.pilot_docs_only = self.docs_only
         return ws
 
     def check_live(self, task, job=None):
@@ -78,10 +83,17 @@ class PilotRunner(TaskRunner):
         if not any((comment.get("user") or {}).get("login") == self.app_login
                    and comment.get("body") == body for comment in comments):
             self.gh.write("POST", path, {"body": body})
+            if self.reviewer:
+                try:  # Best effort: tell the human approver there is work to merge.
+                    self.gh.write("POST", f"/pulls/{task.pr['number']}/requested_reviewers",
+                                  {"reviewers": [self.reviewer]})
+                except AppAuthError:
+                    pass
 
 
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
-                  max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None):
+                  max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
+                  autonomous=False):
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -99,6 +111,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
     runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)
     runner.digest, runner.author_ids = digest, authors
+    if autonomous:
+        runner.docs_only = False
+        runner.reviewer = (issue.get("user") or {}).get("login")
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
@@ -129,6 +144,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             providers = load_providers()
             if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
                 raise AppAuthError("pilot requires three distinct underlying model vendors")
+            if autonomous:
+                # Flat team: which model builds, improves or verifies rotates
+                # with the task rather than being a fixed assignment.
+                shift = number % len(providers)
+                providers = providers[shift:] + providers[:shift]
             runner.peers = [Peer(f"peer-{p.vendor}", p.vendor, runner.worker(p, task))
                             for p in providers]
         used = {vendor for _, vendor, _ in handoff.touches}
