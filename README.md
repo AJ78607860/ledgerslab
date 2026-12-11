@@ -21,3 +21,4 @@ Caliber is the intended first proving ground, not a dependency or a commitment t
 Status: founding stage; capabilities described above are goals, not shipped features.
 
 Licensed under Apache 2.0. © 2026 Ledger's Lab.
+Maintained with LedgersLab agent dispatch.
