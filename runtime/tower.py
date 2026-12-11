@@ -16,6 +16,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 from .control import ControlError
+from .hosting import MAX_INGEST_BYTES, SESSION_COOKIE, verify_body
 from .store import AWAITING_CI, DONE, MERGE_READY, READY
 from .telemetry import numeric_usage
 
@@ -494,8 +495,14 @@ class Tower:
             blockers.append("No independent current-head GitHub approval observed")
 
 
-def make_handler(tower, allowed_hosts, centre=None):
+def make_handler(tower, allowed_hosts, centre=None, hosting=None):
+    """``hosting`` (hosted mode): {"session": SessionAuth, "auth": AdminAuth,
+    "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool}.
+    Every page then requires a signed-in administrator."""
+    public = {"/login", "/login.js", "/admin.css", "/healthz"}
     assets = {
+        "/login": ("text/html; charset=utf-8", "login.html"),
+        "/login.js": ("text/javascript; charset=utf-8", "login.js"),
         "/": ("text/html; charset=utf-8", "index.html"),
         "/tower.css": ("text/css; charset=utf-8", "tower.css"),
         "/tower.js": ("text/javascript; charset=utf-8", "tower.js"),
@@ -534,11 +541,36 @@ def make_handler(tower, allowed_hosts, centre=None):
             return host in allowed_hosts and self.headers.get("Sec-Fetch-Site") not in (
                 "cross-site", "same-site")
 
+        def _signed_in(self):
+            return hosting is not None and hosting["session"].valid(self.headers.get("Cookie"))
+
+        def _gate(self, path):
+            """Hosted mode: everything but the login page needs a session."""
+            if hosting is None or path in public or self._signed_in():
+                return True
+            if path.startswith("/api/"):
+                self._json(401, {"error": "sign in required"})
+            else:
+                self.send_response(303)
+                self.send_header("Location", "/login")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+            return False
+
+        def _body(self, limit):
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= limit:
+                raise ValueError("payload size")
+            return self.rfile.read(length)
+
         def _admin(self):
             """Administrator check for every control-centre API call."""
             if centre is None:
                 self._json(404, {"error": "control centre not configured"})
                 return False
+            if self._signed_in():
+                return True
             verdict = centre.auth.check(self.headers.get("X-Admin-Token"))
             if verdict != "ok":
                 status = {"unconfigured": 503, "locked": 429}.get(verdict, 401)
@@ -553,6 +585,10 @@ def make_handler(tower, allowed_hosts, centre=None):
             if not self._trusted():
                 return self._json(403, {"error": "untrusted request origin"})
             parsed = urlsplit(self.path)
+            if parsed.path == "/healthz":
+                return self._json(200, {"ok": True})
+            if not self._gate(parsed.path):
+                return None
             if parsed.path == "/api/control":
                 if self._admin():
                     self._json(200, centre.view())
@@ -578,7 +614,12 @@ def make_handler(tower, allowed_hosts, centre=None):
             return self._json(404, {"error": "not found"})
 
         def do_POST(self):
-            if urlsplit(self.path).path != "/api/control/change" or centre is None:
+            path = urlsplit(self.path).path
+            if hosting is not None and path == "/api/ingest":
+                return self._ingest()
+            if hosting is not None and path in ("/login", "/logout"):
+                return self._login(path)
+            if path != "/api/control/change" or centre is None:
                 return self._json(405, {"error": "read-only service"})
             if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
                 return self._json(403, {"error": "untrusted request origin"})
@@ -601,17 +642,65 @@ def make_handler(tower, allowed_hosts, centre=None):
                 return self._json(400, {"error": "malformed request"})
             return self._json(200, result)
 
+        def _login(self, path):
+            if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
+                return self._json(403, {"error": "untrusted request origin"})
+            flags = "; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if hosting["secure"] else "")
+            if path == "/logout":
+                cookie = f"{SESSION_COOKIE}=; Max-Age=0" + flags
+            else:
+                try:
+                    token = json.loads(self._body(4096)).get("token")
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "malformed request"})
+                verdict = hosting["auth"].check(token if isinstance(token, str) else None)
+                if verdict != "ok":
+                    status = {"unconfigured": 503, "locked": 429}.get(verdict, 401)
+                    return self._json(status, {"error": "sign-in refused"})
+                cookie = f"{SESSION_COOKIE}={hosting['session'].issue()}; Max-Age=43200" + flags
+            body = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+            return None
+
+        def _ingest(self):
+            """Signed ledger rows from a GitHub Actions run (no session)."""
+            importer = hosting.get("importer")
+            if importer is None:
+                return self._json(503, {"error": "ingest not configured"})
+            try:
+                body = self._body(MAX_INGEST_BYTES)
+            except ValueError:
+                return self._json(413, {"error": "payload size"})
+            if not verify_body(hosting.get("ingest_secret") or b"", body,
+                               self.headers.get("X-Ledgerslab-Signature")):
+                return self._json(401, {"error": "signature"})
+            try:
+                data = json.loads(body)
+                result = importer.import_export(data, str(data.get("source") or "")[:200])
+            except (ValueError, TypeError, KeyError, sqlite3.Error):
+                return self._json(400, {"error": "malformed ledger export"})
+            return self._json(200, result)
+
     return Handler
 
 
-def serve_tower(tower, host="127.0.0.1", port=8080, centre=None):
-    if host not in {"127.0.0.1", "localhost"}:
-        raise ValueError("Control Tower must listen on loopback")
-    # Exact Host allow-list protects the local viewer from DNS rebinding.
-    # For remote access, put the loopback service behind an authorised proxy
-    # and preserve the loopback Host used on this upstream connection.
+def serve_tower(tower, host="127.0.0.1", port=8080, centre=None, hosting=None,
+                public_host=None):
+    if host not in {"127.0.0.1", "localhost"} and hosting is None:
+        raise ValueError("Control Tower must listen on loopback unless hosted with sign-in")
+    # Exact Host allow-list protects against DNS rebinding. Hosted mode adds
+    # the public hostname (e.g. Render's RENDER_EXTERNAL_HOSTNAME).
     allowed_hosts = {"localhost", "127.0.0.1", host.lower()}
-    with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre)) as server:
+    if public_host:
+        allowed_hosts.add(public_host.lower())
+    with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre,
+                                                        hosting)) as server:
         try:
             server.serve_forever()
         except KeyboardInterrupt:

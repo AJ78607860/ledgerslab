@@ -83,3 +83,12 @@ jobs:
           if [[ "$MODE" == preflight ]]; then flags+=(--preflight); fi
           python -m runtime --state "$RUNNER_TEMP/project-ledger.db" dispatch \
             --issue "$ISSUE" --approved-digest "$APPROVED_DIGEST" --ci-timeout 1200 "${flags[@]}"
+      # Send this run's spend and agent records to the hosted Control Tower.
+      # Skipped when no dashboard is configured; never fails the run.
+      - name: Report to the Control Tower
+        if: always() && vars.LEDGERSLAB_TOWER_INGEST_URL != ''
+        continue-on-error: true
+        env:
+          LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
+          LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
+        run: python -m runtime --state "$RUNNER_TEMP/project-ledger.db" ledger-push

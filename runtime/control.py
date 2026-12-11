@@ -275,6 +275,23 @@ class LocalControlStore:
                 self.db.execute("ROLLBACK")
                 raise
 
+    def restore(self, state: dict, actor: str, reason: str) -> int:
+        """Adopt a verified state (from the signed control issue) as the next
+        version, without the resume confirmation: it restores, not changes."""
+        state = validate(state)
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                version = self.db.execute("SELECT MAX(version) FROM control_versions").fetchone()[0]
+                self.db.execute("INSERT INTO control_versions VALUES (?,?,?,?,?,?)",
+                                (version + 1, self.clock(), actor[:80], reason[:500],
+                                 json.dumps({"restore": True}), json.dumps(state, sort_keys=True)))
+                self.db.execute("COMMIT")
+                return version + 1
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+
     def history(self, limit: int = 200) -> list[dict]:
         with self._lock:
             rows = self.db.execute("SELECT version, ts, actor, reason, change FROM control_versions"

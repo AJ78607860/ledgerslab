@@ -101,3 +101,4 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .switches, .grid2, .tiles, .row4 { grid-template-columns: 1fr; }
   .bar-right { margin-left: 0; }
 }
+section.login { margin: 0 auto; padding-inline: 24px; }
