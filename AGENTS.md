@@ -1,5 +1,7 @@
 # Engineering rules
 
+**Read and follow the [Ledger's Lab Founding Bible](docs/AGENTIC_PLATFORM_VISION.md) before starting any work.** It is the canonical strategic reference for why and what we build; these rules govern how every contributor works. Cite the relevant `FB-` principles in engineering issues, architectural decisions, research experiments, specifications and material pull requests, and link to the Bible rather than copying it. Where the two appear to conflict, the stricter control applies until resolved through normal review.
+
 These proposed rules apply equally to human and AI contributors.
 
 - Humans retain governance, merge authority and control over consequential external actions.
