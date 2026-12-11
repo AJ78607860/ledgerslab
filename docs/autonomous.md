@@ -16,10 +16,17 @@ the work without anyone dispatching that task.
    challenges and improves it, a third verifies the exact head read-only. The
    runtime runs the tests itself in an offline container at every stage. Which
    model builds rotates from task to task; no model has a fixed role.
-3. **Verify.** Repository CI must pass on the verified commit. The runtime then
-   comments on the PR and requests a review from the person who wrote the issue.
-   A human approves and merges; the runtime never does.
-4. **Next.** When the job ends, the next queued issue starts. New or relabelled
+3. **Verify and merge to staging.** Agent PRs target the `staging` branch,
+   which the runtime creates from `main` the first time. Once two independent
+   reviews pass and repository CI is green on the exact verified commit, the
+   runtime squash-merges that commit into `staging`, closes the issue as
+   completed and keeps one PR open from `staging` to `main` titled "Promote
+   staging to production", with a review requested from the issue's author.
+4. **Production.** `main` changes only when a human approves and merges that
+   promotion PR. The runtime can merge only into `staging`: its GitHub client
+   refuses any other merge, and every run checks that `main` still requires a
+   human approval with no bypass.
+5. **Next.** When the job ends, the next queued issue starts. New or relabelled
    issues, finished CI on an agent branch, a closed dependency and an hourly
    sweep all wake the queue. With nothing eligible only the free discovery
    job runs.
@@ -65,6 +72,8 @@ Add `hold` to an issue or its PR to pause just that task.
 
 ## Safeguards kept
 
+- Production is protected: the runtime merges only into `staging`, and `main`
+  must still require a human approval of the latest push.
 - Paid work runs only from `.github/workflows/ledgerslab.yml` on `main`.
   Agents cannot write `.git/` or `.github/`.
 - Three distinct vendors; nobody reviews their own stage; signed hand-offs on the

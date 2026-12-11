@@ -5,7 +5,8 @@ name: ledgerslab
 # trusted id, not held, dependencies closed) is picked up and taken through
 # build, independent improvement, independent verification and exact-head
 # CI by three different model vendors, without a manual dispatch per task.
-# A human still approves and merges every pull request.
+# Verified work is merged into `staging` automatically; production (`main`)
+# changes only when a human merges the staging promotion PR.
 #
 # Wakes on new or relabelled issues, on finished CI for agent branches, and
 # hourly. With nothing eligible, only the free discovery job runs.
@@ -137,3 +138,12 @@ jobs:
           python -m runtime.annotate report.json
           { echo "## Task #$ISSUE"; echo; echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
+      # Send this task's agents, stages, spend and outcomes to the hosted
+      # Control Tower. Skipped when no dashboard is configured; never fails the run.
+      - name: Report to the Control Tower
+        if: always() && vars.LEDGERSLAB_TOWER_INGEST_URL != ''
+        continue-on-error: true
+        env:
+          LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
+          LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
+        run: python -m runtime --state "$RUNNER_TEMP/ledger.db" ledger-push
