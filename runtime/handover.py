@@ -16,6 +16,17 @@ SHA = re.compile(r"[0-9a-f]{40}")
 AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ATTEMPTS = 3
+# A rejected change goes back to its builder with the reviewer's findings and
+# is reviewed again from scratch. Rounds are bounded; then a human decides.
+MAX_ROUNDS = 3
+# When every round is used up, the runtime may recruit one fresh builder (a
+# different vendor, chosen from the reviewers who found the defects) for a
+# bounded number of extra rounds, with the whole review history. Every round
+# still needs two fresh independent passes and exact-head CI. Then a human.
+MAX_RECRUITS = 1
+RECRUIT_ROUNDS = 2
+MAX_FINDINGS = 2000
+UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
 
@@ -88,8 +99,29 @@ class Journal:
         raise AppAuthError("pilot journal exceeds safe pagination limit")
 
 
+def _usd(event: dict) -> float:
+    usd = event.get("usd", 0.0)
+    if type(usd) not in (int, float) or not 0 <= usd < 1e6:
+        raise AppAuthError("pilot journal records an invalid cost")
+    return float(usd)
+
+
+def consolidated(history: list[dict]) -> str:
+    """Every earlier review, oldest first, for a recruited builder: the team's
+    shared record of what was tried and what was wrong."""
+    parts = [f"Round {i}: {item['stage']} by {item['vendor']}: {item['findings']}"
+             for i, item in enumerate(history, 1)]
+    text = "\n".join(parts)
+    return text[-MAX_FINDINGS * 2:]
+
+
 class Handover:
-    """Replay attempts and handoffs. Unattributed branch changes stop the pilot."""
+    """Replay attempts and handoffs. Unattributed branch changes stop the pilot.
+
+    A rejection starts a new round on the same branch: the stage returns to
+    build (a revision of the current head), independence is checked afresh
+    within the round, and the reviewer's signed findings go to the builder.
+    """
 
     def __init__(self, records: list[dict]):
         self.stage = READY
@@ -97,12 +129,26 @@ class Handover:
         self.touches = []
         self.attempts: dict[str, list[dict]] = {stage: [] for stage in STAGES}
         self.rejected = False
+        self.round = 0
+        self.findings: str | None = None  # None: first round, no review yet
+        self.history: list[dict] = []  # rejections: stage, vendor, findings
+        self.interrupted = False  # the last record is a stage intent with no outcome
+        self.round_limit = MAX_ROUNDS
+        self.recruits: list[str] = []  # vendors recruited as builder, in order
+        self.exhausted = False  # rejected because every allowed round was used
+        self.discarded = None  # set by a recruitment: the head it replaced
+        self.spent_usd = 0.0  # signed stage costs so far, across every run
+        self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
         for event in records:
             stage = event["stage"]
+            if event.get("action") == "recruit":
+                self._recruit(event)
+                continue
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
             attempts = self.attempts[stage]
+            self.interrupted = event["action"] == "start"
             if event["action"] == "start":
                 if (len(attempts) >= MAX_ATTEMPTS or event["attempt"] != len(attempts) + 1
                         or event["head"] != self.head
@@ -111,6 +157,7 @@ class Handover:
                         or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
+                self._starts += 1
             elif (not attempts or any(attempts[-1][key] != event[key] for key in
                                       ("attempt", "vendor", "peer", "head"))):
                 raise AppAuthError("pilot handoff has no matching stage intent")
@@ -118,9 +165,25 @@ class Handover:
                 # An administrator control refused the stage before any
                 # change was pushed: the attempt is returned, not consumed.
                 attempts.pop()
+                self._starts -= 1
             elif event["action"] == "rejected":
-                self.rejected = True
+                self.spent_usd += _usd(event)
+                self._settled += 1
+                findings = str(event.get("findings") or "")[:MAX_FINDINGS]
+                self.history.append({"stage": stage, "vendor": event["vendor"],
+                                     "findings": findings})
+                if stage == READY or self.round + 1 >= self.round_limit:
+                    self.rejected = True
+                    self.exhausted = stage != READY
+                else:
+                    self.round += 1
+                    self.findings = findings
+                    self.stage = READY
+                    self.touches = []
+                    self.attempts = {s: [] for s in STAGES}
             elif event["action"] == "passed":
+                self.spent_usd += _usd(event)
+                self._settled += 1
                 result = event["result"]
                 if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
                         or (stage == REVIEW2 and result != self.head)):
@@ -131,6 +194,50 @@ class Handover:
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
             else:
                 raise AppAuthError("pilot journal contains an unexpected event")
+
+    @property
+    def charged_usd(self) -> float:
+        """Signed costs plus an estimate for every attempt that ended without
+        a signed result (a crash, a failed stage, an interrupted run): each is
+        charged at the task's average signed stage cost, or a fixed estimate
+        before there is one, so the task budget never undercounts them."""
+        unsettled = max(0, self._starts - self._settled)
+        average = self.spent_usd / self._settled if self._settled else UNSETTLED_STAGE_USD
+        return self.spent_usd + unsettled * max(average, UNSETTLED_STAGE_USD)
+
+    def can_recruit(self) -> bool:
+        return self.exhausted and len(self.recruits) < MAX_RECRUITS
+
+    def recruit_intent(self, vendor: str, base: str) -> dict:
+        """The recruit starts afresh from ``base`` (the integration branch's
+        head): the stuck builder's rejected code is discarded, so whoever
+        reviews the recruit's change never reviews code they wrote."""
+        if (not self.can_recruit() or vendor not in {h["vendor"] for h in self.history}
+                or not SHA.fullmatch(base or "")):
+            raise AppAuthError("pilot cannot recruit for this task")
+        return {"action": "recruit", "stage": READY, "vendor": vendor, "head": self.head,
+                "base": base, "round": self.round + 1}
+
+    def _recruit(self, event: dict) -> None:
+        if (not self.can_recruit() or event.get("head") != self.head
+                or not SHA.fullmatch(event.get("base") or "")
+                or event.get("round") != self.round + 1
+                or event.get("vendor") not in {h["vendor"] for h in self.history}):
+            raise AppAuthError("pilot journal contains an unexpected recruitment")
+        self.recruits.append(event["vendor"])
+        self.discarded = self.head  # the stuck builder's last signed head
+        self.head = event["base"]
+        self.round_limit += RECRUIT_ROUNDS
+        self.round += 1
+        self.findings = consolidated(self.history)
+        self.stage, self.rejected, self.exhausted, self.interrupted = READY, False, False, False
+        self.touches = []
+        self.attempts = {s: [] for s in STAGES}
+
+    @property
+    def builder(self) -> str | None:
+        """The recruited builder's vendor, or None for the team's usual builder."""
+        return self.recruits[-1] if self.recruits else None
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]

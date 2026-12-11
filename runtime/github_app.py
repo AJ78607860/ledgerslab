@@ -129,19 +129,50 @@ class GitHubApp:
     def installations(self) -> list[dict]:
         return self._call("GET", "/app/installations?per_page=100", self._jwt())
 
-    def readonly_token(self, installation: dict) -> "InstallationClient":
-        """Mint an installation token restricted to read permissions."""
+    def readonly_token(self, installation: dict,
+                       repository: str | None = None) -> "InstallationClient":
+        """Mint an installation token restricted to read permissions and,
+        when ``repository`` (owner/name) is given, to that one repository."""
         granted = installation.get("permissions") or {}
         wanted = {k: "read" for k in READ_SCOPES if k in granted}
         if not wanted:
             raise AppAuthError("installation grants no readable permissions")
+        body = {"permissions": wanted}
+        if repository:
+            body["repositories"] = [repository.split("/", 1)[1]]
         resp = self._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
-                          self._jwt(), body={"permissions": wanted})
+                          self._jwt(), body=body)
         perms = resp.get("permissions") or {}
         writable = sorted(k for k, v in perms.items() if v not in READ_LEVELS)
         if writable:
             raise AppAuthError("token carries write permissions: " + ", ".join(writable))
+        repos = resp.get("repositories")
+        if repository and (repos is None or [
+                r.get("full_name", "").lower() for r in repos] != [repository.lower()]):
+            raise AppAuthError("token not restricted to the target repository")
         return InstallationClient(resp["token"], perms, self.transport)
+
+    def all_installations(self) -> list[dict]:
+        out, page = [], 1
+        while True:
+            batch = self._call("GET", f"/app/installations?per_page=100&page={page}", self._jwt())
+            out.extend(batch)
+            if len(batch) < 100 or page >= 100:
+                return out
+            page += 1
+
+    def installation_repositories(self, installation: dict) -> list[dict]:
+        """Repositories the customer authorised for one installation, read
+        with a short-lived read-only token that is discarded afterwards."""
+        client = self.readonly_token(installation)
+        out, page = [], 1
+        while True:
+            batch = client.get(f"/installation/repositories?per_page=100&page={page}") or {}
+            repos = batch.get("repositories", [])
+            out.extend(repos)
+            if len(repos) < 100 or page >= 50:
+                return out
+            page += 1
 
 
 WRITE_REQUIRED = ("contents", "pull_requests", "issues")
@@ -321,6 +352,7 @@ class WriteClient(InstallationClient):
         ("PUT", re.compile(r"^/pulls/\d+/merge$")),
         ("PATCH", re.compile(r"^/issues/\d+$")),
         ("POST", re.compile(r"^/git/refs$")),
+        ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
@@ -343,8 +375,12 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or (pr.get("base") or {}).get("ref") != self.merge_base
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may merge only verified heads into staging")
-        if method == "PATCH" and (set(body) != {"state", "state_reason"}
-                                  or body["state"] != "closed"):
+        if method == "PATCH" and rel.startswith("/git/refs/"):
+            if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
+                raise AppAuthError("agents may only restore an agent branch to a verified commit")
+        elif method == "PATCH" and (set(body) != {"state", "state_reason"}
+                                    or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
         if rel == "/git/refs" and (not self.merge_base
                                    or body.get("ref") != f"refs/heads/{self.merge_base}"):

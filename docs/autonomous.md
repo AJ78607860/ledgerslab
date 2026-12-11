@@ -39,9 +39,25 @@ the work without anyone dispatching that task.
    sweep all wake the queue. With nothing eligible only the free discovery
    job runs.
 
-A failed stage is retried, up to three attempts, with the same model. If it
-still fails, if a reviewer rejects the change, or if someone pushes to or edits
-the task mid-flight, the issue gets `needs-human` and a comment saying why.
+A failed stage is retried, up to three attempts, with the same model.
+
+When an independent reviewer rejects a change, the rejection and its findings
+are recorded (signed on the issue, and as a comment on the PR). The change goes
+back to its builder, who revises the same branch with those findings and
+reruns the tests; a revision that changes nothing is refused. The revision is
+then reviewed and verified again from scratch by the other two vendors, and CI
+must pass on the new commit. Independence holds within every round: three
+distinct vendors build, review and verify, and nobody reviews their own work.
+Across rounds the same reviewer may check whether its findings were fixed. A
+failed review is never skipped. The issue's completion comment states how many
+rounds it took.
+
+If a runner dies after pushing a commit but before signing the result, the
+next pass sets that unsigned commit aside, restores the branch to the last
+verified commit and retries the stage within its attempt limit. Unsigned work
+is never adopted. After three rounds without a pass, if the stage still
+fails after its retries, or if someone pushes to or edits the task mid-flight,
+the issue gets `needs-human` and a comment saying why.
 
 ## The control
 
@@ -56,8 +72,8 @@ Actions → Variables), holds JSON:
 | --- | --- | --- |
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
-| `weekly_usd` | Weekly budget for model calls | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
-| `parallel` | Tasks running at once (1–5) | 2 |
+| `weekly_usd` | Outer weekly safety ceiling; set once (spending is per task, see below) | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
+| `parallel` | Most agent teams (three agents each) at once, 1–16 | 3 |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
 
@@ -66,6 +82,69 @@ is configured. The OpenRouter key's own limit must not be above `weekly_usd`
 and stays the hard ceiling across every run, so changing the figure here can
 make spending stricter but can never raise what the provider will charge.
 Unknown keys or malformed values stop all work rather than being ignored.
+
+## Elastic workforce
+
+There are no standing bots. Each eligible task gets a team of three agents
+(builder, independent improver, independent verifier) for as long as the task
+runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
+up to the `parallel` ceiling: 3 teams (9 agents) by default, as the Founding
+Bible's staged rollout asks, and at most 16 teams (48 agents) when an
+administrator sets it. With nothing to do, nothing runs.
+GitHub's concurrent-job limit for the account is the outer bound (20 jobs on
+the free plan).
+
+**Spending is per task.** Each task gets its own budget, sized to the task:
+
+| Size | Budget | How it is decided |
+| --- | --- | --- |
+| small | $5 | short issue, up to three listed items |
+| medium | $15 | up to about 3,000 characters and ten items |
+| large | $40 | anything bigger |
+
+A `size:small`, `size:medium` or `size:large` label overrides the estimate,
+and a line `Budget: $N` in the issue sets an exact figure (capped at $1,000).
+Every model call for the task is charged against its budget, across runs:
+each signed stage result in the task's journal records its cost. When the
+budget is spent, the task stops and a human decides. For reference, a small
+docs task cost about $0.30 live and a three-round API task about $5.40.
+
+`weekly_usd` is only an outer safety ceiling, set once: a team starts only
+when its task's budget fits under it next to the other teams starting with
+it, and tasks that do not fit wait. Each hosted run keeps its own ledger, so
+this check cannot see what other runs spent this week: the OpenRouter key's
+own limit is the real weekly enforcement and stays the hard cap on every call.
+Parallel runs each check the key before every call, so at the limit the
+overshoot is bounded by requests already in flight. Task costs in the journal
+are the runtime's estimates from published prices, not the provider's bill.
+A stage attempt that ends without a signed result (a crash or a failed stage)
+is still charged to its task, at the task's average signed stage cost or $0.50
+before there is one.
+
+**Recruitment when stuck.** A team gets three review rounds. If reviewers
+reject all three, the runtime may recruit one fresh builder: a reviewer who
+found the defects (by track record where there is one, otherwise the most
+recent critic), never the stuck builder. The recruit gets the whole review
+history from every round, which is how agents pass knowledge to each other,
+and has two more rounds. A recruit is taken on only while at least 40% of the
+task's budget is unspent and that amount is still spendable under the weekly
+ceiling and the OpenRouter key's limit; otherwise nobody is recruited. Recruitment is a signed journal record, at
+most once per task. Every recruited round still needs two fresh independent
+passes from the other vendors and exact-head CI, and the recruit can never
+review its own work. The recruit starts afresh from `staging`: the stuck
+builder's rejected commits are set aside, so when the stuck builder reviews
+the new attempt it never reviews code it wrote. After that a human decides.
+
+**Evidence.** `python -m runtime.workforce` runs a reproducible simulation
+(synthetic tasks, fake models, the real round and recruitment state machine).
+Against 60 synthetic tasks with task budgets, the fixed three-agent pipeline
+merged 43 in 49.8 simulated hours. The elastic workforce at 48 agents merged
+59 in 4.5 hours, 16 of them rescued by a recruit, at a lower cost per merged
+task, and no task went over its own budget. The skills and costs are
+synthetic: this shows the state machine is bounded and the mechanism helps,
+not real-world throughput, which needs live evidence. A tight
+budget defers tasks rather than overspending. `tests/test_autonomous.py`
+checks these properties.
 
 ## Stopping
 
