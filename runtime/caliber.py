@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from threading import Event, Thread
 from urllib.parse import quote
 
-from .agent import Agent, AgentOutcome
+from .agent import RUNTIME_FAILURES, Agent, AgentOutcome, action_counts
 from .dispatcher import Dispatcher, Job, Peer, Result
 from .github_app import AppAuthError, WriteClient
 from .projects import CALIBER_CHECKS, Project
@@ -34,6 +34,14 @@ TASK_LABEL = "agent-task"
 CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
 MODE = {READY: "build", REVIEW1: "improve", REVIEW2: "verify"}
+
+
+def public_failure(failure: str | None, project) -> str | None:
+    """Project reports keep model-written text private but name the runtime's
+    own failure reasons, such as the step limit, so a failed run can be diagnosed."""
+    if not project or failure is None or failure in RUNTIME_FAILURES:
+        return failure
+    return "agent reported a failure"
 OK_CHECKS = {"success", "neutral", "skipped"}
 REQUIRED_CHECKS = CALIBER_CHECKS
 BLOCKED_LABELS = {"hold", "needs-aj", "needs-human", "design:needed"}
@@ -258,8 +266,8 @@ class TaskRunner:
                                 "status": o.status, "steps": o.steps, "edits": o.edits,
                                 "tests_passed": o.tests_passed,
                                 "estimated_usd": round(o.cost_usd, 4),
-                                "failure": ("agent reported a failure" if self.project and o.failure
-                                            else o.failure)})
+                                "actions": action_counts(o.log),
+                                "failure": public_failure(o.failure, self.project)})
             result = self._publish(task, job, provider, ws, o)
             outcome = result.outcome
             return result

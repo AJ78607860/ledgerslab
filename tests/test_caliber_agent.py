@@ -375,3 +375,84 @@ def test_targeted_claim_respects_stage_then_project_priority():
     claim = store.claim("peer-1", "vendor", {"test/lab#1": 0, "test/lab#8": 1})
     assert claim.key == "test/lab#8"
     assert store.claim("peer-2", "vendor", {"test/lab#1": 0}).key == "test/lab#1"
+
+
+class Scripted:
+    """Fake provider: ``policy`` maps the conversation so far to the next action."""
+    name, vendor, model = "fake", "fake", "fake"
+
+    def __init__(self, policy):
+        self.policy, self.systems, self.seen = policy, [], []
+
+    def chat(self, system, messages, max_tokens, task):
+        from runtime.providers import Completion
+        self.systems.append(system)
+        self.seen.append(messages[-1]["content"])
+        action = self.policy(messages)
+        return Completion("fake", "fake", "fake",
+                          action if isinstance(action, str) else json.dumps(action), 1, 1, 0.0)
+
+
+def test_agent_is_told_its_turn_budget_and_warned_before_it_runs_out(remote):
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        model = Scripted(lambda messages: {"action": "read", "path": "README.md"})
+        o = Agent(model, ws, "true", max_steps=5).run("build", "t")
+        assert "at most 5 turns" in model.systems[0]
+        assert "[turn 1 of 5; 4 left]" in model.seen[1]
+        assert "Write the change now" not in model.seen[2]
+        assert "[turn 3 of 5; 2 left] Write the change now" in model.seen[3]
+        assert o.status == "failed" and o.failure == "step limit reached" and o.edits == 0
+    finally:
+        ws.remove()
+
+
+def test_warned_agent_writes_and_finishes_within_the_pilot_step_limit(remote):
+    """Regression for an Advance run that explored for all 12 turns without
+    writing: a model that explores until warned now delivers in time."""
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    ws.pilot_docs_only = True
+
+    def policy(messages):
+        last = messages[-1]["content"]
+        if "wrote" in last:
+            return {"action": "finish", "summary": "added the checklist"}
+        if "Write the change now" in last:
+            return {"action": "write", "path": "docs/checklist.md", "content": "# Checklist\n"}
+        return {"action": "read", "path": "README.md"}
+    try:
+        model = Scripted(policy)
+        o = Agent(model, ws, "true", max_steps=12).run("build", "t")
+        assert o.status == "finished" and o.edits == 1 and o.steps == 12
+        assert "only Markdown files under docs/" in model.systems[0]
+        assert "Do not add tests" in model.systems[0]
+    finally:
+        ws.remove()
+
+
+def test_docs_only_scope_is_not_offered_to_the_read_only_verifier(remote):
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        assert "docs/" not in Agent(Scripted(None), ws, "true").system("build")
+        ws.pilot_docs_only = True
+        assert "only Markdown files under docs/" in Agent(Scripted(None), ws, "true").system("build")
+        assert "docs/" not in Agent(Scripted(None), ws, "true").system("verify")
+    finally:
+        ws.remove()
+
+
+def test_parse_action_accepts_literal_newlines_in_written_content():
+    reply = '{"action":"write","path":"docs/a.md","content":"# A\n\n- item\n"}'
+    assert parse_action(reply)["content"] == "# A\n\n- item\n"
+
+
+def test_project_reports_name_runtime_failures_but_keep_model_text_private():
+    from runtime.agent import action_counts
+    from runtime.caliber import public_failure
+    project = object()  # any configured project
+    assert public_failure("step limit reached", project) == "step limit reached"
+    assert public_failure("model text with a path /secret", project) == "agent reported a failure"
+    assert public_failure(None, project) is None
+    assert public_failure("model text", None) == "model text"
+    assert action_counts(["read", "read", "invalid", "docs/secret.md"]) == {
+        "read": 2, "invalid": 1, "other": 1}

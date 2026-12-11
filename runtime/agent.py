@@ -33,7 +33,20 @@ PROTOCOL = """Reply with exactly ONE JSON object per turn and nothing else. Acti
 {"action":"search","pattern":"regex","path":"dir"}
 {"action":"run_tests"}
 %s
-The runtime replies with the result. Keep files small per write."""
+The runtime replies with the result. Keep files small per write.
+You have at most %d turns in total and every reply uses one. Read only what the task
+needs, write the change early, and finish (or abandon) before the turns run out: work
+that is not written when the turns run out is lost."""
+
+DOCS_ONLY = """Write scope for this task (enforced by the runtime): only Markdown files under docs/
+can be written. Do not add tests or change code; the runtime still runs the existing test
+suite before accepting a finish."""
+
+STEP_LIMIT = "step limit reached"
+# Failure reasons the runtime itself writes. Only these may appear in public reports.
+RUNTIME_FAILURES = frozenset({STEP_LIMIT})
+LOGGED_ACTIONS = ("list", "read", "search", "write", "replace", "run_tests", "finish",
+                  "verdict", "abandon", "invalid")
 
 WRITE_ACTIONS = """{"action":"write","path":"file","content":"full new content"}
 {"action":"replace","path":"file","old":"exact unique text","new":"replacement"}"""
@@ -99,11 +112,21 @@ def parse_action(text: str) -> dict | None:
             depth -= 1
             if depth == 0:
                 try:
-                    obj = json.loads(text[start:i + 1])
+                    obj = json.loads(text[start:i + 1], strict=False)
                 except ValueError:
                     return None
                 return obj if isinstance(obj, dict) else None
     return None
+
+
+def action_counts(log: list) -> dict:
+    """Tally of the agent's actions by kind, safe for public reports: only
+    runtime-defined names, never model text or paths."""
+    counts: dict[str, int] = {}
+    for kind in log:
+        name = kind if kind in LOGGED_ACTIONS else "other"
+        counts[name] = counts.get(name, 0) + 1
+    return counts
 
 
 def tests_ok(code: int) -> bool:
@@ -118,7 +141,17 @@ class Agent:
 
     def system(self, mode: str) -> str:
         actions = (WRITE_ACTIONS + "\n" if mode != "verify" else "") + FINISH[mode]
-        return f"{ROLE[mode]}\n\n{RULES}\n\n{PROTOCOL % actions}"
+        scope = (f"\n\n{DOCS_ONLY}" if mode != "verify"
+                 and getattr(self.ws, "pilot_docs_only", False) else "")
+        return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
+
+    def _budget_note(self, step: int, mode: str) -> str:
+        left = self.max_steps - step
+        note = f"\n[turn {step} of {self.max_steps}; {left} left]"
+        if 0 < left <= 2:
+            note += (" Give your verdict now." if mode != "build" else
+                     " Write the change now if it is not written, then finish or abandon.")
+        return note
 
     def _run_tests(self) -> tuple[bool, str]:
         code, out = self.ws.run(self.test_command)
@@ -149,7 +182,7 @@ class Agent:
             if action is None:
                 result = ("Output truncated; use smaller writes." if c.truncated else
                           "Invalid reply: send exactly one JSON object.")
-                turns.append((reply, result))
+                turns.append((reply, result + self._budget_note(step, mode)))
                 out.log.append("invalid")
                 continue
             kind = str(action.get("action", ""))
@@ -198,6 +231,6 @@ class Agent:
                     result = f"Unknown or disallowed action {kind!r} in {mode} mode."
             except (WorkspaceError, KeyError, ValueError, TypeError, OSError) as exc:
                 result = f"Error: {exc}"
-            turns.append((reply, result[:MAX_RESULT]))
-        out.failure = "step limit reached"
+            turns.append((reply, result[:MAX_RESULT] + self._budget_note(step, mode)))
+        out.failure = STEP_LIMIT
         return out
