@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 
 from .budget import cost
 from .providers import OpenRouterProvider, ProviderError, urllib_transport
@@ -26,6 +27,23 @@ def _positive(value) -> bool:
 
 def _amount(value) -> bool:
     return type(value) in (int, float) and 0 <= value and math.isfinite(value)
+
+
+_MASKED_KEY = re.compile(r"sk-or-v1-([0-9A-Za-z]{3})\.\.\.([0-9A-Za-z]{3,4})")
+
+
+def masked_key_matches(label, key: str) -> bool:
+    """GET /api/v1/key reports ``label`` as a masked copy of the key itself
+    (for example ``sk-or-v1-120...7a3``), not the key's display name. Accept it
+    only when it is consistent with the key actually in use."""
+    match = _MASKED_KEY.fullmatch(label) if isinstance(label, str) else None
+    return bool(match and key.startswith("sk-or-v1-") and len(key) > 16
+                and key[9:12] == match.group(1) and key.endswith(match.group(2)))
+
+
+def _unverified(reason: str) -> ProviderError:
+    # The reason names the failed check only; never key material or amounts.
+    return ProviderError(f"weekly OpenRouter cap could not be verified: {reason}")
 
 
 def weekly_aggregate(data: dict) -> float:
@@ -42,15 +60,28 @@ def weekly_remaining(data: dict, cap: float) -> float:
     atomic ceiling, so the key is accepted only while it reports no BYOK usage
     this week: all spend is then credit spend, capped by the provider.
     """
-    if (not isinstance(data, dict) or not _positive(data.get("limit"))
-            or data["limit"] > cap or "limit_reset" not in data
-            or data.get("limit_reset") not in (None, "weekly")
-            or not _amount(data.get("limit_remaining"))
-            or data["limit_remaining"] > data["limit"]
-            or not _amount(data.get("usage_weekly"))
-            or not _amount(data.get("byok_usage_weekly"))
-            or data.get("is_provisioning_key") is True or data.get("is_management_key") is True):
-        raise ProviderError("weekly OpenRouter cap could not be verified")
+    checks = (
+        (isinstance(data, dict), "key metadata is not an object"),
+        (isinstance(data, dict) and _positive(data.get("limit")), "key has no positive credit limit"),
+        (isinstance(data, dict) and _positive(data.get("limit")) and data["limit"] <= cap,
+         "key credit limit is above the configured weekly budget"),
+        (isinstance(data, dict) and "limit_reset" in data
+         and data.get("limit_reset") in (None, "weekly"),
+         "key limit must reset weekly or never"),
+        (isinstance(data, dict) and _amount(data.get("limit_remaining"))
+         and _positive(data.get("limit")) and data["limit_remaining"] <= data["limit"],
+         "key limit_remaining is missing or inconsistent"),
+        (isinstance(data, dict) and _amount(data.get("usage_weekly")),
+         "key usage_weekly is missing"),
+        (isinstance(data, dict) and _amount(data.get("byok_usage_weekly")),
+         "key byok_usage_weekly is missing"),
+        (isinstance(data, dict) and data.get("is_provisioning_key") is not True
+         and data.get("is_management_key") is not True,
+         "a management or provisioning key cannot make paid calls"),
+    )
+    for ok, reason in checks:
+        if not ok:
+            raise _unverified(reason)
     if data.get("include_byok_in_limit") is not True and data["byok_usage_weekly"] > 0:
         raise ProviderError("BYOK charges are outside the key's provider ceiling; "
                             "weekly OpenRouter budget cannot be enforced atomically")
@@ -79,10 +110,15 @@ class PilotOpenRouter(OpenRouterProvider):
 
     def verify_cap(self):
         data = self.metadata("/api/v1/key")
-        # OpenRouter reports the key's display name as ``label`` (newer
-        # responses may also carry ``name``); either must match exactly.
-        if not isinstance(data, dict) or self.label not in (data.get("label"), data.get("name")):
-            raise ProviderError("weekly OpenRouter cap could not be verified")
+        # The configured label must identify this key: either OpenRouter's
+        # display name (``name``, or ``label`` where it carries the name), or
+        # the masked key that GET /api/v1/key reports as ``label``, checked
+        # against the key actually in use.
+        if not isinstance(data, dict):
+            raise _unverified("key metadata is not an object")
+        if (self.label not in (data.get("label"), data.get("name"))
+                and not masked_key_matches(data.get("label"), self._key)):
+            raise _unverified("key does not match LEDGERSLAB_PILOT_KEY_LABEL")
         return weekly_remaining(data, self.cap)
 
     def _request(self, system, messages, max_tokens):
