@@ -26,7 +26,6 @@ import json
 import re
 from dataclasses import asdict, dataclass, field
 
-from .github_app import AppAuthError
 from .handover import canonical
 
 LABEL = "ll-memory"
@@ -36,6 +35,17 @@ MAX_TEXT = 500
 MIN_OVERLAP = 2  # meaningful words a lesson must share with the task
 CONFIRM = "+1"   # a trusted id's thumbs-up on the lesson comment validates it
 VETO = "-1"      # a trusted id's thumbs-down keeps it unverified, whatever else
+# Rotation: lessons live on numbered volumes (issues labelled ll-memory, opened
+# by the App). A volume takes new lessons until VOLUME_LIMIT comments; then a
+# new volume opens. Only the newest MAX_VOLUMES volumes are read; older ones
+# are archived (kept on GitHub, no longer read). Each volume is read for at
+# most MAX_PAGES pages: a longer volume, for example one flooded with other
+# people's comments, yields only the lessons on those pages instead of
+# failing, which is safe because every lesson is checked on its own (its
+# signature and its reactions), and it is rotated away on the next write.
+VOLUME_LIMIT = 900
+MAX_VOLUMES = 3
+MAX_PAGES = 10
 
 # Findings that try to set policy rather than describe a defect. Never stored.
 # Defence in depth only: wording can evade it. The human confirmation is the control.
@@ -75,25 +85,41 @@ class Memory:
             raise ValueError("memory signing secret must be at least 32 bytes")
         self.gh, self.login, self.secret = gh, login, secret
         self.trusted = {int(i) for i in trusted}
-        self._issue: int | None = None
+        self._volumes: list[int] | None = None
+        self._sizes: dict[int, int] = {}  # comments seen per volume by the last read
 
     def _mac(self, payload: bytes) -> str:
         return hmac.new(self.secret, b"ledgerslab-lesson-v1\0" + payload, "sha256").hexdigest()
 
+    def volumes(self) -> list[int]:
+        """The App's open memory volumes, oldest first."""
+        if self._volumes is None:
+            items = []
+            for page in range(1, MAX_PAGES + 1):
+                batch = self.gh.get(f"{self.gh.base}/issues?state=open&labels={LABEL}"
+                                    f"&per_page=100&page={page}")
+                items += batch
+                if len(batch) < 100:
+                    break
+            self._volumes = sorted(i["number"] for i in items
+                                   if (i.get("user") or {}).get("login") == self.login
+                                   and "pull_request" not in i)
+        return self._volumes
+
     def issue(self, create: bool = False) -> int | None:
-        if self._issue is None:
-            items = self.gh.get(f"{self.gh.base}/issues?state=open&labels={LABEL}&per_page=10")
-            own = [i for i in items if (i.get("user") or {}).get("login") == self.login
-                   and "pull_request" not in i]
-            if own:
-                self._issue = min(i["number"] for i in own)
-            elif create:
-                self._issue = self.gh.write("POST", "/issues", {
-                    "title": TITLE, "labels": [LABEL],
-                    "body": "Lessons the autonomous team has validated against real outcomes. "
-                            "Written and signed by the runtime only; comments by anyone else "
-                            "are ignored."})["number"]
-        return self._issue
+        """The volume that takes new lessons: the newest, or a new one when
+        there is none or the newest is full (``create`` only)."""
+        volumes = self.volumes()
+        full = bool(volumes) and self._sizes.get(volumes[-1], 0) >= VOLUME_LIMIT
+        if create and (not volumes or full):
+            number = self.gh.write("POST", "/issues", {
+                "title": TITLE, "labels": [LABEL],
+                "body": "Lessons the autonomous team has validated against real outcomes. "
+                        "Written and signed by the runtime only; comments by anyone else "
+                        "are ignored." + (f" Continues #{volumes[-1]}." if volumes else "")})["number"]
+            volumes.append(number)
+            self._sizes[number] = 0
+        return volumes[-1] if volumes else None
 
     def record(self, lesson: Lesson) -> bool:
         """Sign and post a candidate lesson. False when it was not recorded:
@@ -135,40 +161,46 @@ class Memory:
         return CONFIRM in trusted and VETO not in trusted
 
     def read(self) -> list[Lesson]:
-        number = self.issue()
-        if number is None:
-            return []
+        """Every signed lesson on the newest volumes, oldest first. Never fails
+        because memory is large: see VOLUME_LIMIT and MAX_PAGES."""
         lessons = []
-        for page in range(1, 11):
-            comments = self.gh.get(f"{self.gh.base}/issues/{number}/comments?per_page=100&page={page}")
-            for comment in comments:
-                if (comment.get("user") or {}).get("login") != self.login:
-                    continue
-                match = ENVELOPE.search(comment.get("body") or "")
-                if not match:
-                    continue
-                encoded, signature = match.groups()
-                try:
-                    payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
-                except binascii.Error:
-                    continue
-                if not hmac.compare_digest(signature, self._mac(payload)):
-                    continue
-                data = json.loads(payload)
-                if data.pop("repo", None) != self.gh.repo.lower():
-                    continue
-                try:
-                    lesson = Lesson(**data)
-                except TypeError:
-                    continue
-                if not isinstance(lesson.text, str) or not isinstance(lesson.applies_to, list):
-                    continue
-                lesson.status = ("validated" if "id" in comment and self._confirmed(comment)
-                                 else "unverified")
-                lessons.append(lesson)
-            if len(comments) < 100:
-                return lessons
-        raise AppAuthError("memory exceeds safe pagination limit")
+        for number in self.volumes()[-MAX_VOLUMES:]:
+            seen = 0
+            for page in range(1, MAX_PAGES + 1):
+                comments = self.gh.get(
+                    f"{self.gh.base}/issues/{number}/comments?per_page=100&page={page}")
+                seen += len(comments)
+                lessons += [lesson for lesson in map(self._lesson, comments) if lesson]
+                if len(comments) < 100:
+                    break
+            self._sizes[number] = seen
+        return lessons
+
+    def _lesson(self, comment: dict) -> Lesson | None:
+        if (comment.get("user") or {}).get("login") != self.login:
+            return None
+        match = ENVELOPE.search(comment.get("body") or "")
+        if not match:
+            return None
+        encoded, signature = match.groups()
+        try:
+            payload = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        except binascii.Error:
+            return None
+        if not hmac.compare_digest(signature, self._mac(payload)):
+            return None
+        data = json.loads(payload)
+        if data.pop("repo", None) != self.gh.repo.lower():
+            return None
+        try:
+            lesson = Lesson(**data)
+        except TypeError:
+            return None
+        if not isinstance(lesson.text, str) or not isinstance(lesson.applies_to, list):
+            return None
+        lesson.status = ("validated" if "id" in comment and self._confirmed(comment)
+                         else "unverified")
+        return lesson
 
     def relevant(self, task_text: str, limit: int = 5) -> list[Lesson]:
         """Validated lessons that share vocabulary with the task, strongest first.

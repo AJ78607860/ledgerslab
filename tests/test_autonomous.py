@@ -624,6 +624,70 @@ def test_memory_ignores_forged_edited_or_unverified_lessons(remote):  # noqa: F8
     assert memory.relevant("Rename the dashboard colour palette") == []
 
 
+class PagedAPI(StagingAPI):
+    """Pages issue comments a hundred at a time, as GitHub does."""
+
+    def __call__(self, method, url, headers, body, timeout):
+        rel = url.split(f"/repos/{REPO}", 1)[-1]
+        path, _, query = rel.partition("?")
+        if method == "GET" and re.fullmatch(r"/issues/\d+/comments", path):
+            found = re.search(r"(?:^|&)page=(\d+)", query)
+            page = int(found.group(1)) if found else 1
+            items = self.comments.get(int(path.split("/")[2]), [])
+            return 200, json.dumps(items[(page - 1) * 100:page * 100]).encode()
+        return super().__call__(method, url, headers, body, timeout)
+
+
+def test_memory_keeps_working_when_a_volume_is_full_or_flooded(remote):  # noqa: F811
+    from runtime.memory import MAX_VOLUMES, VOLUME_LIMIT, Lesson, Memory
+    api = PagedAPI(remote)
+    gh = writer(api)
+    gh.merge_base = STAGING
+    memory = Memory(gh, LOGIN, SECRET, trusted={AUTHOR})
+    assert memory.record(Lesson("Escape the dashboard tooltip text", "review", "unverified",
+                                0.9, evidence={"issue": 1}, task="Dashboard tooltip"))
+    first = memory.issue()
+    # Anyone can comment on the memory issue: flood it past the old 1,000 ceiling.
+    api.comments[first] += [{"id": 50_000 + n, "user": {"login": "mallory", "type": "User"},
+                             "body": "spam"} for n in range(1_050)]
+    fresh = Memory(gh, LOGIN, SECRET, trusted={AUTHOR})
+    assert [x.text for x in fresh.read()] == ["Escape the dashboard tooltip text"]  # no raise
+    # Writing still works: the full volume is rotated, not appended to.
+    assert fresh.record(Lesson("Sort the dashboard tooltip rows", "review", "unverified", 0.9,
+                               evidence={"issue": 2}, task="Dashboard tooltip rows"))
+    second = fresh.issue()
+    assert second != first and fresh.volumes() == [first, second]
+    assert "Continues #%d" % first in api.issues[second]["body"]
+    assert [x.text for x in Memory(gh, LOGIN, SECRET).read()] == [
+        "Escape the dashboard tooltip text", "Sort the dashboard tooltip rows"]
+    assert not fresh.record(Lesson("Sort the dashboard tooltip rows", "review", "unverified",
+                                   0.9, evidence={"issue": 3}))  # duplicates across volumes
+    # Validation still needs a trusted thumbs-up, on whichever volume.
+    lesson = next(c for c in api.comments[second] if "ll-lesson-v1" in c["body"])
+    api.reactions = {lesson["id"]: [{"content": "+1", "user": {"id": AUTHOR, "type": "User"}}]}
+    assert [x.text for x in fresh.relevant("Sort the dashboard tooltip rows by date")] == [
+        "Sort the dashboard tooltip rows"]
+    # A volume of exactly VOLUME_LIMIT comments is full; one below is not.
+    api.comments[second] += [{"id": 70_000 + n, "user": {"login": "mallory"}, "body": "x"}
+                             for n in range(VOLUME_LIMIT - 2)]
+    edge = Memory(gh, LOGIN, SECRET)
+    edge.read()
+    assert edge.issue(create=True) == second
+    api.comments[second].append({"id": 79_999, "user": {"login": "mallory"}, "body": "x"})
+    edge.read()
+    third = edge.issue(create=True)
+    assert third not in (first, second)
+    # Only the newest volumes are read; older ones are archived, not deleted.
+    for n in range(MAX_VOLUMES):
+        api.comments.setdefault(edge.volumes()[-1], []).extend(
+            {"id": 90_000 + 1000 * n + k, "user": {"login": "mallory"}, "body": "x"}
+            for k in range(VOLUME_LIMIT))
+        edge.read()
+        edge.issue(create=True)
+    texts = [x.text for x in Memory(gh, LOGIN, SECRET).read()]
+    assert "Escape the dashboard tooltip text" not in texts and first in api.issues
+
+
 def test_memory_never_stores_policy_like_findings(remote):  # noqa: F811
     from runtime.memory import Lesson, Memory, brief
     gh = writer(StagingAPI(remote))
