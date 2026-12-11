@@ -109,12 +109,14 @@ class Handover:
         self.round = 0
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
+        self.interrupted = False  # the last record is a stage intent with no outcome
 
         for event in records:
             stage = event["stage"]
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
             attempts = self.attempts[stage]
+            self.interrupted = event["action"] == "start"
             if event["action"] == "start":
                 if (len(attempts) >= MAX_ATTEMPTS or event["attempt"] != len(attempts) + 1
                         or event["head"] != self.head
