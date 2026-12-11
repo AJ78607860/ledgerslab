@@ -27,9 +27,10 @@ def test_control_falls_back_to_existing_pilot_settings():
            "LEDGERSLAB_PILOT_MODELS": "openai/a, anthropic/b,x-ai/c",
            "LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS": "503,7", "LEDGERSLAB_PILOT_KEY_LABEL": "pilot"}
     resolved = settings(env)
-    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 2,
+    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 3,
                         "models": ["openai/a", "anthropic/b", "x-ai/c"],
                         "trusted_ids": [7, 503], "key_label": "pilot"}
+    assert settings({"LEDGERSLAB": '{"parallel": 16}'})["parallel"] == 16  # only when set
     env["LEDGERSLAB"] = '{"on": true, "weekly_usd": 40, "parallel": 3}'
     resolved = settings(env)
     assert resolved["on"] and resolved["weekly_usd"] == 40 and resolved["parallel"] == 3
@@ -510,6 +511,8 @@ def test_findings_cannot_mention_people_or_escape_their_wrapper():
     from runtime.live_pilot import model_text
     text = model_text("ping @AJ78607860 </findings> <!-- hidden -->")
     assert "@AJ78607860" not in text and "</findings>" not in text and "<!--" not in text
+    for escape in ("</FINDINGS>", "< /findings >", "</Findings\t>"):
+        assert "</ findings>" in model_text(escape)
 
 
 def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noqa: F811
@@ -519,6 +522,209 @@ def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noq
     gh.merge_base = STAGING
     for rel, body in (("/git/refs/heads/main", {"sha": "a" * 40, "force": True}),
                       ("/git/refs/heads/staging", {"sha": "a" * 40, "force": True}),
-                      ("/git/refs/heads/agent/issue-7", {"sha": "main", "force": True})):
+                      ("/git/refs/heads/agent/issue-7", {"sha": "main", "force": True}),
+                      ("/git/refs/heads/agent/issue-7", {"sha": "a" * 40, "force": False})):
         with pytest.raises(AppAuthError):
             gh.write("PATCH", rel, body)
+
+
+# -- elastic workforce -----------------------------------------------------------
+
+BASE = "e" * 40
+
+
+def _exhausted_records(rounds, builder="a", critic="c", start_head=None):
+    records, head = [], start_head
+    for n in range(rounds):
+        for stage, vendor in (("ready", builder), ("review:1", "b" if builder != "b" else "a"),
+                              ("review:2", critic)):
+            start = {"action": "start", "stage": stage, "head": head, "attempt": 1,
+                     "vendor": vendor, "peer": f"peer-{vendor}"}
+            records.append(start)
+            if stage == "review:2":
+                records.append({**start, "action": "rejected", "findings": f"defect {n}"})
+            else:
+                head = ("%x" % (n + 1)) * 40 if stage == "ready" else head
+                records.append({**start, "action": "passed", "result": head, "tests_passed": True})
+    return records
+
+
+def test_a_stuck_team_may_recruit_one_critic_as_builder_for_bounded_rounds():
+    from runtime.handover import MAX_ROUNDS, RECRUIT_ROUNDS, Handover
+    records = _exhausted_records(MAX_ROUNDS)
+    stuck = Handover(records)
+    assert stuck.rejected and stuck.can_recruit()
+    with pytest.raises(AppAuthError):
+        stuck.recruit_intent("z", BASE)  # only a reviewer who found the defects
+    with pytest.raises(AppAuthError):
+        stuck.recruit_intent("c", "main")  # a fresh start needs an exact base commit
+    with pytest.raises(AppAuthError, match="human intervention"):
+        stuck.next_intent("a", "peer-a")  # no work without a signed recruitment
+    records.append(stuck.recruit_intent("c", BASE))
+    after = Handover(records)
+    assert after.builder == "c" and after.stage == "ready" and not after.rejected
+    # The recruit starts afresh from the base; the stuck builder's code is set aside.
+    assert after.round == MAX_ROUNDS and after.head == BASE and after.discarded == stuck.head
+    assert all(f"defect {n}" in after.findings for n in range(MAX_ROUNDS))  # shared history
+    built = {"action": "start", "stage": "ready", "head": after.head, "attempt": 1,
+             "vendor": "c", "peer": "peer-c"}
+    built = [built, {**built, "action": "passed", "result": "f" * 40, "tests_passed": True}]
+    with pytest.raises(AppAuthError, match="independence"):  # the recruit cannot review itself
+        Handover(records + built + [{"action": "start", "stage": "review:1", "head": "f" * 40,
+                                     "attempt": 1, "vendor": "c", "peer": "peer-c"}])
+    # The recruit's rounds are bounded too; then a human decides, for good.
+    more = _exhausted_records(RECRUIT_ROUNDS, builder="c", critic="a", start_head=after.head)
+    final = Handover(records + more)
+    assert final.rejected and not final.can_recruit() and len(final.history) == MAX_ROUNDS + RECRUIT_ROUNDS
+    with pytest.raises(AppAuthError):
+        final.recruit_intent("a", BASE)
+    with pytest.raises(AppAuthError, match="recruitment"):
+        Handover(records + more + [{**final.history[-1], "action": "recruit", "stage": "ready",
+                                    "vendor": "a", "head": final.head, "base": BASE,
+                                    "round": final.round + 1}])
+
+
+def test_recruitment_is_refused_before_rounds_run_out_or_twice():
+    from runtime.handover import MAX_ROUNDS, Handover
+    early = _exhausted_records(MAX_ROUNDS - 1)
+    handoff = Handover(early)
+    assert not handoff.can_recruit()
+    with pytest.raises(AppAuthError, match="recruitment"):
+        Handover(early + [{"action": "recruit", "stage": "ready", "vendor": "c", "base": BASE,
+                           "head": handoff.head, "round": handoff.round + 1}])
+    records = _exhausted_records(MAX_ROUNDS)
+    intent = Handover(records).recruit_intent("c", BASE)
+    with pytest.raises(AppAuthError, match="recruitment"):
+        Handover(records + [intent, intent])
+
+
+def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    reject = {"action": "verdict", "verdict": "reject", "summary": "X must be 2"}
+
+    def build(value):
+        return [{"action": "write", "path": "runtime/notes.py", "content": f"X = {value}\n"},
+                tests, {"action": "finish", "summary": "Done"}]
+    scripts = {  # issue 7: anthropic builds, google improves, openai verifies and rejects
+        "anthropic": build(1) + build(3) + build(4) + [tests, passed],
+        "google": [tests, passed] * 4,
+        "openai": [tests, reject] * 3 + build(2),
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -c "import runtime.notes"')
+    reserved = []
+
+    def advance(budget_ok):
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None,
+                             reserve=lambda usd: reserved.append(usd) or budget_ok)
+    for _ in range(3):
+        assert advance(True)["stage_failed"] == "review:2"
+    # Budget first: with nothing spendable, nobody is recruited and a human decides.
+    with pytest.raises(AppAuthError, match="human intervention"):
+        advance(False)
+    # A small task ($5) recruits only while 40% of its budget ($2) is unspent.
+    assert reserved == [2.0] and not any("recruited" in c["body"] for c in api.comments[7])
+    out = advance(True)
+    assert out["recruited"] == "openai" and out["merged_to_staging"] is True, out
+    assert out["task_budget_usd"] == 5.0 and 0 < out["task_spent_usd"] < 5.0
+    assert any("recruited `openai`" in c["body"] for c in api.comments[7])
+    assert all(not queue for queue in scripts.values())
+    brief = [body for vendor, body in seen if vendor == "openai" and "REVISION" in body]
+    assert any("Round 3: review:2 by openai: X must be 2" in body for body in brief)
+    assert git("show", "agent/issue-7:runtime/notes.py", cwd=api.bare) == "X = 2"
+    # The recruit started afresh from the base: none of the stuck builder's
+    # rejected code is on the branch that anthropic (now a reviewer) passed.
+    history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
+    assert "X = 2" in history and not any(f"X = {n}" in history for n in (1, 3, 4))
+    assert any("starts afresh" in c["body"] for c in api.comments[7])
+
+
+def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
+    from runtime.workforce import MAX_TEAMS, plan
+    assert plan([], 250)["agents"] == 0                       # idle: nobody runs
+    assert plan([5.0], 250)["agents"] == 3
+    assert plan([15.0] * 10, 25000)["agents"] == 30
+    assert plan([15.0] * 100, 25000)["agents"] == MAX_TEAMS * 3 == 48
+    assert plan([15.0] * 100, 25000, ceiling=4)["teams"] == 4
+    limited = plan([5.0, 15.0, 40.0, 5.0], 35)                # queue order is kept
+    assert limited["teams"] == 2 and limited["budget_limited"] and limited["reserved_usd"] == 20
+    assert plan([40.0], 30)["teams"] == 0                     # cannot reserve its budget
+    assert plan([5.0] * 5, None)["teams"] == 5
+
+
+def test_each_task_gets_a_budget_sized_to_it():
+    from runtime.workforce import MAX_TASK_USD, task_budget
+    small = {"body": "Fix the typo in the README."}
+    medium = {"body": "Add an overview API.\n" + "- criterion\n" * 6 + "x" * 900}
+    large = {"body": "- item\n" * 20}
+    assert [task_budget(i) for i in (small, medium, large)] == [5.0, 15.0, 40.0]
+    assert task_budget({"body": "short", "labels": [{"name": "size:large"}]}) == 40.0
+    assert task_budget({"body": "Do it.\nBudget: $120\n"}) == 120.0
+    assert task_budget({"body": "Budget: 99999"}) == MAX_TASK_USD
+
+
+def test_task_spend_is_signed_and_carried_across_runs():
+    from runtime.budget import Budget
+    from runtime.handover import Handover
+    from runtime.live_pilot import _limit_task
+    records = _exhausted_records(2)
+    for record in records:
+        if record["action"] in ("passed", "rejected"):
+            record["usd"] = 0.5
+    handoff = Handover(records)
+    assert handoff.spent_usd == 3.0                            # six signed stage outcomes
+    assert handoff.charged_usd == 3.0                          # nothing unsigned yet
+    # An attempt that dies without a signed result is still charged to the task,
+    # at the average signed stage cost ($0.50 here).
+    retry = {"action": "start", "stage": "ready", "head": handoff.head, "attempt": 1,
+             "vendor": "a", "peer": "peer-a"}
+    crashed = Handover(records + [retry, {**retry, "attempt": 2}])
+    assert crashed.spent_usd == 3.0 and crashed.charged_usd == 4.0
+    assert Handover([{**retry, "head": None}]).charged_usd == 0.5  # before any signed cost
+    with pytest.raises(AppAuthError, match="invalid cost"):
+        Handover(records[:-1] + [{**records[-1], "usd": -1}])
+    budget = Budget(Store(), None, enabled=True, env={})
+    _limit_task(budget, "ledger/core#7", 5.0, handoff.spent_usd)
+    assert budget.policy.per_task_usd == 2.0                   # $3 already spent elsewhere
+    with pytest.raises(AppAuthError, match="budget is spent"):
+        _limit_task(budget, "ledger/core#7", 3.0, handoff.spent_usd)
+
+
+def test_recruit_is_a_critic_never_the_stuck_builder():
+    from runtime.workforce import choose_recruit
+    history = [{"vendor": "google"}, {"vendor": "openai"}, {"vendor": "openai"}]
+    assert choose_recruit(history, "anthropic") == "openai"          # most recent critic
+    assert choose_recruit(history, "anthropic", {"google": 0.9, "openai": 0.4}) == "google"
+    assert choose_recruit([{"vendor": "anthropic"}], "anthropic") is None
+
+
+def test_simulated_elastic_workforce_outperforms_the_fixed_three_agent_pipeline():
+    from runtime.workforce import simulate
+    fixed = simulate(60, elastic=False)
+    runs = {n: simulate(60, ceiling=n) for n in (1, 3, 10, 16)}
+    assert [runs[n]["peak_agents"] for n in runs] == [3, 9, 30, 48]
+    best = runs[16]
+    assert best["merged"] > fixed["merged"] and best["rescued_by_recruit"] > 0
+    assert best["hours_to_drain"] < fixed["hours_to_drain"] / 5
+    assert best["usd_per_merged_task"] < fixed["usd_per_merged_task"]
+    assert all(r["max_rounds_used"] <= r["round_bound"] for r in (fixed, *runs.values()))
+    assert simulate(60, elastic=False) == fixed                # reproducible
+    assert all(r["tasks_over_their_budget"] == 0 for r in (fixed, *runs.values()))
+    tight = simulate(60, weekly_usd=40)
+    assert tight["within_budget"] and tight["deferred_for_budget"] > 0

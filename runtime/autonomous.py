@@ -10,11 +10,14 @@ when nothing is eligible it does nothing and costs nothing.
 One control: the repository variable ``LEDGERSLAB`` (JSON). Missing keys fall
 back to the existing pilot variables, so nothing has to be re-entered:
 
-    {"on": true, "weekly_usd": 250, "parallel": 2,
+    {"on": true, "weekly_usd": 250, "parallel": 3,
      "models": ["openai/...", "anthropic/...", "x-ai/..."],
      "trusted_ids": [218475713], "key_label": "..."}
 
-``on`` is the switch. ``weekly_usd`` is the only budget figure; the
+``parallel`` is the most agent teams (three agents each) that may run at
+once (default 3, at most 16); the workforce scales between one team and that ceiling with the queue
+and the budget (see ``workforce.py``). ``on`` is the switch. ``weekly_usd``
+is the only budget figure; the
 OpenRouter key's own limit must not exceed it and stays the hard outer cap,
 so raising the figure here never raises what the provider will charge.
 Emergency stops are unchanged: ``LEDGERSLAB_STOP``, an open ``team:stop``
@@ -28,9 +31,11 @@ import re
 
 from .caliber import BLOCKED_LABELS, TASK_LABEL
 from .handover import AUTHORS
+from .workforce import MAX_TEAMS, task_budget
 
 EXCLUDED_ISSUES = frozenset({8})
-MAX_PARALLEL = 5
+MAX_PARALLEL = MAX_TEAMS
+DEFAULT_PARALLEL = 3
 HANDOFF = "Signed independent QA and required CI passed at `{sha}`."
 DEPENDENCY = re.compile(r"\bdepends on #(\d+)", re.I)
 
@@ -82,7 +87,9 @@ def settings(env=os.environ) -> dict:
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
         raise SettingsError("models must be a list of model ids")
 
-    parallel = control.get("parallel", 2)
+    # Default: three teams (nine agents), as the Founding Bible's staged
+    # rollout asks. Up to 16 teams only when the administrator sets it.
+    parallel = control.get("parallel", DEFAULT_PARALLEL)
     if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
         raise SettingsError(f"parallel must be a whole number from 1 to {MAX_PARALLEL}")
     on = control.get("on", False)
@@ -179,7 +186,7 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             closed[number] = dep.get("state") == "closed" and dep.get("state_reason") == "completed"
         return closed[number]
 
-    tasks, skipped = [], {}
+    tasks, skipped, budgets = [], {}, {}
     for issue in sorted(issues, key=lambda i: ("priority" not in _labels(i), i["number"])):
         number = issue["number"]
         reason = why_ineligible(issue, trusted)
@@ -191,6 +198,7 @@ def discover(gh, trusted: set[int], stopped: bool = False) -> dict:
             reason = agent_pr_state(gh, number)
         if reason is None:
             tasks.append(number)
+            budgets[str(number)] = task_budget(issue)
         elif reason != "pull request":
             skipped[str(number)] = reason
-    return {"tasks": tasks, "skipped": skipped, "stopped": False}
+    return {"tasks": tasks, "skipped": skipped, "budgets": budgets, "stopped": False}

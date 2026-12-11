@@ -345,7 +345,7 @@ class WriteClient(InstallationClient):
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may merge only verified heads into staging")
         if method == "PATCH" and rel.startswith("/git/refs/"):
-            if (not self.merge_base or set(body) != {"sha", "force"}
+            if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may only restore an agent branch to a verified commit")
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
