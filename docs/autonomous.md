@@ -27,9 +27,15 @@ the work without anyone dispatching that task.
    refuses any other merge, and every run checks that `main` still requires a
    human approval with no bypass.
 5. **Next.** When the job ends, the next queued issue starts. New or relabelled
-   issues, finished CI on an agent branch, a closed dependency and an hourly
-   sweep all wake the queue. With nothing eligible only the free discovery
-   job runs.
+   issues, a closed issue (a finished task wakes the next one, including any
+   that depended on it), finished CI on an agent branch, a merge to `main`
+   and an hourly sweep all wake the queue. GitHub's schedule is best effort
+   (for this workflow it has not fired at all), so a run whose work did not
+   all succeed, or that deferred work for budget, sweeps again itself after
+   20 minutes, at most 12 times in a row; every sweep re-checks every gate,
+   stop switch and budget. With nothing eligible only the free discovery job
+   runs and nothing is requeued. Every skipped issue and its reason is listed
+   in the run summary.
 
 A failed stage is retried, up to three attempts, with the same model.
 
