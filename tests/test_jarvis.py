@@ -614,3 +614,72 @@ def test_memory_endpoint_is_served(server):
     base, cookie = server
     status, raw = _call(base, "/api/jarvis/memory", headers=cookie)
     assert status == 200 and json.loads(raw)["status"] in ("connected", "unavailable")
+
+
+# -- optional language model: always through the shared spend controls -------
+
+from runtime.budget import Budget  # noqa: E402
+from runtime.control import ControlGate  # noqa: E402
+from runtime.jarvis_commands import Assistant  # noqa: E402
+
+LLM_ENV = {"JARVIS_OPENROUTER_KEY": "sk-or-test-key-123", "JARVIS_MODEL": "google/gemini-3.6-flash"}
+
+
+class LLMTransport:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append(url)
+        return 200, json.dumps({"model": "google/gemini-3.6-flash",
+                                "choices": [{"message": {"content": "Two tasks are blocked."}}],
+                                "usage": {"prompt_tokens": 900, "completion_tokens": 12}}).encode()
+
+
+def assistant_jarvis(tmp_path, env, control=None):
+    store = Store(str(tmp_path / "ledger.db"))
+    budget = Budget(store, None, env=env, control=control)
+    transport = LLMTransport()
+    j, _ = make_jarvis(tmp_path)
+    j.assistant = Assistant.from_env(transport, budget, env=LLM_ENV)
+    return j, transport, store
+
+
+def test_assistant_is_not_built_without_the_shared_controls():
+    assert Assistant.from_env(LLMTransport(), None, env=LLM_ENV) is None
+
+
+def test_assistant_needs_paid_calls_enabled(tmp_path):
+    j, transport, store = assistant_jarvis(tmp_path, env={})
+    r = respond(j, "tell me something poetic about the lab")
+    assert transport.calls == [] and r.get("assistant_refused")
+    assert "spend controls" in r["reply"] and "LEDGERSLAB_PAID_CALLS" in r["reply"]
+    assert store.db.execute("SELECT COUNT(*) FROM spend").fetchone()[0] == 0
+
+
+def test_assistant_obeys_the_stop_switch(tmp_path):
+    j, transport, _ = assistant_jarvis(
+        tmp_path, env={"LEDGERSLAB_PAID_CALLS": "enabled", "LEDGERSLAB_STOP": "1"})
+    assert respond(j, "tell me something poetic about the lab").get("assistant_refused")
+    assert transport.calls == []
+
+
+def test_assistant_obeys_the_control_centre_kill_switch(tmp_path):
+    controls = LocalControlStore(str(tmp_path / "control.db"))
+    controls.update({"master_stop": True}, "admin", "incident", None)
+    gate = ControlGate(controls, {"ledgerslab": REPO})
+    j, transport, _ = assistant_jarvis(tmp_path, {"LEDGERSLAB_PAID_CALLS": "enabled"}, gate)
+    r = respond(j, "tell me something poetic about the lab")
+    assert r.get("assistant_refused") and "kill switch" in r["reply"]
+    assert transport.calls == []
+
+
+def test_assistant_spend_is_reserved_and_recorded(tmp_path):
+    j, transport, store = assistant_jarvis(tmp_path, env={"LEDGERSLAB_PAID_CALLS": "enabled"})
+    r = respond(j, "tell me something poetic about the lab")
+    assert r["reply"] == "Two tasks are blocked." and r.get("assistant")
+    assert transport.calls == ["https://openrouter.ai/api/v1/chat/completions"]
+    row = store.db.execute("SELECT provider, model, status, input_tokens, output_tokens,"
+                           " actual_usd FROM spend").fetchone()
+    assert tuple(row)[:5] == ("openrouter", "google/gemini-3.6-flash", "settled", 900, 12)
+    assert row["actual_usd"] > 0

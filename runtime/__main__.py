@@ -702,7 +702,7 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
                     centre=centre, handover_key=key if key and len(key) >= 32 else None,
                     configured_models=configured_models(), reader_kind=reader_kind,
                     poll_seconds=20 if has_token else 75,
-                    assistant=Assistant.from_env(urllib_transport),
+                    assistant=Assistant.from_env(urllib_transport, _assistant_budget(state_path)),
                     bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
     from .jarvis_missions import from_env as missions_from_env
     try:
@@ -711,6 +711,22 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
         _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
     jarvis.start()
     return jarvis, Voice(urllib_transport)
+
+
+def _assistant_budget(state_path):
+    """The shared spend controls for JARVIS's optional language model: the
+    Tower's ledger plus the configured control gate (kill switches, model
+    registry, budgets). None, and so no assistant, if they cannot be opened."""
+    if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
+            and (os.environ.get("JARVIS_MODEL") or "").strip()):
+        return None
+    from .store import Store
+    try:
+        return Budget(Store(state_path), BudgetPolicy.from_env())
+    except Exception as exc:  # fail closed: no assistant without its controls
+        _emit({"warning": "assistant disabled: spend controls unavailable",
+               "reason": type(exc).__name__})
+        return None
 
 
 def _control_centre(state_path):
