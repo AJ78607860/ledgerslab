@@ -158,11 +158,17 @@ def test_a_human_disconnect_is_not_undone_by_sync_or_github(gh, registry):
         "action": "unsuspend", "installation": {"id": 202}}) == "installation.unsuspend"
     assert registry.tenant(202).status == REVOKED
     assert "reactivation_refused" in [a["action"] for a in registry.audit(202)]
-    # GitHub-side removal is different: an uninstall then a fresh install is
-    # the customer's own reconnect.
-    registry.apply_webhook("installation", {"action": "created", "installation": {
-        "id": 202, "account": {"login": "beta-user", "type": "User"}},
-        "repositories": [{"full_name": "beta-user/app"}]})
+    # A redelivered old "created" does not undo it; a genuinely new
+    # installation (the customer installed the App again) does.
+    old = {"action": "created", "installation": {
+        "id": 202, "created_at": "2020-01-01T00:00:00Z",
+        "account": {"login": "beta-user", "type": "User"}},
+        "repositories": [{"full_name": "beta-user/app"}]}
+    assert registry.apply_webhook("installation", old) is None
+    assert registry.tenant(202).status == REVOKED
+    new = json.loads(json.dumps(old))
+    new["installation"]["created_at"] = "2100-01-01T00:00:00Z"
+    registry.apply_webhook("installation", new)
     assert registry.tenant(202).status == ACTIVE
     registry.connect(101, "alpha-org", "Organization", ["alpha-org/books"], actor="admin",
                      reconnect=True)
@@ -178,6 +184,21 @@ def test_an_explicit_human_reconnect_rereads_repositories_and_is_audited(gh, reg
     assert registry.audit(101)[-1]["action"] == "reconnect"
     with pytest.raises(TenantError):
         registry.reconnect(app, 999)
+
+
+def test_broker_caches_the_installation_list_briefly_but_checks_the_registry(gh, registry):
+    now = [1000.0]
+    broker = CredentialBroker(GitHubApp("1", PEM, transport=gh), registry, clock=lambda: now[0])
+    gh.calls.clear()
+    broker.reader(101, "alpha-org/books")
+    broker.reader(101, "alpha-org/site")
+    assert sum(1 for c in gh.calls if c[1] == "/app/installations") == 1
+    registry.remove_repositories(101, ["alpha-org/site"])
+    with pytest.raises(TenantError):
+        broker.reader(101, "alpha-org/site")
+    now[0] += 61
+    broker.reader(101, "alpha-org/books")
+    assert sum(1 for c in gh.calls if c[1] == "/app/installations") == 2
 
 
 def test_github_suspension_is_lifted_by_github(registry):

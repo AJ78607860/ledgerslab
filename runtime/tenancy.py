@@ -271,6 +271,12 @@ class TenantRegistry:
             raise TenantError("repository is not authorised by exactly one connected installation")
         return rows[0][0]
 
+    def _revoked_at(self, iid: int) -> float:
+        with self._lock:
+            row = self.db.execute("SELECT max(ts) FROM tenant_audit WHERE installation_id=? AND "
+                                  "action='status_revoked'", (iid,)).fetchone()
+        return row[0] or 0.0
+
     def audit(self, installation_id) -> list[dict]:
         iid = _iid(installation_id)
         with self._lock:
@@ -291,7 +297,16 @@ class TenantRegistry:
         account = inst.get("account") or {}
         if event_type == "installation":
             if action == "created":
-                # A new installation is the customer's own explicit reconnect.
+                # A new installation is the customer's own explicit reconnect,
+                # but a redelivered old "created" must not undo a person's
+                # disconnect: the installation has to be newer than it.
+                known = self.tenant(iid)
+                if known and known.revoked_by == HUMAN:
+                    made = _timestamp(inst.get("created_at"))
+                    if made is None or made <= self._revoked_at(iid):
+                        self._tx(lambda db: self._audit(db, iid, "github",
+                                                        "reactivation_refused"))
+                        return None
                 self.connect(iid, account.get("login"), account.get("type"),
                              [r.get("full_name") for r in payload.get("repositories") or []],
                              reconnect=True)
@@ -353,6 +368,17 @@ class TenantRegistry:
         return {"installations": len(seen), "repositories": repos, "revoked": revoked}
 
 
+def _timestamp(value) -> float | None:
+    """GitHub sends installation times as ISO 8601 or epoch seconds."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def tenant_dir(state_root: str, installation_id, create: bool = True) -> Path:
     """Private state directory of one tenant, named by installation id only."""
     path = Path(state_root).resolve() / "tenants" / str(_iid(installation_id))
@@ -390,14 +416,22 @@ class CredentialBroker:
     Each call checks the registry first, so a removed repository or a
     disconnected customer gets nothing even if GitHub would still answer."""
 
-    def __init__(self, app: GitHubApp, registry: TenantRegistry):
-        self.app, self.registry = app, registry
+    CACHE_SECONDS = 60.0
+
+    def __init__(self, app: GitHubApp, registry: TenantRegistry, clock=time.time):
+        self.app, self.registry, self.clock = app, registry, clock
+        self._cache: tuple[float, list[dict]] | None = None
 
     def __repr__(self):
         return "CredentialBroker(<redacted>)"
 
     def _installation(self, iid: int) -> dict:
-        for inst in self.app.all_installations():
+        # The registry is checked on every call; only GitHub's installation
+        # list is cached briefly, so many tenants don't page it per token.
+        now = self.clock()
+        if self._cache is None or now - self._cache[0] > self.CACHE_SECONDS:
+            self._cache = (now, self.app.all_installations())
+        for inst in self._cache[1]:
             if int(inst.get("id", 0)) == iid:
                 return inst
         raise TenantError("installation no longer exists")
