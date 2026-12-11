@@ -4,6 +4,9 @@ name: caliber-readonly
 # - verify:  App authentication and read-only token check (free). Also runs on
 #            pushes to the implementation branch so the result is visible on the PR.
 # - metrics: aggregate PR backlog numbers (free, read-only).
+# - onboard: discover the App's installations, then profile CALIBER_REPOSITORY
+#            and plan the standing mission (free, read-only, manual only).
+#            Logs show booleans only; the plan itself is never published.
 # - smoke / review: paid model calls. A human dispatch is not enough: the job
 #            stays skipped until LEDGERSLAB_CALIBER_DISPATCH_ENABLED=true, and
 #            it uses ledgerslab-caliber-dispatch. Create that environment with
@@ -22,7 +25,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, recon, metrics, smoke, review]
+        options: [verify, recon, metrics, onboard, smoke, review]
       review_prs:
         description: Number of PRs to review (review mode)
         required: false
@@ -41,7 +44,7 @@ concurrency:
 
 jobs:
   free:
-    if: github.event_name == 'push' || inputs.mode == 'verify' || inputs.mode == 'recon' || inputs.mode == 'metrics'
+    if: github.event_name == 'push' || inputs.mode == 'verify' || inputs.mode == 'recon' || inputs.mode == 'metrics' || inputs.mode == 'onboard'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -76,6 +79,21 @@ jobs:
           rc=0
           python -m runtime --state :memory: recon > recon.json || rc=$?
           python -m runtime.annotate recon.json
+          exit $rc
+      - name: Onboard through the App and plan the mission
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'onboard'
+        env:
+          LEDGERSLAB_TENANT_ROOT: ${{ runner.temp }}/tenants
+        run: |
+          rc=0
+          python -m runtime --state :memory: tenants sync > tenants.json || rc=$?
+          python -m runtime.annotate tenants.json
+          [ $rc = 0 ] || exit $rc
+          [ -n "$CALIBER_REPOSITORY" ] || { echo "::error::set CALIBER_REPOSITORY"; exit 2; }
+          python -m runtime --state :memory: mission --summary --repo "$CALIBER_REPOSITORY" \
+            --text "Continue building. Clear the existing eligible pull request backlog first, then continue with eligible development tasks." \
+            > mission.json || rc=$?
+          python -m runtime.annotate mission.json
           exit $rc
       - name: Backlog metrics
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'metrics'
