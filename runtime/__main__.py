@@ -664,16 +664,14 @@ def cmd_tower(args) -> int:
                                 "password (LEDGERSLAB_ADMIN_TOKEN, 12+ characters); serving the "
                                 "setup page only", "missing": missing})
                 from .tower import serve_setup
-                serve_setup(int(os.environ.get("PORT", args.port)), missing,
-                            os.environ.get("LEDGERSLAB_TOWER_HOST") or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+                serve_setup(int(os.environ.get("PORT", args.port)), missing, _public_hosts())
                 return 2
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
             hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
                        "ingest_secret": secret}
             host, port = "0.0.0.0", int(os.environ.get("PORT", args.port))
-            public_host = (os.environ.get("LEDGERSLAB_TOWER_HOST")
-                           or os.environ.get("RENDER_EXTERNAL_HOSTNAME"))
+            public_host = _public_hosts()
             if not public_host:
                 raise ValueError("hosted mode needs LEDGERSLAB_TOWER_HOST or RENDER_EXTERNAL_HOSTNAME")
         tower = Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
@@ -687,6 +685,21 @@ def cmd_tower(args) -> int:
         _emit({"error": str(exc)})
         return 2
     return 0
+
+
+def _public_hosts():
+    """Every public hostname hosted mode answers on: LEDGERSLAB_TOWER_HOST
+    (one name or a comma-separated list, such as a custom domain) plus
+    RENDER_EXTERNAL_HOSTNAME, so the platform address keeps working while
+    a custom domain is switched on. Returned comma-joined, or None."""
+    names = []
+    for value in (os.environ.get("LEDGERSLAB_TOWER_HOST", ""),
+                  os.environ.get("RENDER_EXTERNAL_HOSTNAME", "")):
+        for part in value.split(","):
+            part = part.strip().lower()
+            if part and part not in names:
+                names.append(part)
+    return ",".join(names) or None
 
 
 def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):

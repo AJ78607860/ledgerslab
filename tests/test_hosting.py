@@ -178,3 +178,46 @@ def test_ingest_requires_signature_then_records_spend(server):
                            {"X-Ledgerslab-Signature": sign_body(SECRET, body)})
     assert status == 200 and json.loads(raw)["rows_new"] == 1
     assert Store(state).db.execute("SELECT SUM(actual_usd) FROM spend").fetchone()[0] == 0.1
+
+
+def test_public_hosts_accepts_one_name_or_a_list():
+    from runtime.tower import public_hosts
+    assert public_hosts(None) == set() and public_hosts("") == set()
+    assert public_hosts("Tower.Example.test") == {"tower.example.test"}
+    assert public_hosts(" app.example.test , ,old.onrender.com") == {
+        "app.example.test", "old.onrender.com"}
+
+
+def test_hosted_mode_answers_on_custom_domain_and_platform_host(monkeypatch):
+    from runtime.__main__ import _public_hosts
+    monkeypatch.delenv("LEDGERSLAB_TOWER_HOST", raising=False)
+    monkeypatch.delenv("RENDER_EXTERNAL_HOSTNAME", raising=False)
+    assert _public_hosts() is None
+    monkeypatch.setenv("RENDER_EXTERNAL_HOSTNAME", "old.onrender.com")
+    assert _public_hosts() == "old.onrender.com"
+    monkeypatch.setenv("LEDGERSLAB_TOWER_HOST", "App.Example.test")
+    assert _public_hosts() == "app.example.test,old.onrender.com"
+    monkeypatch.setenv("LEDGERSLAB_TOWER_HOST", "app.example.test, old.onrender.com")
+    assert _public_hosts() == "app.example.test,old.onrender.com"
+
+
+def test_unlisted_host_is_still_refused(tmp_path):
+    from runtime.tower import public_hosts
+    state = str(tmp_path / "ledger.db")
+    allowed = {"127.0.0.1", "localhost"} | public_hosts("app.example.test,old.onrender.com")
+    handler = make_handler(Tower(state, {}, None), allowed)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        for host, ok in (("app.example.test", True), ("old.onrender.com", True),
+                         ("evil.example.test", False)):
+            req = urllib.request.Request(base + "/api/overview", headers={"Host": host})
+            try:
+                with urllib.request.urlopen(req) as resp:
+                    status = resp.status
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+            assert (status != 403) is ok, (host, status)
+    finally:
+        httpd.shutdown()

@@ -896,15 +896,22 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     return Handler
 
 
+def public_hosts(value) -> set[str]:
+    """The public hostnames to accept, from one name or a comma-separated
+    list (for example a custom domain plus Render's own hostname, so both
+    work while a domain is switched over). Blank entries are ignored."""
+    if not value:
+        return set()
+    return {part.strip().lower() for part in str(value).split(",") if part.strip()}
+
+
 def serve_tower(tower, host="127.0.0.1", port=8080, centre=None, hosting=None,
                 public_host=None, jarvis=None, voice=None):
     if host not in {"127.0.0.1", "localhost"} and hosting is None:
         raise ValueError("Control Tower must listen on loopback unless hosted with sign-in")
     # Exact Host allow-list protects against DNS rebinding. Hosted mode adds
     # the public hostname (e.g. Render's RENDER_EXTERNAL_HOSTNAME).
-    allowed_hosts = {"localhost", "127.0.0.1", host.lower()}
-    if public_host:
-        allowed_hosts.add(public_host.lower())
+    allowed_hosts = {"localhost", "127.0.0.1", host.lower()} | public_hosts(public_host)
     with ThreadingHTTPServer((host, port), make_handler(tower, allowed_hosts, centre,
                                                         hosting, jarvis, voice)) as server:
         try:
@@ -926,7 +933,7 @@ def serve_setup(port, missing, public_host=None):
     """Hosted mode without its required settings: instead of exiting (and
     crash-looping), serve one static page naming the missing settings.
     No data, no APIs, no controls."""
-    allowed = {"localhost", "127.0.0.1"} | ({public_host.lower()} if public_host else set())
+    allowed = {"localhost", "127.0.0.1"} | public_hosts(public_host)
     items = "".join(f"<li><code>{re.sub(r'[^A-Z0-9_]', '', name)}</code></li>" for name in missing)
     page = SETUP_PAGE.replace("{items}", items).encode()
 
