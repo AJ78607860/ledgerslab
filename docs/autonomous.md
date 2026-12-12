@@ -191,11 +191,12 @@ cycle. Consider a larger `size:` label or `Budget: $N` for compete tasks.
 There are no standing bots. Each eligible task gets a team of three agents
 (builder, independent improver, independent verifier) for as long as the task
 runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
-up to the `parallel` ceiling: 3 teams (9 agents) by default, as the Founding
-Bible's staged rollout asks, and at most 16 teams (48 agents) when an
-administrator sets it. With nothing to do, nothing runs.
-GitHub's concurrent-job limit for the account is the outer bound (20 jobs on
-the free plan).
+up to the `parallel` ceiling. Since 12 December 2026 the default is `"auto"`
+(the founder's decision): as many teams as the queue needs, at most 100 (300
+agents), limited only by the weekly budget. A number from 1 to 100 caps it.
+With nothing to do, nothing runs. GitHub's concurrent-job limit for the
+account (20 jobs on the free plan) still applies: jobs beyond it wait their
+turn rather than fail.
 
 **Spending is per task.** Each task gets its own budget, sized to the task:
 

@@ -29,10 +29,11 @@ def test_control_falls_back_to_existing_pilot_settings():
            "LEDGERSLAB_PILOT_MODELS": "openai/a, anthropic/b,x-ai/c",
            "LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS": "503,7", "LEDGERSLAB_PILOT_KEY_LABEL": "pilot"}
     resolved = settings(env)
-    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 3,
+    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 100,
                         "models": ["openai/a", "anthropic/b", "x-ai/c"],
                         "trusted_ids": [7, 503], "key_label": "pilot"}
-    assert settings({"LEDGERSLAB": '{"parallel": 16}'})["parallel"] == 16  # only when set
+    assert settings({"LEDGERSLAB": '{"parallel": 16}'})["parallel"] == 16  # a number caps it
+    assert settings({"LEDGERSLAB": '{"parallel": "auto"}'})["parallel"] == 100  # elastic
     env["LEDGERSLAB"] = '{"on": true, "weekly_usd": 40, "parallel": 3}'
     resolved = settings(env)
     assert resolved["on"] and resolved["weekly_usd"] == 40 and resolved["parallel"] == 3
@@ -51,7 +52,7 @@ def test_switch_is_off_and_no_budget_is_invented_by_default():
 
 @pytest.mark.parametrize("raw", [
     "not json", "[]", '{"on": "yes"}', '{"weekly_usd": -1}', '{"weekly_usd": "250"}',
-    '{"parallel": 0}', '{"parallel": 99}', '{"trusted_ids": ["x"]}', '{"budget": 5}',
+    '{"parallel": 0}', '{"parallel": 101}', '{"parallel": "lots"}', '{"trusted_ids": ["x"]}', '{"budget": 5}',
     '{"models": "openai/a"}',
 ])
 def test_malformed_control_fails_closed(raw):
@@ -922,7 +923,8 @@ def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
     assert plan([], 250)["agents"] == 0                       # idle: nobody runs
     assert plan([5.0], 250)["agents"] == 3
     assert plan([15.0] * 10, 25000)["agents"] == 30
-    assert plan([15.0] * 100, 25000)["agents"] == MAX_TEAMS * 3 == 48
+    assert plan([15.0] * 100, 25000)["agents"] == MAX_TEAMS * 3 == 300
+    assert plan([15.0] * 150, 25000)["teams"] == MAX_TEAMS        # hard ceiling
     assert plan([15.0] * 100, 25000, ceiling=4)["teams"] == 4
     limited = plan([5.0, 15.0, 40.0, 5.0], 35)                # queue order is kept
     assert limited["teams"] == 2 and limited["budget_limited"] and limited["reserved_usd"] == 20
