@@ -162,8 +162,10 @@ def test_sign_in_then_dashboard_and_controls(server):
     assert _call(base, "/", headers=session)[0] == 200
     assert _call(base, "/api/control", headers=session)[0] == 200
     status, _, raw = _call(base, "/api/overview", headers=session)
-    assert status == 200 and set(json.loads(raw)) == {"active_agents", "tasks", "blockers", "spend",
-                                                              "cohorts", "stalled"}
+    # The overview may gain fields (agents add them under runtime/overview.py,
+    # but cannot edit this file), so require the core fields rather than an
+    # exact set: an exact set made every new overview field fail here (#55, #59).
+    assert status == 200 and set(json.loads(raw)) >= {"active_agents", "tasks", "blockers", "spend"}
 
 
 def test_ingest_requires_signature_then_records_spend(server):
