@@ -418,7 +418,8 @@
           const decisions = ts.filter(decision), warnings = ts.filter((t) => needsYou(t) && !decision(t));
           const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
           const security = ts.filter((t) => needsYou(t) && SECURITY.test(securityText(t)));
-          const tabs = {decisions: ["Decisions", decisions.length], warnings: ["Warnings", warnings.length], security: ["Security", security.length], signals: ["Signals", signals.length]};
+          const proposals = state.proposals || [];
+          const tabs = {decisions: ["Decisions", decisions.length], warnings: ["Warnings", warnings.length], security: ["Security", security.length], signals: ["Signals", signals.length], proposed: ["Proposed", proposals.length]};
           head.replaceChildren(h("div", {class: "chips"}, Object.entries(tabs).map(([k, [label, n]]) =>
             h("a", {class: "chip" + (k === tab ? " on" : ""), href: link("needs-you", {tab: k})}, label, h("em", {text: n})))));
           body.replaceChildren();
@@ -427,6 +428,11 @@
               h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => cancelPending()}}))));
           const note = writesNote();
           if (note && tab !== "signals") body.append(h("div", {class: "notice warn", text: note}));
+          if (tab === "proposed") {
+            body.append(h("p", {class: "muted", text: "Follow-up tasks the Control Tower suggests from what it can see. Suggestions only: nothing is created or spent until you approve one and confirm."}));
+            body.append(proposals.length ? h("div", {class: "stack"}, proposals.map(proposalCard)) : stateBox("No suggestions right now."));
+            return;
+          }
           if (tab === "signals") {
             body.append(signals.length ? h("ul", {class: "items"}, signals.map(signalItem)) : stateBox("No stalls, failed runs, bottlenecks or repeated rejections noticed."));
             return;
@@ -439,6 +445,20 @@
       };
     },
   };
+  function proposalCard(p) {
+    const card = h("article", {class: "glass decision warning"});
+    card.append(h("div", {class: "tag-info", text: "Suggested task · " + p.kind}));
+    card.append(h("h3", {text: p.title || p.issue}));
+    card.append(h("div", {class: "why", text: p.reason || "No evidence recorded."}));
+    card.append(dl([["About", p.issue], ["Budget if approved", "$10"]]));
+    const row = h("div", {class: "btn-row"});
+    if (canWrite()) {
+      row.append(h("button", {class: "btn go", type: "button", text: "Approve: create the task", title: "Opens an agent task after you confirm", on: {click: () => ask(`approve proposal ${p.kind} ${p.issue}`)}}));
+      row.append(h("button", {class: "btn", type: "button", text: "Dismiss", title: "Hides this suggestion after you confirm", on: {click: () => ask(`dismiss proposal ${p.kind} ${p.issue}`)}}));
+    }
+    card.append(row);
+    return card;
+  }
   function decisionCard(t) {
     const critical = decision(t);
     const card = h("article", {class: "glass decision" + (critical ? "" : " warning")});

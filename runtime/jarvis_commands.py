@@ -297,6 +297,43 @@ def _mission(jarvis, out, ui, repository, goal, can_write):
     return out
 
 
+PROPOSAL_BUDGET_USD = 10
+
+
+def _proposal(jarvis, state, out, propose, verb, kind, issue):
+    """Approve turns a Control Tower suggestion into an agent task (after the
+    usual confirmation); dismiss hides it. Both are audited."""
+    found = next((p for p in state.get("proposals") or []
+                  if p["kind"] == kind and p["issue"].lower() == issue.lower()), None)
+    if found is None:
+        out["reply"] = "That suggestion isn't in the current list. It may have been handled or dismissed."
+        return out
+    if verb == "dismiss":
+        return propose({"kind": "dismiss_proposal", "key": found["key"]},
+                       f"I'll dismiss the suggestion “{found['title']}” so it stops showing.")
+    repo = jarvis.writer.repository if jarvis.writer else None
+    if repo is None:
+        out["reply"] = "GitHub writes aren't configured on this host, so I can't create tasks yet."
+        return out
+    if found["issue"].split("#", 1)[0].lower() != repo.lower():
+        out["reply"] = f"I can only create tasks on {repo}; that suggestion is about another repository."
+        return out
+    title = found["title"] or f"Follow up {found['issue']}"
+    body = (f"Proposed by the Control Tower ({found['kind']}) about {found['issue']}.\n\n"
+            f"Evidence: {found['reason'] or 'none recorded'}\n\n"
+            "## Acceptance criteria\n"
+            "- State what was found and what was changed, with evidence.\n"
+            "- If the original task is too large, split it into smaller issues instead of building it.\n"
+            "- Tests pass.\n\n"
+            f"Budget: ${PROPOSAL_BUDGET_USD}\n\n"
+            "_Approved through JARVIS by the administrator._")
+    labels = ["agent-task", "ready"]
+    summary = (f"I'll open “{title}” on {repo}, labelled agent-task and ready with a "
+               f"${PROPOSAL_BUDGET_USD} budget, so the agents pick it up.")
+    return propose({"kind": "create_task", "project": "Ledger’s Lab", "title": title[:110],
+                    "body": body, "labels": labels, "proposal": found["key"]}, summary)
+
+
 def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
     context = context or {}
     raw = (text or "").strip()[:500]
@@ -352,6 +389,12 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None):
             return out
         return propose({"kind": "master_stop"}, "This engages the master kill switch: no dispatch and no model "
                        "requests on any project. Resuming needs the Control Centre and the word RESUME.")
+
+    # -- proposed follow-up tasks (suggested by the Control Tower) -----------
+    m = re.fullmatch(r"(approve|dismiss)\s+proposal\s+([a-z][a-z-]{0,39})\s+"
+                     r"([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,6})", text.strip(), re.I)
+    if m:
+        return _proposal(jarvis, state, out, propose, m.group(1).lower(), m.group(2).lower(), m.group(3))
 
     # -- missions on connected repositories (read-only planning) -------------
     if re.search(r"\b(show|open|list)\b.*\b(missions?|connections?|connected repos|repositories)\b", low):
