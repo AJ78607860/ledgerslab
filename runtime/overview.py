@@ -70,10 +70,22 @@ def _stalled(repo, tasks, workers):
     return stalled
 
 
+def _add_proposal(group, kind, issue, title, reason, number=None):
+    if issue in group:
+        return
+    if number is None and issue:
+        suffix = issue.rpartition("#")[2]
+        number = suffix if suffix.isdecimal() else None
+    group[issue] = {"kind": kind, "issue": issue,
+                    "title": f"{title} #{number}" if number is not None else None,
+                    "reason": reason}
+
+
 def build_overview(snapshot, weekly_cap_usd=None, now=None):
     now = _num(now) if _num(now) is not None else _num(snapshot.get("observed_at"))
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") if now is not None else None
     agents, blockers = [], []
+    unblock, stalled_proposals, retry_limit = {}, {}, {}
     counts = {"queued": 0, "in_progress": 0, "completed_today": 0 if today else None, "blocked": 0}
     completed = 0
     week, workers_seen, stalled = [], [], []
@@ -96,6 +108,15 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
                 counts["blocked"] += 1
                 blockers.append({"issue": task.get("key") or f"{repo}#{task.get('number')}",
                                  "reason": ", ".join(sorted(labels & BLOCKING))})
+            if task.get("state") == "open":
+                number = task.get("number")
+                issue = task.get("key") or (f"{repo}#{number}" if repo and number is not None else None)
+                if {"agent-task", "needs-human"} <= labels:
+                    _add_proposal(unblock, "unblock", issue, "Review or split",
+                                  ", ".join(sorted(labels & BLOCKING)), number)
+                if status == "failed":
+                    _add_proposal(retry_limit, "retry-limit", issue, "Rewrite or split",
+                                  "retry limit reached", number)
             if today and any(str(pr.get("merged") or "")[:10] == today for pr in task.get("prs") or ()):
                 counts["completed_today"] += 1
         completed += sum(1 for t in project.get("tasks", []) if t.get("status") == "merged")
@@ -104,9 +125,16 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
             value = _num((((d.get("usage") or {}).get("cost")) or {}).get("value"))
             if value is not None:
                 week.append(value)
+    for entry in stalled:
+        issue = entry["issue"]
+        if issue.endswith("#None"):
+            issue = None
+        _add_proposal(stalled_proposals, "stalled", issue, "Investigate stalled",
+                      {"agent": entry["agent"], "last_heartbeat_at": entry["last_heartbeat_at"]})
     week_usd = round(sum(week), 8) if week else None
     per_task = round(week_usd / completed, 8) if week_usd is not None and completed else None
     return {"active_agents": agents, "tasks": counts, "blockers": blockers,
             "spend": {"week_usd": week_usd, "weekly_cap_usd": _num(weekly_cap_usd),
                       "per_completed_task_usd": per_task},
-            "cohorts": _cohorts(workers_seen), "stalled": stalled}
+            "cohorts": _cohorts(workers_seen), "stalled": stalled,
+            "proposals": [*unblock.values(), *stalled_proposals.values(), *retry_limit.values()]}

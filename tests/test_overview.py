@@ -125,3 +125,32 @@ def test_stalled_unknown_heartbeat_is_null():
     assert out["stalled"] == [{"issue": "o/r#1", "agent": None, "last_heartbeat_at": None,
                                "status": "running"}]
     assert build_overview(_snapshot())["stalled"] == []
+    assert out["proposals"] == [{"kind": "stalled", "issue": "o/r#1", "title": "Investigate stalled #1",
+                                 "reason": {"agent": None, "last_heartbeat_at": None}}]
+
+
+def test_proposals_order_and_deduplication():
+    labels = ["agent-task", "needs-human", "hold"]
+    failed = {"number": 1, "state": "open", "status": "failed", "labels": labels}
+    running = {"key": "o/r#2", "state": "open", "status": "running", "labels": labels}
+    project = {"repository": "o/r", "tasks": [failed, running, failed, running],
+               "workers": [_run("builder", "m", "build", "o/r#2", availability="stale")]}
+    assert build_overview({"projects": [project]})["proposals"] == [
+        {"kind": "unblock", "issue": "o/r#1", "title": "Review or split #1", "reason": "hold, needs-human"},
+        {"kind": "unblock", "issue": "o/r#2", "title": "Review or split #2", "reason": "hold, needs-human"},
+        {"kind": "stalled", "issue": "o/r#2", "title": "Investigate stalled #2",
+         "reason": {"agent": "builder", "last_heartbeat_at": NOW - 60}},
+        {"kind": "retry-limit", "issue": "o/r#1", "title": "Rewrite or split #1", "reason": "retry limit reached"},
+    ]
+
+
+def test_proposals_exclude_closed_tasks_and_require_both_unblock_labels():
+    tasks = [
+        {"number": 1, "state": "closed", "status": "failed", "labels": ["agent-task", "needs-human"]},
+        {"number": 2, "state": "closed", "status": "running", "labels": ["agent-task"]},
+        {"number": 3, "state": "open", "status": "blocked", "labels": ["needs-human"]},
+        {"number": 4, "state": "open", "status": "blocked", "labels": ["agent-task", "hold"]},
+    ]
+    workers = [_run("builder", "m", "build", "o/r#2", availability="stale")]
+    assert build_overview({"projects": [{"repository": "o/r", "tasks": tasks, "workers": workers}]})["proposals"] == []
+    assert build_overview({})["proposals"] == []
