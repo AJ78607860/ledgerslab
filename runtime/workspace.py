@@ -27,6 +27,13 @@ PROTECTED_PREFIXES = (".git/", ".github/")
 AGENT_WRITABLE = (
     re.compile(r"runtime/tower_assets/[\w.-]+\.(css|png)"),  # styles and bitmaps (SVG can script)
     re.compile(r"tests/test_(tower|overview)\w*\.py"),
+    # AJ's decision (12 Dec 2026): Control Tower dashboard work on issue #8 needs
+    # these. They run in the Tower server process (overview.py) or in the
+    # signed-in /tower page (tower.js, index.html), so every agent change to them
+    # is reviewed by a human before it reaches main. JARVIS, admin and login
+    # files stay safeguards.
+    re.compile(r"runtime/overview\.py"),
+    re.compile(r"runtime/tower_assets/(tower\.js|index\.html)"),
     re.compile(r"(?:[\w.-]+/)*[\w.-]+\.md"),               # documentation
 )
 # Rules and instruction files that agents or tools read as guidance.

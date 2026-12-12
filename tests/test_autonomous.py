@@ -1001,15 +1001,16 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      # B2: the JARVIS control plane and everything run in the admin session
                      "runtime/jarvis.py", "runtime/jarvis_commands.py",
                      "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
-                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/tower.js",
-                     "runtime/tower_assets/admin.html", "runtime/tower_assets/index.html",
+                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/login.js",
+                     "runtime/tower_assets/admin.html", "runtime/tower_assets/jarvis.html",
+                     "runtime/tower_assets/login.html", "runtime/tower_assets/admin.js",
                      "runtime/tower_assets/jarvis-mark.svg",
                      "tests/test_jarvis.py", ".env", "docs/.hidden.md",
-                     # B3: the overview API runs inside the Tower server process
-                     "runtime/overview.py", "CLAUDE.md", "CONTRIBUTING.md"):
+                     "CLAUDE.md", "CONTRIBUTING.md"):
             with pytest.raises(WorkspaceError, match="safeguard"):
                 ws._path(path, write=True)
-        for path in ("runtime/tower_assets/tower.css",
+        for path in ("runtime/tower_assets/tower.css", "runtime/overview.py",
+                     "runtime/tower_assets/tower.js", "runtime/tower_assets/index.html",
                      "runtime/tower_assets/mark.png", "tests/test_overview.py",
                      "docs/guide.md", "README.md"):
             ws._path(path, write=True)                      # product features stay writable
@@ -1104,11 +1105,14 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
     # The Tower and JARVIS servers and everything served to the admin session:
-    # of the runtime, only the overview API and static styles and images are
-    # agent-writable, and the paid runtime never imports the overview API.
+    # of the runtime, only the overview API, the /tower page and its script, and
+    # static styles and images are agent-writable, and the paid runtime never
+    # imports the overview API.
     writable = sorted(str(p) for p in root.rglob("*") if p.is_file()
                       and "__pycache__" not in p.parts and not is_safeguard(str(p)))
-    assert all(p.endswith((".css", ".png", ".md")) for p in writable), writable
+    reviewed = {"runtime/overview.py", "runtime/tower_assets/tower.js",
+                "runtime/tower_assets/index.html"}
+    assert all(p.endswith((".css", ".png", ".md")) or p in reviewed for p in writable), writable
 
 
 class Finishing(Queue):
