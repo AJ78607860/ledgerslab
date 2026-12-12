@@ -404,11 +404,16 @@ RECRUIT_SHARE_OF_FAILOVER = 0.3
 
 
 def retired_pr(pr: dict, handoff: Handover, app_login: str) -> bool:
-    """A PR the runtime retired at a signed fresh start: closed unmerged, opened
-    by the App, its head at a signed recruitment base."""
-    return (pr.get("state") == "closed" and not pr.get("merged_at")
-            and (pr.get("user") or {}).get("login") == app_login
-            and (pr.get("head") or {}).get("sha") in handoff.recruit_bases)
+    """A PR the runtime retired: closed unmerged, opened by the App, and
+    either at a signed recruitment base or left over from an earlier version
+    of the task (the current signed journal never reached its head). A PR a
+    maintainer closes at the task's current head still stops the task."""
+    if not (pr.get("state") == "closed" and not pr.get("merged_at")
+            and (pr.get("user") or {}).get("login") == app_login):
+        return False
+    head = (pr.get("head") or {}).get("sha")
+    return head in handoff.recruit_bases or (handoff.head is None and handoff.stage == READY
+                                             and not any(handoff.attempts.values()))
 
 
 def recovery_path(handoff: Handover) -> str | None:

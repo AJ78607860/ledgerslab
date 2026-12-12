@@ -148,6 +148,9 @@ def test_a_pr_is_retired_only_by_the_app_at_a_signed_fresh_start():
           "head": {"sha": base}}
     assert retired_pr(pr, handoff, LOGIN)
     assert not retired_pr({**pr, "user": {"login": "maintainer"}}, handoff, LOGIN)
+    # Once the signed journal has reached a head, a closed PR at any other head
+    # is a maintainer's closure (on a fresh journal it is a leftover, below).
+    handoff.head = "d" * 40
     assert not retired_pr({**pr, "head": {"sha": "f" * 40}}, handoff, LOGIN)
     assert not retired_pr({**pr, "merged_at": "now"}, handoff, LOGIN)
     assert not retired_pr({**pr, "state": "open"}, handoff, LOGIN)
@@ -563,3 +566,27 @@ def test_a_budget_refusal_is_costed_signed_and_paused_and_resumes_at_the_same_st
     assert failure_summary([{"stage": "review:2", "failure": "BudgetRefused",
                              "budget": "the weekly budget ran out"}],
                            "anthropic", "review:2") == "the weekly budget ran out"
+
+
+def test_a_stale_closed_app_pr_does_not_block_a_fresh_task_but_a_closed_current_one_does():
+    from runtime.handover import Handover
+    from runtime.live_pilot import retired_pr
+    app = "ledger-s-lab-pilot[bot]"
+    stale = {"state": "closed", "merged_at": None, "user": {"login": app}, "head": {"sha": "a" * 40}}
+    # A fresh signed journal (the task was edited, so its digest changed): the
+    # App's old closed PR is left over and does not stop the task.
+    assert retired_pr(stale, Handover([]), app) is True
+    # A PR a person opened, or one that was merged, is never treated as retired.
+    assert retired_pr({**stale, "user": {"login": "someone"}}, Handover([]), app) is False
+    assert retired_pr({**stale, "merged_at": "2026-12-12T00:00:00Z"}, Handover([]), app) is False
+
+
+def test_a_safeguard_refusal_says_where_the_agent_may_write(tmp_path):
+    import pytest
+    from runtime.workspace import Workspace, WorkspaceError, is_safeguard
+    ws = Workspace.__new__(Workspace)
+    ws.root = tmp_path.resolve()
+    ws.governance = is_safeguard
+    ws.pilot_docs_only = False
+    with pytest.raises(WorkspaceError, match=r"tests/test_overview\*\.py"):
+        ws._path("tests/test_cohorts.py", write=True)
