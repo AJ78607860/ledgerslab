@@ -188,6 +188,11 @@ def _parse(text: str) -> tuple[dict | None, str, str]:
 # Unreadable replies (empty, cut off or malformed) retried per agent run
 # without using a step. After that, each one uses a step as before.
 MAX_FREE_RETRIES = 6
+# A model that sends this many empty replies in a row is not working this task:
+# stop the attempt so the runtime can fail over, instead of spending the task's
+# budget on blank turns.
+MAX_SILENT_REPLIES = 4
+SILENT_FAILURE = "the model kept sending empty replies"
 # Why the runtime refused a readable action, as fixed codes safe to publish.
 REFUSAL_KINDS = ("safeguard", "protected", "tests_failing", "no_changes", "missing_field",
                  "bad_value", "unknown_action", "other")
@@ -250,6 +255,7 @@ class Agent:
         tested_since_edit = False
         system = self.system(mode)
         step = 0
+        silent = 0
         # Unreadable replies are retried without using a step, a bounded
         # number of times; every model call is still charged to the task budget.
         for _ in range(self.max_steps + MAX_FREE_RETRIES):
@@ -261,6 +267,12 @@ class Agent:
             action, problem, kind_code = _parse(c.text)
             reply = c.text if c.text.strip() else "{}"
             code = "truncated" if c.truncated else kind_code
+            silent = silent + 1 if action is None and code == "empty" else 0
+            if silent >= MAX_SILENT_REPLIES:
+                out.invalid[code] = out.invalid.get(code, 0) + 1
+                out.log.append("invalid")
+                out.failure = SILENT_FAILURE
+                return out
             if action is None and out.free_retries < MAX_FREE_RETRIES:
                 # Empty, cut-off or malformed: retried without using a step, a
                 # bounded number of times. Its cost is already counted above.

@@ -435,10 +435,15 @@ def test_empty_cut_off_and_malformed_replies_are_retried_without_using_steps(rem
     ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
     try:
         # The retries are bounded: a model that never answers properly still stops.
-        model = Replies([("", False)] * 100)
+        model = Replies([("I think {oops}", False)] * 100)
         o = Agent(model, ws, "true", max_steps=3).run("build", "task")
         assert o.failure == "step limit reached" and o.steps == 3
         assert len(model.prompts) == 3 + MAX_FREE_RETRIES
+        # A model that only sends empty replies is stopped sooner still.
+        from runtime.agent import MAX_SILENT_REPLIES, SILENT_FAILURE
+        model = Replies([("", False)] * 100)
+        o = Agent(model, ws, "true", max_steps=3).run("build", "task")
+        assert o.failure == SILENT_FAILURE and len(model.prompts) == MAX_SILENT_REPLIES
     finally:
         ws.remove()
 
