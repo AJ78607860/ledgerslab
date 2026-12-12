@@ -9,7 +9,7 @@ from urllib.parse import quote
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
                       task_ref, wait_for_ci)
 from . import compete
-from .budget import BudgetPolicy
+from .budget import BudgetPolicy, BudgetRefused
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
@@ -469,12 +469,29 @@ def reply_fields(items: list[dict]) -> dict:
     return out
 
 
-def failure_summary(events: list[dict], vendor: str | None) -> str:
-    """Why a builder failed, from fixed runtime codes only (never model text)."""
-    mine = [e for e in events if e.get("vendor") == vendor and e.get("stage") == READY]
+BUDGET_REASONS = {"per-task budget exhausted": "the task budget ran out",
+                  "weekly budget exhausted": "the weekly budget ran out",
+                  "total budget exhausted": "the total budget ran out"}
+
+
+def budget_reason(exc: BaseException) -> str:
+    """A fixed reason for a budget refusal (never provider or model text)."""
+    text = str(exc)
+    if text in BUDGET_REASONS:
+        return BUDGET_REASONS[text]
+    if text.startswith("daily budget for ") and text.endswith(" exhausted"):
+        return "a provider's daily budget ran out"
+    return "the budget refused a call"
+
+
+def failure_summary(events: list[dict], vendor: str | None, stage: str = READY) -> str:
+    """Why a stage attempt failed, from fixed runtime codes only (never model text)."""
+    budget = [e["budget"] for e in events if e.get("stage") == stage
+              and e.get("failure") == "BudgetRefused" and e.get("budget")]
+    mine = [e for e in events if e.get("vendor") == vendor and e.get("stage") == stage]
     if not mine:
-        return "no signed result"
-    parts = []
+        return budget[0] if budget else "no signed result"
+    parts = list(dict.fromkeys(budget))
     reasons = sorted({str(e.get("failure")) for e in mine
                       if e.get("failure") in ("step limit reached",)})
     parts += reasons
@@ -745,6 +762,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.journal.write(runner.intent)
         settled_events, runner.settled = len(runner.events), False
         out["dispatched"] += 1
+        ledger = getattr(provider, "budget", None)
+        before = ledger.spent(task=key) if ledger is not None else 0.0
+        refused = None
         try:
             result = runner._run_stage(provider, task, Job(
                 claim.key, handoff.stage, claim.head_sha, claim.fence, claim.peer))
@@ -755,6 +775,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             store.release(claim, exc.reason)
             out["paused_by_control"] = exc.reason
             return out
+        except BudgetRefused as exc:
+            # A spending limit, not the model, ended the attempt: retrying
+            # cannot help until a maintainer raises the budget.
+            refused = budget_reason(exc)
+            runner.events.append({"stage": handoff.stage, "status": "error",
+                                  "failure": "BudgetRefused", "budget": refused})
+            result = Result(ERROR, summary="BudgetRefused")
         except Exception as exc:
             runner.events.append({"stage": handoff.stage, "status": "error", "failure": type(exc).__name__})
             result = Result(ERROR, summary=type(exc).__name__)
@@ -764,10 +791,16 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 # Sign why the attempt failed (fixed codes, never model text),
                 # so recovery and the Control Tower see it in later runs too.
                 mine = runner.events[settled_events:]
+                # A stage cut short mid-run has no agent event carrying its
+                # cost: the budget ledger still saw every call it made.
+                spent = ledger.spent(task=key) - before if ledger is not None else 0.0
                 runner.journal.write({**runner.intent, "action": "failed",
-                                      "reason": failure_summary(mine, peer.vendor),
-                                      "usd": round(sum(float(e.get("estimated_usd") or 0)
-                                                       for e in mine), 6),
+                                      "reason": failure_summary(mine, peer.vendor, handoff.stage),
+                                      "usd": round(max(spent, sum(float(e.get("estimated_usd") or 0)
+                                                                  for e in mine)), 6),
+                                      **({"budget": True} if refused else {}),
                                       **reply_fields(mine)})
+            if refused and autonomous:
+                raise AppAuthError(f"{refused} at the {MODE.get(handoff.stage, handoff.stage)} stage")
             return out
     raise AppAuthError("pilot did not reach CI within the bounded stage count")
