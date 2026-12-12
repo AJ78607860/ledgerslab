@@ -1345,13 +1345,15 @@
       reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); }
   }
-  $("ask").addEventListener("submit", (e) => { e.preventDefault(); const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
+  $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
   $("estop").addEventListener("click", () => ask("emergency stop"));
 
   // ------------------------------------------------------------------ voice
   let audio = null, recorder = null, recognition = null, audioCtx = null, analyser = null, level = 0, speaking = false;
   function ensureAudio() {
     if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); analyser = audioCtx.createAnalyser(); analyser.fftSize = 256; }
+    // Browsers start audio suspended until a click; resume on every gesture.
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     return audioCtx;
   }
   function stopSpeaking() {
@@ -1367,7 +1369,12 @@
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
         const url = URL.createObjectURL(await r.blob());
         audio = new Audio(url); speaking = true;
-        try { const ctx = ensureAudio(); const n = ctx.createMediaElementSource(audio); n.connect(analyser); analyser.connect(ctx.destination); } catch (_) { /* level falls back */ }
+        try {
+          const ctx = ensureAudio();
+          // Only route through the level meter when audio is running; a
+          // suspended context would silence the reply.
+          if (ctx.state === "running") { const n = ctx.createMediaElementSource(audio); n.connect(analyser); analyser.connect(ctx.destination); }
+        } catch (_) { /* level falls back */ }
         audio.onended = () => { speaking = false; URL.revokeObjectURL(url); };
         await audio.play();
         return;
@@ -1393,18 +1400,25 @@
         recorder.onstop = async () => {
           stream.getTracks().forEach((t) => t.stop()); listenState(false);
           const blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"}); recorder = null;
-          try { const res = await api("/api/jarvis/voice/transcribe", blob); if (res.text) ask(res.text); else say("jarvis", "I didn't catch that."); }
+          try {
+            const res = await api("/api/jarvis/voice/transcribe", blob, {timeout: 40000});
+            if (res.text) ask(res.text); else say("jarvis", "I didn't catch any words. Press the microphone and try again, a little closer.");
+          }
           catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); }
         };
         recorder.start(); listenState(true);
-        say("jarvis", "Listening… speak now. I'll stop when you pause, or press the microphone again.");
+        const metered = ctx.state === "running";
+        const listening = say("jarvis", metered ? "Listening… speak now. I'll stop when you pause, or press the microphone again."
+          : "Listening… speak now, then press the microphone again to send (I'll stop after 15 seconds).", {busy: true});
+        recorder.addEventListener("stop", () => { Object.assign(listening, {busy: false, text: "Got it, transcribing…", at: Date.now()}); renderConvo(); });
         const data = new Uint8Array(analyser.frequencyBinCount); let quiet = 0, heard = false; const began = performance.now();
         const watch = () => {
           if (!recorder) return;
           analyser.getByteTimeDomainData(data);
           const amp = Math.max(...data.map((v) => Math.abs(v - 128)));
           if (amp > 10) { heard = true; quiet = 0; } else quiet += 100;
-          if ((heard && quiet > 1400) || performance.now() - began > 30000) { recorder.stop(); return; }
+          const limit = ctx.state === "running" ? 30000 : 15000;
+          if ((heard && quiet > 1400) || performance.now() - began > limit) { recorder.stop(); return; }
           setTimeout(watch, 100);
         };
         watch();
@@ -1441,6 +1455,7 @@
     $("orb-btn").setAttribute("aria-pressed", on ? "true" : "false");
   }
   function toggleMic() {
+    try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
     if (speaking) { stopSpeaking(); return; }
     if (recorder) recorder.stop(); else if (recognition) recognition.stop();
     else startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); });
