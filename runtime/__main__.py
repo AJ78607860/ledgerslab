@@ -482,6 +482,8 @@ def pause_class(report: dict) -> str:
     error = str(report.get("error") or "")
     if "inconclusive" in error:
         return "redteam-inconclusive"
+    if error.startswith("impossible as written"):
+        return "impossible"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
     if "retry limit" in error:
@@ -500,6 +502,11 @@ def pause_advice(report: dict) -> str:
                 "passed or resolved and removing `needs-human` alone will not restart it. A "
                 "maintainer can read the red-team evidence on the PR, then close the PR to "
                 "start afresh, or narrow the issue.")
+    if kind == "impossible":
+        return ("A test the agents may not edit kept failing for builders from two vendors, "
+                "so the task cannot be finished as written and no further vendor was tried. "
+                "A maintainer can change that test or the issue in a human-reviewed PR, or "
+                "narrow the issue, then remove `needs-human`. See docs/lessons/.")
     if kind == "builders-exhausted":
         return ("A maintainer can narrow or split the issue, or raise its budget with a "
                 "`Budget: $N` line, then remove `needs-human`.")

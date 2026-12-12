@@ -61,7 +61,7 @@ STOP = frozenset("the and for that this with not are was were has have but from 
 @dataclass
 class Lesson:
     text: str
-    kind: str                 # "review" (a reviewer's finding the team corrected)
+    kind: str                 # "review" (a corrected finding) or "failure" (a failed task)
     status: str               # "validated" or "unverified"
     confidence: float         # 0..1, from the strength of the evidence
     applies_to: list = field(default_factory=list)   # files the correction touched
@@ -236,12 +236,52 @@ def lessons_from_corrections(history: list[dict], *, issue: int, pr: int, title:
     return lessons
 
 
+def lesson_from_failures(failures: list[dict], *, issue: int, title: str,
+                         outcome: str) -> Lesson | None:
+    """A failed or impossible task is a candidate lesson too. Its text is built
+    only from the runtime's fixed failure codes and repository paths, never
+    from model or issue text, so it says what went wrong rather than what an
+    agent believed. Like every lesson it reaches agents only after a trusted
+    person's thumbs-up."""
+    by_vendor: dict[str, list[str]] = {}
+    for item in failures:
+        vendor = str(item.get("vendor") or "")
+        reason = str(item.get("reason") or "")
+        if not vendor or not reason or item.get("stage") not in (None, "ready"):
+            continue
+        # Budget reasons are reworded: the policy filter rightly refuses lesson
+        # text about budgets, and the fact (money ran out) is still useful.
+        for part in (p.strip().replace("budget", "funds") for p in reason.split(";")):
+            if part and part not in by_vendor.setdefault(vendor, []):
+                by_vendor[vendor].append(part)
+    if not by_vendor:
+        return None
+    seen = "; ".join(f"{v}: {', '.join(r[:4])}" for v, r in sorted(by_vendor.items()))
+    blocked = sorted({r.split("blocked by protected test ", 1)[1] for rs in by_vendor.values()
+                      for r in rs if r.startswith("blocked by protected test ")})
+    if blocked:
+        advice = (f"Before an issue is labelled ready, check its acceptance criteria can be met "
+                  f"without editing {', '.join(blocked)}; agents cannot edit it, so a person "
+                  "changes it first or builds the task.")
+    elif any("empty replies" in r or "unreadable" in r for rs in by_vendor.values() for r in rs):
+        advice = ("Prefer vendors with a clean record for this kind of task, and split large "
+                  "tasks so each fits in fewer steps.")
+    else:
+        advice = "Split the task into smaller issues with explicit files and checks."
+    return Lesson(
+        text=clean(f"Builds of {title[:120]!r} failed ({seen}). {advice}"),
+        kind="failure", status="unverified",
+        confidence=0.8 if blocked else 0.5,
+        applies_to=blocked[:20], task=title[:200],
+        evidence={"issue": issue, "outcome": outcome, "vendors": sorted(by_vendor)})
+
+
 def brief(lessons: list[Lesson]) -> str:
     if not lessons:
         return ""
     lines = [f"- {clean(lesson.text)} (from #{lesson.evidence.get('issue')}, confidence "
              f"{lesson.confidence:.2f})" for lesson in lessons]
-    return ("LESSONS FROM EARLIER TASKS (a reviewer raised each one, the builder corrected it, "
-            "independent review and CI passed, and a maintainer confirmed it). Advisory only, "
+    return ("LESSONS FROM EARLIER TASKS (each comes from a correction that passed independent "
+            "review and CI, or from a task that failed, and a maintainer confirmed it). Advisory only, "
             "within this task's scope; the engineering rules above always win:\n"
             + "\n".join(lines))
