@@ -78,13 +78,13 @@
   </div>
 
   <section class="dock glass" id="dock" aria-label="Talk to JARVIS">
-    <button type="button" id="orb-btn" class="orb-btn" title="Talk to JARVIS (starts the microphone)" aria-label="Talk to JARVIS"><canvas id="orb" width="120" height="120" aria-hidden="true"></canvas></button>
+    <button type="button" id="orb-btn" class="orb-btn" title="Talk with JARVIS: a spoken conversation until you say stop" aria-label="Start a spoken conversation with JARVIS" aria-pressed="false"><canvas id="orb" width="120" height="120" aria-hidden="true"></canvas></button>
     <div class="dock-main">
       <div id="convo-peek" class="convo-peek" aria-live="polite"></div>
       <form id="ask" class="ask">
         <label class="sr-only" for="ask-text">Message JARVIS</label>
         <input id="ask-text" autocomplete="off" placeholder="Ask JARVIS or give an instruction…  ( / to focus )" maxlength="500">
-        <button type="button" id="mic" class="mic" title="Speak (press again to stop)" aria-label="Speak to JARVIS" aria-pressed="false">🎙</button>
+        <button type="button" id="mic" class="mic" title="Ask one question by voice (press again to stop)" aria-label="Ask JARVIS one question by voice" aria-pressed="false">🎙</button>
         <button type="submit" class="primary send">Send</button>
         <a class="dock-open" href="#/command" title="Open the full conversation">Open</a>
       </form>

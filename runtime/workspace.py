@@ -27,11 +27,30 @@ PROTECTED_PREFIXES = (".git/", ".github/")
 AGENT_WRITABLE = (
     re.compile(r"runtime/tower_assets/[\w.-]+\.(css|png)"),  # styles and bitmaps (SVG can script)
     re.compile(r"tests/test_(tower|overview)\w*\.py"),
+    # Control Tower dashboard work on issue #8 needs
+    # these. They run in the Tower server process (overview.py) or in the
+    # signed-in /tower page (tower.js, index.html), so every agent change to them
+    # is reviewed by a human before it reaches main. JARVIS, admin and login
+    # files stay safeguards.
+    re.compile(r"runtime/overview\.py"),
+    re.compile(r"runtime/tower_assets/(tower\.js|index\.html)"),
     re.compile(r"(?:[\w.-]+/)*[\w.-]+\.md"),               # documentation
 )
 # Rules and instruction files that agents or tools read as guidance.
 GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md",
                               "docs/AGENTIC_PLATFORM_VISION.md"})
+
+
+# Agent-writable files that run in the Tower server process or the signed-in
+# /tower page. An agent change to any of them is never merged automatically,
+# not even into staging (which runs live, signed in): a person approves it.
+HUMAN_REVIEWED = frozenset({"runtime/overview.py", "runtime/tower_assets/tower.js",
+                            "runtime/tower_assets/index.html"})
+
+
+def needs_human_review(paths) -> list[str]:
+    """The changed paths that a person must approve before any merge."""
+    return sorted({p for p in paths if p in HUMAN_REVIEWED})
 
 
 def is_safeguard(path: str) -> bool:

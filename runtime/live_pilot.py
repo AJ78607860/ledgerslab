@@ -10,6 +10,7 @@ from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, 
                       task_ref, wait_for_ci)
 from . import compete
 from .budget import BudgetPolicy, BudgetRefused
+from .workspace import HUMAN_REVIEWED, needs_human_review
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
@@ -323,6 +324,34 @@ class PilotRunner(TaskRunner):
                                     "vendor": lesson.evidence.get("rejected_by")})
         except (AppAuthError, KeyError, TypeError):
             self.events.append({"stage": "learn", "status": "error"})
+
+    def held_for_approval(self, task, head) -> list[str]:
+        """Changed files that run in the Tower server or the signed-in /tower
+        page: the verified PR waits for a person instead of merging itself,
+        even into staging, and the task stops in the queue until they act."""
+        files = self.gh.get(f"{self.gh.base}/pulls/{task.pr['number']}/files?per_page=100")
+        names = [f.get("filename", "") for f in files]
+        held = needs_human_review(names) if len(names) < 100 else sorted(HUMAN_REVIEWED)
+        if not held:
+            return []
+        path = f"/issues/{task.issue}/comments"
+        body = (f"Verified at `{head}`, but #{task.pr['number']} changes "
+                + ", ".join(f"`{p}`" for p in held) + ", which run in the Tower server or the "
+                "signed-in `/tower` page, so it is not merged automatically. A maintainer can "
+                f"review and merge #{task.pr['number']} into `{self.base_branch}`.\n\n"
+                f"{PAUSE_MARK} awaiting-approval -->")
+        comments = self.gh.get(f"{self.gh.base}{path}?per_page=100")
+        if not any((c.get("user") or {}).get("login") == self.app_login and c.get("body") == body
+                   for c in comments):
+            self.gh.write("POST", f"/issues/{task.issue}/labels", {"labels": ["needs-human"]})
+            self.gh.write("POST", path, {"body": body})
+            if self.reviewer:
+                try:
+                    self.gh.write("POST", f"/pulls/{task.pr['number']}/requested_reviewers",
+                                  {"reviewers": [self.reviewer]})
+                except AppAuthError:
+                    pass
+        return held
 
     def handoff_to_human(self, task, head):
         path = f"/issues/{task.pr['number']}/comments"
@@ -723,7 +752,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     gate = _gate(gh, store, key, task, project, handoff)
                 out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
-                if out["ready_for_human_approver"] and runner.staging:
+                held = (runner.held_for_approval(task, handoff.head)
+                        if out["ready_for_human_approver"] and runner.staging else [])
+                if held:
+                    out["held_for_approval"] = held
+                elif out["ready_for_human_approver"] and runner.staging:
                     runner.merge_to_staging(task, handoff.head)
                     out["merged_to_staging"] = True
                 elif out["ready_for_human_approver"]:

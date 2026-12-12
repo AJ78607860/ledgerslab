@@ -206,6 +206,7 @@
     const r = route();
     const page = PAGES[r.name] || PAGES.notfound;
     if (current && current.leave) current.leave();
+    $("map-shell").classList.remove("fullscreen");
     $("map-home").append($("map-shell"));
     const view = $("view");
     view.replaceChildren();
@@ -609,7 +610,12 @@
         if (!needState(body)) return;
         const matches = state.tasks.filter((t) => t.number === number && (!projectName || t.project === projectName));
         const t = matches[0];
-        if (!t) { body.replaceChildren(stateBox(`Task #${number} isn't in the current view of ${projectName || "any project"}. It may be closed and older than the window JARVIS reads.`, "", h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))); return; }
+        if (!t) {
+          const proj = state.projects.find((x) => x.name === projectName);
+          const gh = proj && proj.repository ? h("a", {class: "btn go", href: `https://github.com/${proj.repository}/issues/${number}`, target: "_blank", rel: "noopener", text: "Open #" + number + " on GitHub ↗"}) : null;
+          body.replaceChildren(stateBox(`Task #${number} is closed or older than the recent window JARVIS reads, so its details aren't loaded here.`, "", h("div", {class: "btn-row"}, gh, h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))));
+          return;
+        }
         const acts = h("div", {class: "btn-row"},
           h("button", {class: "btn", type: "button", text: "Explain", on: {click: () => ask(`why is #${t.number} ${t.status}?`)}}),
           h("a", {class: "btn", href: t.url, target: "_blank", rel: "noopener noreferrer", text: "Issue on GitHub ↗"}),
@@ -872,6 +878,7 @@
         if (!repo.options.length) repo.append(h("option", {value: "", text: "No connected repository"}));
         if ([...repo.options].some((o) => o.value === keep)) repo.value = keep;
         plan.disabled = m.app !== "configured" || !repo.value;
+        if (plan.disabled) status.textContent = m.app !== "configured" ? "Planning needs the Ledger’s Lab GitHub App on this host (LEDGERSLAB_APP_ID and LEDGERSLAB_APP_PRIVATE_KEY)." : "Connect a repository first.";
         list.replaceChildren(...((m.missions || []).length ? m.missions.map((x) => h("li", {}, h("a", {href: "#", on: {click: (e) => { e.preventDefault(); open(x.installation, x.id); }}},
           h("b", {text: x.repository + " "}), h("span", {class: "muted", text: x.state}), h("small", {text: "Planned " + stamp(x.created) + " · updated " + ago(x.updated)}))))
           : [h("li", {class: "empty", text: m.error ? "Unavailable." : "No missions yet."})]));
@@ -1160,12 +1167,13 @@
       const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), session = h("div");
       root.append(h("div", {class: "grid-2"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps)),
         h("div", {class: "grid-2"}, panel("Preferences", {note: "kept in this browser"}, prefsBox), panel("Session", {}, session)));
-      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); if (onChange) onChange(e); }}}),
+      const saved = h("p", {class: "muted", role: "status"});
+      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
       prefsBox.append(pref("speak", "Speak replies", "JARVIS reads its answers aloud (ElevenLabs when configured, otherwise your browser’s voice)."),
         pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
         h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
-          h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))));
+          h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))), saved);
       return {
         update() {
           if (!needState(sources)) return;
@@ -1310,10 +1318,11 @@
   function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
     Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
-    renderConvo(); speak(res.reply);
+    renderConvo(); const spoken = speak(res.reply);
     for (const d of res.ui || []) directive(d);
     if (res.subject) lastSubject = res.subject;
     if (res.proposal && current && current.update) current.update();
+    return spoken;
   }
   const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", roadmap: "memory"};
   function directive(d) {
@@ -1329,12 +1338,13 @@
     else if (d.do === "fullscreen") enterFullscreen();
   }
   let lastSubject = null;
-  async function ask(text) {
+  async function ask(text, opts = {}) {
     text = (text || "").trim();
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
     const bare = text.replace(/^jarvis[,\s]*/i, "");
+    if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Ending the conversation. Press the orb to talk again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
     const busy = say("jarvis", "Thinking", {busy: true});
@@ -1342,8 +1352,10 @@
     const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
       : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
-      reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
-    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); }
+      const spoken = reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+      // Two-way conversation: once the answer has been spoken, listen again.
+      if (opts.voice && conversation) { await spoken; if (conversation && !pending) setTimeout(() => { if (conversation) listenNow(); }, 350); }
+    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
   }
   $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
   $("estop").addEventListener("click", () => ask("emergency stop"));
@@ -1361,9 +1373,12 @@
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     speaking = false;
   }
+  // Resolves when the reply has finished playing (or at once when muted).
   async function speak(text) {
     if (!prefs.speak || !text) return;
     stopSpeaking();
+    let finished;
+    const ended = new Promise((resolve) => { finished = resolve; });
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
@@ -1375,9 +1390,10 @@
           // suspended context would silence the reply.
           if (ctx.state === "running") { const n = ctx.createMediaElementSource(audio); n.connect(analyser); analyser.connect(ctx.destination); }
         } catch (_) { /* level falls back */ }
-        audio.onended = () => { speaking = false; URL.revokeObjectURL(url); };
+        audio.onended = () => { speaking = false; URL.revokeObjectURL(url); finished(); };
+        audio.onpause = () => finished();
         await audio.play();
-        return;
+        return ended;
       } catch (_) { /* fall back to the browser voice */ }
     }
     if (!window.speechSynthesis) return;
@@ -1386,8 +1402,11 @@
     const voices = window.speechSynthesis.getVoices();
     const v = voices.find((x) => x.lang === "en-GB" && /male|daniel|arthur|george|google uk english male/i.test(x.name)) || voices.find((x) => x.lang === "en-GB");
     if (v) u.voice = v;
-    u.onstart = () => { speaking = true; }; u.onend = () => { speaking = false; };
+    u.onstart = () => { speaking = true; }; u.onend = u.onerror = () => { speaking = false; finished(); };
     window.speechSynthesis.speak(u);
+    // Some browsers never fire onend when speech is blocked; don't wait forever.
+    setTimeout(finished, Math.min(60000, 2500 + text.length * 90));
+    return ended;
   }
   async function startListening() {
     stopSpeaking();
@@ -1402,9 +1421,11 @@
           const blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"}); recorder = null;
           try {
             const res = await api("/api/jarvis/voice/transcribe", blob, {timeout: 40000});
-            if (res.text) ask(res.text); else say("jarvis", "I didn't catch any words. Press the microphone and try again, a little closer.");
+            if (res.text) ask(res.text, {voice: true});
+            else if (conversation) endConversation("I didn't hear anything, so I've stopped listening. Press the orb to talk again.");
+            else say("jarvis", "I didn't catch any words. Press the microphone and try again, a little closer.");
           }
-          catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); }
+          catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); if (conversation) endConversation(); }
         };
         recorder.start(); listenState(true);
         const metered = ctx.state === "running";
@@ -1436,9 +1457,12 @@
     let heardSomething = false, failed = false;
     const listening = say("jarvis", "Listening… speak now. Press the microphone again to stop.", {busy: true});
     const done = (text, err) => { Object.assign(listening, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
-    recognition.onresult = (e) => { heardSomething = true; done("Heard you."); ask(e.results[0][0].transcript); };
-    recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); };
-    recognition.onend = () => { listenState(false); recognition = null; if (!heardSomething && !failed) done("I didn't hear anything. Press the microphone and try again, or type instead."); };
+    recognition.onresult = (e) => { heardSomething = true; done("Heard you."); ask(e.results[0][0].transcript, {voice: true}); };
+    recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); if (conversation) endConversation(); };
+    recognition.onend = () => {
+      listenState(false); recognition = null;
+      if (!heardSomething && !failed) { if (conversation) endConversation("I didn't hear anything, so I've stopped listening. Press the orb to talk again."); else done("I didn't hear anything. Press the microphone and try again, or type instead."); }
+    };
     try { recognition.start(); listenState(true); }
     catch (err) { recognition = null; done("The microphone couldn't start: " + err.message, true); }
   }
@@ -1452,30 +1476,53 @@
   };
   function listenState(on) {
     $("mic").setAttribute("aria-pressed", on ? "true" : "false");
-    $("orb-btn").setAttribute("aria-pressed", on ? "true" : "false");
+    $("orb-btn").setAttribute("aria-pressed", on || conversation ? "true" : "false");
+  }
+  // Conversation mode (the orb): listen, answer aloud, listen again, until
+  // you press the orb, say "stop" or "goodbye", or say nothing.
+  let conversation = false;
+  function listenNow() {
+    startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); endConversation(); });
+  }
+  function endConversation(message) {
+    if (!conversation) return;
+    conversation = false;
+    if (recorder) recorder.stop(); else if (recognition) recognition.stop();
+    listenState(false);
+    if (message) say("jarvis", message);
+  }
+  function toggleConversation() {
+    try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
+    if (conversation) { stopSpeaking(); endConversation("Conversation ended."); return; }
+    stopSpeaking();
+    if (recorder || recognition) { if (recorder) recorder.stop(); else recognition.stop(); }
+    conversation = true; listenState(false);
+    say("jarvis", "Conversation on. Talk to me; after each answer I'll listen again. Say “stop” or press the orb to end.");
+    listenNow();
   }
   function toggleMic() {
     try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
+    if (conversation) { stopSpeaking(); endConversation("Conversation ended."); return; }
     if (speaking) { stopSpeaking(); return; }
     if (recorder) recorder.stop(); else if (recognition) recognition.stop();
     else startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); });
   }
   $("mic").addEventListener("click", toggleMic);
-  $("orb-btn").addEventListener("click", toggleMic);
+  $("orb-btn").addEventListener("click", toggleConversation);
   let wake = null;
   function setWake(box) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (box.checked) {
       if (!SR) { box.checked = false; say("jarvis", "Wake word needs browser speech recognition, which this browser lacks."); return; }
-      if (!window.confirm("Allow JARVIS to listen continuously for the word “Jarvis” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; return; }
+      if (!window.confirm("Allow JARVIS to listen continuously for the word “Jarvis” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; say("jarvis", "Wake word left off."); return; }
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
-        if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest); else startListening(); }
+        if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else startListening(); }
       };
       wake.onend = () => { if (wake) try { wake.start(); } catch (_) { /* restarting */ } };
       wake.start(); say("jarvis", "Listening for my name. Switch Wake word off in Settings to stop.");
-    } else if (wake) { const w = wake; wake = null; w.stop(); }
+    } else if (wake) { const w = wake; wake = null; w.stop(); say("jarvis", "Wake word off. I've stopped listening for my name."); }
   }
 
   // ------------------------------------------------------------------ orb
@@ -1525,7 +1572,7 @@
   $("full").addEventListener("click", enterFullscreen);
   document.addEventListener("keydown", (e) => {
     if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); $("ask-text").focus(); }
-    if (e.key === "Escape") { stopSpeaking(); closeNav(); }
+    if (e.key === "Escape") { stopSpeaking(); closeNav(); $("map-shell").classList.remove("fullscreen"); if (conversation) endConversation("Conversation ended."); }
   });
 
   // ------------------------------------------------------------------ boot
