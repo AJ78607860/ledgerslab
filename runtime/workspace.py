@@ -53,6 +53,13 @@ def needs_human_review(paths) -> list[str]:
     return sorted({p for p in paths if p in HUMAN_REVIEWED})
 
 
+# Told to an agent that tries a safeguard, so it can put its change (a new
+# test file too) where it is allowed instead of giving up.
+WRITABLE_HINT = ("runtime/overview.py, runtime/tower_assets/tower.js, "
+                 "runtime/tower_assets/index.html, runtime/tower_assets/*.css or *.png, "
+                 "tests/test_tower*.py, tests/test_overview*.py and Markdown documentation")
+
+
 def is_safeguard(path: str) -> bool:
     """True for a path autonomous agents may not change in this repository."""
     path = path.strip("/")
@@ -133,7 +140,8 @@ class Workspace:
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
         if write and self.governance and self.governance(relp.rstrip("/")):
-            raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it")
+            raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it. "
+                                 "You may write: " + WRITABLE_HINT)
         if write and self.pilot_docs_only and not self._pilot_path(relp):
             raise WorkspaceError("pilot writes are restricted to Markdown under docs/")
         return p
