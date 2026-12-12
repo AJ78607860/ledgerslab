@@ -445,10 +445,47 @@ async function selectTask(project, number, showOnMobile = false) {
   }
 }
 
+function cohortNotice(message) {
+  const row = elem("tr");
+  const cell = elem("td", message, "empty");
+  cell.colSpan = 9;
+  row.append(cell);
+  return row;
+}
+
+function renderCohorts(cohorts) {
+  const format = (value, formatter = String) => value == null ? "unknown" : formatter(value);
+  const rows = cohorts.map(cohort => {
+    const row = elem("tr");
+    const cells = [
+      format(cohort.agent), format(cohort.model), format(cohort.function),
+      `${format(cohort.completed_runs, integer)} / ${format(cohort.runs, integer)}`,
+      format(cohort.active_seconds, seconds), format(cohort.input_tokens, integer),
+      format(cohort.output_tokens, integer), format(cohort.cost_usd, money),
+      format(cohort.usage_reported_runs, integer),
+    ];
+    row.append(...cells.map(value => elem("td", value)));
+    return row;
+  });
+  byId("cohort-rows").replaceChildren(...(rows.length ? rows : [cohortNotice("No cohorts observed.")]));
+}
+
+async function refreshCohorts() {
+  try {
+    const response = await fetch("/api/overview", {cache: "no-store"});
+    if (!response.ok) throw new Error("overview unavailable");
+    const overview = await response.json();
+    renderCohorts(overview.cohorts);
+  } catch {
+    byId("cohort-rows").replaceChildren(cohortNotice("Cohort data unavailable."));
+  }
+}
+
 async function refresh(manual) {
   if (refreshing) return;
   refreshing = true;
   byId("refresh").disabled = true;
+  const cohortsRefresh = refreshCohorts();
   try {
     const response = await fetch("/api/snapshot", {cache: "no-store"});
     if (!response.ok) throw new Error("snapshot unavailable");
@@ -462,6 +499,7 @@ async function refresh(manual) {
     byId("load-error").hidden = false;
     byId("refresh-label").textContent = data ? `Stale · ${localTime(data.observed_at)}` : "Sources unavailable";
   } finally {
+    await cohortsRefresh;
     refreshing = false;
     byId("refresh").disabled = false;
     clearTimeout(timer);
