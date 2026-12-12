@@ -246,7 +246,10 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 
 /* ---- dock ---- */
 .dock { position: fixed; left: calc(var(--nav) + var(--gap)); right: var(--gap); bottom: 8px; height: calc(var(--dock) - 16px); display: flex; gap: 10px; align-items: center; padding: 6px 10px 6px 6px; z-index: 35; background: var(--glass-strong); }
-#orb { width: 46px; height: 46px; flex: none; }
+#orb { width: 46px; height: 46px; flex: none; display: block; }
+.orb-btn { flex: none; padding: 0; border: 0; background: none; border-radius: 50%; cursor: pointer; }
+.orb-btn:hover #orb, .orb-btn:focus-visible #orb { filter: brightness(1.08) drop-shadow(0 0 6px rgba(123, 97, 255, .55)); }
+.orb-btn[aria-pressed="true"] #orb { animation: glow 1.4s infinite; border-radius: 50%; }
 .dock-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .convo-peek { position: absolute; left: 62px; right: 12px; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 6px; align-items: flex-start; pointer-events: none; }
 .convo-peek .msg { pointer-events: auto; box-shadow: var(--shadow); background: rgba(255, 255, 255, .97); border: 1px solid var(--line); max-height: 30vh; overflow: auto; }

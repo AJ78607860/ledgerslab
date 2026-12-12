@@ -51,7 +51,7 @@ def _setup_logging():
 
 def _emit(data: dict) -> None:
     text = json.dumps(data, indent=2, sort_keys=True)
-    print(Redactor([os.environ.get(k, "") for k in SECRET_ENVS]).mask(text))
+    print(Redactor([os.environ.get(k, "") for k in SECRET_ENVS]).mask(text), flush=True)
 
 
 def _env_stop() -> bool:

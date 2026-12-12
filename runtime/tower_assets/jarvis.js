@@ -58,7 +58,14 @@
       if (body instanceof Blob) { opts.headers["Content-Type"] = body.type || "audio/webm"; opts.body = body; }
       else { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
     }
-    const r = await fetch(path, opts);
+    let r;
+    const ctl = window.AbortController ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), extra.timeout || 45000);
+    if (ctl) opts.signal = ctl.signal;
+    try { r = await fetch(path, opts); }
+    catch (err) { throw new Error(err && err.name === "AbortError" ? "the server took too long to answer" : "the network request failed (" + ((err && err.message) || "offline") + ")"); }
+    finally { if (timer) clearTimeout(timer); }
+    if (r.status === 401 && body !== undefined) throw Object.assign(new Error("your session has ended; sign in again"), {status: 401});
     if (r.status === 401 && body === undefined && !extra.soft) { window.location.assign("/login"); throw new Error("sign in"); }
     if (extra.raw) { if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status), {status: r.status}); return r; }
     const data = await r.json().catch(() => ({error: "unreadable response"}));
@@ -1324,7 +1331,7 @@
   let lastSubject = null;
   async function ask(text) {
     text = (text || "").trim();
-    if (!text) return;
+    if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
     const bare = text.replace(/^jarvis[,\s]*/i, "");
@@ -1377,7 +1384,6 @@
   }
   async function startListening() {
     stopSpeaking();
-    const mic = $("mic");
     if (state && state.voice.provider === "elevenlabs" && state.operator && window.MediaRecorder) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({audio: true});
@@ -1385,12 +1391,13 @@
         const chunks = []; recorder = new MediaRecorder(stream);
         recorder.ondataavailable = (e) => chunks.push(e.data);
         recorder.onstop = async () => {
-          stream.getTracks().forEach((t) => t.stop()); mic.setAttribute("aria-pressed", "false");
+          stream.getTracks().forEach((t) => t.stop()); listenState(false);
           const blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"}); recorder = null;
           try { const res = await api("/api/jarvis/voice/transcribe", blob); if (res.text) ask(res.text); else say("jarvis", "I didn't catch that."); }
           catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); }
         };
-        recorder.start(); mic.setAttribute("aria-pressed", "true");
+        recorder.start(); listenState(true);
+        say("jarvis", "Listening… speak now. I'll stop when you pause, or press the microphone again.");
         const data = new Uint8Array(analyser.frequencyBinCount); let quiet = 0, heard = false; const began = performance.now();
         const watch = () => {
           if (!recorder) return;
@@ -1402,19 +1409,44 @@
         };
         watch();
         return;
-      } catch (err) { say("jarvis", "Microphone unavailable: " + err.message, {err: true}); mic.setAttribute("aria-pressed", "false"); return; }
+      } catch (err) {
+        listenState(false);
+        say("jarvis", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true});
+        return;
+      }
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { say("jarvis", "This browser has no speech recognition and ElevenLabs isn't configured. Typing works."); return; }
+    if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); return; }
+    if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); return; }
     recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = false;
-    recognition.onresult = (e) => ask(e.results[0][0].transcript);
-    recognition.onend = () => { mic.setAttribute("aria-pressed", "false"); recognition = null; };
-    recognition.start(); mic.setAttribute("aria-pressed", "true");
+    let heardSomething = false, failed = false;
+    const listening = say("jarvis", "Listening… speak now. Press the microphone again to stop.", {busy: true});
+    const done = (text, err) => { Object.assign(listening, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
+    recognition.onresult = (e) => { heardSomething = true; done("Heard you."); ask(e.results[0][0].transcript); };
+    recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); };
+    recognition.onend = () => { listenState(false); recognition = null; if (!heardSomething && !failed) done("I didn't hear anything. Press the microphone and try again, or type instead."); };
+    try { recognition.start(); listenState(true); }
+    catch (err) { recognition = null; done("The microphone couldn't start: " + err.message, true); }
   }
-  $("mic").addEventListener("click", () => {
+  const MIC_ERRORS = {
+    "not-allowed": "Microphone access is blocked. Allow the microphone for this site (the icon in the address bar, and your system's privacy settings), then try again.",
+    "service-not-allowed": "This browser doesn't allow speech recognition here. Typing still works.",
+    "audio-capture": "No microphone was found. Check one is connected and selected.",
+    "network": "Your browser's speech service couldn't be reached. Typing still works.",
+    "no-speech": "I didn't hear anything. Press the microphone and try again.",
+    "aborted": "Stopped listening.",
+  };
+  function listenState(on) {
+    $("mic").setAttribute("aria-pressed", on ? "true" : "false");
+    $("orb-btn").setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  function toggleMic() {
     if (speaking) { stopSpeaking(); return; }
-    if (recorder) recorder.stop(); else if (recognition) recognition.stop(); else startListening();
-  });
+    if (recorder) recorder.stop(); else if (recognition) recognition.stop();
+    else startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); });
+  }
+  $("mic").addEventListener("click", toggleMic);
+  $("orb-btn").addEventListener("click", toggleMic);
   let wake = null;
   function setWake(box) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1495,6 +1527,8 @@
       say("jarvis", `I won't move ${task.label} onto ${agent.label}: the runtime allocates functions itself and rotates vendors so no model reviews its own work, and pinning a task to one agent isn't supported. I can prioritise it instead.`);
     },
   });
+  window.addEventListener("error", (e) => say("jarvis", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));
+  window.addEventListener("unhandledrejection", (e) => say("jarvis", "Something in this page failed: " + ((e.reason && e.reason.message) || e.reason || "unknown error") + ".", {err: true}));
   orb();
   mount();
   setInterval(renderChrome, 10000);
