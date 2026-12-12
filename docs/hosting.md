@@ -16,7 +16,11 @@ python -m runtime --state /tmp/ledger.db tower --hosted
   and expires after 12 hours. A restart signs everyone out. Repeated wrong
   passwords lock sign-in for a while.
 - **Listens on `$PORT` on all interfaces** and accepts only the public host
-  name in `LEDGERSLAB_TOWER_HOST` (or Render's `RENDER_EXTERNAL_HOSTNAME`).
+  names in `LEDGERSLAB_TOWER_HOST` (one name, or a comma-separated list such
+  as a custom domain) plus Render's `RENDER_EXTERNAL_HOSTNAME`. Both are
+  accepted together, so the platform address keeps working while a custom
+  domain such as `app.ledgerslab.ai` is switched on. Any other `Host` is
+  refused.
 - **Real run records.** At the end of every `project-dispatch` and
   `caliber-agent` run, the workflow sends that run's ledger (spend, tokens,
   worker runs, tasks, audit) to `POST /api/ingest`, signed with HMAC-SHA256
