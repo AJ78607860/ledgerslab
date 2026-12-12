@@ -445,10 +445,42 @@ async function selectTask(project, number, showOnMobile = false) {
   }
 }
 
+function renderStalled(stalled, message = "No stalled tasks observed") {
+  const rows = stalled.map(task => {
+    const row = elem("tr");
+    const issue = elem("td");
+    const key = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(task.issue ?? "");
+    if (key) issue.append(evidenceLink(task.issue, `https://github.com/${key[1]}/issues/${key[2]}`));
+    else issue.textContent = text(task.issue, "unknown");
+    row.append(issue, elem("td", text(task.agent, "unknown")),
+      elem("td", task.last_heartbeat_at == null ? "unknown" : localTime(task.last_heartbeat_at)));
+    return row;
+  });
+  if (!rows.length) {
+    const row = elem("tr");
+    const cell = elem("td", message, "empty");
+    cell.colSpan = 3;
+    row.append(cell);
+    rows.push(row);
+  }
+  byId("stalled-tasks").replaceChildren(...rows);
+}
+
+async function refreshStalled() {
+  try {
+    const response = await fetch("/api/overview", {cache: "no-store"});
+    if (!response.ok) throw new Error("overview unavailable");
+    renderStalled((await response.json()).stalled);
+  } catch {
+    renderStalled([], "Stalled task data unavailable");
+  }
+}
+
 async function refresh(manual) {
   if (refreshing) return;
   refreshing = true;
   byId("refresh").disabled = true;
+  const stalledRefresh = refreshStalled();
   try {
     const response = await fetch("/api/snapshot", {cache: "no-store"});
     if (!response.ok) throw new Error("snapshot unavailable");
@@ -462,6 +494,7 @@ async function refresh(manual) {
     byId("load-error").hidden = false;
     byId("refresh-label").textContent = data ? `Stale · ${localTime(data.observed_at)}` : "Sources unavailable";
   } finally {
+    await stalledRefresh;
     refreshing = false;
     byId("refresh").disabled = false;
     clearTimeout(timer);
