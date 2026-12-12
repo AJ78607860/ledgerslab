@@ -41,6 +41,18 @@ GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTI
                               "docs/AGENTIC_PLATFORM_VISION.md"})
 
 
+# Agent-writable files that run in the Tower server process or the signed-in
+# /tower page. An agent change to any of them is never merged automatically,
+# not even into staging (which runs live, signed in): a person approves it.
+HUMAN_REVIEWED = frozenset({"runtime/overview.py", "runtime/tower_assets/tower.js",
+                            "runtime/tower_assets/index.html"})
+
+
+def needs_human_review(paths) -> list[str]:
+    """The changed paths that a person must approve before any merge."""
+    return sorted({p for p in paths if p in HUMAN_REVIEWED})
+
+
 def is_safeguard(path: str) -> bool:
     """True for a path autonomous agents may not change in this repository."""
     path = path.strip("/")

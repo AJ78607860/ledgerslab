@@ -271,7 +271,7 @@ class StagingAPI(FakeRepoAPI):
             items = getattr(self, "reactions", {}).get(int(path.split("/")[3]), [])
             return 200, json.dumps(items[(page - 1) * 100:page * 100]).encode()
         if method == "GET" and path.startswith("/pulls/") and path.endswith("/files"):
-            return 200, json.dumps([{"filename": "docs/notes.md"}]).encode()
+            return 200, json.dumps([{"filename": f} for f in getattr(self, "pr_files", ["docs/notes.md"])]).encode()
         if method == "PATCH" and rel.startswith("/git/refs/heads/"):
             data = json.loads(body)
             git("update-ref", rel[len("/git/"):], data["sha"], cwd=self.bare)
@@ -285,6 +285,12 @@ class StagingAPI(FakeRepoAPI):
                     self.events.setdefault(pr["number"], []).append(
                         {"event": "closed", "actor": {"login": LOGIN, "type": "Bot"}})
             return 200, b"{}"
+        if method == "POST" and re.fullmatch(r"/issues/\d+/labels", rel):
+            n = int(rel.split("/")[2])
+            for name in json.loads(body)["labels"]:
+                self.issues[n]["labels"].append({"name": name})
+            self.writes.append((method, rel))
+            return 200, json.dumps(self.issues[n]["labels"]).encode()
         if method == "DELETE" and rel.startswith("/issues/") and "/labels/" in rel:
             n, name = int(rel.split("/")[2]), rel.rsplit("/", 1)[1]
             self.issues[n]["labels"] = [label for label in self.issues[n]["labels"]
@@ -352,6 +358,28 @@ def test_staging_mode_merges_verified_work_closes_the_issue_and_opens_promotion(
     promotion = api.prs[101]
     assert (promotion["head"]["ref"], promotion["base"]["ref"]) == (STAGING, "main")
     assert not promotion["merged_at"]  # production stays with a human
+
+
+def test_verified_change_to_admin_session_code_waits_for_a_person_on_staging(
+        remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    api.pr_files = ["runtime/overview.py", "tests/test_overview.py"]
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    out, _ = cycle(api, remote, monkeypatch, replace(PROJECT, base_branch=STAGING), gh)
+    assert out["held_for_approval"] == ["runtime/overview.py"], out
+    assert "merged_to_staging" not in out and not api.prs[100]["merged_at"]
+    assert api.issues[7]["state"] == "open"
+    assert ("POST", "/issues/7/labels") in api.writes
+
+
+def test_a_refused_budget_pauses_with_the_real_reason():
+    from runtime.__main__ import pause_advice, pause_class
+    report = {"error": "a spending limit refused the review:2 stage before it started; "
+                       "this task has spent $3.51 of its $5.00 budget"}
+    assert pause_class(report) == "budget"
+    assert "Budget: $N" in pause_advice(report)
 
 
 def test_the_write_client_merges_only_into_staging(remote):  # noqa: F811

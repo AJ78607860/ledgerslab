@@ -310,8 +310,10 @@ In this repository autonomous agents may write only what `AGENT_WRITABLE` in
 - the overview API (`runtime/overview.py`) and the classic `/tower` page and
   its script (`runtime/tower_assets/index.html`, `tower.js`), for the Control
   Tower dashboard work in issue #8. The overview API runs inside the Tower
-  server process and the page runs in the signed-in session, so review every
-  agent change to these closely before it reaches `main`;
+  server process and the page runs in the signed-in session, so a verified
+  agent change to any of these is never merged automatically, not even into
+  `staging` (which runs live, signed in): the runtime labels the task
+  `needs-human` and asks the maintainer to review and merge the PR;
 - the tests for those (`tests/test_tower*.py`, `tests/test_overview*.py`).
 
 Everything else is protected, including anything new or unlisted:
