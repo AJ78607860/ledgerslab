@@ -332,7 +332,7 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .group-label { font-size: 12px; font-weight: 700; fill: rgba(91, 91, 214, .5); letter-spacing: .1em; text-transform: uppercase; }
 
 /* ---- responsive ---- */
-@media (max-width: 1180px) {
+@media (max-width: 1024px) {
   :root { --nav: 72px; }
   .brand span, .nav-head, .side-nav a[data-route] span { display: none; }
   .side-nav { padding: 12px 8px; align-items: center; gap: 8px; }
