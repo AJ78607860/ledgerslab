@@ -683,3 +683,31 @@ def test_assistant_spend_is_reserved_and_recorded(tmp_path):
                            " actual_usd FROM spend").fetchone()
     assert tuple(row)[:5] == ("openrouter", "google/gemini-3.6-flash", "settled", 900, 12)
     assert row["actual_usd"] > 0
+
+
+def test_build_rate_counts_failed_attempts_and_needs_five_samples():
+    from runtime.jarvis import Jarvis, MIN_RATE_SAMPLES
+
+    def agent(passed, rejected, failed):
+        return {"id": "agent:p", "name": "OpenAI peer", "vendor": "openai", "history": [],
+                "completed": passed, "rejected": rejected,
+                "stats": {"build": {"passed": passed, "rejected": rejected, "failed": failed}}}
+    row = Jarvis._performance([agent(2, 1, 3)])["agents"][0]
+    assert row["samples"] == 6 and row["build_pass_rate"] == 0.333 and row["build_failed"] == 3
+    few = Jarvis._performance([agent(3, 0, 0)])["agents"][0]
+    assert MIN_RATE_SAMPLES == 5 and few["samples"] == 3 and few["build_pass_rate"] is None
+
+
+def test_agent_view_counts_failed_build_attempts():
+    from runtime.jarvis import Jarvis
+    j = Jarvis.__new__(Jarvis)
+    j.configured = {}
+    a = {"id": "agent:p", "peer": "peer-openai", "vendor": "openai", "projects": set(),
+         "current": None, "models": set(), "ledger_runs": [],
+         "history": [{"ts": 1, "action": "passed", "function": "build"},
+                     {"ts": 2, "action": "failed", "function": "build"},
+                     {"ts": 3, "action": "failed", "function": "build"},
+                     {"ts": 4, "action": "start", "function": "build"}]}
+    view = j._agent_view(a, 10)
+    assert view["stats"]["build"] == {"passed": 1, "failed": 2}
+    assert view["completed"] == 1 and view["rejected"] == 0

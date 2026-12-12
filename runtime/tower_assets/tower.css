@@ -94,6 +94,7 @@ td small, td .meta { color: var(--muted); display: block; margin-top: 3px; font-
 .issue:hover { color: var(--purple); text-decoration: underline; }
 .issue .issue-id { color: var(--purple); font-family: ui-monospace, monospace; font-size: 10px; margin-right: 4px; white-space: nowrap; }
 .issue small { font-weight: 500; }
+.issue .issue-blockers { display: block; color: var(--red, #b42318); font-size: 11px; margin-top: 2px; }
 .badge { background: #eef0f6; color: #555771; padding: 2px 7px; border-radius: 20px; font-size: 10px; font-weight: 650; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; }
 .badge::before { content: ""; width: 5px; height: 5px; background: currentColor; border-radius: 100%; }
 .badge.running, .badge.busy, .badge.merged, .badge.success, .badge.connected { background: #e2f5eb; color: #276b50; }

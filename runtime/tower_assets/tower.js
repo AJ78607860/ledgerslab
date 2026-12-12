@@ -120,6 +120,13 @@ function taskRow(task) {
   taskButton.type = "button";
   taskButton.append(elem("span", `#${task.number}`, "issue-id"), task.title,
     elem("small", task.project));
+  const blockers = Array.isArray(task.blockers) ? task.blockers : [];
+  if (blockers.length) {
+    const more = blockers.length > 1 ? ` +${blockers.length - 1} more` : "";
+    const note = elem("small", `Blocked: ${text(blockers[0])}${more}`, "issue-blockers");
+    note.title = blockers.map(item => text(item)).join("\n");
+    taskButton.append(note);
+  }
   taskButton.addEventListener("click", () => selectTask(task.project, task.number, true));
   const dependencies = elem("span");
   for (const dep of task.dependencies) {
