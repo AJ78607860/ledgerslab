@@ -76,7 +76,7 @@
   // ------------------------------------------------------------------ data
   let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
   let project = sessionStorage.getItem("jarvis.project") || "";
-  const prefs = Object.assign({speak: true, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
+  const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
   const savePrefs = () => localStorage.setItem("jarvis.prefs", JSON.stringify(prefs));
   const events = []; let lastSeq = 0;
 
@@ -149,7 +149,7 @@
       s._received = Date.now() / 1000;
       state = s; stateError = null;
     } catch (err) { stateError = err; }
-    renderChrome();
+    renderChrome(); renderSuggestions(); renderSpend();
     if (current && current.update) current.update();
   }
   async function loadControl(force) {
@@ -761,6 +761,55 @@
     },
   };
 
+  // ---- Learning: is the workforce getting better?
+  PAGES.learning = {
+    title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
+    mount(root) {
+      const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
+      root.append(note,
+        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Why builds failed", {}, fails),
+        panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons),
+        panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
+      const short = (w) => w.slice(5).replace("-", "/");
+      function draw() {
+        if (!needState(charts)) return;
+        const L = state.learning;
+        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); return; }
+        note.textContent = L.note;
+        charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
+          const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
+          const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
+          return h("article", {class: "glass stat"},
+            h("h3", {text: v.vendor}),
+            h("div", {class: "big", text: latest ? Math.round(latest.pass_rate * 100) + "%" : "—"}),
+            h("small", {text: latest ? `week of ${latest.week} · ${passed} of ${total} builds passed over ${L.weeks.length} weeks` : `${passed} of ${total} builds passed · too few for a weekly rate yet`}),
+            h("div", {class: "learn-chart", role: "img", "aria-label": `${v.vendor} weekly build pass rate`}, v.weeks.map((w) => w.pass_rate === null
+              ? h("div", {class: "learn-col none", title: `Week of ${w.week}: ${w.ended} ended builds, too few for a rate`})
+              : h("div", {class: "learn-col", style: `height:${Math.max(4, Math.round(w.pass_rate * 100))}%`, title: `Week of ${w.week}: ${Math.round(w.pass_rate * 100)}% (${w.passed} passed, ${w.rejected} rejected, ${w.failed} failed)`}))),
+            h("div", {class: "learn-axis"}, v.weeks.map((w) => h("span", {text: short(w.week)}))));
+        })) : stateBox("No builds recorded in the last 8 weeks."));
+        const kinds = L.failure_kinds.concat(["other"]).filter((k) => L.failures.some((w) => w[k]));
+        fails.replaceChildren(kinds.length ? h("div", {class: "table-wrap"}, h("table", {class: "data"},
+          h("thead", {}, h("tr", {}, [h("th", {text: "Reason"}), ...L.weeks.map((w) => h("th", {text: short(w)})), h("th", {text: "Total"})])),
+          h("tbody", {}, kinds.map((k) => h("tr", {}, [h("td", {text: k}), ...L.failures.map((w) => h("td", {text: w[k] || ""})),
+            h("td", {text: L.failures.reduce((n, w) => n + (w[k] || 0), 0)})]))))) : h("p", {class: "muted", text: "No failed builds in the last 8 weeks."}));
+      }
+      api("/api/jarvis/memory").then((m) => {
+        if (m.status !== "connected") { lessons.replaceChildren(h("p", {class: "muted", text: m.reason || "Lessons are unavailable on this host."})); return; }
+        const count = (pred) => m.lessons.filter(pred).length;
+        lessons.replaceChildren(
+          h("div", {class: "card-grid"},
+            h("article", {class: "glass stat"}, h("h3", {text: "Recorded"}), h("div", {class: "big", text: m.lessons.length})),
+            h("article", {class: "glass stat"}, h("h3", {text: "Confirmed by you"}), h("div", {class: "big", text: count((l) => l.status === "validated")})),
+            h("article", {class: "glass stat"}, h("h3", {text: "From failures"}), h("div", {class: "big", text: count((l) => l.kind === "failure")}))),
+          m.lessons.length ? h("ul", {class: "items"}, m.lessons.slice(0, 5).map((l) => h("li", {}, h("div", {class: "item"},
+            badge(l.kind + " · " + l.status, l.status === "validated" ? "good" : ""), h("div", {text: l.text}))))) : h("p", {class: "muted", text: "No lessons yet. They're recorded after corrected reviews and failed tasks, and reach the agents once you give them a thumbs-up."}));
+      }).catch((err) => lessons.replaceChildren(h("p", {class: "muted", text: "Lessons couldn't be loaded: " + err.message})));
+      return {update: draw};
+    },
+  };
+
   // ---- Journal
   PAGES.journal = {
     title: "Journal", sub: "Signed stage records written by the runtime",
@@ -1194,7 +1243,7 @@
       const saved = h("p", {class: "muted", role: "status"});
       const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
-      prefsBox.append(pref("speak", "Speak replies", "JARVIS reads its answers aloud (ElevenLabs when configured, otherwise your browser’s voice)."),
+      prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: JARVIS only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
         pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
         h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
           h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))), saved);
@@ -1333,7 +1382,7 @@
     const busy = say("jarvis", "Working on it", {busy: true});
     try {
       const res = await api("/api/jarvis/confirm", {token: proposal.token, reason});
-      Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message);
+      Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message, voiceTurn);
       setTimeout(refresh, 1500);
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "That didn't go through, so nothing changed. " + err.message, at: Date.now()}); renderConvo(); }
     if (current && current.update) current.update();
@@ -1342,13 +1391,13 @@
   function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
     Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
-    renderConvo(); const spoken = speak(res.reply);
+    renderConvo(); const spoken = speak(res.reply, voiceTurn);
     for (const d of res.ui || []) directive(d);
     if (res.subject) lastSubject = res.subject;
     if (res.proposal && current && current.update) current.update();
     return spoken;
   }
-  const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", roadmap: "memory"};
+  const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", learning: "learning", roadmap: "memory"};
   function directive(d) {
     if (d.do === "view") { go(link("map")); setTimeout(() => setView(d.view), 60); }
     else if (d.do === "select") {
@@ -1361,9 +1410,57 @@
     else if (d.do === "navigate") window.location.assign(d.href);
     else if (d.do === "fullscreen") enterFullscreen();
   }
+  const COMMANDS = ["brief me", "what's stuck?", "what needs me?", "status", "show the agents",
+    "how much have we spent this week?", "compare the models", "emergency stop", "help"];
+  function renderSuggestions() {
+    const list = $("ask-suggest"); if (!list || !state) return;
+    const items = [...COMMANDS];
+    for (const t of (state.tasks || []).slice(0, 30)) {
+      items.push(`why is #${t.number} ${t.status}?`);
+      if ((t.labels || []).includes("needs-human")) items.push(`let #${t.number} continue`);
+    }
+    for (const p of (state.proposals || []).slice(0, 10)) items.push(`approve proposal ${p.kind} ${p.issue}`);
+    list.replaceChildren(...[...new Set(items)].map((v) => h("option", {value: v})));
+  }
+  function renderSpend() {
+    const box = $("spend-meter"), s = state && state.spend_today; if (!box) return;
+    if (!s || (!s.voice && !s.assistant)) { box.textContent = ""; return; }
+    const parts = [];
+    if (s.voice) parts.push(`Voice today: ${s.voice.calls} of ${s.voice.limit} clips, ${s.voice.chars.toLocaleString()} characters billed` + (s.voice.cached ? `, ${s.voice.cached} replayed free` : ""));
+    if (s.assistant) parts.push(`AI answers today: ${s.assistant.calls}, $${s.assistant.usd.toFixed(3)}` + (s.assistant.cheap_calls ? ` (${s.assistant.cheap_calls} by the cheap model)` : ""));
+    box.textContent = parts.join(" · ");
+  }
+  let attached = null;
+  const TEXT_FILE = /\.(txt|log|md|csv|json|ya?ml|py|js|ts|html|css)$/i;
+  function renderAttachment() {
+    const chip = $("attach-chip"); if (!chip) return;
+    chip.hidden = !attached; chip.textContent = attached ? "📄 " + attached.name + "  ✕" : "";
+    chip.title = attached ? "Attached for JARVIS to read. Click to remove." : "";
+  }
+  async function attachFile(file) {
+    if (!file) return;
+    if (!(TEXT_FILE.test(file.name) || (file.type || "").startsWith("text/"))) { say("jarvis", "I can read text files (logs, CSV, Markdown, code). Images and PDFs aren't supported yet.", {err: true}); return; }
+    if (file.size > 512 * 1024) { say("jarvis", "That file is over 512 KB. Attach a smaller extract.", {err: true}); return; }
+    const text = await file.text();
+    attached = {name: file.name.slice(0, 100), text: text.slice(0, 8000)};
+    renderAttachment(); $("ask-text").focus();
+    say("jarvis", `Attached ${attached.name}` + (text.length > 8000 ? " (I'll read the first 8,000 characters)" : "") + ". Ask a question about it, or press Send for a summary.");
+  }
+  (() => {
+    const dock = $("dock"), input = $("attach-file"), chip = $("attach-chip");
+    if (input) input.addEventListener("change", () => { attachFile(input.files[0]); input.value = ""; });
+    if (chip) chip.addEventListener("click", () => { attached = null; renderAttachment(); });
+    if (!dock) return;
+    dock.addEventListener("dragover", (e) => { e.preventDefault(); dock.classList.add("dropping"); });
+    dock.addEventListener("dragleave", () => dock.classList.remove("dropping"));
+    dock.addEventListener("drop", (e) => { e.preventDefault(); dock.classList.remove("dropping"); attachFile(e.dataTransfer.files[0]); });
+  })();
   let lastSubject = null;
+  let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
+    voiceTurn = !!opts.voice;
+    if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
@@ -1376,7 +1473,8 @@
     const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
       : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
-      const spoken = reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+      const file = attached; attached = null; renderAttachment();
+      const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
       // Two-way conversation: once the answer has been spoken, listen again.
       if (opts.voice && conversation) { await spoken; if (conversation && !pending) setTimeout(() => { if (conversation) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
@@ -1398,8 +1496,10 @@
     speaking = false;
   }
   // Resolves when the reply has finished playing (or at once when muted).
-  async function speak(text) {
-    if (!prefs.speak || !text) return;
+  // Speech costs ElevenLabs credits, so JARVIS speaks only to answer a
+  // spoken request, unless "Read every reply aloud" is switched on.
+  async function speak(text, voice = false) {
+    if (!text || !(voice || prefs.speakAll)) return;
     stopSpeaking();
     let finished;
     const ended = new Promise((resolve) => { finished = resolve; });
@@ -1477,11 +1577,16 @@
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); return; }
     if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); return; }
-    recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = false;
+    recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = true;
     let heardSomething = false, failed = false;
     const listening = say("jarvis", "Listening… speak now. Press the microphone again to stop.", {busy: true});
     const done = (text, err) => { Object.assign(listening, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
-    recognition.onresult = (e) => { heardSomething = true; done("Heard you."); ask(e.results[0][0].transcript, {voice: true}); };
+    recognition.onresult = (e) => {
+      // Show the words live as you speak; act only on the final transcript.
+      const result = e.results[e.results.length - 1], words = result[0].transcript;
+      if (!result.isFinal) { Object.assign(listening, {text: "Hearing: “" + words + "…”"}); renderConvo(); return; }
+      heardSomething = true; done("Heard: “" + words + "”"); ask(words, {voice: true});
+    };
     recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); if (conversation) endConversation(); };
     recognition.onend = () => {
       listenState(false); recognition = null;

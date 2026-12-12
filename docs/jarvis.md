@@ -125,6 +125,7 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
 | `LEDGERSLAB_PILOT_HANDOVER_KEY` | secret | Optional. Same value as the runtime’s; journal signatures are then verified and shown as such |
 | `LEDGERSLAB_PILOT_BOT_LOGIN`, `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` | setting | Collective memory. With the handover key, JARVIS shows signed lessons from issues labelled `ll-memory`; a lesson counts as validated only after a 👍 from a trusted id. Without them the Memory page says what is missing |
 | `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act. Every call goes through the shared spend controls: it needs `LEDGERSLAB_PAID_CALLS=enabled`, stops on `LEDGERSLAB_STOP` and the Control Centre’s kill switches, must pass the model registry and budgets, and is recorded in the ledger as agent `jarvis-assistant`. A refused call never reaches OpenRouter |
+| `JARVIS_MODEL_CHEAP` | setting | Optional. A cheaper OpenRouter model tried first for free-form questions; `JARVIS_MODEL` is called only when it says it doesn't know. Same spend controls. The bar's spend meter shows today's answers, their cost and how many the cheap model handled |
 | `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
 | `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
 | `LEDGERSLAB_APP_ID`, `LEDGERSLAB_APP_PRIVATE_KEY` | setting, secret | The Ledger’s Lab GitHub App, for Missions. Without them the Missions section says the App is not configured |
@@ -154,3 +155,11 @@ The classic tables remain at `/tower`; the Control Centre stays at `/admin`.
   are not the output of a security scan.
 - The Pull requests page lists PRs linked to tasks, not every PR in the
   repository.
+
+
+## The command bar
+
+- **Suggestions as you type.** Common commands, plus `why is #N …?`, `let #N continue` and pending proposals, drawn from the live state.
+- **Files.** Drop a text file (log, CSV, Markdown, code; up to 512 KB, the first 8,000 characters are read) on the bar, or use 📎. Files go only to the read-only assistant and skip the command parser, so a file's text can never trigger an action. Images and PDFs are not supported yet.
+- **Live words.** With your browser's speech recognition, the words appear as you speak, and JARVIS acts only on the final transcript.
+- **Voice costs.** JARVIS speaks only when spoken to, unless *Read every reply aloud* is on. Repeated phrases are replayed from a cache of up to 200 recent clips at no cost. The spend meter under the bar shows today's ElevenLabs clips, billed characters and free replays.

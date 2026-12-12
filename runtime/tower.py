@@ -690,6 +690,11 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 state = jarvis.state()
                 state["operator"] = self._operator()
                 state["voice"] = voice.status() if voice else {"provider": "browser"}
+                # The spend meter: today's voice and language-model use on this host.
+                assistant = getattr(jarvis, "assistant", None)
+                state["spend_today"] = {
+                    "voice": voice.usage() if voice and voice.enabled() else None,
+                    "assistant": assistant.usage() if assistant else None}
                 return self._json(200, state)
             if parsed.path in ("/api/jarvis/events", "/api/jarvis/replay"):
                 try:
@@ -832,7 +837,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 return self._json(200, respond(jarvis, str(body.get("text") or ""), context,
                                                can_write=self._operator(),
                                                name=os.environ.get("JARVIS_OPERATOR_NAME") or None,
-                                               owner=self._caller()))
+                                               owner=self._caller(),
+                                               attachment=body.get("attachment")))
             if path == "/api/jarvis/confirm":
                 if not self._operator():
                     return self._json(401, {"error": "administrator sign-in required"})
