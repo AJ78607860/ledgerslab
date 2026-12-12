@@ -512,6 +512,10 @@ def pause_advice(report: dict) -> str:
                 "`needs-human` alone will not restart it. A maintainer can read the "
                 "rejection findings on the PR, then close the PR to start afresh, or narrow "
                 "the issue.")
+    if kind == "budget":
+        return ("Its work so far is kept and the stopped attempt is not counted. A maintainer "
+                "can raise its budget with a `Budget: $N` line (or wait for the weekly "
+                "budget to reset), then remove `needs-human` to resume at the same stage.")
     return ("A maintainer can review the branch and PR, then remove `needs-human` "
             "(or close the PR) to let it continue.")
 

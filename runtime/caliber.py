@@ -30,7 +30,7 @@ from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REDTEAM,
 from .telemetry import WORKER_RUN_ID
 from .workspace import Workspace, WorkspaceError, default_test_command
 
-SAFE_FAILURES = frozenset({"step limit reached"})
+SAFE_FAILURES = frozenset({"step limit reached", "the model kept sending empty replies"})
 TASK_LABEL = "agent-task"
 CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")

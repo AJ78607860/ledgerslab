@@ -457,3 +457,29 @@ def test_system_prompt_states_the_turn_budget_and_docs_only_scope(remote):
         assert "docs/" not in Agent(_NoModel(), ws, "true").system("verify")
     finally:
         ws.remove()
+
+
+def test_a_model_that_keeps_sending_empty_replies_is_stopped_early(remote):
+    from runtime.agent import MAX_SILENT_REPLIES, SILENT_FAILURE
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Scripted(['{"action":"list","path":"."}', ""])
+        o = Agent(model, ws, "true", max_steps=30).run("build", "task")
+        assert o.failure == SILENT_FAILURE and o.status == "failed"
+        # One real action, then the empty run: no more calls are spent on it.
+        assert len(model.prompts) == 1 + MAX_SILENT_REPLIES
+        assert o.invalid == {"empty": MAX_SILENT_REPLIES}
+    finally:
+        ws.remove()
+
+
+def test_an_occasional_empty_reply_is_retried_not_stopped(remote):
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    ws.pilot_docs_only = True
+    try:
+        model = Scripted(["", "", '{"action":"write","path":"docs/a.md","content":"# A"}', "",
+                          '{"action":"finish","summary":"Added A"}'])
+        o = Agent(model, ws, "true", max_steps=10).run("build", "task")
+        assert o.status == "finished" and o.failure is None
+    finally:
+        ws.remove()
