@@ -271,7 +271,7 @@ class StagingAPI(FakeRepoAPI):
             items = getattr(self, "reactions", {}).get(int(path.split("/")[3]), [])
             return 200, json.dumps(items[(page - 1) * 100:page * 100]).encode()
         if method == "GET" and path.startswith("/pulls/") and path.endswith("/files"):
-            return 200, json.dumps([{"filename": "docs/notes.md"}]).encode()
+            return 200, json.dumps([{"filename": f} for f in getattr(self, "pr_files", ["docs/notes.md"])]).encode()
         if method == "PATCH" and rel.startswith("/git/refs/heads/"):
             data = json.loads(body)
             git("update-ref", rel[len("/git/"):], data["sha"], cwd=self.bare)
@@ -285,6 +285,12 @@ class StagingAPI(FakeRepoAPI):
                     self.events.setdefault(pr["number"], []).append(
                         {"event": "closed", "actor": {"login": LOGIN, "type": "Bot"}})
             return 200, b"{}"
+        if method == "POST" and re.fullmatch(r"/issues/\d+/labels", rel):
+            n = int(rel.split("/")[2])
+            for name in json.loads(body)["labels"]:
+                self.issues[n]["labels"].append({"name": name})
+            self.writes.append((method, rel))
+            return 200, json.dumps(self.issues[n]["labels"]).encode()
         if method == "DELETE" and rel.startswith("/issues/") and "/labels/" in rel:
             n, name = int(rel.split("/")[2]), rel.rsplit("/", 1)[1]
             self.issues[n]["labels"] = [label for label in self.issues[n]["labels"]
@@ -352,6 +358,28 @@ def test_staging_mode_merges_verified_work_closes_the_issue_and_opens_promotion(
     promotion = api.prs[101]
     assert (promotion["head"]["ref"], promotion["base"]["ref"]) == (STAGING, "main")
     assert not promotion["merged_at"]  # production stays with a human
+
+
+def test_verified_change_to_admin_session_code_waits_for_a_person_on_staging(
+        remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    api.pr_files = ["runtime/overview.py", "tests/test_overview.py"]
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    out, _ = cycle(api, remote, monkeypatch, replace(PROJECT, base_branch=STAGING), gh)
+    assert out["held_for_approval"] == ["runtime/overview.py"], out
+    assert "merged_to_staging" not in out and not api.prs[100]["merged_at"]
+    assert api.issues[7]["state"] == "open"
+    assert ("POST", "/issues/7/labels") in api.writes
+
+
+def test_a_refused_budget_pauses_with_the_real_reason():
+    from runtime.__main__ import pause_advice, pause_class
+    report = {"error": "a spending limit refused the review:2 stage before it started; "
+                       "this task has spent $3.51 of its $5.00 budget"}
+    assert pause_class(report) == "budget"
+    assert "Budget: $N" in pause_advice(report)
 
 
 def test_the_write_client_merges_only_into_staging(remote):  # noqa: F811
@@ -1001,15 +1029,16 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      # B2: the JARVIS control plane and everything run in the admin session
                      "runtime/jarvis.py", "runtime/jarvis_commands.py",
                      "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
-                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/tower.js",
-                     "runtime/tower_assets/admin.html", "runtime/tower_assets/index.html",
+                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/login.js",
+                     "runtime/tower_assets/admin.html", "runtime/tower_assets/jarvis.html",
+                     "runtime/tower_assets/login.html", "runtime/tower_assets/admin.js",
                      "runtime/tower_assets/jarvis-mark.svg",
                      "tests/test_jarvis.py", ".env", "docs/.hidden.md",
-                     # B3: the overview API runs inside the Tower server process
-                     "runtime/overview.py", "CLAUDE.md", "CONTRIBUTING.md"):
+                     "CLAUDE.md", "CONTRIBUTING.md"):
             with pytest.raises(WorkspaceError, match="safeguard"):
                 ws._path(path, write=True)
-        for path in ("runtime/tower_assets/tower.css",
+        for path in ("runtime/tower_assets/tower.css", "runtime/overview.py",
+                     "runtime/tower_assets/tower.js", "runtime/tower_assets/index.html",
                      "runtime/tower_assets/mark.png", "tests/test_overview.py",
                      "docs/guide.md", "README.md"):
             ws._path(path, write=True)                      # product features stay writable
@@ -1104,11 +1133,14 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
     # The Tower and JARVIS servers and everything served to the admin session:
-    # of the runtime, only the overview API and static styles and images are
-    # agent-writable, and the paid runtime never imports the overview API.
+    # of the runtime, only the overview API, the /tower page and its script, and
+    # static styles and images are agent-writable, and the paid runtime never
+    # imports the overview API.
     writable = sorted(str(p) for p in root.rglob("*") if p.is_file()
                       and "__pycache__" not in p.parts and not is_safeguard(str(p)))
-    assert all(p.endswith((".css", ".png", ".md")) for p in writable), writable
+    reviewed = {"runtime/overview.py", "runtime/tower_assets/tower.js",
+                "runtime/tower_assets/index.html"}
+    assert all(p.endswith((".css", ".png", ".md")) or p in reviewed for p in writable), writable
 
 
 class Finishing(Queue):

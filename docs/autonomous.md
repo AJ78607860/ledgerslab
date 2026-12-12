@@ -299,6 +299,8 @@ task's journal on the issue:
   with a person and never checks it again. A `needs-human` label a person
   applied, or any other hold, is never removed.
 
+See [Troubleshooting stopped tasks](troubleshooting.md) for reply and refusal codes, pause states and how to resume a task.
+
 ## Safeguards agents cannot change
 
 In this repository autonomous agents may write only what `AGENT_WRITABLE` in
@@ -307,15 +309,21 @@ In this repository autonomous agents may write only what `AGENT_WRITABLE` in
 - Markdown documentation, except instruction files (`AGENTS.md`, `CLAUDE.md`,
   `GEMINI.md`, `CONTRIBUTING.md`) and the Founding Bible;
 - Control Tower styles and bitmaps (`runtime/tower_assets/*.css`, `*.png`);
+- the overview API (`runtime/overview.py`) and the classic `/tower` page and
+  its script (`runtime/tower_assets/index.html`, `tower.js`), for the Control
+  Tower dashboard work in issue #8. The overview API runs inside the Tower
+  server process and the page runs in the signed-in session, so a verified
+  agent change to any of these is never merged automatically, not even into
+  `staging` (which runs live, signed in): the runtime labels the task
+  `needs-human` and asks the maintainer to review and merge the PR;
 - the tests for those (`tests/test_tower*.py`, `tests/test_overview*.py`).
 
 Everything else is protected, including anything new or unlisted:
 
-- the runtime, including `runtime/overview.py`, which runs inside the Tower
-  server process;
+- the rest of the runtime;
 - the JARVIS and Tower servers;
-- every script, HTML page or SVG served to the admin session, since HTML and
-  SVG can carry scripts;
+- every other script, HTML page or SVG served to the admin session (JARVIS,
+  admin and sign-in pages), since HTML and SVG can carry scripts;
 - test configuration, `conftest.py` and dependency lists;
 - any Python file outside `runtime/` and `tests/`. A root `hmac.py` or
   `json.py` would otherwise shadow the standard library.
@@ -327,7 +335,7 @@ standard-library module. A test walks everything the paid runtime imports and
 every file under `runtime/`, and fails if any of it is agent-writable beyond
 that list.
 
-Tasks that need protected files, such as a change to the overview API or a
+Tasks that need protected files, such as a change to the JARVIS page or a
 new script on `/tower`, need a human-authored pull request. `README.md` stays
 writable but is given to agents as untrusted text. Protected files change only that way.
 
