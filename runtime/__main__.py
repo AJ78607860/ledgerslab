@@ -503,6 +503,10 @@ def pause_advice(report: dict) -> str:
     if kind == "builders-exhausted":
         return ("A maintainer can narrow or split the issue, or raise its budget with a "
                 "`Budget: $N` line, then remove `needs-human`.")
+    if kind == "budget":
+        return ("Its spend so far is in the signed journal. A maintainer can raise its budget "
+                "with a `Budget: $N` line in the issue, then remove `needs-human`; the stage "
+                "starts again where it stopped.")
     if kind == "reviews-exhausted":
         return ("Every review round and any recruited builder has been used, so removing "
                 "`needs-human` alone will not restart it. A maintainer can read the "
