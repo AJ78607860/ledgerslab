@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 
 from .providers import Provider
-from .workspace import Workspace, WorkspaceError
+from .workspace import Workspace, WorkspaceError, is_safeguard
 
 MAX_RESULT = 6_000
 KEEP_FULL_RESULTS = 6
@@ -93,6 +93,7 @@ class AgentOutcome:
     invalid: dict = field(default_factory=dict)  # INVALID_KINDS code -> count
     refused: dict = field(default_factory=dict)  # REFUSAL_KINDS code -> count
     free_retries: int = 0  # empty or cut-off replies retried without using a step
+    blocked_by: list = field(default_factory=list)  # protected test files that kept failing
 
 
 def parse_action(text: str) -> dict | None:
@@ -193,6 +194,19 @@ MAX_FREE_RETRIES = 6
 # budget on blank turns.
 MAX_SILENT_REPLIES = 4
 SILENT_FAILURE = "the model kept sending empty replies"
+# Tests failing in files the builder may not edit, finish after finish: the
+# task cannot be completed as written (see docs/lessons/), so stop the attempt
+# instead of spending the rest of the budget.
+BLOCKED_FAILURE = "blocked by a protected test"
+MAX_BLOCKED_FINISHES = 2
+_FAILED_FILE = re.compile(r"^(?:FAILED|ERROR) (tests/[A-Za-z0-9_./-]+\.py)(?:::|\s|$)", re.M)
+
+
+def protected_failures(test_output: str) -> list[str]:
+    """Test files named as failing in pytest's summary that agents may not edit."""
+    files = {m.group(1) for m in _FAILED_FILE.finditer(test_output or "")
+             if ".." not in m.group(1)}
+    return sorted(f for f in files if is_safeguard(f))
 # Why the runtime refused a readable action, as fixed codes safe to publish.
 REFUSAL_KINDS = ("safeguard", "protected", "tests_failing", "no_changes", "missing_field",
                  "bad_value", "unknown_action", "other")
@@ -256,6 +270,7 @@ class Agent:
         system = self.system(mode)
         step = 0
         silent = 0
+        blocked_finishes = 0
         # Unreadable replies are retried without using a step, a bounded
         # number of times; every model call is still charged to the task budget.
         for _ in range(self.max_steps + MAX_FREE_RETRIES):
@@ -345,6 +360,18 @@ class Agent:
                         ok, result = self._run_tests(mode)
                         out.tests_passed, out.test_output = ok, result
                     if not out.tests_passed and (mode == "build" or action.get("verdict") == "pass"):
+                        blocked = protected_failures(out.test_output) if mode == "build" else []
+                        if blocked:
+                            blocked_finishes += 1
+                            if blocked_finishes >= MAX_BLOCKED_FINISHES:
+                                out.blocked_by, out.failure = blocked, BLOCKED_FAILURE
+                                out.refused["tests_failing"] = out.refused.get("tests_failing", 0) + 1
+                                return out
+                            raise WorkspaceError(
+                                "tests are failing; fix them before finishing. Failing tests in "
+                                + ", ".join(blocked) + " are in files you may not edit: change "
+                                "your work so they pass, or abandon with a reason if the task "
+                                "cannot be done without editing them.\n" + out.test_output)
                         raise WorkspaceError("tests are failing; fix them before finishing:\n"
                                              + out.test_output)
                     out.summary = str(action.get("summary", ""))[:4000]
