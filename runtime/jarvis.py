@@ -61,6 +61,9 @@ WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
 # Labels JARVIS may only take off: removing needs-human is the administrator
 # letting a paused task continue. JARVIS never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
+DISMISSED_KEY = "proposals.dismissed"
+PROPOSAL_KIND = re.compile(r"[a-z][a-z-]{0,39}")
+PROPOSAL_ISSUE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,6}")
 
 
 def _safe(value, limit=300):
@@ -488,6 +491,8 @@ class Jarvis:
         state["stale"] = self._last_ok is None or now - self._last_ok > STALE_AFTER
         state["last_seq"] = self.events.last_seq()
         state["poll_error"] = self._last_error
+        dismissed = set(self.events.get(DISMISSED_KEY, []) or [])
+        state["proposals"] = [p for p in state.get("proposals") or [] if p["key"] not in dismissed]
         return state
 
     # -- model ----------------------------------------------------------------
@@ -590,7 +595,34 @@ class Jarvis:
             "capabilities": self.capabilities(),
             "ledger": snapshot.get("ledger"),
             "runs": self._runs(jobs),
+            "proposals": self._proposals(snapshot),
         }
+
+    @staticmethod
+    def _proposals(snapshot, limit=50):
+        """Follow-up tasks the Control Tower suggests (``proposals`` in the
+        overview, when that build has them). Suggestions only: nothing is
+        created until the administrator approves one and confirms."""
+        try:
+            from .overview import build_overview
+            found = build_overview(snapshot).get("proposals") or []
+        except Exception:
+            return []
+        out, seen = [], set()
+        for item in found if isinstance(found, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind, issue = str(item.get("kind") or ""), str(item.get("issue") or "")
+            if not PROPOSAL_KIND.fullmatch(kind) or not PROPOSAL_ISSUE.fullmatch(issue):
+                continue
+            key = f"{kind}:{issue}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"key": key, "kind": kind, "issue": issue,
+                        "title": str(item.get("title") or "")[:110],
+                        "reason": str(item.get("reason") or "")[:300]})
+        return out[:limit]
 
     @staticmethod
     def _runs(jobs, limit=80):
@@ -974,12 +1006,25 @@ class Jarvis:
             self._log_action(action, "done")
             return {"ok": True, "message": f"Master kill switch is on, version {result['version']}, "
                                           f"{reach}.{missions}"}
+        if kind == "dismiss_proposal":
+            dismissed = list(self.events.get(DISMISSED_KEY, []) or [])
+            if action["key"] not in dismissed:
+                dismissed = (dismissed + [action["key"]])[-500:]
+                self.events.put(DISMISSED_KEY, dismissed)
+            self._log_action(action, "done")
+            return {"ok": True, "message": "Dismissed. That suggestion won't be shown again."}
         if self.writer is None:
             raise PermissionError("GitHub writes are not configured on this host")
         number = action.get("number")
         if kind == "create_task":
             issue = self.writer.create(action["title"], action["body"], action["labels"])
             number = issue.get("number")
+            if action.get("proposal"):
+                # Approved: never offer the same suggestion again, even if the
+                # label check below fails, so a retry cannot open a duplicate.
+                dismissed = list(self.events.get(DISMISSED_KEY, []) or [])
+                if action["proposal"] not in dismissed:
+                    self.events.put(DISMISSED_KEY, (dismissed + [action["proposal"]])[-500:])
             try:
                 check = self.writer.issue(number)
                 labels = {l.get("name") for l in check.get("labels", [])}

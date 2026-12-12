@@ -711,3 +711,70 @@ def test_agent_view_counts_failed_build_attempts():
     view = j._agent_view(a, 10)
     assert view["stats"]["build"] == {"passed": 1, "failed": 2}
     assert view["completed"] == 1 and view["rejected"] == 0
+
+
+def _with_proposals(monkeypatch, proposals):
+    import runtime.overview as overview
+    real = overview.build_overview
+    monkeypatch.setattr(overview, "build_overview",
+                        lambda snap, *a, **k: {**real(snap, *a, **k), "proposals": proposals})
+
+
+def test_proposals_are_shown_sanitised_and_deduplicated(tmp_path, monkeypatch):
+    _with_proposals(monkeypatch, [
+        {"kind": "unblock", "issue": f"{REPO}#34", "title": "Review or split #34", "reason": "needs-human"},
+        {"kind": "unblock", "issue": f"{REPO}#34", "title": "duplicate", "reason": ""},
+        {"kind": "Bad Kind!", "issue": f"{REPO}#35", "title": "x"},
+        {"kind": "stalled", "issue": "not an issue"},
+        "junk"])
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    assert j.state()["proposals"] == [{"key": f"unblock:{REPO}#34", "kind": "unblock",
+                                       "issue": f"{REPO}#34", "title": "Review or split #34",
+                                       "reason": "needs-human"}]
+
+
+def test_no_proposals_when_the_overview_has_none(tmp_path):
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    assert j.state()["proposals"] == []
+
+
+def test_approving_a_proposal_creates_a_budgeted_task_after_confirmation(tmp_path, monkeypatch):
+    _with_proposals(monkeypatch, [{"kind": "unblock", "issue": f"{REPO}#34",
+                                   "title": "Review or split #34", "reason": "needs-human"}])
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    assert respond(j, f"approve proposal unblock {REPO}#34", can_write=False)["proposal"] is None
+    r = respond(j, f"approve proposal unblock {REPO}#34", can_write=True)
+    assert r["proposal"] and writer.calls == []                # nothing before confirmation
+    assert "$10" in r["reply"]
+    done = j.execute(r["proposal"]["token"])
+    assert done["ok"] and writer.calls == [("create", "Review or split #34", ("agent-task", "ready"))]
+    assert j.state()["proposals"] == []                         # approved once, never offered again
+    again = respond(j, f"approve proposal unblock {REPO}#34", can_write=True)
+    assert again["proposal"] is None and "isn't in the current list" in again["reply"]
+
+
+def test_dismissing_a_proposal_hides_it_and_survives_restart(tmp_path, monkeypatch):
+    _with_proposals(monkeypatch, [{"kind": "stalled", "issue": f"{REPO}#40", "title": "Investigate", "reason": ""}])
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, f"dismiss proposal stalled {REPO}#40", can_write=True)
+    assert j.state()["proposals"]                               # still shown until confirmed
+    assert j.execute(r["proposal"]["token"])["ok"]
+    assert j.state()["proposals"] == [] and writer.calls == []  # no GitHub write for a dismissal
+    j2, _ = make_jarvis(tmp_path)                               # same event store, new process
+    j2.poll()
+    assert j2.state()["proposals"] == []
+
+
+def test_proposal_for_another_repository_is_refused(tmp_path, monkeypatch):
+    _with_proposals(monkeypatch, [{"kind": "unblock", "issue": "other/repo#3", "title": "x", "reason": ""}])
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, "approve proposal unblock other/repo#3", can_write=True)
+    assert r["proposal"] is None and "only create tasks" in r["reply"] and writer.calls == []

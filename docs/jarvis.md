@@ -47,6 +47,15 @@ reads on its next wake. Each is proposed first and runs only after you press
 Confirm, and only when `LEDGERSLAB_JARVIS_TOKEN` is set. Pausing an agent stays
 in the Control Centre.
 
+**Suggested tasks.** The *Proposed* tab on `#/needs-you` lists follow-up
+tasks the Control Tower suggests (the `proposals` field of `/api/overview`,
+issue #94), each with its evidence. *Approve: create the task* opens an issue
+on Ledger's Lab labelled `agent-task` and `ready` with `Budget: $10`, after you
+confirm; *Dismiss* hides the suggestion. Both are recorded in the event log,
+and an approved or dismissed suggestion is not offered again. The same works
+by command: `approve proposal <kind> <owner/repo#N>` or `dismiss proposal …`.
+Nothing is created or spent without your confirmation.
+
 ## Talking to it
 
 - **The orb** starts a spoken conversation. JARVIS listens, answers on screen and aloud, then listens again. Say “stop” or “goodbye”, press the orb or press Escape to end it; saying nothing also ends it.
