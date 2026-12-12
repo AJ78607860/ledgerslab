@@ -162,7 +162,8 @@ def test_sign_in_then_dashboard_and_controls(server):
     assert _call(base, "/", headers=session)[0] == 200
     assert _call(base, "/api/control", headers=session)[0] == 200
     status, _, raw = _call(base, "/api/overview", headers=session)
-    assert status == 200 and set(json.loads(raw)) == {"active_agents", "tasks", "blockers", "spend"}
+    assert status == 200 and set(json.loads(raw)) == {"active_agents", "tasks", "blockers", "spend",
+                                                              "cohorts", "stalled"}
 
 
 def test_ingest_requires_signature_then_records_spend(server):
