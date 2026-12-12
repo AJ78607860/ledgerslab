@@ -761,6 +761,55 @@
     },
   };
 
+  // ---- Learning: is the workforce getting better?
+  PAGES.learning = {
+    title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
+    mount(root) {
+      const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
+      root.append(note,
+        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Why builds failed", {}, fails),
+        panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons),
+        panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
+      const short = (w) => w.slice(5).replace("-", "/");
+      function draw() {
+        if (!needState(charts)) return;
+        const L = state.learning;
+        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); return; }
+        note.textContent = L.note;
+        charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
+          const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
+          const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
+          return h("article", {class: "glass stat"},
+            h("h3", {text: v.vendor}),
+            h("div", {class: "big", text: latest ? Math.round(latest.pass_rate * 100) + "%" : "—"}),
+            h("small", {text: latest ? `week of ${latest.week} · ${passed} of ${total} builds passed over ${L.weeks.length} weeks` : `${passed} of ${total} builds passed · too few for a weekly rate yet`}),
+            h("div", {class: "learn-chart", role: "img", "aria-label": `${v.vendor} weekly build pass rate`}, v.weeks.map((w) => w.pass_rate === null
+              ? h("div", {class: "learn-col none", title: `Week of ${w.week}: ${w.ended} ended builds, too few for a rate`})
+              : h("div", {class: "learn-col", style: `height:${Math.max(4, Math.round(w.pass_rate * 100))}%`, title: `Week of ${w.week}: ${Math.round(w.pass_rate * 100)}% (${w.passed} passed, ${w.rejected} rejected, ${w.failed} failed)`}))),
+            h("div", {class: "learn-axis"}, v.weeks.map((w) => h("span", {text: short(w.week)}))));
+        })) : stateBox("No builds recorded in the last 8 weeks."));
+        const kinds = L.failure_kinds.concat(["other"]).filter((k) => L.failures.some((w) => w[k]));
+        fails.replaceChildren(kinds.length ? h("div", {class: "table-wrap"}, h("table", {class: "data"},
+          h("thead", {}, h("tr", {}, [h("th", {text: "Reason"}), ...L.weeks.map((w) => h("th", {text: short(w)})), h("th", {text: "Total"})])),
+          h("tbody", {}, kinds.map((k) => h("tr", {}, [h("td", {text: k}), ...L.failures.map((w) => h("td", {text: w[k] || ""})),
+            h("td", {text: L.failures.reduce((n, w) => n + (w[k] || 0), 0)})]))))) : h("p", {class: "muted", text: "No failed builds in the last 8 weeks."}));
+      }
+      api("/api/jarvis/memory").then((m) => {
+        if (m.status !== "connected") { lessons.replaceChildren(h("p", {class: "muted", text: m.reason || "Lessons are unavailable on this host."})); return; }
+        const count = (pred) => m.lessons.filter(pred).length;
+        lessons.replaceChildren(
+          h("div", {class: "card-grid"},
+            h("article", {class: "glass stat"}, h("h3", {text: "Recorded"}), h("div", {class: "big", text: m.lessons.length})),
+            h("article", {class: "glass stat"}, h("h3", {text: "Confirmed by you"}), h("div", {class: "big", text: count((l) => l.status === "validated")})),
+            h("article", {class: "glass stat"}, h("h3", {text: "From failures"}), h("div", {class: "big", text: count((l) => l.kind === "failure")}))),
+          m.lessons.length ? h("ul", {class: "items"}, m.lessons.slice(0, 5).map((l) => h("li", {}, h("div", {class: "item"},
+            badge(l.kind + " · " + l.status, l.status === "validated" ? "good" : ""), h("div", {text: l.text}))))) : h("p", {class: "muted", text: "No lessons yet. They're recorded after corrected reviews and failed tasks, and reach the agents once you give them a thumbs-up."}));
+      }).catch((err) => lessons.replaceChildren(h("p", {class: "muted", text: "Lessons couldn't be loaded: " + err.message})));
+      return {update: draw};
+    },
+  };
+
   // ---- Journal
   PAGES.journal = {
     title: "Journal", sub: "Signed stage records written by the runtime",
@@ -1348,7 +1397,7 @@
     if (res.proposal && current && current.update) current.update();
     return spoken;
   }
-  const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", roadmap: "memory"};
+  const SECTION_ROUTES = {command: "dashboard", map: "map", workforce: "agents", tasks: "tasks", replay: "replay", missions: "missions", performance: "performance", learning: "learning", roadmap: "memory"};
   function directive(d) {
     if (d.do === "view") { go(link("map")); setTimeout(() => setView(d.view), 60); }
     else if (d.do === "select") {

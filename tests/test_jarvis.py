@@ -838,3 +838,35 @@ def test_a_dropped_file_is_read_by_the_assistant_and_never_acted_on(tmp_path):
     out = respond(j, "", attachment={"name": "a.txt", "text": "x"})
     assert "language model" in out["reply"] and out["proposal"] is None
     assert respond(j, "help", attachment={"name": "a.txt", "text": "  "})["reply"] != out["reply"]
+
+
+def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
+    from runtime.jarvis import Jarvis, failure_kinds
+    now = 1_800_000_000
+    day = 86400
+    rec = lambda ts, vendor, action, reason=None: {"function": "build", "action": action, "ts": ts,
+                                                    "vendor": vendor, "reason": reason}
+    tasks = [
+        {"journal": [rec(now - 1 * day, "anthropic", "passed")] },
+        {"journal": [rec(now - 2 * day, "google", "failed", "16 unreadable replies; step limit reached"),
+                     rec(now - 2 * day + 10, "anthropic", "passed")]},
+        {"journal": [rec(now - 3 * day, "google", "failed", "blocked by protected test tests/test_hosting.py")]},
+        {"journal": [rec(now - 90 * day, "openai", "passed")]},                 # too old
+        {"journal": [{"function": "review", "action": "passed", "ts": now, "vendor": "openai"}]},
+    ] + [{"journal": [rec(now - 1 * day, "anthropic", "passed")]} for _ in range(3)]
+    out = Jarvis._learning(tasks, now)
+    assert len(out["weeks"]) == 8
+    by = {v["vendor"]: v for v in out["vendors"]}
+    assert set(by) == {"anthropic", "google"}                                 # old and review records ignored
+    anth = [w for w in by["anthropic"]["weeks"] if w["ended"]]
+    assert sum(w["passed"] for w in anth) == 5
+    assert any(w["pass_rate"] == 1.0 for w in anth) or all(w["pass_rate"] is None for w in anth)
+    goog = [w for w in by["google"]["weeks"] if w["ended"]]
+    assert sum(w["failed"] for w in goog) == 2 and all(w["pass_rate"] is None for w in goog)  # too few
+    totals = {}
+    for w in out["failures"]:
+        for k, n in w.items():
+            if k != "week":
+                totals[k] = totals.get(k, 0) + n
+    assert totals == {"empty replies": 1, "step limit": 1, "protected test": 1}
+    assert failure_kinds("something odd") == ["other"] and failure_kinds(None) == ["other"]
