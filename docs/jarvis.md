@@ -49,6 +49,14 @@ in the Control Centre.
 
 ## Talking to it
 
+- **The orb** starts a spoken conversation. JARVIS listens, answers on screen and aloud, then listens again. Say “stop” or “goodbye”, press the orb or press Escape to end it; saying nothing also ends it.
+- **The microphone** asks one question by voice.
+- **Send** (or Enter) sends what you typed. **Open** shows the whole conversation.
+- Any failure (blocked microphone permission, no microphone, speech service unreachable, nothing heard, the server not answering) is shown in the conversation.
+
+### Voice details
+
+
 Type, press the microphone, or switch on the wake word (off by default; it uses
 the browser’s speech recognition and asks first). Replies are spoken in a
 British voice: ElevenLabs when `ELEVENLABS_API_KEY` is set, otherwise the

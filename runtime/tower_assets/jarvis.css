@@ -388,3 +388,6 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 }
 
 .map-empty { position: absolute; inset: 40% 10% auto; text-align: center; color: var(--muted); font-size: 13px; pointer-events: none; }
+
+/* Full-screen fallback (no Fullscreen API): keep the talk bar usable. */
+.map-shell.fullscreen { bottom: var(--dock); z-index: 34; }
