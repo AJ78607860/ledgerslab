@@ -522,7 +522,7 @@ def failure_summary(events: list[dict], vendor: str | None, stage: str = READY) 
         return budget[0] if budget else "no signed result"
     parts = list(dict.fromkeys(budget))
     reasons = sorted({str(e.get("failure")) for e in mine
-                      if e.get("failure") in ("step limit reached",)})
+                      if e.get("failure") in ("step limit reached", "the model kept sending empty replies")})
     parts += reasons
     unreadable = sum(sum((e.get("invalid_reasons") or {}).values()) for e in mine)
     if unreadable:
