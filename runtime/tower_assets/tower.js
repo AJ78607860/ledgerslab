@@ -501,14 +501,46 @@ function renderCohorts(cohorts) {
   byId("cohort-rows").replaceChildren(...(rows.length ? rows : [cohortNotice("No cohorts observed.")]));
 }
 
+function renderProposals(proposals, message = "No proposals") {
+  const rows = proposals.map(proposal => {
+    const kind = text(proposal.kind);
+    const issue = text(proposal.issue);
+    const title = text(proposal.title, "Untitled proposal");
+    const key = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(issue);
+    const url = key ? `https://github.com/${key[1]}/issues/${key[2]}` : null;
+    const reason = proposal.reason && typeof proposal.reason === "object"
+      ? `Agent: ${text(proposal.reason.agent)}; last heartbeat: ${localTime(proposal.reason.last_heartbeat_at)}`
+      : text(proposal.reason);
+    const copy = elem("button", "Copy as issue");
+    copy.type = "button";
+    const status = elem("span");
+    status.setAttribute("role", "status");
+    copy.addEventListener("click", async () => {
+      status.textContent = "";
+      try {
+        await navigator.clipboard.writeText(`${title}\n\nKind: ${kind}\nSource issue: ${url ?? issue}\n\nReason: ${reason}`);
+        status.textContent = " Copied to clipboard.";
+      } catch {
+        status.textContent = " Could not copy to clipboard.";
+      }
+    });
+    const row = rowWith(kind, url ? evidenceLink(issue, url) : issue, title, reason, copy);
+    copy.parentNode.append(status);
+    return row;
+  });
+  byId("proposals").replaceChildren(...(rows.length ? rows : [emptyRow(5, message)]));
+}
+
 async function refreshCohorts() {
   try {
     const response = await fetch("/api/overview", {cache: "no-store"});
     if (!response.ok) throw new Error("overview unavailable");
     const overview = await response.json();
+    renderProposals(overview.proposals ?? []);
     renderCohorts(overview.cohorts);
   } catch {
     byId("cohort-rows").replaceChildren(cohortNotice("Cohort data unavailable."));
+    renderProposals([], "Proposal data unavailable.");
   }
 }
 
