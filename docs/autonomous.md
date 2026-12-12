@@ -299,7 +299,7 @@ task's journal on the issue:
   with a person and never checks it again. A `needs-human` label a person
   applied, or any other hold, is never removed.
 
-See [Troubleshooting stopped tasks](troubleshooting.md) for every stop reason, refusal code and pause state, and how to resume a task.
+See [Troubleshooting stopped tasks](troubleshooting.md) for reply and refusal codes, pause states and how to resume a task.
 
 ## Safeguards agents cannot change
 
