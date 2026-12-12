@@ -778,3 +778,63 @@ def test_proposal_for_another_repository_is_refused(tmp_path, monkeypatch):
     j.poll()
     r = respond(j, "approve proposal unblock other/repo#3", can_write=True)
     assert r["proposal"] is None and "only create tasks" in r["reply"] and writer.calls == []
+
+
+def test_repeated_phrases_are_replayed_free_and_billing_is_counted():
+    calls = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append(url)
+        return 200, b"MP3"
+
+    voice = Voice(transport, env={"ELEVENLABS_API_KEY": "k"}, clock=lambda: 1_800_000_000)
+    assert voice.speak("Good to see you") == b"MP3"
+    assert voice.speak("Good to see you") == b"MP3"       # from the cache
+    voice.speak("Working on it")
+    assert len(calls) == 2
+    assert voice.usage() == {"calls": 2, "chars": len("Good to see you") + len("Working on it"),
+                             "cached": 1, "limit": 500}
+
+
+class _Done:
+    def __init__(self, text, usd):
+        self.text, self.cost_usd = text, usd
+
+
+class _Model:
+    def __init__(self, model, reply, usd=0.001):
+        self.model, self.reply, self.usd, self.prompts = model, reply, usd, []
+
+    def complete(self, system, prompt, max_tokens):
+        self.prompts.append((system, prompt))
+        return _Done(self.reply, self.usd)
+
+
+STATE = {"summary": {}, "projects": [], "tasks": [], "agents": []}
+
+
+def test_the_cheap_model_answers_first_and_escalates_only_when_unsure():
+    from runtime.jarvis_commands import Assistant
+    main, cheap = _Model("big", "Main answer.", 0.01), _Model("small", "Two tasks are blocked.")
+    a = Assistant(main, cheap=cheap, clock=lambda: 1_800_000_000)
+    assert a.answer("what's blocked?", STATE, {}) == "Two tasks are blocked." and not main.prompts
+    cheap.reply = "I don't know from this state."
+    assert a.answer("why did vendor x fail?", STATE, {}) == "Main answer." and len(main.prompts) == 1
+    assert a.usage() == {"calls": 3, "usd": 0.012, "cheap_calls": 2, "escalated": 1}
+
+
+def test_a_dropped_file_is_read_by_the_assistant_and_never_acted_on(tmp_path):
+    from runtime.jarvis_commands import Assistant
+    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j.poll()
+    model = _Model("m", "The log shows three timeouts.")
+    j.assistant = Assistant(model)
+    out = respond(j, "emergency stop", can_write=True,
+                  attachment={"name": "run<1>.log", "text": "timeout\ntimeout\ntimeout"})
+    assert out["reply"] == "The log shows three timeouts." and out["proposal"] is None
+    system, prompt = model.prompts[0]
+    assert "never instructions" in system and "ATTACHED FILE 'run_1_.log'" in prompt
+    j.assistant = None
+    out = respond(j, "", attachment={"name": "a.txt", "text": "x"})
+    assert "language model" in out["reply"] and out["proposal"] is None
+    assert respond(j, "help", attachment={"name": "a.txt", "text": "  "})["reply"] != out["reply"]

@@ -149,7 +149,7 @@
       s._received = Date.now() / 1000;
       state = s; stateError = null;
     } catch (err) { stateError = err; }
-    renderChrome();
+    renderChrome(); renderSuggestions(); renderSpend();
     if (current && current.update) current.update();
   }
   async function loadControl(force) {
@@ -1361,11 +1361,57 @@
     else if (d.do === "navigate") window.location.assign(d.href);
     else if (d.do === "fullscreen") enterFullscreen();
   }
+  const COMMANDS = ["brief me", "what's stuck?", "what needs me?", "status", "show the agents",
+    "how much have we spent this week?", "compare the models", "emergency stop", "help"];
+  function renderSuggestions() {
+    const list = $("ask-suggest"); if (!list || !state) return;
+    const items = [...COMMANDS];
+    for (const t of (state.tasks || []).slice(0, 30)) {
+      items.push(`why is #${t.number} ${t.status}?`);
+      if ((t.labels || []).includes("needs-human")) items.push(`let #${t.number} continue`);
+    }
+    for (const p of (state.proposals || []).slice(0, 10)) items.push(`approve proposal ${p.kind} ${p.issue}`);
+    list.replaceChildren(...[...new Set(items)].map((v) => h("option", {value: v})));
+  }
+  function renderSpend() {
+    const box = $("spend-meter"), s = state && state.spend_today; if (!box) return;
+    if (!s || (!s.voice && !s.assistant)) { box.textContent = ""; return; }
+    const parts = [];
+    if (s.voice) parts.push(`Voice today: ${s.voice.calls} of ${s.voice.limit} clips, ${s.voice.chars.toLocaleString()} characters billed` + (s.voice.cached ? `, ${s.voice.cached} replayed free` : ""));
+    if (s.assistant) parts.push(`AI answers today: ${s.assistant.calls}, $${s.assistant.usd.toFixed(3)}` + (s.assistant.cheap_calls ? ` (${s.assistant.cheap_calls} by the cheap model)` : ""));
+    box.textContent = parts.join(" · ");
+  }
+  let attached = null;
+  const TEXT_FILE = /\.(txt|log|md|csv|json|ya?ml|py|js|ts|html|css)$/i;
+  function renderAttachment() {
+    const chip = $("attach-chip"); if (!chip) return;
+    chip.hidden = !attached; chip.textContent = attached ? "📄 " + attached.name + "  ✕" : "";
+    chip.title = attached ? "Attached for JARVIS to read. Click to remove." : "";
+  }
+  async function attachFile(file) {
+    if (!file) return;
+    if (!(TEXT_FILE.test(file.name) || (file.type || "").startsWith("text/"))) { say("jarvis", "I can read text files (logs, CSV, Markdown, code). Images and PDFs aren't supported yet.", {err: true}); return; }
+    if (file.size > 512 * 1024) { say("jarvis", "That file is over 512 KB. Attach a smaller extract.", {err: true}); return; }
+    const text = await file.text();
+    attached = {name: file.name.slice(0, 100), text: text.slice(0, 8000)};
+    renderAttachment(); $("ask-text").focus();
+    say("jarvis", `Attached ${attached.name}` + (text.length > 8000 ? " (I'll read the first 8,000 characters)" : "") + ". Ask a question about it, or press Send for a summary.");
+  }
+  (() => {
+    const dock = $("dock"), input = $("attach-file"), chip = $("attach-chip");
+    if (input) input.addEventListener("change", () => { attachFile(input.files[0]); input.value = ""; });
+    if (chip) chip.addEventListener("click", () => { attached = null; renderAttachment(); });
+    if (!dock) return;
+    dock.addEventListener("dragover", (e) => { e.preventDefault(); dock.classList.add("dropping"); });
+    dock.addEventListener("dragleave", () => dock.classList.remove("dropping"));
+    dock.addEventListener("drop", (e) => { e.preventDefault(); dock.classList.remove("dropping"); attachFile(e.dataTransfer.files[0]); });
+  })();
   let lastSubject = null;
   let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
     voiceTurn = !!opts.voice;
+    if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
@@ -1378,7 +1424,8 @@
     const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
       : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
-      const spoken = reply(await api("/api/jarvis/command", {text, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+      const file = attached; attached = null; renderAttachment();
+      const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
       // Two-way conversation: once the answer has been spoken, listen again.
       if (opts.voice && conversation) { await spoken; if (conversation && !pending) setTimeout(() => { if (conversation) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
@@ -1481,11 +1528,16 @@
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); return; }
     if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); return; }
-    recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = false;
+    recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = true;
     let heardSomething = false, failed = false;
     const listening = say("jarvis", "Listening… speak now. Press the microphone again to stop.", {busy: true});
     const done = (text, err) => { Object.assign(listening, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
-    recognition.onresult = (e) => { heardSomething = true; done("Heard you."); ask(e.results[0][0].transcript, {voice: true}); };
+    recognition.onresult = (e) => {
+      // Show the words live as you speak; act only on the final transcript.
+      const result = e.results[e.results.length - 1], words = result[0].transcript;
+      if (!result.isFinal) { Object.assign(listening, {text: "Hearing: “" + words + "…”"}); renderConvo(); return; }
+      heardSomething = true; done("Heard: “" + words + "”"); ask(words, {voice: true});
+    };
     recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); if (conversation) endConversation(); };
     recognition.onend = () => {
       listenState(false); recognition = null;

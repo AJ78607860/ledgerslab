@@ -83,11 +83,15 @@
       <div id="convo-peek" class="convo-peek" aria-live="polite"></div>
       <form id="ask" class="ask">
         <label class="sr-only" for="ask-text">Message JARVIS</label>
-        <input id="ask-text" autocomplete="off" placeholder="Ask JARVIS or give an instruction…  ( / to focus )" maxlength="500">
+        <input id="ask-text" autocomplete="off" list="ask-suggest" placeholder="Ask JARVIS or give an instruction…  ( / to focus, drop a file to read it )" maxlength="500">
+        <datalist id="ask-suggest"></datalist>
+        <span id="attach-chip" class="attach-chip" hidden></span>
+        <label class="attach" title="Attach a text file (log, CSV, Markdown, code) for JARVIS to read" aria-label="Attach a file for JARVIS to read">📎<input type="file" id="attach-file" accept=".txt,.log,.md,.csv,.json,.yml,.yaml,.py,.js,.ts,.html,.css,text/*" hidden></label>
         <button type="button" id="mic" class="mic" title="Ask one question by voice (press again to stop)" aria-label="Ask JARVIS one question by voice" aria-pressed="false">🎙</button>
         <button type="submit" class="primary send">Send</button>
         <a class="dock-open" href="#/command" title="Open the full conversation">Open</a>
       </form>
+      <div id="spend-meter" class="spend-meter" aria-live="off"></div>
     </div>
   </section>
 </body>
