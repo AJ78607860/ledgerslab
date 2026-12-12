@@ -214,6 +214,10 @@
     const root = h("div", {class: "page"});
     view.append(root);
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
+      // On narrower windows the menu shows icons only: keep each name as a
+      // hover tooltip and a screen-reader label so the icons stay readable.
+      const name = (a.querySelector("span") || {}).textContent;
+      if (name && !a.title) { a.title = name; a.setAttribute("aria-label", name); }
       const on = a.dataset.route === (page.nav || r.name);
       a.classList.toggle("active", on);
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");

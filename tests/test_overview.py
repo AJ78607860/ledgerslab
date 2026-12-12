@@ -48,3 +48,80 @@ def test_per_task_null_without_completions():
     snap = _snapshot()
     snap["projects"][0]["tasks"] = []
     assert build_overview(snap)["spend"]["per_completed_task_usd"] is None
+
+
+def _usage(inp=None, out=None, cost=None):
+    return {name: {"value": value, "reported": int(value is not None), "total": 1}
+            for name, value in (("input", inp), ("output", out), ("cost", cost))}
+
+
+def _run(agent, model, function, task, **extra):
+    row = {"agent_id": agent, "model": model, "function": function, "task": task,
+           "started_at": NOW - 600, "heartbeat_at": NOW - 60, "finished_at": None,
+           "availability": "busy", "active_seconds": 540, "usage": _usage()}
+    row.update(extra)
+    return row
+
+
+def test_cohorts_group_and_sum_reported_usage():
+    snap = {"observed_at": NOW, "projects": [{"repository": "o/r", "tasks": [], "workers": [
+        _run("builder", "m1", "build", "o/r#1", finished_at=NOW, active_seconds=100,
+             usage=_usage(1000, 200, 0.5)),
+        _run("builder", "m1", "build", "o/r#2", active_seconds=50, usage=_usage(500, None, 0.25)),
+        _run("reviewer", "m2", "review", "o/r#1", finished_at=NOW, active_seconds=30),
+    ]}, {"repository": "o/s", "tasks": [], "workers": [
+        _run("builder", "m1", "build", "o/s#9", finished_at=NOW, active_seconds=20,
+             usage=_usage(None, 10, None)),
+    ]}]}
+    cohorts = build_overview(snap)["cohorts"]
+    assert cohorts == [
+        {"agent": "builder", "model": "m1", "function": "build", "runs": 3, "completed_runs": 2,
+         "active_seconds": 170, "input_tokens": 1500, "output_tokens": 210, "cost_usd": 0.75,
+         "usage_reported_runs": 3},
+        {"agent": "reviewer", "model": "m2", "function": "review", "runs": 1, "completed_runs": 1,
+         "active_seconds": 30, "input_tokens": None, "output_tokens": None, "cost_usd": None,
+         "usage_reported_runs": 0},
+    ]
+
+
+def test_cohort_usage_is_null_not_zero_when_unreported():
+    snap = {"projects": [{"tasks": [], "workers": [
+        {"agent_id": "a", "model": "m", "function": "build", "task": "o/r#1"}]}]}
+    (cohort,) = build_overview(snap)["cohorts"]
+    assert cohort["runs"] == 1 and cohort["completed_runs"] == 0
+    assert cohort["active_seconds"] is None and cohort["usage_reported_runs"] == 0
+    assert cohort["input_tokens"] is None and cohort["output_tokens"] is None
+    assert cohort["cost_usd"] is None
+    assert build_overview({"projects": []})["cohorts"] == []
+
+
+def test_stalled_flags_only_running_tasks_with_a_stale_latest_run():
+    tasks = [
+        {"key": "o/r#1", "number": 1, "status": "running", "state": "open", "labels": []},
+        {"key": "o/r#2", "number": 2, "status": "in progress", "state": "open", "labels": []},
+        {"key": "o/r#3", "number": 3, "status": "running", "state": "open", "labels": []},
+        {"key": "o/r#4", "number": 4, "status": "queued", "state": "open", "labels": []},
+        {"key": "o/r#5", "number": 5, "status": "running", "state": "open", "labels": []},
+    ]
+    workers = [
+        _run("builder", "m", "build", "o/r#1", availability="stale", heartbeat_at=NOW - 3600),
+        _run("builder", "m", "build", "o/r#2"),  # healthy
+        _run("reviewer", "m", "review", "o/r#4", availability="stale"),  # not running
+        # o/r#5: an old stale run superseded by a newer healthy one
+        _run("builder", "m", "build", "o/r#5", availability="stale", started_at=NOW - 900),
+        _run("reviewer", "m", "review", "o/r#5", started_at=NOW - 120),
+    ]
+    out = build_overview({"observed_at": NOW, "projects": [
+        {"repository": "o/r", "tasks": tasks, "workers": workers}]})
+    # o/r#3 has no worker at all: unknown, so not flagged.
+    assert out["stalled"] == [{"issue": "o/r#1", "agent": "builder",
+                               "last_heartbeat_at": NOW - 3600, "status": "running"}]
+
+
+def test_stalled_unknown_heartbeat_is_null():
+    tasks = [{"key": "o/r#1", "number": 1, "status": "running", "state": "open", "labels": []}]
+    workers = [{"agent_id": None, "task": "o/r#1", "availability": "stale", "finished_at": None}]
+    out = build_overview({"projects": [{"repository": "o/r", "tasks": tasks, "workers": workers}]})
+    assert out["stalled"] == [{"issue": "o/r#1", "agent": None, "last_heartbeat_at": None,
+                               "status": "running"}]
+    assert build_overview(_snapshot())["stalled"] == []

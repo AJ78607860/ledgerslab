@@ -10,15 +10,77 @@ def _num(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+USAGE_FIELDS = (("input_tokens", "input"), ("output_tokens", "output"), ("cost_usd", "cost"))
+
+
+def _usage_value(worker, name):
+    return _num(((worker.get("usage") or {}).get(name) or {}).get("value"))
+
+
+def _cohorts(workers):
+    """One entry per (agent, model, function) from the snapshot's worker
+    runs. A usage total is null when no run in the cohort reported it."""
+    groups = {}
+    for worker in workers:
+        key = (worker.get("agent_id"), worker.get("model"), worker.get("function"))
+        entry = groups.get(key)
+        if entry is None:
+            entry = groups[key] = {
+                "agent": key[0], "model": key[1], "function": key[2], "runs": 0,
+                "completed_runs": 0, "active_seconds": None,
+                **{field: None for field, _ in USAGE_FIELDS}, "usage_reported_runs": 0}
+        entry["runs"] += 1
+        if worker.get("finished_at") is not None:
+            entry["completed_runs"] += 1
+        seconds = _num(worker.get("active_seconds"))
+        if seconds is not None:
+            entry["active_seconds"] = round((entry["active_seconds"] or 0) + seconds, 8)
+        reported = False
+        for field, name in USAGE_FIELDS:
+            value = _usage_value(worker, name)
+            if value is not None:
+                entry[field] = round((entry[field] or 0) + value, 8)
+                reported = True
+        entry["usage_reported_runs"] += reported
+    return sorted(groups.values(), key=lambda e: tuple(str(v or "") for v in (
+        e["agent"], e["model"], e["function"])))
+
+
+def _stalled(repo, tasks, workers):
+    """Open running tasks whose latest worker run has gone stale: a
+    read-only diagnosis, nothing is retried or reassigned."""
+    latest = {}
+    for worker in workers:
+        task = worker.get("task")
+        started = _num(worker.get("started_at"))
+        current = latest.get(task)
+        if current is None or (started or 0) >= (_num(current.get("started_at")) or 0):
+            latest[task] = worker
+    stalled = []
+    for task in tasks:
+        status = task.get("status")
+        if task.get("state") == "closed" or status not in ("running", "in progress"):
+            continue
+        key = task.get("key") or f"{repo}#{task.get('number')}"
+        worker = latest.get(key)
+        if worker is None or worker.get("availability") != "stale":
+            continue
+        stalled.append({"issue": key, "agent": worker.get("agent_id"),
+                        "last_heartbeat_at": _num(worker.get("heartbeat_at")), "status": status})
+    return stalled
+
+
 def build_overview(snapshot, weekly_cap_usd=None, now=None):
     now = _num(now) if _num(now) is not None else _num(snapshot.get("observed_at"))
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") if now is not None else None
     agents, blockers = [], []
     counts = {"queued": 0, "in_progress": 0, "completed_today": 0 if today else None, "blocked": 0}
     completed = 0
-    week = []
+    week, workers_seen, stalled = [], [], []
     for project in snapshot.get("projects", []):
         repo = project.get("repository") or project.get("name")
+        workers_seen.extend(project.get("workers", []))
+        stalled.extend(_stalled(repo, project.get("tasks", []), project.get("workers", [])))
         for worker in project.get("workers", []):
             if worker.get("availability") == "busy" and worker.get("finished_at") is None:
                 agents.append({"agent": worker.get("agent_id"), "model": worker.get("model"),
@@ -46,4 +108,5 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
     per_task = round(week_usd / completed, 8) if week_usd is not None and completed else None
     return {"active_agents": agents, "tasks": counts, "blockers": blockers,
             "spend": {"week_usd": week_usd, "weekly_cap_usd": _num(weekly_cap_usd),
-                      "per_completed_task_usd": per_task}}
+                      "per_completed_task_usd": per_task},
+            "cohorts": _cohorts(workers_seen), "stalled": stalled}
