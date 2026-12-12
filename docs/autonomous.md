@@ -271,6 +271,14 @@ task's journal on the issue:
   `tests_failing`, `no_changes`, `missing_field`, `bad_value`,
   `unknown_action`, `other`) and of free retries. JARVIS shows them on the
   task's journal and in the event feed.
+- **A spending limit pauses the task, it does not fail it.** When the task,
+  weekly or total budget refuses a call mid-stage, the attempt is signed as
+  `failed` with `budget: true`, a fixed reason (for example "the task budget
+  ran out") and the cost the budget ledger recorded for it, even if the stage
+  never reported one. It is not retried, because a retry cannot help. The task
+  is paused as `budget`, and the stopped attempt is not counted, so raising
+  the budget with a `Budget: $N` line and removing `needs-human` resumes the
+  same stage with the work before it kept.
 - **Failed attempts are signed.** When a stage attempt ends without a result
   (step limit, abandonment, failing tests, a runtime error), a `failed` record
   with fixed reason codes and its cost is signed. A runner that is killed

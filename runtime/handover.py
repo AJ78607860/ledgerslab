@@ -212,6 +212,13 @@ class Handover:
                 self.failures.append({"stage": stage, "vendor": event["vendor"],
                                       "reason": str(event.get("reason") or "")[:200]})
                 self.interrupted = True  # no signed result: any push is unverified
+                if event.get("budget") is True:
+                    # A spending limit stopped it, not the model: its cost is
+                    # kept, but the attempt is returned so a raised budget can
+                    # resume the stage without losing the work before it.
+                    attempts.pop()
+                    self._starts -= 1
+                    self._settled -= 1
             elif event["action"] == "released":
                 # An administrator control refused the stage before any
                 # change was pushed: the attempt is returned, not consumed.

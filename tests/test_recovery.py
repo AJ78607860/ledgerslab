@@ -487,3 +487,74 @@ def test_reply_and_refusal_reasons_are_signed_and_shown_by_jarvis(remote):  # no
     assert "function replyNote" in script and 'case "stage.failed"' in script
     for code in (*INVALID_KINDS, *REFUSAL_KINDS):
         assert f"{code}:" in script, code
+
+
+# -- a spending limit pauses the task without using an attempt -------------------------
+
+def test_a_budget_refusal_is_costed_signed_and_paused_and_resumes_at_the_same_stage(
+        remote, monkeypatch):  # noqa: F811
+    from runtime.__main__ import pause_advice, pause_class
+    from runtime.budget import BudgetRefused
+    from runtime.jarvis import decode_journal
+    from runtime.live_pilot import failure_summary
+    api, gh = _staging(remote)
+    store = Store()
+    budget = Budget(store, None, enabled=True, env={})
+    providers = team(budget)
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    scripts = {"anthropic": [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+                             tests, {"action": "finish", "summary": "Done"}],
+               "google": [tests, passed], "openai": [tests, passed]}
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], [])
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    real = PilotRunner._run_stage
+
+    def out_of_money(self, provider, task, job):
+        if job.stage == "ready":
+            return real(self, provider, task, job)
+        # One call is made and charged, then the task's budget refuses the next.
+        res = budget.reserve(provider.name, provider.model, "x" * 4000, 100, task=job.key)
+        budget.settle(res, 1000, 100)
+        raise BudgetRefused("per-task budget exhausted")
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    monkeypatch.setattr(PilotRunner, "_run_stage", out_of_money)
+    with pytest.raises(AppAuthError) as stopped:
+        for _ in range(4):
+            assert not advance().get("stage_failed")  # the build passes first
+    # No retry: the pause says it was the budget, and how to resume.
+    error = str(stopped.value)
+    assert error == "the task budget ran out at the improve stage"
+    assert pause_class({"error": error}) == "budget"
+    assert "Budget: $N" in pause_advice({"error": error})
+    records = decode_journal(api.comments[7], key=SECRET, issue=7, repo=REPO, bot=LOGIN)
+    failed = records[-1]
+    assert failed["action"] == "failed" and failed["stage"] == "review:1"
+    assert failed["reason"] == "the task budget ran out"
+    # Its cost is signed although the stage ended before reporting it.
+    from runtime.handover import Journal
+    signed = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+    assert signed[-1]["usd"] > 0 and signed[-1]["budget"] is True
+    # Replay: the stopped attempt is returned, its cost kept, the build kept.
+    handoff = Handover(signed)
+    assert handoff.stage == "review:1" and handoff.attempts["review:1"] == []
+    assert handoff.spent_usd >= signed[-1]["usd"] and handoff.head
+    # Once the budget allows it, the same stage resumes and the task merges.
+    monkeypatch.setattr(PilotRunner, "_run_stage", real)
+    out = advance()
+    while not out.get("merged_to_staging") and not out.get("stage_failed"):
+        out = advance()
+    assert out.get("merged_to_staging") is True, out
+    # Any stage, not only the build, gets a reason from fixed codes.
+    assert failure_summary([{"stage": "review:2", "failure": "BudgetRefused",
+                             "budget": "the weekly budget ran out"}],
+                           "anthropic", "review:2") == "the weekly budget ran out"
