@@ -76,7 +76,7 @@
   // ------------------------------------------------------------------ data
   let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
   let project = sessionStorage.getItem("jarvis.project") || "";
-  const prefs = Object.assign({speak: true, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
+  const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
   const savePrefs = () => localStorage.setItem("jarvis.prefs", JSON.stringify(prefs));
   const events = []; let lastSeq = 0;
 
@@ -1194,7 +1194,7 @@
       const saved = h("p", {class: "muted", role: "status"});
       const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
-      prefsBox.append(pref("speak", "Speak replies", "JARVIS reads its answers aloud (ElevenLabs when configured, otherwise your browser’s voice)."),
+      prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: JARVIS only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
         pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
         h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
           h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))), saved);
@@ -1333,7 +1333,7 @@
     const busy = say("jarvis", "Working on it", {busy: true});
     try {
       const res = await api("/api/jarvis/confirm", {token: proposal.token, reason});
-      Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message);
+      Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message, voiceTurn);
       setTimeout(refresh, 1500);
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "That didn't go through, so nothing changed. " + err.message, at: Date.now()}); renderConvo(); }
     if (current && current.update) current.update();
@@ -1342,7 +1342,7 @@
   function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
     Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
-    renderConvo(); const spoken = speak(res.reply);
+    renderConvo(); const spoken = speak(res.reply, voiceTurn);
     for (const d of res.ui || []) directive(d);
     if (res.subject) lastSubject = res.subject;
     if (res.proposal && current && current.update) current.update();
@@ -1362,8 +1362,10 @@
     else if (d.do === "fullscreen") enterFullscreen();
   }
   let lastSubject = null;
+  let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
+    voiceTurn = !!opts.voice;
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
@@ -1398,8 +1400,10 @@
     speaking = false;
   }
   // Resolves when the reply has finished playing (or at once when muted).
-  async function speak(text) {
-    if (!prefs.speak || !text) return;
+  // Speech costs ElevenLabs credits, so JARVIS speaks only to answer a
+  // spoken request, unless "Read every reply aloud" is switched on.
+  async function speak(text, voice = false) {
+    if (!text || !(voice || prefs.speakAll)) return;
     stopSpeaking();
     let finished;
     const ended = new Promise((resolve) => { finished = resolve; });
