@@ -46,6 +46,7 @@ log = logging.getLogger("ledgerslab.jarvis")
 
 API = "https://api.github.com"
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
+MIN_RATE_SAMPLES = 5  # below this a percentage misleads; show counts only
 FUNCTIONS = {"ready": "build", "review:1": "challenge", "review:2": "verify"}
 FUNCTION_LABEL = {"build": "Builder", "challenge": "Challenger", "verify": "Verifier"}
 ACTIVE_WINDOW = 55 * 60          # a stage with no outcome is "working" at most this long
@@ -614,6 +615,9 @@ class Jarvis:
         by_fn = defaultdict(Counter)
         for r in outcomes:
             by_fn[r["function"]][r["action"]] += 1
+        for r in history:  # attempts that ended without a verdict count against a rate too
+            if r["action"] == "failed" and r.get("function"):
+                by_fn[r["function"]]["failed"] += 1
         last = history[-1]["ts"] if history else max(
             [r.get("started_at") or 0 for r in a.get("ledger_runs", [])] or [0]) or None
         busy_ledger = any(r.get("availability") == "busy" for r in a.get("ledger_runs", []))
@@ -776,16 +780,21 @@ class Jarvis:
             stats = a["stats"]
             starts = sum(1 for r in a["history"] if r["action"] == "start")
             built = stats.get("build", {})
-            done = built.get("passed", 0) + built.get("rejected", 0)
+            # Every build attempt that ended counts: passed, rejected, or failed
+            # (gave up, step limit, empty replies, refused budget).
+            done = built.get("passed", 0) + built.get("rejected", 0) + built.get("failed", 0)
             vendors.append({
                 "agent": a["id"], "name": a["name"], "vendor": a["vendor"], "starts": starts,
                 "passed": a["completed"], "rejected": a["rejected"],
                 "by_function": stats,
-                "build_pass_rate": round(built.get("passed", 0) / done, 3) if done else None,
+                "build_pass_rate": (round(built.get("passed", 0) / done, 3)
+                                    if done >= MIN_RATE_SAMPLES else None),
+                "build_failed": built.get("failed", 0),
                 "samples": done,
             })
         return {"agents": vendors, "note": "Counts are journal records observed by this dashboard;"
-                " rates are shown only where there is at least one sample."}
+                f" a build rate counts failed and abandoned attempts and is shown only from"
+                f" {MIN_RATE_SAMPLES} ended builds."}
 
     def _sources(self, snapshot, journals, jobs):
         return {
