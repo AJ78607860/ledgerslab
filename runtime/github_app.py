@@ -353,6 +353,12 @@ class WriteClient(InstallationClient):
         ("PATCH", re.compile(r"^/issues/\d+$")),
         ("POST", re.compile(r"^/git/refs$")),
         ("PATCH", re.compile(r"^/git/refs/heads/agent/issue-\d+$")),
+        # Release Ledger's Lab's own claim label on a repository it joins as
+        # a peer, and nothing else.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/working%3Aledgerslab$")),
+        ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
+        # Clearing the hold once a task's agent PR has been merged.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
@@ -382,9 +388,15 @@ class WriteClient(InstallationClient):
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
-        if rel == "/git/refs" and (not self.merge_base
-                                   or body.get("ref") != f"refs/heads/{self.merge_base}"):
-            raise AppAuthError("agents may only create the staging branch")
+        if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
+                                 or body.get("title") != "Ledger's Lab collective memory"):
+            raise AppAuthError("agents may only open the collective-memory issue")
+        if rel == "/git/refs" and (not self.merge_base or (
+                body.get("ref") != f"refs/heads/{self.merge_base}"
+                and not (re.fullmatch(r"refs/heads/agent/issue-\d+", str(body.get("ref")))
+                         and re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))))):
+            # Staging, or a task branch placed at a competition's signed winner.
+            raise AppAuthError("agents may only create the staging branch or a task branch")
         headers = {"Authorization": f"token {self._token}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",

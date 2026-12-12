@@ -114,7 +114,8 @@ class FakeRepoAPI:
             n = int(parts[2])
             if method == "POST":
                 self.comments.setdefault(n, []).append(
-                    {"user": {"login": LOGIN, "type": "Bot"}, "body": data["body"],
+                    {"id": 9000 + sum(map(len, self.comments.values())),
+                     "user": {"login": LOGIN, "type": "Bot"}, "body": data["body"],
                      "created_at": self.ts()})
                 return 201, b"{}"
             return 200, json.dumps(self.comments.get(n, [])).encode()
@@ -427,7 +428,13 @@ def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
         assert "[Steps remaining: 4]" in model.prompts[1]
         assert "no JSON object was found" in model.prompts[2]
         assert "Write the change now" in model.prompts[-1]
-        assert agent.action_counts(o) == {"list": 1, "invalid": 4}
+        # Unreadable replies are first retried without using a step (bounded),
+        # then each uses one: 1 list + MAX_FREE_RETRIES free + 4 counted.
+        from runtime.agent import MAX_FREE_RETRIES
+        assert o.free_retries == MAX_FREE_RETRIES and o.steps == 5
+        assert agent.action_counts(o) == {"list": 1, "invalid": 4 + MAX_FREE_RETRIES}
+        assert o.invalid == {"no_json": 4 + MAX_FREE_RETRIES}
+        assert "did not use a step" in model.prompts[2]
     finally:
         ws.remove()
 

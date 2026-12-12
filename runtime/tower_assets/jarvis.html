@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>JARVIS · Ledger’s Lab</title>
+  <link rel="icon" href="/jarvis-mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/jarvis.css">
+  <script src="/jarvis-map.js" defer></script>
+  <script src="/jarvis.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#view">Skip to content</a>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <nav class="side-nav" id="nav" aria-label="JARVIS sections">
+    <a class="brand" href="#/dashboard"><img src="/jarvis-mark.svg" alt="" width="32" height="32"><span><strong>JARVIS</strong><small>Ledger’s Lab</small></span></a>
+    <div class="nav-group"><span class="nav-head">Operate</span>
+      <a href="#/dashboard" data-route="dashboard"><i aria-hidden="true">◎</i><span>Dashboard</span></a>
+      <a href="#/needs-you" data-route="needs-you"><i aria-hidden="true">!</i><span>Needs you</span><b class="nav-count" id="nav-needs" hidden></b></a>
+      <a href="#/agents" data-route="agents"><i aria-hidden="true">◉</i><span>Agents</span></a>
+      <a href="#/tasks" data-route="tasks"><i aria-hidden="true">☰</i><span>Tasks</span></a>
+      <a href="#/prs" data-route="prs"><i aria-hidden="true">⇄</i><span>Pull requests</span></a>
+      <a href="#/command" data-route="command"><i aria-hidden="true">›_</i><span>Command</span></a>
+    </div>
+    <div class="nav-group"><span class="nav-head">Evidence</span>
+      <a href="#/runs" data-route="runs"><i aria-hidden="true">▶</i><span>Runs</span></a>
+      <a href="#/journal" data-route="journal"><i aria-hidden="true">✎</i><span>Journal</span></a>
+      <a href="#/ledger" data-route="ledger"><i aria-hidden="true">£</i><span>Ledger</span></a>
+      <a href="#/performance" data-route="performance"><i aria-hidden="true">∿</i><span>Performance</span></a>
+      <a href="#/map" data-route="map"><i aria-hidden="true">⬡</i><span>Live map</span></a>
+      <a href="#/replay" data-route="replay"><i aria-hidden="true">↺</i><span>Replay</span></a>
+    </div>
+    <div class="nav-group"><span class="nav-head">Govern</span>
+      <a href="#/controls" data-route="controls"><i aria-hidden="true">⏻</i><span>Controls</span></a>
+      <a href="#/missions" data-route="missions"><i aria-hidden="true">⚑</i><span>Missions</span></a>
+      <a href="#/memory" data-route="memory"><i aria-hidden="true">✦</i><span>Collective memory</span></a>
+      <a href="#/settings" data-route="settings"><i aria-hidden="true">⚙</i><span>Settings</span></a>
+    </div>
+  </nav>
+  <div class="nav-scrim" id="nav-scrim" hidden></div>
+
+  <header class="top">
+    <button type="button" class="menu-btn" id="menu-btn" aria-controls="nav" aria-expanded="false" aria-label="Open navigation">☰</button>
+    <div class="title"><h1 id="page-title">Dashboard</h1><span id="page-sub" class="muted"></span></div>
+    <label class="project-pick"><span class="sr-only">Project</span>
+      <select id="project"><option value="">All projects</option></select>
+    </label>
+    <a href="#/settings" class="fresh" id="freshness" role="status" title="Data freshness and sources">Connecting…</a>
+    <button type="button" id="estop" class="estop" title="Engage the master kill switch (asks you to confirm)">Emergency stop</button>
+  </header>
+
+  <main id="view" tabindex="-1" aria-live="polite"></main>
+
+  <!-- persistent map: moved between the dashboard, the map page and replay -->
+  <div id="map-home" hidden>
+    <div class="map-shell glass" id="map-shell">
+      <div class="map-toolbar">
+        <div class="seg" role="group" aria-label="Map view">
+          <button type="button" data-view="execution" class="on">Execution</button>
+          <button type="button" data-view="dependencies">Dependencies</button>
+          <button type="button" data-view="collaboration">Collaboration</button>
+        </div>
+        <label class="toggle"><input type="checkbox" id="show-done"> Show completed</label>
+        <span class="spacer"></span>
+        <button type="button" class="icon-btn" id="fit" title="Fit to screen" aria-label="Fit to screen">⤢</button>
+        <button type="button" class="icon-btn" id="full" title="Full screen" aria-label="Full screen">⛶</button>
+      </div>
+      <div class="map" id="map" tabindex="0" aria-label="Live intelligence map. Every node opens its record; the Tasks page lists the same data as a table."></div>
+      <div class="map-legend" aria-hidden="true">
+        <span><i class="lg agent"></i>Agent</span><span><i class="lg task"></i>Task</span><span><i class="lg pr"></i>Pull request</span>
+        <span><i class="lg flow"></i>Work flowing</span><span><i class="lg reject"></i>Rejected or blocked</span>
+      </div>
+      <div class="map-empty" id="map-empty" hidden></div>
+      <div class="replay-banner" id="replay-banner" hidden>HISTORICAL REPLAY · <span id="replay-clock"></span></div>
+    </div>
+  </div>
+
+  <section class="dock glass" id="dock" aria-label="Talk to JARVIS">
+    <canvas id="orb" width="120" height="120" aria-hidden="true"></canvas>
+    <div class="dock-main">
+      <div id="convo-peek" class="convo-peek" aria-live="polite"></div>
+      <form id="ask" class="ask">
+        <label class="sr-only" for="ask-text">Message JARVIS</label>
+        <input id="ask-text" autocomplete="off" placeholder="Ask JARVIS or give an instruction…  ( / to focus )" maxlength="500">
+        <button type="button" id="mic" class="mic" title="Speak (press again to stop)" aria-label="Speak to JARVIS" aria-pressed="false">🎙</button>
+        <button type="submit" class="primary send">Send</button>
+        <a class="dock-open" href="#/command" title="Open the full conversation">Open</a>
+      </form>
+    </div>
+  </section>
+</body>
+</html>

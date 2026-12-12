@@ -53,6 +53,9 @@ FINISH = {
                'your edits, is correct and complete)',
     "verify": '{"action":"verdict","verdict":"pass"|"reject","summary":"...",'
               '"uncertainty":"..."}  (read-only: you cannot edit)',
+    "redteam": '{"action":"verdict","verdict":"broken"|"held","summary":"the defect each '
+               'failing test exposes, or what you tried","uncertainty":"..."}  (the runtime '
+               'reruns your tests itself and decides; your verdict is advisory)',
 }
 
 ROLE = {
@@ -63,6 +66,15 @@ ROLE = {
     "verify": "You are the final independent verifier. You did not write or improve this "
               "change. Check correctness, tests and rules against the exact diff. Reject if "
               "anything is wrong or unproven.",
+    "redteam": "You are the red team. You did not write or improve this change. Try to break it: "
+               "write new pytest files under tests/redteam/ (named test_*.py) with failing tests "
+               "or edge cases the change should handle according to the task, such as boundary "
+               "values, malformed or hostile input, error paths, concurrency, regressions in "
+               "behaviour the change touches. Each test must assert behaviour the task or the "
+               "existing code clearly requires; a test that fails only because of its own bug or "
+               "the sandbox (no network, read-only source, writable /tmp only) is not a break. "
+               "You cannot change any other file and nothing you write is pushed. run_tests runs "
+               "only your tests. Write at least one test even if you expect it to pass.",
 }
 
 
@@ -78,54 +90,124 @@ class AgentOutcome:
     failure: str | None = None
     edits: int = 0
     log: list = field(default_factory=list)
+    invalid: dict = field(default_factory=dict)  # INVALID_KINDS code -> count
+    refused: dict = field(default_factory=dict)  # REFUSAL_KINDS code -> count
+    free_retries: int = 0  # empty or cut-off replies retried without using a step
 
 
 def parse_action(text: str) -> dict | None:
     return parse_action_detail(text)[0]
 
 
-def parse_action_detail(text: str) -> tuple[dict | None, str]:
-    """The first JSON object in a reply, and a short reason when there is none.
+# Why a reply could not be read, as fixed codes that are safe to publish.
+INVALID_KINDS = ("empty", "no_json", "unparsable", "unclosed", "no_action", "truncated")
+_ESCAPE = re.compile(r'\\(["\\/bfnrtu]|$)?')
 
-    Strings may contain literal line breaks (``strict=False``): models writing
-    multi-line Markdown often emit them, and rejecting such writes silently
-    used up the step budget without a single edit. The reason never echoes the
-    reply itself."""
+
+def _objects(text: str):
+    """Every balanced ``{...}`` span, in order, each with how it ended."""
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            return
+        depth, in_str, esc, end = 0, False, False, None
+        for i in range(start, len(text)):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        yield text[start:end] if end else None
+        pos = start + 1
+
+
+def _load(candidate: str):
+    try:
+        return json.loads(candidate, strict=False), None
+    except ValueError as exc:
+        first = exc
+    # Models often leave regex and code escapes such as \d, \s or \' unescaped
+    # inside JSON strings. Keep the backslash literally rather than failing.
+    try:
+        return json.loads(_ESCAPE.sub(
+            lambda m: m.group(0) if m.group(1) is not None else "\\\\", candidate), strict=False), None
+    except ValueError:
+        return None, first
+
+
+def parse_action_detail(text: str) -> tuple[dict | None, str]:
+    """The first JSON action object in a reply, and a short reason when there is none.
+
+    Strings may contain literal line breaks (``strict=False``) and stray
+    backslashes: models writing multi-line Markdown, regexes or code often
+    emit them, and rejecting such replies silently used up the step budget.
+    Prose or several fenced blocks around the action are tolerated. The
+    reason never echoes the reply itself."""
+    return _parse(text)[:2]
+
+
+def _parse(text: str) -> tuple[dict | None, str, str]:
     text = (text or "").strip()
     if not text:
-        return None, "the reply was empty"
-    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, re.S)
-    if fenced:
-        text = fenced.group(1)
-    start = text.find("{")
-    if start < 0:
-        return None, "no JSON object was found"
-    depth, in_str, esc = 0, False, False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        elif ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    obj = json.loads(text[start:i + 1], strict=False)
-                except ValueError as exc:
-                    reason = str(exc).split(":")[0] if str(exc) else "invalid JSON"
-                    return None, f"the JSON object could not be parsed ({reason[:80]})"
-                if not isinstance(obj, dict):
-                    return None, "the reply was not a JSON object"
-                return obj, ""
-    return None, "the JSON object was not closed (reply may be truncated)"
+        return None, "the reply was empty", "empty"
+    blocks = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    first = None  # the first problem met: (reason, code)
+    for source in [*blocks, text]:
+        for candidate in _objects(source):
+            if candidate is None:
+                first = first or ("the JSON object was not closed (reply may be truncated)",
+                                  "unclosed")
+                continue
+            obj, error = _load(candidate)
+            if error is not None:
+                reason = str(error).split(":")[0] or "invalid JSON"
+                first = first or (f"the JSON object could not be parsed ({reason[:80]})",
+                                  "unparsable")
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("action"), str):
+                return obj, "", ""
+            first = first or ('the JSON object has no "action"', "no_action")
+    if first:
+        return None, *first
+    return None, "no JSON object was found", "no_json"
+
+
+# Unreadable replies (empty, cut off or malformed) retried per agent run
+# without using a step. After that, each one uses a step as before.
+MAX_FREE_RETRIES = 6
+# Why the runtime refused a readable action, as fixed codes safe to publish.
+REFUSAL_KINDS = ("safeguard", "protected", "tests_failing", "no_changes", "missing_field",
+                 "bad_value", "unknown_action", "other")
+
+
+def refusal_code(exc: BaseException) -> str:
+    text = str(exc)
+    if "safeguard" in text:
+        return "safeguard"
+    if "protected" in text or "restricted" in text:
+        return "protected"
+    if "tests are failing" in text:
+        return "tests_failing"
+    if "no changes made" in text:
+        return "no_changes"
+    if isinstance(exc, KeyError):
+        return "missing_field"
+    if isinstance(exc, (ValueError, TypeError)):
+        return "bad_value"
+    return "other"
 
 
 def tests_ok(code: int) -> bool:
@@ -140,12 +222,16 @@ class Agent:
 
     def system(self, mode: str) -> str:
         actions = (WRITE_ACTIONS + "\n" if mode != "verify" else "") + FINISH[mode]
+        if mode == "redteam":
+            return f"{ROLE[mode]}\n\n{RULES}\n\n{PROTOCOL % (actions, self.max_steps)}"
         scope = (f"\n\n{DOCS_ONLY}" if mode != "verify"
                  and getattr(self.ws, "pilot_docs_only", False) else "")
         return f"{ROLE[mode]}\n\n{RULES}{scope}\n\n{PROTOCOL % (actions, self.max_steps)}"
 
-    def _run_tests(self) -> tuple[bool, str]:
-        code, out = self.ws.run(self.test_command)
+    def _run_tests(self, mode: str = "") -> tuple[bool, str]:
+        from .redteam import agent_command
+        code, out = self.ws.run(agent_command(self.ws) if mode == "redteam"
+                                else self.test_command)
         return tests_ok(code), f"exit code {code}\n{out}"
 
     def _render(self, opening: str, turns: list[tuple[str, str]]) -> list[dict]:
@@ -163,13 +249,38 @@ class Agent:
         turns: list[tuple[str, str]] = []
         tested_since_edit = False
         system = self.system(mode)
-        for step in range(1, self.max_steps + 1):
-            out.steps = step
+        step = 0
+        # Unreadable replies are retried without using a step, a bounded
+        # number of times; every model call is still charged to the task budget.
+        for _ in range(self.max_steps + MAX_FREE_RETRIES):
+            if step >= self.max_steps:
+                break
             c = self.provider.chat(system, self._render(brief, turns), self.max_tokens,
                                    self.task_key)
             out.cost_usd += c.cost_usd or 0.0
-            action, problem = parse_action_detail(c.text)
+            action, problem, kind_code = _parse(c.text)
             reply = c.text if c.text.strip() else "{}"
+            code = "truncated" if c.truncated else kind_code
+            if action is None and out.free_retries < MAX_FREE_RETRIES:
+                # Empty, cut-off or malformed: retried without using a step, a
+                # bounded number of times. Its cost is already counted above.
+                out.free_retries += 1
+                out.invalid[code] = out.invalid.get(code, 0) + 1
+                out.log.append("invalid")
+                if code in ("truncated", "unclosed"):
+                    ask = ("Your reply was cut off before it ended. Send one shorter JSON "
+                           "object: for a large file, write a small part now and use replace "
+                           "for the rest.")
+                elif code == "empty":
+                    ask = "Your reply was empty. Send exactly one short JSON object."
+                else:
+                    ask = (f"Invalid reply: {problem}. Send exactly one JSON object and nothing "
+                           "else; escape line breaks inside strings as \\n.")
+                turns.append((reply, ask + " (This retry did not use a step.)"
+                              + self._budget_note(mode, self.max_steps - step, out)))
+                continue
+            step += 1
+            out.steps = step
             remaining = self.max_steps - step
             if action is None:
                 result = ("Output truncated; use smaller writes." if c.truncated else
@@ -177,6 +288,7 @@ class Agent:
                           "else; escape line breaks inside strings as \\n.")
                 turns.append((reply, result + self._budget_note(mode, remaining, out)))
                 out.log.append("invalid")
+                out.invalid[code] = out.invalid.get(code, 0) + 1
                 continue
             kind = str(action.get("action", ""))
             out.log.append(kind)
@@ -188,6 +300,14 @@ class Agent:
                                           min(int(action.get("lines", 400)), 800))
                 elif kind == "search":
                     result = self.ws.search(str(action["pattern"]), action.get("path", "."))
+                elif kind in ("write", "replace") and mode == "redteam":
+                    from .redteam import write as attack_write
+                    result = (attack_write(self.ws, action["path"], str(action["content"]))
+                              if kind == "write" else
+                              attack_write(self.ws, action["path"], str(action["new"]),
+                                           old=str(action["old"])))
+                    out.edits += 1
+                    tested_since_edit = False
                 elif kind in ("write", "replace") and mode != "verify":
                     result = (self.ws.write(action["path"], str(action["content"]))
                               if kind == "write" else
@@ -196,7 +316,7 @@ class Agent:
                     out.edits += 1
                     tested_since_edit = False
                 elif kind == "run_tests":
-                    ok, result = self._run_tests()
+                    ok, result = self._run_tests(mode)
                     out.tests_passed, tested_since_edit = ok, True
                     out.test_output = result
                 elif kind == "abandon" and mode == "build":
@@ -207,8 +327,10 @@ class Agent:
                         raise WorkspaceError(f"use the {('finish' if mode == 'build' else 'verdict')} action")
                     if mode == "build" and not self.ws.changed():
                         raise WorkspaceError("no changes made; implement the task or abandon")
+                    if mode == "redteam" and not self.ws.changed():
+                        raise WorkspaceError("write at least one attack test under tests/redteam/")
                     if not tested_since_edit:
-                        ok, result = self._run_tests()
+                        ok, result = self._run_tests(mode)
                         out.tests_passed, out.test_output = ok, result
                     if not out.tests_passed and (mode == "build" or action.get("verdict") == "pass"):
                         raise WorkspaceError("tests are failing; fix them before finishing:\n"
@@ -217,13 +339,18 @@ class Agent:
                     out.uncertainty = str(action.get("uncertainty", ""))[:2000]
                     if mode == "build":
                         out.status = "finished"
+                    elif mode == "redteam":
+                        out.status = "broken" if action.get("verdict") == "broken" else "held"
                     else:
                         out.status = "pass" if action.get("verdict") == "pass" else "reject"
                     return out
                 else:
                     result = f"Unknown or disallowed action {kind!r} in {mode} mode."
+                    out.refused["unknown_action"] = out.refused.get("unknown_action", 0) + 1
             except (WorkspaceError, KeyError, ValueError, TypeError, OSError) as exc:
                 result = f"Error: {exc}"
+                refused = refusal_code(exc)
+                out.refused[refused] = out.refused.get(refused, 0) + 1
             turns.append((reply, result[:MAX_RESULT] + self._budget_note(mode, remaining, out)))
         out.failure = "step limit reached"
         return out

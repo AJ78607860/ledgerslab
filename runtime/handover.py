@@ -9,9 +9,13 @@ import json
 import re
 
 from .github_app import AppAuthError
-from .store import AWAITING_CI, READY, REVIEW1, REVIEW2
+from .redteam import INCONCLUSIVE, valid_attack
+from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
 
-STAGES = (READY, REVIEW1, REVIEW2)
+# Build, independent review, red team, final verification. The red team adds
+# no commit, so the verifier still checks the exact head the red team attacked.
+STAGES = (READY, REVIEW1, REDTEAM, REVIEW2)
+AUTHOR_STAGES = (READY, REVIEW1)  # the stages that write the change
 SHA = re.compile(r"[0-9a-f]{40}")
 AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
@@ -25,6 +29,12 @@ MAX_ROUNDS = 3
 # still needs two fresh independent passes and exact-head CI. Then a human.
 MAX_RECRUITS = 1
 RECRUIT_ROUNDS = 2
+# A builder that cannot finish the build stage within its attempts (no signed
+# result: unreadable replies, the step limit, failing tests, a crash) is
+# replaced by a different vendor that has not failed this task, at most
+# MAX_FAILOVERS times per task. Each failover is signed, budget-checked and
+# leaves the two other vendors as independent reviewers. Then a human.
+MAX_FAILOVERS = 2
 MAX_FINDINGS = 2000
 UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
@@ -56,11 +66,18 @@ def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
 
 
 class Journal:
-    def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes):
+    """Signed records on the issue. ``lane`` separates the records of one
+    competing entrant (see ``compete.py``) from the task's main cycle: each
+    journal reads only its own lane, and the main journal has none."""
+
+    def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes,
+                 lane: str | None = None):
         if len(secret) < 32:
             raise ValueError("pilot handover signing secret must be at least 32 bytes")
-        self.gh, self.login, self.secret = gh, login, secret
+        self.gh, self.login, self.secret, self.lane = gh, login, secret, lane
         self.context = {"repo": gh.repo.lower(), "issue": issue, "digest": digest}
+        if lane is not None:
+            self.context["lane"] = lane
         self.path = f"/issues/{issue}/comments"
 
     def _mac(self, payload: bytes) -> str:
@@ -91,7 +108,8 @@ class Journal:
                 if not hmac.compare_digest(signature, self._mac(payload)):
                     continue
                 data = json.loads(payload)
-                if any(data.get(key) != value for key, value in self.context.items()):
+                if (any(data.get(key) != value for key, value in self.context.items())
+                        or data.get("lane") != self.lane):
                     continue
                 records.append(data)
             if len(comments) < 100:
@@ -137,7 +155,21 @@ class Handover:
         self.recruits: list[str] = []  # vendors recruited as builder, in order
         self.exhausted = False  # rejected because every allowed round was used
         self.discarded = None  # set by a recruitment: the head it replaced
+        self.attacks: list[dict] = []  # red-team tests that broke a version, oldest first
+        self.redteam_head = None  # the head the red team last failed to break
+        self.verified_head = None  # the head the final verifier last passed
+        self.inconclusive = False  # red-team evidence could not be established
+        self.recruit_bases: list[str] = []  # signed fresh starts, oldest first
+        self.failovers: list[str] = []  # vendors given the build after another failed
+        self.failed_builders: list[str] = []  # vendors that used every build attempt
+        self._builder: str | None = None
+        self.failures: list[dict] = []  # attempts that ended without a result
+        # Vendors whose signed builds make up the current head since the last
+        # fresh start. None of them may review it.
+        self.builders: set[str] = set()
         self.spent_usd = 0.0  # signed stage costs so far, across every run
+        self.competition: dict | None = None  # the signed result of a competition, if any
+        self.compete_usd = 0.0  # what both competing entrants and their judge cost
         self._starts = self._settled = 0  # stage attempts begun / with a signed cost
 
         for event in records:
@@ -145,6 +177,17 @@ class Handover:
             if event.get("action") == "recruit":
                 self._recruit(event)
                 continue
+            if event.get("action") == "compete":
+                self._compete(event)
+                continue
+            if event.get("action") == "failover":
+                self._failover(event)
+                continue
+            if (stage == REVIEW2 and self.stage == REDTEAM and not self.attempts[REDTEAM]
+                    and not self.rejected):
+                # Journals signed before the red team existed went straight to
+                # verification; their red team runs after it, at the same head.
+                self.stage = REVIEW2
             if stage != self.stage or self.rejected or stage not in self.attempts:
                 raise AppAuthError("pilot journal contains an unexpected stage")
             attempts = self.attempts[stage]
@@ -154,13 +197,21 @@ class Handover:
                         or event["head"] != self.head
                         or not event["vendor"] or not event["peer"]
                         or (attempts and event["vendor"] != attempts[-1]["vendor"])
-                        or any(event["vendor"] == vendor for _, vendor, _ in self.touches)):
+                        or event["vendor"] in self.excluded(stage)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
                 self._starts += 1
             elif (not attempts or any(attempts[-1][key] != event[key] for key in
                                       ("attempt", "vendor", "peer", "head"))):
                 raise AppAuthError("pilot handoff has no matching stage intent")
+            elif event["action"] == "failed":
+                # The attempt ended without a result (fixed runtime reason
+                # codes only). It still counts against the attempt bound.
+                self.spent_usd += _usd(event)
+                self._settled += 1
+                self.failures.append({"stage": stage, "vendor": event["vendor"],
+                                      "reason": str(event.get("reason") or "")[:200]})
+                self.interrupted = True  # no signed result: any push is unverified
             elif event["action"] == "released":
                 # An administrator control refused the stage before any
                 # change was pushed: the attempt is returned, not consumed.
@@ -170,6 +221,10 @@ class Handover:
                 self.spent_usd += _usd(event)
                 self._settled += 1
                 findings = str(event.get("findings") or "")[:MAX_FINDINGS]
+                if stage == REDTEAM:
+                    if not valid_attack(event.get("attack")):
+                        raise AppAuthError("pilot red-team break lacks its tests")
+                    self.attacks.append(event["attack"])
                 self.history.append({"stage": stage, "vendor": event["vendor"],
                                      "findings": findings})
                 if stage == READY or self.round + 1 >= self.round_limit:
@@ -181,17 +236,44 @@ class Handover:
                     self.stage = READY
                     self.touches = []
                     self.attempts = {s: [] for s in STAGES}
+            elif event["action"] == "inconclusive":
+                # The red team's run was flaky or could not be collected (or an
+                # earlier break could not be re-checked). Neither a pass nor a
+                # break: the task stops here for a human, with nothing resolved.
+                if (stage != REDTEAM or event.get("redteam") not in INCONCLUSIVE
+                        or not valid_attack(event.get("attack"))):
+                    raise AppAuthError("pilot journal records an unexpected inconclusive result")
+                self.spent_usd += _usd(event)
+                self._settled += 1
+                self.rejected = self.inconclusive = True
             elif event["action"] == "passed":
                 self.spent_usd += _usd(event)
                 self._settled += 1
                 result = event["result"]
-                if (not SHA.fullmatch(result or "") or event["tests_passed"] is not True
+                if (not SHA.fullmatch(result or "")
+                        or event["tests_passed"] is not True
+                        or (stage == REDTEAM and event.get("redteam") != "held")
                         or (stage == REVIEW2 and result != self.head)):
                     raise AppAuthError("pilot handoff lacks exact-head test evidence")
+                if stage == REDTEAM and result != self.head:
+                    raise AppAuthError("pilot red team changed the head")
                 self.head = result
-                self.touches.append((event["peer"], event["vendor"], stage))
+                if stage == REDTEAM:
+                    # Not a touch: the red team writes nothing into the change,
+                    # so its vendor may still verify. It may never have authored.
+                    self.redteam_head = result
+                else:
+                    self.touches.append((event["peer"], event["vendor"], stage))
+                if stage == REVIEW2:
+                    self.verified_head = result
+                if stage == READY:
+                    self.builders.add(event["vendor"])
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
+                if self.stage == REVIEW2 and self.verified_head == self.head:
+                    self.stage = AWAITING_CI  # a legacy journal: verified before the red team
+                if self.stage == AWAITING_CI and self.redteam_head != self.head:
+                    self.stage = REDTEAM  # never to CI without a red team at this head
             else:
                 raise AppAuthError("pilot journal contains an unexpected event")
 
@@ -203,7 +285,97 @@ class Handover:
         before there is one, so the task budget never undercounts them."""
         unsettled = max(0, self._starts - self._settled)
         average = self.spent_usd / self._settled if self._settled else UNSETTLED_STAGE_USD
-        return self.spent_usd + unsettled * max(average, UNSETTLED_STAGE_USD)
+        return (self.compete_usd + self.spent_usd
+                + unsettled * max(average, UNSETTLED_STAGE_USD))
+
+    def _compete(self, event: dict) -> None:
+        """A competition's winner enters the cycle as its builder: its signed
+        build, with test evidence, becomes the head, and the next stage is
+        the first independent review. Only as the task's first record."""
+        if (self.competition is not None or self.head is not None or self.round
+                or self.recruits or self.failovers or self.failures or self.stage != READY
+                or any(self.attempts[stage] for stage in STAGES)
+                or not SHA.fullmatch(event.get("result") or "")
+                or event.get("tests_passed") is not True
+                or not event.get("vendor") or not event.get("peer")):
+            raise AppAuthError("pilot journal contains an unexpected competition result")
+        self.compete_usd = _usd(event)
+        self.competition = event
+        self._builder = event["vendor"]
+        self.head = event["result"]
+        self.touches.append((event["peer"], event["vendor"], READY))
+        self.builders.add(event["vendor"])  # the winner wrote this head: never its reviewer
+        self.stage = STAGES[STAGES.index(READY) + 1]
+
+    @property
+    def stalled(self) -> bool:
+        """The build stage used every attempt without a signed result."""
+        return (self.stage == READY and not self.rejected
+                and len(self.attempts[READY]) >= MAX_ATTEMPTS)
+
+    @property
+    def failed_vendor(self) -> str | None:
+        attempts = self.attempts[READY]
+        return attempts[-1]["vendor"] if self.stalled and attempts else None
+
+    def failure_reasons(self, vendor: str | None) -> str:
+        """The signed reasons a vendor's build attempts failed, de-duplicated."""
+        reasons = []
+        for item in self.failures:
+            if item["vendor"] == vendor and item["stage"] == READY and item["reason"] not in reasons:
+                reasons.append(item["reason"])
+        return "; ".join(reasons) or "no signed result"
+
+    def can_failover(self) -> bool:
+        return self.stalled and len(self.failovers) < MAX_FAILOVERS
+
+    @property
+    def needs_fresh_base(self) -> bool:
+        """A failover after a signed build must start afresh: otherwise the
+        replacement would build on the stuck builder's commits, and that
+        builder, now free to review, would review mostly its own code."""
+        return self.head is not None and not self.fresh_start
+
+    def failover_intent(self, vendor: str, base: str | None = None) -> dict:
+        """Give the build to ``vendor``, which has not failed this task. Before
+        any signed build it starts from the same (empty) head; after one it
+        starts afresh from ``base``, like a recruit, and the signed commits so
+        far are set aside."""
+        failed = self.failed_vendor
+        if (not self.can_failover() or not vendor or vendor == failed
+                or vendor in self.failed_builders
+                or (self.needs_fresh_base and not SHA.fullmatch(base or ""))
+                or (not self.needs_fresh_base and base is not None)):
+            raise AppAuthError("pilot cannot fail over this task")
+        event = {"action": "failover", "stage": READY, "vendor": vendor, "from": failed,
+                 "head": self.head, "round": self.round}
+        if base is not None:
+            event["base"] = base
+        return event
+
+    def _failover(self, event: dict) -> None:
+        failed = self.failed_vendor
+        base = event.get("base")
+        if (not self.can_failover() or event.get("stage") != READY
+                or event.get("head") != self.head or event.get("from") != failed
+                or event.get("round") != self.round or not event.get("vendor")
+                or event["vendor"] == failed or event["vendor"] in self.failed_builders
+                or (self.needs_fresh_base != (base is not None))
+                or (base is not None and not SHA.fullmatch(base))):
+            raise AppAuthError("pilot journal contains an unexpected failover")
+        self.failed_builders.append(failed)
+        self.failovers.append(event["vendor"])
+        self._builder = event["vendor"]
+        self.attempts[READY] = []
+        if base is not None:
+            self.discarded = self.head
+            self.head = base
+            self.recruit_bases.append(base)
+            self.builders = set()
+            if self.history:
+                self.findings = consolidated(self.history)
+        # interrupted stays as it was: an unsigned push by the failed builder
+        # is still discarded by the interrupted-stage recovery.
 
     def can_recruit(self) -> bool:
         return self.exhausted and len(self.recruits) < MAX_RECRUITS
@@ -225,6 +397,9 @@ class Handover:
                 or event.get("vendor") not in {h["vendor"] for h in self.history}):
             raise AppAuthError("pilot journal contains an unexpected recruitment")
         self.recruits.append(event["vendor"])
+        self._builder = event["vendor"]
+        self.recruit_bases.append(event["base"])
+        self.builders = set()
         self.discarded = self.head  # the stuck builder's last signed head
         self.head = event["base"]
         self.round_limit += RECRUIT_ROUNDS
@@ -234,17 +409,42 @@ class Handover:
         self.touches = []
         self.attempts = {s: [] for s in STAGES}
 
+    def excluded(self, stage: str) -> set[str]:
+        """Vendors that may not take ``stage``: anyone involved so far, and for
+        the red team anyone who wrote the change (a legacy verifier may attack)."""
+        involved = {vendor for _, vendor, st in self.touches
+                    if stage != REDTEAM or st in AUTHOR_STAGES}
+        if stage != READY:
+            involved |= self.builders  # nobody reviews or attacks a head they built
+        return involved
+
+    def store_touches(self) -> list[tuple[str, str, str]]:
+        """Touches as the lease queue should see them for the current stage."""
+        if self.stage == REDTEAM:
+            return [t for t in self.touches if t[2] in AUTHOR_STAGES]
+        return list(self.touches)
+
     @property
     def builder(self) -> str | None:
         """The recruited builder's vendor, or None for the team's usual builder."""
-        return self.recruits[-1] if self.recruits else None
+        return self._builder
+        """The recruited or failed-over builder's vendor, or None for the
+        team's usual builder."""
+        return self._builder
+
+    @property
+    def fresh_start(self) -> bool:
+        """The head is a recruitment's signed fresh base: nothing built yet."""
+        return bool(self.recruit_bases) and self.head == self.recruit_bases[-1]
 
     def next_intent(self, vendor: str, peer: str) -> dict:
         attempts = self.attempts[self.stage]
+        if self.inconclusive:
+            raise AppAuthError("red-team evidence was inconclusive; a human must review it")
         if self.rejected or len(attempts) >= MAX_ATTEMPTS:
             raise AppAuthError("pilot requires human intervention after rejection or retry limit")
         assigned = attempts[-1]["vendor"] if attempts else None
-        if (assigned and vendor != assigned) or vendor in {v for _, v, _ in self.touches}:
+        if (assigned and vendor != assigned) or vendor in self.excluded(self.stage):
             raise AppAuthError("pilot cannot reassign a review to an involved vendor")
         return {"action": "start", "stage": self.stage, "head": self.head,
                 "attempt": len(attempts) + 1, "vendor": vendor, "peer": peer}

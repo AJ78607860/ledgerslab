@@ -108,6 +108,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: ledgerslab-caliber-dispatch
+    # Shared with caliber-agent: both reserve spend against the same usage
+    # ledger (cache prefix `ledger-`), so paid runs never overlap.
+    concurrency:
+      group: caliber-paid-ledger
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: read  # read the protected environment's rules

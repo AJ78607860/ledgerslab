@@ -1,0 +1,489 @@
+"""Recovery from failed builders, superseded PRs and unreadable replies."""
+from __future__ import annotations
+
+from runtime.agent import _parse, parse_action_detail
+
+
+def test_regex_and_code_escapes_are_kept_not_rejected():
+    # \d, \s and \' are invalid JSON escapes that models write in regexes and code.
+    assert parse_action_detail(r'{"action":"search","pattern":"\d+\s","path":"runtime"}')[0] == {
+        "action": "search", "pattern": r"\d+\s", "path": "runtime"}
+    assert parse_action_detail(r'''{"action":"replace","path":"a.js","old":"it\'s","new":"x"}''')[0][
+        "old"] == r"it\'s"
+    # A valid escaped backslash is left alone.
+    assert parse_action_detail(r'{"action":"x","p":"a\\d"}')[0]["p"] == r"a\d"
+
+
+def test_prose_and_several_fenced_blocks_do_not_hide_the_action():
+    text = ('I will use {placeholder} first.\n```json\n{"action":"list","path":"."}\n```\n'
+            '```json\n{"action":"read","path":"a"}\n```')
+    assert parse_action_detail(text)[0] == {"action": "list", "path": "."}
+    assert parse_action_detail('use {x and then {"action":"run_tests"}')[0] == {
+        "action": "run_tests"}
+
+
+def test_unreadable_replies_are_classified_without_echoing_them():
+    assert _parse("")[2] == "empty"
+    assert _parse("thinking about it")[2] == "no_json"
+    assert _parse('{"action":"write","content":"abc')[2] == "unclosed"
+    assert _parse('{"path": "a"}')[2] == "no_action"
+    assert _parse('{"action": "write",}')[2] == "unparsable"
+    assert "secret" not in parse_action_detail('{"secret": 1,}')[1]
+
+
+# -- builder failover ------------------------------------------------------------
+
+import sys  # noqa: E402
+from dataclasses import replace  # noqa: E402
+
+import pytest  # noqa: E402
+
+from runtime.budget import Budget  # noqa: E402
+from runtime.github_app import AppAuthError  # noqa: E402
+from runtime.handover import MAX_ATTEMPTS, MAX_FAILOVERS, Handover, task_digest  # noqa: E402
+from runtime.live_pilot import (STAGING, PilotRunner, advance_pilot, ensure_staging,  # noqa: E402
+                                recovery_path, retired_pr)
+from runtime.store import Store  # noqa: E402
+from tests.test_autonomous import CI_GREEN, Scripted, StagingAPI  # noqa: E402
+from tests.test_caliber_agent import LOGIN, REPO, git, remote, team, writer  # noqa: E402,F401
+from tests.test_live_pilot import AUTHOR, PROJECT, SECRET, issue  # noqa: E402
+
+
+def _failed_build(vendor, head=None, attempts=MAX_ATTEMPTS):
+    return [{"action": "start", "stage": "ready", "head": head, "attempt": n,
+             "vendor": vendor, "peer": f"peer-{vendor}"} for n in range(1, attempts + 1)]
+
+
+def test_a_builder_that_cannot_finish_is_replaced_by_an_untried_vendor_a_bounded_number_of_times():
+    records = _failed_build("a", attempts=MAX_ATTEMPTS - 1)
+    assert not Handover(records).stalled  # attempts left: no failover yet
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [{"action": "failover", "stage": "ready", "vendor": "b",
+                             "from": "a", "head": None, "round": 0}])
+    records = _failed_build("a")
+    stuck = Handover(records)
+    assert stuck.stalled and stuck.can_failover() and stuck.failed_vendor == "a"
+    with pytest.raises(AppAuthError):
+        stuck.failover_intent("a")  # never the builder that just failed
+    with pytest.raises(AppAuthError, match="human intervention"):
+        stuck.next_intent("a", "peer-a")  # no fourth attempt for the same builder
+    records.append(stuck.failover_intent("b"))
+    moved = Handover(records)
+    assert moved.builder == "b" and not moved.stalled and moved.attempts["ready"] == []
+    assert moved.next_intent("b", "peer-b")["attempt"] == 1
+    records += _failed_build("b")
+    again = Handover(records)
+    with pytest.raises(AppAuthError):
+        again.failover_intent("a")  # a vendor that failed this task never builds it again
+    records.append(again.failover_intent("c"))
+    records += _failed_build("c")
+    final = Handover(records)
+    assert len(final.failovers) == MAX_FAILOVERS and not final.can_failover()
+    assert final.failed_builders == ["a", "b"] and recovery_path(final) is None
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [{"action": "failover", "stage": "ready", "vendor": "d",
+                             "from": "c", "head": None, "round": 0}])
+
+
+def _staging(remote):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    return api, gh
+
+
+def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    give_up = {"action": "abandon", "reason": "cannot"}
+    scripts = {  # issue 7: anthropic builds first, and gives up every time
+        "anthropic": [give_up] * MAX_ATTEMPTS + [tests, passed],
+        "google": [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+                   tests, {"action": "finish", "summary": "Done"}],
+        "openai": [tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    reserved = []
+
+    def advance(budget_ok=True):
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None,
+                             reserve=lambda usd: reserved.append(usd) or budget_ok)
+    for _ in range(MAX_ATTEMPTS):
+        assert advance()["stage_failed"] == "ready"
+    # Budget first: nothing spendable, no failover, and the reason is exact.
+    with pytest.raises(AppAuthError, match=r"no builder could finish .*weekly ceiling"):
+        advance(False)
+    out = advance()
+    assert out["failovers"] == [{"from": "anthropic", "to": "google"}], out
+    assert out["merged_to_staging"] is True and reserved == [1.5, 1.5]
+    assert any("handed the build to `google`" in c["body"] and "abandoned" in c["body"]
+               for c in api.comments[7])
+    # The failed builder may review the replacement's work; it wrote none of it.
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 5"
+    assert all(not queue for queue in scripts.values())
+    # The replacement is told, from the signed journal, why the first builder failed.
+    briefs = [body for vendor, body in seen if vendor == "google" and "EARLIER BUILDERS" in body]
+    assert briefs and "anthropic: it abandoned the task" in briefs[0]
+
+
+def test_a_pr_is_retired_only_by_the_app_at_a_signed_fresh_start():
+    base = "e" * 40
+    handoff = Handover([])
+    handoff.recruit_bases = [base]
+    pr = {"state": "closed", "merged_at": None, "user": {"login": LOGIN},
+          "head": {"sha": base}}
+    assert retired_pr(pr, handoff, LOGIN)
+    assert not retired_pr({**pr, "user": {"login": "maintainer"}}, handoff, LOGIN)
+    assert not retired_pr({**pr, "head": {"sha": "f" * 40}}, handoff, LOGIN)
+    assert not retired_pr({**pr, "merged_at": "now"}, handoff, LOGIN)
+    assert not retired_pr({**pr, "state": "open"}, handoff, LOGIN)
+
+
+# -- pauses and self-recovery ----------------------------------------------------------
+
+def test_pauses_say_exactly_why_and_which_kind():
+    from runtime.__main__ import _advance_autonomously, pause_class
+
+    class Labels:
+        writes = []
+
+        def write(self, method, rel, body):
+            self.writes.append((rel, body))
+    for error, kind in (
+            ("no builder could finish the build stage (task budget too low)", "builders-exhausted"),
+            ("pilot requires human intervention after rejection or retry limit", "reviews-exhausted"),
+            ("existing PR does not match the signed pilot task", "pr-mismatch"),
+            ("the task's budget is spent", "budget")):
+        assert pause_class({"error": error}) == kind
+
+        def stuck():
+            raise AppAuthError(error)
+        gh = Labels()
+        gh.writes = []
+        _advance_autonomously(gh, stuck, 7)
+        assert f"<!-- ll-pause {kind} -->" in gh.writes[1][1]["body"]
+    assert "Every review round" not in pause_advice_for("builders-exhausted")
+
+
+def pause_advice_for(kind):
+    from runtime.__main__ import pause_advice
+    errors = {"builders-exhausted": "no builder could finish the build stage (x)"}
+    return pause_advice({"error": errors[kind]})
+
+
+def _paused(api, *, by=LOGIN, marked=False):
+    api.issues[7]["labels"].append({"name": "needs-human"})
+    api.events[7] = [{"event": "labeled", "label": {"name": "needs-human"},
+                      "actor": {"login": by, "type": "Bot" if by == LOGIN else "User"}}]
+    body = "Ledger's Lab paused this task: x." + ("\n\n<!-- ll-pause builders-exhausted -->"
+                                                  if marked else "")
+    api.comments.setdefault(7, []).append({"user": {"login": LOGIN, "type": "Bot"}, "body": body})
+
+
+def _journal(api, gh, records):
+    from runtime.handover import Journal
+    journal = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET)
+    for record in records:
+        journal.write(record)
+
+
+def test_the_runtime_resumes_a_task_it_paused_only_with_a_signed_way_forward(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    _journal(api, gh, _failed_build("anthropic"))
+    _paused(api, by="maintainer")  # a person's label stays
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    api.events[7][0]["actor"] = {"login": LOGIN, "type": "Bot"}
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET)
+    assert ("DELETE", "/issues/7/labels/needs-human") in api.writes
+    assert "resuming this task by itself" in api.comments[7][-1]["body"]
+
+
+def test_a_pause_after_every_bounded_path_was_tried_stays_with_a_person(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    _journal(api, gh, _failed_build("anthropic"))
+    _paused(api, marked=True)  # paused since recovery existed: it already tried
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert ("DELETE", "/issues/7/labels/needs-human") not in api.writes
+
+
+def test_a_legacy_pause_with_no_path_left_is_checked_once(remote):  # noqa: F811
+    from runtime.live_pilot import resume_if_recoverable
+    api, gh = _staging(remote)
+    digest = task_digest(REPO, api.issues[7])
+    records = _failed_build("a")
+    records.append(Handover(records).failover_intent("b"))
+    records += _failed_build("b")
+    records.append(Handover(records).failover_intent("c"))
+    records += _failed_build("c")
+    _journal(api, gh, records)
+    _paused(api)
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert "stays with a person" in api.comments[7][-1]["body"]
+    count = len(api.comments[7])
+    assert resume_if_recoverable(gh, api.issues[7], digest, LOGIN, SECRET) is None
+    assert len(api.comments[7]) == count  # marked: never checked again
+    assert ("DELETE", "/issues/7/labels/needs-human") not in api.writes
+
+
+def test_discovery_sends_runtime_paused_tasks_and_retired_prs_to_the_work_job():
+    from runtime.autonomous import discover
+    from tests.test_autonomous import TRUSTED, Queue, task
+    bot = {"login": LOGIN, "type": "Bot"}
+    person = {"login": "maintainer", "type": "User"}
+    labelled = lambda actor: [{"event": "labeled", "label": {"name": "needs-human"},  # noqa: E731
+                               "actor": actor}]
+    legacy = [{"user": bot, "body": "Ledger's Lab paused this task: x."}]
+    marked = [{"user": bot, "body": "Ledger's Lab paused this task: x.\n\n<!-- ll-pause x -->"}]
+    gh = Queue([task(1, "needs-human"), task(2, "needs-human"), task(3, "needs-human"),
+                task(4, "needs-human", "hold"), task(5)],
+               prs={"5": [{"number": 61, "state": "closed", "merged_at": None, "user": bot,
+                           "head": {"sha": "e" * 40}}]},
+               comments={1: legacy, 2: legacy, 3: marked, 4: legacy},
+               events={1: labelled(bot), 2: labelled(person), 3: labelled(bot),
+                       4: labelled(bot), 61: [{"event": "closed", "actor": bot}]})
+    out = discover(gh, {TRUSTED})
+    # 1: the runtime paused it before recovery existed; 5: its PR was retired by the App.
+    assert out["tasks"] == [1, 5] and out["recovering"] == [1]
+    assert out["skipped"] == {"2": "held", "3": "held", "4": "held"}
+    gh.events[61] = [{"event": "closed", "actor": person}]
+    assert discover(gh, {TRUSTED})["skipped"]["5"] == "PR closed by a maintainer"
+
+
+# -- discovery outages -------------------------------------------------------------
+
+def test_transient_discovery_failures_are_retried_then_requeued_not_stalled(monkeypatch, capsys):
+    import json as _json
+    from pathlib import Path
+
+    import runtime.autonomous as autonomous
+    from runtime.__main__ import discover_with_retry, main
+
+    calls, waits = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise AppAuthError("GitHub GET returned HTTP 502")
+        return {"tasks": [7]}
+    assert discover_with_retry(flaky, sleep=waits.append) == {"tasks": [7]} and waits == [5, 20]
+
+    def denied():
+        calls.append(1)
+        raise AppAuthError("GitHub GET returned HTTP 403")
+    calls.clear()
+    with pytest.raises(AppAuthError):
+        discover_with_retry(denied, sleep=waits.append)
+    assert len(calls) == 1  # not transient: no retry
+
+    def down(*_args, **_kwargs):
+        raise AppAuthError("GitHub GET returned HTTP 503")
+    monkeypatch.setattr(autonomous, "discover", down)
+    monkeypatch.setattr("runtime.__main__.time.sleep", lambda _: None)
+    monkeypatch.setenv("LEDGERSLAB", _json.dumps({"on": True, "trusted_ids": [503]}))
+    monkeypatch.setenv("LEDGERSLAB_REPOSITORY", REPO)
+    monkeypatch.delenv("LEDGERSLAB_STOP", raising=False)
+    assert main(["--state", ":memory:", "run", "--discover"]) == 3
+    assert '"transient": true' in capsys.readouterr().out
+    # The workflow turns exit 3 into an empty queue plus one bounded requeue.
+    text = Path(".github/workflows/ledgerslab.yml").read_text()
+    assert 'if [ "$code" = 3 ]' in text and "transient=1" in text
+    requeue = text.split("\n  requeue:\n", 1)[1]
+    assert "needs.discover.outputs.transient == '1'" in requeue and "!cancelled()" in requeue
+
+
+# -- no self-review after a failover in a revision round (PR 32 review) ------------
+
+def test_a_failover_after_a_signed_build_starts_afresh_so_no_builder_reviews_its_code():
+    built = [{"action": "start", "stage": "ready", "head": None, "attempt": 1,
+              "vendor": "a", "peer": "peer-a"}]
+    built.append({**built[0], "action": "passed", "result": "1" * 40, "tests_passed": True})
+    for stage, vendor, action in (("review:1", "b", "passed"), ("review:2", "c", "rejected")):
+        start = {"action": "start", "stage": stage, "head": "1" * 40, "attempt": 1,
+                 "vendor": vendor, "peer": f"peer-{vendor}"}
+        built += [start, {**start, "action": action, "result": "1" * 40, "tests_passed": True,
+                          "findings": "X must be 2"}]
+    records = built + _failed_build("a", head="1" * 40)
+    stuck = Handover(records)
+    assert stuck.round == 1 and stuck.stalled and stuck.needs_fresh_base
+    # Building on a's signed commits would let a review mostly its own code: refused.
+    with pytest.raises(AppAuthError):
+        stuck.failover_intent("c")
+    old_style = {"action": "failover", "stage": "ready", "vendor": "c", "from": "a",
+                 "head": "1" * 40, "round": 1}
+    with pytest.raises(AppAuthError, match="failover"):
+        Handover(records + [old_style])
+    records.append(stuck.failover_intent("c", "e" * 40))
+    fresh = Handover(records)
+    assert fresh.head == "e" * 40 and fresh.fresh_start and fresh.builders == set()
+    assert "X must be 2" in fresh.findings and fresh.builder == "c"
+    start = {"action": "start", "stage": "ready", "head": "e" * 40, "attempt": 1,
+             "vendor": "c", "peer": "peer-c"}
+    records += [start, {**start, "action": "passed", "result": "2" * 40, "tests_passed": True}]
+    after = Handover(records)
+    assert after.builders == {"c"}
+    with pytest.raises(AppAuthError, match="involved"):
+        after.next_intent("c", "peer-c")  # the builder never reviews its own head
+    assert after.next_intent("a", "peer-a")["stage"] == "review:1"  # a built none of it
+    # Replaying a journal where a head's builder reviews it is refused too.
+    with pytest.raises(AppAuthError, match="independence"):
+        Handover(records + [{"action": "start", "stage": "review:1", "head": "2" * 40,
+                             "attempt": 1, "vendor": "c", "peer": "peer-c"}])
+
+
+def test_live_failover_in_a_revision_round_starts_afresh_and_stays_independent(
+        remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    reject = {"action": "verdict", "verdict": "reject", "summary": "X must be 7"}
+
+    def build(value):
+        return [{"action": "write", "path": "docs/notes.md", "content": f"X = {value}\n"},
+                tests, {"action": "finish", "summary": "Done"}]
+    give_up = {"action": "abandon", "reason": "cannot"}
+    scripts = {  # issue 7: anthropic builds, google improves, openai verifies
+        "anthropic": build(1) + [give_up] * MAX_ATTEMPTS + [tests, passed],
+        "google": [tests, passed] + build(7),
+        "openai": [tests, reject, tests, passed],
+    }
+    seen, roles = [], []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    assert advance()["stage_failed"] == "review:2"  # round 1 rejected
+    for _ in range(MAX_ATTEMPTS):
+        assert advance()["stage_failed"] == "ready"  # anthropic cannot revise it
+    out = advance()
+    assert out["failovers"] == [{"from": "anthropic", "to": "google"}]
+    assert out["merged_to_staging"] is True, out
+    assert all(not queue for queue in scripts.values())
+    # google rebuilt from staging: none of anthropic's code is on the branch,
+    # so anthropic reviewing it reviewed nothing it wrote.
+    history = git("log", "-p", "ledger/core..agent/issue-7", cwd=api.bare)
+    assert "X = 7" in history and "X = 1" not in history
+    assert any("starts afresh" in c["body"] for c in api.comments[7])
+    from runtime.handover import Journal
+    records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+    last_round = records[[r["action"] for r in records].index("failover") + 1:]
+    reviewers = {r["vendor"] for r in last_round if r["stage"] != "ready"}
+    assert reviewers == {"anthropic", "openai"} and "google" not in reviewers
+
+
+# -- unreadable replies do not use steps; refusals are recorded ------------------------
+
+class Replies:
+    """A fake provider with a fixed queue of (text, truncated) replies, each costing $0.01."""
+    name, vendor, model = "fake", "fake", "fake"
+
+    def __init__(self, replies):
+        self.replies, self.prompts = list(replies), []
+
+    def chat(self, system, messages, max_tokens, task):
+        from runtime.providers import Completion
+        self.prompts.append(messages[-1]["content"])
+        text, truncated = self.replies.pop(0) if self.replies else ('{"action":"list"}', False)
+        return Completion("fake", "fake", "fake", text, 1, 1, 0.01, truncated=truncated)
+
+
+def test_empty_cut_off_and_malformed_replies_are_retried_without_using_steps(remote):  # noqa: F811
+    from runtime.agent import MAX_FREE_RETRIES, Agent
+    from runtime.workspace import Workspace
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Replies([("", False), ('{"action":"write","path":"docs/a.md","content":"x', True),
+                         ("I think {oops}", False),
+                         ('{"action":"write","path":"docs/a.md","content":"done"}', False),
+                         ('{"action":"finish","summary":"Done"}', False)])
+        o = Agent(model, ws, "true", max_steps=2).run("build", "task")
+        # Three unreadable replies, then a write and a finish: only two steps used.
+        assert o.status == "finished" and o.steps == 2 and o.free_retries == 3
+        assert o.invalid == {"empty": 1, "truncated": 1, "unparsable": 1}
+        assert round(o.cost_usd, 2) == 0.05  # every call is still charged
+        assert "cut off" in model.prompts[2] and "did not use a step" in model.prompts[2]
+        assert "Your reply was empty" in model.prompts[1]
+    finally:
+        ws.remove()
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        # The retries are bounded: a model that never answers properly still stops.
+        model = Replies([("", False)] * 100)
+        o = Agent(model, ws, "true", max_steps=3).run("build", "task")
+        assert o.failure == "step limit reached" and o.steps == 3
+        assert len(model.prompts) == 3 + MAX_FREE_RETRIES
+    finally:
+        ws.remove()
+
+
+def test_refused_actions_are_recorded_by_fixed_reason(remote):  # noqa: F811
+    from runtime.agent import Agent
+    from runtime.workspace import Workspace, is_safeguard
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    ws.governance = is_safeguard
+    try:
+        model = Replies([('{"action":"write","path":"runtime/x.py","content":"x"}', False),
+                         ('{"action":"read"}', False), ('{"action":"fly"}', False),
+                         ('{"action":"finish","summary":"x"}', False)])
+        o = Agent(model, ws, "true", max_steps=4).run("build", "task")
+        assert o.refused == {"safeguard": 1, "missing_field": 1, "unknown_action": 1,
+                             "no_changes": 1}
+    finally:
+        ws.remove()
+
+
+def test_reply_and_refusal_reasons_are_signed_and_shown_by_jarvis(remote):  # noqa: F811
+    from runtime.handover import Journal
+    from runtime.jarvis import decode_journal
+    from runtime.live_pilot import reply_fields
+    events = [{"invalid_reasons": {"empty": 2, "truncated": 1, "made_up": 5},
+               "refused_reasons": {"safeguard": 1}, "free_retries": 3},
+              {"invalid_reasons": {"empty": 1, "unparsable": "x"}}]
+    fields = reply_fields(events)
+    # Fixed codes only, summed; anything else is dropped.
+    assert fields == {"unreadable": {"empty": 3, "truncated": 1},
+                      "refused": {"safeguard": 1}, "free_retries": 3}
+    api, gh = _staging(remote)
+    journal = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET)
+    journal.write({"action": "failed", "stage": "ready", "head": None, "attempt": 1,
+                   "vendor": "google", "peer": "peer-google",
+                   "reason": "step limit reached; 4 unreadable replies", "usd": 0.2, **fields})
+    [record] = decode_journal(api.comments[7], key=SECRET, issue=7, repo=REPO, bot=LOGIN)
+    assert record["action"] == "failed" and record["verified"] is True
+    assert record["reason"] == "step limit reached; 4 unreadable replies"
+    assert record["unreadable"] == {"empty": 3, "truncated": 1}
+    assert record["refused"] == {"safeguard": 1} and record["free_retries"] == 3
+    # The page renders them (labels for every code the runtime can emit).
+    from pathlib import Path
+    from runtime.agent import INVALID_KINDS, REFUSAL_KINDS
+    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    assert "function replyNote" in script and 'case "stage.failed"' in script
+    for code in (*INVALID_KINDS, *REFUSAL_KINDS):
+        assert f"{code}:" in script, code

@@ -8,12 +8,16 @@ from urllib.parse import quote
 
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
                       task_ref, wait_for_ci)
+from . import compete
 from .budget import BudgetPolicy
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
-from .handover import MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal, approved_issue
-from .store import AWAITING_CI, ERROR, PASS, READY, REVIEW2
+from . import redteam
+from .handover import (MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
+                       approved_issue)
+from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW2
+from .workspace import WorkspaceError
 
 STAGING = "staging"
 BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
@@ -48,10 +52,15 @@ class PilotRunner(TaskRunner):
     # The one-task pilot wrote Markdown under docs/ only. Autonomous runs may
     # change anything outside .git/ and .github/; the human merge stays the gate.
     docs_only = True
+    settled = False  # the current attempt already signed its outcome
+    earlier_failures = ""  # signed reasons earlier builders of this task failed
     reviewer: str | None = None
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
     rounds: int = 1
+    attacks: list = []  # red-team tests that broke earlier versions (signed)
+    memory = None             # collective memory (autonomous mode)
+    history: list = []        # signed rejections of this task so far
     sleep = staticmethod(time.sleep)
     revision_branch: str | None = None
 
@@ -61,6 +70,9 @@ class PilotRunner(TaskRunner):
             branch = self.revision_branch
         ws = super()._ws(branch)
         ws.pilot_docs_only = self.docs_only
+        if self.staging:  # autonomous mode works on the runtime's own repository
+            from .workspace import is_safeguard
+            ws.governance = is_safeguard
         return ws
 
     def _brief(self, task, ws, mode, diff=""):
@@ -77,6 +89,24 @@ class PilotRunner(TaskRunner):
                           "Fix every valid finding on this branch, stay within the task's scope, "
                           "run the tests, then finish." if mode == "build" else
                           "Check that these findings are resolved, as well as the task itself."))
+            if mode == "build" and self.attacks:
+                brief += "\n\n" + model_text(redteam.brief(self.attacks))
+        if self.memory is not None and mode == "build":
+            try:
+                from .memory import brief as lessons_brief
+                used = self.memory.relevant(f"{task.title}\n{task.body}")
+                if used:
+                    brief += "\n\n" + model_text(lessons_brief(used))
+                    self.lessons_used = sorted({*getattr(self, "lessons_used", []),
+                                                *(f"#{x.evidence.get('issue')}" for x in used)})
+            except (AppAuthError, ValueError, KeyError):
+                pass  # memory is advisory: never block work on it
+        if self.earlier_failures and mode == "build":
+            # Runtime codes from the signed journal, never model text.
+            brief += ("\n\nEARLIER BUILDERS: other models could not finish this build. "
+                      "Their signed failure reasons: " + self.earlier_failures + ". Avoid the "
+                      "same trap: send exactly one JSON object per reply, read only what you "
+                      "need, write the change early, run the tests, then finish.")
         if (ws.root / BIBLE).is_file():
             brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
                       "Read the relevant part if the task touches product direction.")
@@ -88,15 +118,117 @@ class PilotRunner(TaskRunner):
                 or (job and not self.store.owns_lease(job.key, job.peer_id, job.fence))):
             raise AppAuthError("pilot task stopped, held or lease expired")
 
+    def _run_stage(self, provider, task, job):
+        if job.stage == REDTEAM and self.attacks:
+            replayed = self._replay(task, job, provider)
+            if replayed is not None:
+                return replayed  # an earlier break still reproduces: no model call
+        return super()._run_stage(provider, task, job)
+
+    def _replay(self, task, job, provider):
+        """Re-run every earlier red-team break against the revised head."""
+        ws = None
+        try:
+            ws = self._ws(task.branch)
+            if ws.head() != job.head_sha:
+                return Result(ERROR, summary="head moved")
+            for attack, paths in redteam.place(ws, self.attacks):
+                verdict, output = redteam.reproduce(ws, paths)
+                self.events.append({"stage": REDTEAM, "status": "replay", "redteam": verdict})
+                if verdict == "broken":
+                    return self._break(task, job, provider, attack, output, "", 0.0, replay=True)
+                if verdict != "held":
+                    # Not shown fixed: the earlier break stays unresolved.
+                    return self._inconclusive(task, job, provider, attack, verdict, 0.0,
+                                              replay=True)
+            return None
+        except WorkspaceError as exc:
+            self.events.append({"stage": REDTEAM, "status": "error", "error": type(exc).__name__})
+            return Result(ERROR, summary="red-team replay failed")
+        finally:
+            if ws is not None:
+                ws.remove()
+
+    def _break(self, task, job, provider, attack, output, summary, cost, replay=False):
+        """A reproduced break: signed as a rejection, so the merge is blocked
+        and the change goes back to its builder with the failing tests."""
+        self.check_live(task, job)
+        findings = model_text(redteam.findings(summary, output, attack, replay=replay))
+        self.journal.write({**self.intent, "action": "rejected", "findings": findings[:MAX_FINDINGS],
+                            "attack": attack, "tests_passed": False, "usd": round(cost or 0.0, 6)})
+        self.settled = True
+        if task.pr:
+            self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
+                f"Red team `{provider.vendor}` broke `{job.head_sha}`"
+                f"{' again with an earlier test' if replay else ''}: "
+                f"{len(attack)} test file(s) failed on two runs in the offline sandbox. The merge "
+                "is blocked and the change goes back to its builder, who must make these tests "
+                f"pass.\n\n```\n{findings[-MAX_FINDINGS:].replace('```', '` ` `')}\n```")})
+        return Result(ERROR, summary="the red team broke the change")
+
+    def _inconclusive(self, task, job, provider, attack, verdict, cost, replay=False):
+        """Flaky or uncollectable red-team evidence proves neither a break nor
+        a pass: signed as inconclusive, the merge stays blocked and the task
+        goes to a human. Nothing is counted as resolved."""
+        self.check_live(task, job)
+        self.journal.write({**self.intent, "action": "inconclusive", "redteam": verdict,
+                            "attack": attack, "tests_passed": False,
+                            "usd": round(cost or 0.0, 6)})
+        self.settled = True
+        what = ("failed on only one of two runs" if verdict == "flaky"
+                else "could not be collected or run")
+        if task.pr:
+            self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
+                f"{'An earlier red-team break' if replay else 'The red team'} "
+                f"(`{provider.vendor}`) {what} at `{job.head_sha}` ("
+                + ", ".join(f"`{p}`" for p in sorted(attack)) + "). That is neither a pass "
+                "nor a break, so the merge stays blocked and a human needs to review this "
+                "evidence.")})
+        return Result(ERROR, summary="red-team evidence was inconclusive")
+
+    def _publish_redteam(self, task, job, provider, ws, outcome):
+        try:
+            attack = redteam.collect(ws)
+        except WorkspaceError as exc:
+            return Result(ERROR, summary="the red team produced no valid attack")
+        if ws.head() != job.head_sha:
+            raise AppAuthError("red-team checkout differs from the signed head")
+        verdict, output = redteam.reproduce(ws, attack)
+        self.events.append({"stage": REDTEAM, "status": "attack", "redteam": verdict,
+                            "attack_files": len(attack), "claimed": outcome.status})
+        if verdict == "broken":
+            return self._break(task, job, provider, attack, output,
+                               "\n".join(p for p in (outcome.summary, outcome.uncertainty) if p),
+                               outcome.cost_usd)
+        if verdict != "held":
+            return self._inconclusive(task, job, provider, attack, verdict, outcome.cost_usd)
+        self.check_live(task, job)
+        self.journal.write({**self.intent, "action": "passed", "result": job.head_sha,
+                            "tests_passed": True, "redteam": "held",
+                            "usd": round(outcome.cost_usd or 0.0, 6)})
+        self.settled = True
+        if task.pr:
+            self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
+                "event": "COMMENT", "commit_id": job.head_sha,
+                "body": f"Red team `{provider.vendor}` could not break `{job.head_sha}`: its "
+                        f"{len(attack)} attack test file(s) passed on both runs. Final "
+                        "verification is next."})
+        return Result(PASS, sha=job.head_sha, cost_usd=outcome.cost_usd)
+
     def _publish(self, task, job, provider, ws, outcome):
         self.check_live(task, job)
         if outcome.status in ("failed", "abandoned"):
             return Result(ERROR, summary=outcome.status)
+        if job.stage == REDTEAM:
+            return self._publish_redteam(task, job, provider, ws, outcome)
         if outcome.status == "reject":
             findings = "\n".join(part for part in (outcome.summary, outcome.uncertainty) if part)
             findings = model_text(findings)[:MAX_FINDINGS]
             self.journal.write({**self.intent, "action": "rejected", "findings": findings,
-                                "usd": round(outcome.cost_usd or 0.0, 6)})
+                                "tests_passed": outcome.tests_passed is True,
+                                "usd": round(outcome.cost_usd or 0.0, 6),
+                                **reply_fields([vars(outcome)])})
+            self.settled = True
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
                     f"Independent {MODE[job.stage]} by `{provider.vendor}` rejected "
@@ -115,8 +247,11 @@ class PilotRunner(TaskRunner):
                                      before_push=lambda: self.check_live(task, job))
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
-        self.journal.write({**self.intent, "action": "passed", "result": sha, "tests_passed": True,
-                            "usd": round(outcome.cost_usd or 0.0, 6)})
+        record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
+                  "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
+        if job.stage == READY and getattr(self, "lessons_used", None):
+            record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
+        self.journal.write(record)
         if task.pr and job.stage != READY:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
                 "event": "COMMENT", "commit_id": sha,
@@ -150,16 +285,44 @@ class PilotRunner(TaskRunner):
         self.check_live(task)
         self.gh.write("PUT", f"/pulls/{number}/merge", {
             "sha": head, "merge_method": "squash", "commit_title": f"{task.title[:200]} (#{number})"})
-        rounds = (f" It took {self.rounds} rounds: independent reviewers rejected "
+        rounds = (" It won a competition against another vendor's build; its later reviews "
+                  "came from the losing builder and the competition's judge, not fresh reviewers."
+                  if getattr(self, "competition", None) else "")
+        rounds += (f" It took {self.rounds} rounds: independent reviewers rejected "
                   f"{self.rounds - 1} earlier version(s) and the builder corrected them; see the "
                   "rejection comments on the PR." if self.rounds > 1 else "")
         self.gh.write("POST", f"/issues/{task.issue}/comments", {"body": (
             f"Merged into `{self.base_branch}` in #{number} after an independent build, review, "
-            f"verification and CI at `{head}`.{rounds} It reaches production when a maintainer "
-            "merges the staging promotion PR.")})
+            f"verification and CI at `{head}`.{rounds}{self._lessons_note()} It reaches "
+            "production when a maintainer merges the staging promotion PR.")})
         self.gh.write("PATCH", f"/issues/{task.issue}", {"state": "closed",
                                                          "state_reason": "completed"})
         ensure_promotion_pr(self.gh, self.base_branch, self.reviewer)
+        self.learn(task, head, number)
+
+    def _lessons_note(self) -> str:
+        used = getattr(self, "lessons_used", None)
+        return (" The builder was given confirmed lessons from " + ", ".join(used) + "."
+                if used else "")
+
+    def learn(self, task, head, number):
+        """Corrections that passed independent review and CI become candidate lessons;
+        only a trusted person's thumbs-up validates one."""
+        if self.memory is None or not self.history:
+            return
+        from .memory import lessons_from_corrections
+        try:
+            files = [f["filename"] for f in self.gh.get(
+                f"{self.gh.base}/pulls/{number}/files?per_page=100")]
+            for lesson in lessons_from_corrections(
+                    self.history, issue=task.issue, pr=number, title=task.title, merged=head,
+                    files=files, rounds=self.rounds):
+                recorded = self.memory.record(lesson)
+                self.events.append({"stage": "learn",
+                                    "status": "candidate recorded" if recorded else "not recorded",
+                                    "vendor": lesson.evidence.get("rejected_by")})
+        except (AppAuthError, KeyError, TypeError):
+            self.events.append({"stage": "learn", "status": "error"})
 
     def handoff_to_human(self, task, head):
         path = f"/issues/{task.pr['number']}/comments"
@@ -206,6 +369,127 @@ def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None)
             pass
 
 
+# The share of the task budget that must still be spendable before a failed
+# builder is replaced: enough for one more build and two reviews.
+RECRUIT_SHARE_OF_FAILOVER = 0.3
+
+
+def retired_pr(pr: dict, handoff: Handover, app_login: str) -> bool:
+    """A PR the runtime retired at a signed fresh start: closed unmerged, opened
+    by the App, its head at a signed recruitment base."""
+    return (pr.get("state") == "closed" and not pr.get("merged_at")
+            and (pr.get("user") or {}).get("login") == app_login
+            and (pr.get("head") or {}).get("sha") in handoff.recruit_bases)
+
+
+def recovery_path(handoff: Handover) -> str | None:
+    """How a task the runtime paused can continue without a person, from its
+    signed journal alone, or None when only a person can decide."""
+    if handoff.stalled and handoff.can_failover():
+        return "its builder could not finish, and a vendor that has not failed it can take over"
+    if handoff.fresh_start and handoff.stage == READY and not handoff.rejected:
+        return "a recruited builder is ready to start afresh"
+    return None
+
+
+def runtime_paused(gh, number: int, app_login: str) -> bool:
+    """``needs-human`` is on the issue and the App, not a person, put it there."""
+    events = []
+    for page in range(1, 11):
+        batch = gh.get(f"{gh.base}/issues/{number}/events?per_page=100&page={page}")
+        events += batch
+        if len(batch) < 100:
+            break
+    labelled = [e for e in events if e.get("event") == "labeled"
+                and (e.get("label") or {}).get("name") == "needs-human"]
+    return bool(labelled) and (labelled[-1].get("actor") or {}).get("login") == app_login
+
+
+PAUSE_MARK = "<!-- ll-pause"
+
+
+def last_pause(gh, number: int, app_login: str) -> str | None:
+    """The App's latest pause comment on the issue, if any."""
+    comments = []
+    for page in range(1, 11):
+        batch = gh.get(f"{gh.base}/issues/{number}/comments?per_page=100&page={page}")
+        comments += batch
+        if len(batch) < 100:
+            break
+    bodies = [c.get("body") or "" for c in comments
+              if (c.get("user") or {}).get("login") == app_login
+              and ((c.get("body") or "").startswith("Ledger's Lab paused this task")
+                   or PAUSE_MARK in (c.get("body") or ""))]
+    return bodies[-1] if bodies else None
+
+
+def resume_if_recoverable(gh, issue: dict, digest: str, login: str, secret: bytes) -> str | None:
+    """Clear a ``needs-human`` label the runtime itself applied when the signed
+    journal shows a bounded way forward. A label a person applied, any other
+    hold, or a task with no path left stays with a person."""
+    from .caliber import BLOCKED_LABELS
+    labels = {label.get("name") for label in issue.get("labels") or []}
+    if (labels & BLOCKED_LABELS != {"needs-human"} or not runtime_paused(gh, issue["number"], login)
+            or PAUSE_MARK in (last_pause(gh, issue["number"], login) or PAUSE_MARK)):
+        # Pauses since this recovery existed already tried every bounded path.
+        return None
+    path = recovery_path(Handover(Journal(gh, issue["number"], digest, login, secret).read()))
+    if not path:
+        gh.write("POST", f"/issues/{issue['number']}/comments", {"body": (
+            "Ledger's Lab checked this paused task against its signed journal: no bounded "
+            "way forward is left, so it stays with a person.\n\n"
+            f"{PAUSE_MARK} checked -->")})
+    if path:
+        gh.write("DELETE", f"/issues/{issue['number']}/labels/needs-human", {})
+        gh.write("POST", f"/issues/{issue['number']}/comments", {"body": (
+            f"Ledger's Lab is resuming this task by itself: {path}. The signed journal bounds "
+            "how many builders may try and the task budget is checked first.")})
+    return path
+
+
+def reply_fields(items: list[dict]) -> dict:
+    """Why replies were unreadable or actions refused, summed over agent runs,
+    as fixed codes only (never model text), for the signed journal and JARVIS.
+    Accepts agent events (``invalid_reasons``) or outcomes (``invalid``)."""
+    from .agent import INVALID_KINDS, REFUSAL_KINDS
+    out = {}
+    for field, keys, kinds in (("unreadable", ("invalid_reasons", "invalid"), INVALID_KINDS),
+                               ("refused", ("refused_reasons", "refused"), REFUSAL_KINDS)):
+        counts: dict[str, int] = {}
+        for item in items:
+            for key in keys:
+                for code, n in (item.get(key) or {}).items():
+                    if code in kinds and type(n) is int and n > 0:
+                        counts[code] = counts.get(code, 0) + n
+        if counts:
+            out[field] = counts
+    free = sum(int(item.get("free_retries") or 0) for item in items)
+    if free:
+        out["free_retries"] = free
+    return out
+
+
+def failure_summary(events: list[dict], vendor: str | None) -> str:
+    """Why a builder failed, from fixed runtime codes only (never model text)."""
+    mine = [e for e in events if e.get("vendor") == vendor and e.get("stage") == READY]
+    if not mine:
+        return "no signed result"
+    parts = []
+    reasons = sorted({str(e.get("failure")) for e in mine
+                      if e.get("failure") in ("step limit reached",)})
+    parts += reasons
+    unreadable = sum(sum((e.get("invalid_reasons") or {}).values()) for e in mine)
+    if unreadable:
+        parts.append(f"{unreadable} unreadable replies")
+    if any(e.get("status") == "abandoned" for e in mine):
+        parts.append("it abandoned the task")
+    if any(e.get("tests_passed") is False for e in mine):
+        parts.append("tests did not pass")
+    if any(e.get("status") == "error" for e in mine):
+        parts.append("a runtime error")
+    return "; ".join(parts) or "no signed result"
+
+
 def _limit_task(budget, key: str, task_usd: float, signed_usd: float) -> None:
     """Charge every call for this task against the task's own budget,
     including what earlier runs spent (from the signed journal)."""
@@ -216,6 +500,17 @@ def _limit_task(budget, key: str, task_usd: float, signed_usd: float) -> None:
         raise AppAuthError("the task's budget is spent")
     budget.policy = dataclasses.replace(budget.policy or BudgetPolicy(),
                                         per_task_usd=task_usd - carried)
+
+
+def _gate(gh, store, key, task, project, handoff) -> dict:
+    """The merge gate, plus: the red team attacked this exact head and its
+    attack did not reproduce. A reproduced break never reaches here (it is a
+    signed rejection), so this is a second, independent check."""
+    gate = merge_gate(gh, store, key, task, project)
+    gate["checks"]["red_team_could_not_break_head"] = (
+        handoff.redteam_head is not None and handoff.redteam_head == handoff.head)
+    gate["ready_for_human_approver"] = all(gate["checks"].values())
+    return gate
 
 
 def _team(load_providers, runner, task, rotate: int | None):
@@ -242,7 +537,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     if store.stopped() or open_flag(gh, "team:stop"):
         return {"stopped": True}
     issue = approved_issue(gh, number, digest, authors)
-    task = task_ref(gh, issue, project.base_branch, stop_after_closure=True)
+    signed = Handover(Journal(gh, number, digest, login, secret).read())
+    task = task_ref(gh, issue, project.base_branch, stop_after_closure=True,
+                    superseded=lambda pr: retired_pr(pr, signed, login))
     key = project.key(number)
     if task_held(gh, task):
         return {"held": True}
@@ -260,6 +557,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
         runner.staging = project.base_branch == STAGING
+        if runner.staging:
+            from .memory import Memory
+            runner.memory = Memory(gh, login, secret, trusted=authors)
     runner.journal = Journal(gh, number, digest, login, secret)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
@@ -270,6 +570,20 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
 
     for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())
+        if autonomous and runner.staging and compete.pending(handoff) and compete.requested(issue):
+            # Two vendors build separately; only the scored winner enters the cycle.
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            out.update(compete.run(gh, runner, store, project, task, key, providers, task_usd,
+                                   runner.journal))
+            if "paused_by_control" in out:
+                return out
+            continue
+        if handoff.competition:
+            out["competition_winner"] = handoff.competition["vendor"]
+            out["competition"] = handoff.competition.get("scores")
+            if autonomous and runner.staging:
+                compete.place_winner(gh, task, handoff, sleep or time.sleep)
         if handoff.rejected and autonomous and runner.staging and handoff.can_recruit():
             from .workforce import RECRUIT_SHARE, choose_recruit
             if not providers:
@@ -284,6 +598,10 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 runner.journal.write(handoff.recruit_intent(vendor, base))
                 # Start afresh: the stuck builder's rejected commits leave the branch.
                 gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
+                # GitHub closes the old PR once its branch equals the base. It
+                # is retired, not a maintainer's closure: the recruit opens a
+                # new PR when it has a change.
+                task.pr = None
                 gh.write("POST", f"/issues/{number}/comments", {"body": (
                     f"Every review round was used, so Ledger's Lab recruited `{vendor}`, one of "
                     f"the reviewers who found the defects, as a fresh builder for up to "
@@ -295,12 +613,54 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     "reviews and CI.")})
                 out["recruited"] = vendor
                 continue
-            out["recruit_declined"] = ("no eligible recruit" if not vendor else
-                                       "task budget too low" if left < needed else
-                                       "weekly ceiling reached")
+            declined = ("no eligible recruit" if not vendor else
+                        "task budget too low" if left < needed else "weekly ceiling reached")
+            raise AppAuthError("pilot requires human intervention after rejection or retry "
+                               f"limit (recruitment declined: {declined})")
+        if handoff.stalled and autonomous and runner.staging:
+            # The builder used every attempt without a signed result. Give the
+            # build to a vendor that has not failed this task, budget first.
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            failed = handoff.failed_vendor
+            vendor = next((p.vendor for p in providers if p.vendor != failed
+                           and p.vendor not in handoff.failed_builders), None)
+            needed = round(RECRUIT_SHARE_OF_FAILOVER * task_usd, 2)
+            left = round(task_usd - handoff.charged_usd, 2)
+            if (handoff.can_failover() and vendor and left >= needed
+                    and reserve is not None and reserve(needed)):
+                fresh = handoff.needs_fresh_base
+                base = branch_head(gh, project.base_branch) if fresh else None
+                runner.journal.write(handoff.failover_intent(vendor, base))
+                if fresh:
+                    # Start afresh, as a recruit does: GitHub retires the old PR
+                    # and no one reviews code they built.
+                    gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
+                    task.pr = None
+                gh.write("POST", f"/issues/{number}/comments", {"body": (
+                    f"`{failed}` could not finish the build in {MAX_ATTEMPTS} attempts "
+                    f"({handoff.failure_reasons(failed)}), so Ledger's Lab handed the "
+                    f"build to `{vendor}`, with the task's review history. " + (
+                        f"It starts afresh from `{project.base_branch}`: the signed commits so "
+                        "far were set aside, so no one reviews code they built. " if fresh else
+                        f"No unsigned work by `{failed}` is used. ") +
+                    "Its work still needs two independent reviews by vendors that did not "
+                    f"build it, and CI. The task has ${left:.2f} of its ${task_usd:.2f} budget "
+                    f"left, and ${needed:.2f} was confirmed spendable first.")})
+                out.setdefault("failovers", []).append({"from": failed, "to": vendor})
+                continue
+            declined = ("every allowed builder has failed it" if not vendor
+                        or not handoff.can_failover() else
+                        "task budget too low" if left < needed else "weekly ceiling reached")
+            raise AppAuthError(f"no builder could finish the build stage ({declined})")
         runner.revision = handoff.findings if handoff.round else None
+        runner.earlier_failures = "; ".join(
+            f"{vendor}: {handoff.failure_reasons(vendor)}" for vendor in handoff.failed_builders)
         runner.revision_branch = task.branch
         runner.rounds = out["round"] = handoff.round + 1
+        runner.attacks = handoff.attacks
+        runner.competition = handoff.competition
+        runner.history = handoff.history
         current = branch_head(gh, task.branch)
         if (handoff.discarded and current == handoff.discarded and autonomous
                 and runner.staging and not handoff.touches):
@@ -321,10 +681,14 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             current = published_head(gh, task.branch, handoff.head, sleep or time.sleep)
         if current != handoff.head or (task.pr and not handoff.head):
             raise AppAuthError("unattributed branch or PR; human recovery required before retry")
+        if handoff.fresh_start:
+            task.pr = None  # nothing built since the fresh start: no PR yet
         runner.check_live(task)
-        if handoff.head:
+        if handoff.head and not handoff.fresh_start:
             runner.draft(task, handoff.head)
-        store.restore(key, handoff.stage, handoff.head, handoff.touches)
+        # The red team leases as the read-only stage it precedes.
+        store.restore(key, REVIEW2 if handoff.stage == REDTEAM else handoff.stage, handoff.head,
+                      handoff.store_touches())
         if handoff.stage == AWAITING_CI:
             store.record_ci(handoff.head, "ledgerslab:tests", "success")
             out["ci"] = wait_for_ci(gh, store, handoff.head, timeout=ci_timeout,
@@ -333,13 +697,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 runner.check_live(task)
                 if branch_head(gh, task.branch) != handoff.head:
                     raise AppAuthError("branch changed during CI")
-                gate = merge_gate(gh, store, key, task, project)
+                gate = _gate(gh, store, key, task, project, handoff)
                 for _ in range(3 if runner.staging else 1):
                     # GitHub computes mergeability lazily: ask again briefly.
                     if gate["checks"]["mergeable"] or not runner.staging:
                         break
                     (sleep or time.sleep)(10)
-                    gate = merge_gate(gh, store, key, task, project)
+                    gate = _gate(gh, store, key, task, project, handoff)
                 out["ready_for_human_approver"] = gate["ready_for_human_approver"] and gate["checks"]["head_matches_verified_commit"]
                 out["merge_checks"] = gate["checks"]
                 if out["ready_for_human_approver"] and runner.staging:
@@ -352,7 +716,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             return out
         if not providers:
             providers = _team(load_providers, runner, task, number if autonomous else None)
-        used = {vendor for _, vendor, _ in handoff.touches}
+        used = handoff.excluded(handoff.stage)
         attempts = handoff.attempts[handoff.stage]
         assigned = attempts[-1]["vendor"] if attempts else None
         # A recruited builder builds first; the others review, as before.
@@ -379,10 +743,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         if claim is None:
             raise AppAuthError("pilot lease unavailable")
         runner.journal.write(runner.intent)
+        settled_events, runner.settled = len(runner.events), False
         out["dispatched"] += 1
         try:
             result = runner._run_stage(provider, task, Job(
-                claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer))
+                claim.key, handoff.stage, claim.head_sha, claim.fence, claim.peer))
         except ControlBlocked as exc:
             # Refused at a model request, before anything was pushed: return
             # the attempt so the task resumes once the administrator clears it.
@@ -391,9 +756,18 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             out["paused_by_control"] = exc.reason
             return out
         except Exception as exc:
-            runner.events.append({"stage": claim.stage, "status": "error", "failure": type(exc).__name__})
+            runner.events.append({"stage": handoff.stage, "status": "error", "failure": type(exc).__name__})
             result = Result(ERROR, summary=type(exc).__name__)
         if result.outcome != PASS:
-            out["stage_failed"] = claim.stage
+            out["stage_failed"] = handoff.stage
+            if autonomous and not runner.settled:
+                # Sign why the attempt failed (fixed codes, never model text),
+                # so recovery and the Control Tower see it in later runs too.
+                mine = runner.events[settled_events:]
+                runner.journal.write({**runner.intent, "action": "failed",
+                                      "reason": failure_summary(mine, peer.vendor),
+                                      "usd": round(sum(float(e.get("estimated_usd") or 0)
+                                                       for e in mine), 6),
+                                      **reply_fields(mine)})
             return out
     raise AppAuthError("pilot did not reach CI within the bounded stage count")
