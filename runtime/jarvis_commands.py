@@ -249,8 +249,9 @@ def performance(state):
         return "I have no observed stage outcomes yet, so there is nothing honest to compare."
     out = []
     for a in sorted(rows, key=lambda r: -r["passed"]):
-        rate = f", build first-pass {round(a['build_pass_rate'] * 100)}% of {a['samples']}" \
-            if a["build_pass_rate"] is not None else ""
+        rate = (f", builds passed first time {round(a['build_pass_rate'] * 100)}% of {a['samples']}"
+                if a["build_pass_rate"] is not None else
+                f", {a['samples']} ended builds (too few for a rate)" if a["samples"] else "")
         out.append(f"{a['name']}: {a['passed']} passed, {a['rejected']} rejected from {a['starts']} starts{rate}")
     return "Observed so far — " + "; ".join(out) + ". Samples are small; treat these as indications, not conclusions."
 

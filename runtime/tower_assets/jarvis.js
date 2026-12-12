@@ -1114,8 +1114,8 @@
           card("Rejections in 24 h", j.filter((r) => JOURNAL_FILTERS.rejected[1](r) && within(r.ts, "24h")).length, "Independent reviewers rejecting work.", null, link("journal", {f: "rejected", w: "24h"}));
           for (const a of state.performance.agents) {
             const ag = agents().find((x) => x.id === a.agent);
-            card(ag ? ag.label : a.name, a.build_pass_rate == null ? `${a.passed} passed` : Math.round(a.build_pass_rate * 100) + "% first-pass builds",
-              `${a.starts} stage starts · ${a.passed} passed · ${a.rejected} rejected` + (a.samples ? ` · ${a.samples} build samples` : ""), a.build_pass_rate, agentHref(peerOf(a.agent)));
+            card(ag ? ag.label : a.name, a.build_pass_rate == null ? `${a.passed} passed` : Math.round(a.build_pass_rate * 100) + "% of " + a.samples + " builds passed first time",
+              `${a.starts} stage starts · ${a.passed} passed · ${a.rejected} rejected` + (a.build_failed ? ` · ${a.build_failed} builds failed` : "") + (a.samples && a.build_pass_rate == null ? ` · ${a.samples} ended builds (too few for a rate)` : ""), a.build_pass_rate, agentHref(peerOf(a.agent)));
           }
           card("Token usage and cost", state.ledger && state.ledger.status === "connected" ? "see Ledger" : null,
             state.ledger && state.ledger.status === "connected" ? "From the runtime ledger." : "Unknown: the runtime ledger has not been received by this host.", null, link("ledger"));
