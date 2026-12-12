@@ -250,6 +250,31 @@
   }
 
   // ------------------------------------------------------------------ shared views
+  // Why model replies were unreadable or refused, from fixed runtime codes in
+  // the signed journal (never model text).
+  const REPLY_LABELS = {empty: "empty", truncated: "cut off", unclosed: "cut off",
+    unparsable: "malformed", no_json: "no JSON", no_action: "no action"};
+  const REFUSAL_LABELS = {safeguard: "protected file", protected: "protected path",
+    tests_failing: "tests failing", no_changes: "no change made", missing_field: "missing field",
+    bad_value: "bad value", unknown_action: "unknown action", other: "other"};
+  function codeList(map, labels) {
+    const totals = {};
+    for (const [k, n] of Object.entries(map || {})) {
+      const label = labels[k] || k;
+      totals[label] = (totals[label] || 0) + n;
+    }
+    return Object.entries(totals).map(([label, n]) => `${n} ${label}`).join(", ");
+  }
+  function replyNote(x) {
+    const parts = [];
+    const unreadable = codeList(x.unreadable, REPLY_LABELS);
+    if (unreadable) parts.push("unreadable replies: " + unreadable);
+    if (x.free_retries) parts.push(`${x.free_retries} retried without using a step`);
+    const refused = codeList(x.refused, REFUSAL_LABELS);
+    if (refused) parts.push("refused actions: " + refused);
+    return parts.join(" · ");
+  }
+
   function describeEvent(e) {
     const who = e.agent ? peerOf(e.agent) : "";
     const t = e.task ? ` #${e.task}` : "";
@@ -258,6 +283,7 @@
       case "stage.passed": return `${who} passed ${e.function}${t}${e.tests_passed ? " · tests green" : ""}`;
       case "stage.rejected": return `${who} rejected${t} at ${e.function}`;
       case "stage.released": return `${who} released${t} (control)`;
+      case "stage.failed": return `${who} could not finish ${e.function}${t}${e.reason ? ": " + e.reason : ""}${replyNote(e) ? " · " + replyNote(e) : ""}`;
       case "job.started": return `Run started: ${e.name}`;
       case "job.completed": return `Run ${e.conclusion || "finished"}: ${e.name}`;
       case "pr.merged": return `PR #${e.pr} merged${t}`;
@@ -613,8 +639,10 @@
               t.attention && t.attention.findings ? h("div", {}, h("b", {text: "Latest reviewer findings (untrusted text)"}), h("pre", {class: "findings", text: t.attention.findings})) : null)),
           panel("Journal", {note: "signed runtime records, newest first"}, t.journal.length ? h("ul", {class: "timeline"}, t.journal.slice().reverse().map((x) =>
             h("li", {}, h("time", {text: stamp(x.ts)}), h("div", {},
-              h("span", {class: x.action === "rejected" ? "rej" : x.action === "passed" ? "pass" : ""}, h("a", {href: agentHref(x.peer), text: x.peer}),
+              h("span", {class: x.action === "rejected" || x.action === "failed" ? "rej" : x.action === "passed" ? "pass" : ""}, h("a", {href: agentHref(x.peer), text: x.peer}),
                 ` ${x.action} ${x.function} (attempt ${x.attempt || 1})${x.tests_passed === true ? " · tests passed" : x.tests_passed === false ? " · tests failed" : ""}${x.verified ? " · signature verified" : ""}`),
+              x.reason ? h("div", {class: "muted", text: "Why it failed: " + x.reason}) : null,
+              replyNote(x) ? h("div", {class: "muted", text: replyNote(x)}) : null,
               x.findings ? h("pre", {class: "findings", text: x.findings}) : null)))) : h("p", {class: "muted", text: "No runtime records yet."})),
         );
       },

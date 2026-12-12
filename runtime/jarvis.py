@@ -239,10 +239,22 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "head": _safe(data.get("head"), 64) or None, "result": _safe(data.get("result"), 64) or None,
             "tests_passed": data.get("tests_passed"), "issue": data.get("issue"),
             "findings": _safe(data.get("findings"), 600) or None, "verified": verified,
+            "reason": _safe(data.get("reason"), 200) or None,
+            "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
+            "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
             "bot": _safe(user.get("login"), 60),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _codes(value) -> dict | None:
+    """A signed {code: count} map, kept only when it is exactly that."""
+    if not isinstance(value, dict):
+        return None
+    out = {_safe(k, 20): v for k, v in value.items()
+           if isinstance(k, str) and re.fullmatch(r"[a-z_]{1,20}", k) and type(v) is int and v > 0}
+    return out or None
 
 
 def task_phase(records):
@@ -802,14 +814,18 @@ class Jarvis:
             for number, records in by_task.items():
                 for r in records:
                     kind = {"start": "stage.started", "passed": "stage.passed",
-                            "rejected": "stage.rejected", "released": "stage.released"}.get(r["action"])
+                            "rejected": "stage.rejected", "released": "stage.released",
+                            "failed": "stage.failed"}.get(r["action"])
                     if not kind:
                         continue
                     add(f"journal:{project}#{number}:{r['comment']}", r["ts"], kind, {
                         "function": r["function"], "stage": r["stage"], "vendor": r["vendor"],
                         "attempt": r["attempt"], "tests_passed": r["tests_passed"],
                         "head": r["result"] or r["head"], "findings": r["findings"],
-                        "verified": r["verified"]}, project, number, f"agent:{r['peer']}")
+                        "verified": r["verified"], "reason": r["reason"],
+                        "unreadable": r["unreadable"], "refused": r["refused"],
+                        "free_retries": r["free_retries"]},
+                        project, number, f"agent:{r['peer']}")
         for project, project_jobs in jobs.items():
             for job in project_jobs or []:
                 if not job["issue"]:

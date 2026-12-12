@@ -386,7 +386,9 @@ class TaskRunner:
                                             if self.project and o.failure else o.failure),
                                 "actions": agent.action_counts(o),
                                 # Fixed codes (INVALID_KINDS) only, never reply text.
-                                "invalid_reasons": dict(o.invalid)})
+                                "invalid_reasons": dict(o.invalid),
+                                "refused_reasons": dict(o.refused),
+                                "free_retries": o.free_retries})
             result = self._publish(task, job, provider, ws, o)
             outcome = result.outcome
             return result

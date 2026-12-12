@@ -258,6 +258,18 @@ task's journal on the issue:
   `\d` unescaped. Each reply that still cannot be read is counted by a fixed
   reason (`empty`, `no_json`, `unparsable`, `unclosed`, `no_action`,
   `truncated`) in the run's `agent_events`, never with the reply's text.
+- **Unreadable replies do not use steps.** An empty, cut-off or malformed reply
+  is answered with a request for one shorter JSON object and retried without
+  using a step, at most 6 times per agent run (`MAX_FREE_RETRIES`); after that
+  each one uses a step. Every call is still charged to the task budget.
+  Autonomous code tasks get 40 steps per agent run; spend stays capped by the
+  task budget and the weekly ceiling.
+- **Reasons are signed and shown in JARVIS.** Each `passed`, `rejected` and
+  `failed` record carries the counts of unreadable replies (`unreadable`), of
+  actions the runtime refused (`refused`: `safeguard`, `protected`,
+  `tests_failing`, `no_changes`, `missing_field`, `bad_value`,
+  `unknown_action`, `other`) and of free retries. JARVIS shows them on the
+  task's journal and in the event feed.
 - **Failed attempts are signed.** When a stage attempt ends without a result
   (step limit, abandonment, failing tests, a runtime error), a `failed` record
   with fixed reason codes and its cost is signed. A runner that is killed
