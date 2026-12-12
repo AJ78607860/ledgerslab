@@ -299,6 +299,8 @@ task's journal on the issue:
   with a person and never checks it again. A `needs-human` label a person
   applied, or any other hold, is never removed.
 
+See [Troubleshooting stopped tasks](troubleshooting.md) for every stop reason, refusal code and pause state, and how to resume a task.
+
 ## Safeguards agents cannot change
 
 In this repository autonomous agents may write only what `AGENT_WRITABLE` in
