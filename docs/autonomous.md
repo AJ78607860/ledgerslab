@@ -39,6 +39,7 @@ the work without anyone dispatching that task.
    promotion PR. The runtime can merge only into `staging`: its GitHub client
    refuses any other merge, and every run checks that `main` still requires a
    human approval with no bypass.
+   See [Promoting verified work to production](promotion.md).
 5. **Next.** When the job ends, the next queued issue starts. New or relabelled
    issues, a closed issue (a finished task wakes the next one, including any
    that depended on it), finished CI on an agent branch, a merge to `main`
