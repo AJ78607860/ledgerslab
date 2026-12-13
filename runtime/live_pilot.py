@@ -677,6 +677,20 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         linked = gh.get(f"{gh.base}/issues/{dependency}")
         if linked.get("state") != "closed" or linked.get("state_reason") != "completed":
             return {"blocked_dependency": True}
+    if (autonomous and signed.stage == READY and signed.head is None
+            and not any(signed.attempts.values())):
+        # The scout: a free read of the issue before the first build. A task
+        # that needs files agents may not edit pauses before any spend.
+        from .scout import MARKER, report, scout
+        verdict = scout(task.body, [str(l.get("name")) for l in issue.get("labels") or []])
+        if not verdict["skipped"]:
+            comments = gh.get(f"{gh.base}/issues/{number}/comments?per_page=100") or []
+            if not any(MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") == login
+                       for c in comments):
+                gh.write("POST", f"/issues/{number}/comments", {"body": report(verdict)})
+            if not verdict["ok"]:
+                raise AppAuthError("scout: the task asks for changes to protected files "
+                                   + ", ".join(verdict["blocked_by"][:3]))
 
     url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
     runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)

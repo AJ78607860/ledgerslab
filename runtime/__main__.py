@@ -484,6 +484,8 @@ def pause_class(report: dict) -> str:
         return "redteam-inconclusive"
     if error.startswith("impossible as written"):
         return "impossible"
+    if error.startswith("scout:"):
+        return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
     if "retry limit" in error:
@@ -502,6 +504,11 @@ def pause_advice(report: dict) -> str:
                 "passed or resolved and removing `needs-human` alone will not restart it. A "
                 "maintainer can read the red-team evidence on the PR, then close the PR to "
                 "start afresh, or narrow the issue.")
+    if kind == "scout":
+        return ("The scout read this task before any spend and found it asks for changes to "
+                "files the agents may not edit. Make that change in a human-reviewed PR or "
+                "reword the issue (editing it restarts the task), or add the `scout:skip` "
+                "label if the scout misread it, then remove `needs-human`.")
     if kind == "impossible":
         return ("A test the agents may not edit kept failing for builders from two vendors, "
                 "so the task cannot be finished as written and no further vendor was tried. "

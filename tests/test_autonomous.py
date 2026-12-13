@@ -1195,3 +1195,34 @@ def test_the_runtime_may_only_clear_the_needs_human_label(remote):  # noqa: F811
     for rel in ("/issues/7/labels/ready", "/issues/7/labels/agent-task", "/issues/7/labels"):
         with pytest.raises(AppAuthError, match="not allowed"):
             gh.write("DELETE", rel, {})
+
+
+def test_the_scout_pauses_a_task_that_needs_protected_files_before_any_spend(
+        remote, monkeypatch):  # noqa: F811
+    api = FakeRepoAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py` to add a command."
+    store, roles = Store(), []
+    providers = team(Budget(store, None, enabled=True, env={}))
+    for provider in providers:
+        provider.transport = Model(provider.vendor, True, roles)
+    with pytest.raises(AppAuthError, match="scout: .*runtime/jarvis_commands.py"):
+        advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+                      task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                      allow_local=True, clone_url=str(remote), autonomous=True,
+                      sleep=lambda _: None)
+    assert roles == []                                          # no model called: nothing spent
+    scout_notes = [c["body"] for c in api.comments.get(7, []) if "ll-scout" in c["body"]]
+    assert len(scout_notes) == 1 and "paused before any spend" in scout_notes[0]
+
+
+def test_the_scout_lets_ordinary_tasks_through_and_can_be_skipped():
+    from runtime.scout import scout
+    ok = scout("Update `docs/notes.md`. Do not change `runtime/jarvis.py`.")
+    assert ok["ok"] and ok["files"] == ["docs/notes.md"] and ok["size"] == "small"
+    blocked = scout("Edit `runtime/jarvis.py` and `tests/test_jarvis.py`.")
+    assert blocked["blocked_by"] == ["runtime/jarvis.py", "tests/test_jarvis.py"]
+    assert scout("Edit `runtime/jarvis.py`.", ["scout:skip"])["ok"]
+    assert scout("Edit `tower.js` only.")["ok"]                     # bare names are not judged
+    big = "\n".join(f"- check {i} in `docs/f{i}.md`" for i in range(12))
+    assert scout(big)["size"] == "large"

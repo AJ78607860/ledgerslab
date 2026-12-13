@@ -1,0 +1,80 @@
+"""The scout: a free look at a task before any money is spent (#103, step 1).
+
+Before the first build of a task, the scout reads the issue (no model call,
+no cost) and answers two questions:
+
+1. **Can the agents do it at all?** If the issue asks for changes to files
+   agents may not edit (``runtime/workspace.py``'s safeguards), every builder
+   will fail, as #55 and #59 did. The task pauses for a person instead.
+2. **How big is it?** A rough size from the files and checks it names, so a
+   large task can be split before it burns several builders' budgets.
+
+The scout is deliberately conservative: a path mentioned in a sentence that
+says not to change it ("do not change", "without editing", "outside") is not
+counted, and a maintainer can skip the scout with the ``scout:skip`` label.
+"""
+from __future__ import annotations
+
+import re
+
+from .workspace import is_safeguard
+
+SKIP_LABEL = "scout:skip"
+MARKER = "<!-- ll-scout -->"
+_PATH = re.compile(r"`((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6})`")
+_NEGATED = re.compile(r"\b(do not|don't|never|without|outside|not allowed|must not|cannot|can't|"
+                      r"no changes? to|leave .{0,40} unchanged|read[- ]only)\b", re.I)
+_CHECK = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+\S", re.M)
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text or "") if s.strip()]
+
+
+def files_to_change(body: str) -> list[str]:
+    """Repository paths the issue names in a sentence that does not say to
+    leave them alone, in order of first mention."""
+    found: list[str] = []
+    for sentence in _sentences(body):
+        if _NEGATED.search(sentence):
+            continue
+        for path in _PATH.findall(sentence):
+            # Full repository paths only: a bare name such as `tower.js`
+            # cannot be checked against the safeguard list reliably.
+            if "/" in path and ".." not in path and not path.startswith("/") and path not in found:
+                found.append(path)
+    return found
+
+
+def size(body: str, files: list[str]) -> str:
+    """small, medium or large, from the files and checks the issue names."""
+    checks = len(_CHECK.findall(body or ""))
+    score = len(files) * 2 + checks + len(body or "") // 1500
+    return "small" if score <= 6 else "medium" if score <= 14 else "large"
+
+
+def scout(body: str, labels=()) -> dict:
+    """The scout's verdict on an issue: ``ok``, the protected files that
+    block it, its size, and the files it names."""
+    if SKIP_LABEL in set(labels or ()):
+        return {"ok": True, "skipped": True, "blocked_by": [], "size": None, "files": []}
+    files = files_to_change(body)
+    blocked = [f for f in files if is_safeguard(f)]
+    return {"ok": not blocked, "skipped": False, "blocked_by": blocked,
+            "size": size(body, files), "files": files}
+
+
+def report(verdict: dict) -> str:
+    """The issue comment the scout leaves (once) before the first build."""
+    if verdict["blocked_by"]:
+        return (f"{MARKER}\n**Scout: paused before any spend.** This task asks for changes to "
+                f"{', '.join('`' + f + '`' for f in verdict['blocked_by'][:5])}, which the agents "
+                "may not edit, so every builder would fail (the lesson of #55 and #59). A "
+                "maintainer can make that change first in a human-reviewed PR, or reword the "
+                "issue, then remove `needs-human`. If the scout misread the issue, add the "
+                f"`{SKIP_LABEL}` label.")
+    advice = (" It is large: consider splitting it into smaller issues so each fits one builder."
+              if verdict["size"] == "large" else "")
+    named = f" It names {len(verdict['files'])} file(s)." if verdict["files"] else ""
+    return (f"{MARKER}\n**Scout:** no protected files in the way; estimated size "
+            f"**{verdict['size']}**.{named}{advice}")
