@@ -55,10 +55,28 @@ def speakable(text: str) -> str:
     return t
 
 
+CACHE_ENTRIES = 200            # recent phrases kept so a repeat costs nothing
+CACHE_BYTES = 24 * 1024 * 1024
+
+
 class Voice:
     def __init__(self, transport, env=os.environ, clock=time.time):
         self.transport, self.env, self.clock = transport, env, clock
         self.used = {}
+        self.chars = {}            # day -> characters sent to ElevenLabs (what it bills)
+        self.cache_hits = {}       # day -> replies served from the cache
+        self._cache: dict = {}     # (voice, model, text) -> audio, oldest first
+
+    def _day(self):
+        return time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
+
+    def usage(self) -> dict:
+        """Today's voice use, for the spend meter: requests, billed characters
+        and repeats served from the cache (which cost nothing)."""
+        day = self._day()
+        return {"calls": self.used.get(day, 0), "chars": self.chars.get(day, 0),
+                "cached": self.cache_hits.get(day, 0),
+                "limit": int(self._env("JARVIS_VOICE_DAILY_LIMIT", "500"))}
 
     def _env(self, name, default=""):
         return (self.env.get(name) or "").strip() or default
@@ -97,8 +115,16 @@ class Voice:
         voice = self._env("JARVIS_VOICE_ID", DEFAULT_VOICE)
         if not re.fullmatch(r"[A-Za-z0-9]{8,40}", voice):
             raise VoiceError(500, "JARVIS_VOICE_ID is not a voice id")
-        self._spend()
         model = self._env("JARVIS_VOICE_TTS_MODEL", "eleven_flash_v2_5")
+        key = (voice, model, text)
+        if key in self._cache:
+            # A phrase said before (a greeting, "Working on it"): replay it free.
+            audio = self._cache.pop(key)
+            self._cache[key] = audio
+            day = self._day()
+            self.cache_hits = {day: self.cache_hits.get(day, 0) + 1}
+            return audio
+        self._spend()
         payload = {"text": text, "model_id": model,
                    "voice_settings": {"stability": 0.55, "similarity_boost": 0.8, "style": 0.15}}
         if "flash" in model or "turbo" in model:
@@ -109,6 +135,12 @@ class Voice:
              "Content-Type": "application/json"}, json.dumps(payload).encode(), 30.0)
         if status != 200:
             raise self._upstream("speak", status)
+        day = self._day()
+        self.chars = {day: self.chars.get(day, 0) + len(text)}
+        self._cache[key] = raw
+        while self._cache and (len(self._cache) > CACHE_ENTRIES
+                               or sum(map(len, self._cache.values())) > CACHE_BYTES):
+            self._cache.pop(next(iter(self._cache)))
         return raw
 
     def transcribe(self, content_type, data: bytes) -> str:

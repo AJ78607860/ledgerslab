@@ -445,10 +445,111 @@ async function selectTask(project, number, showOnMobile = false) {
   }
 }
 
+function renderStalled(stalled, message = "No stalled tasks observed") {
+  const rows = stalled.map(task => {
+    const row = elem("tr");
+    const issue = elem("td");
+    const key = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(task.issue ?? "");
+    if (key) issue.append(evidenceLink(task.issue, `https://github.com/${key[1]}/issues/${key[2]}`));
+    else issue.textContent = text(task.issue, "unknown");
+    row.append(issue, elem("td", text(task.agent, "unknown")),
+      elem("td", task.last_heartbeat_at == null ? "unknown" : localTime(task.last_heartbeat_at)));
+    return row;
+  });
+  if (!rows.length) {
+    const row = elem("tr");
+    const cell = elem("td", message, "empty");
+    cell.colSpan = 3;
+    row.append(cell);
+    rows.push(row);
+  }
+  byId("stalled-tasks").replaceChildren(...rows);
+}
+
+async function refreshStalled() {
+  try {
+    const response = await fetch("/api/overview", {cache: "no-store"});
+    if (!response.ok) throw new Error("overview unavailable");
+    renderStalled((await response.json()).stalled);
+  } catch {
+    renderStalled([], "Stalled task data unavailable");
+  }
+}
+
+function cohortNotice(message) {
+  const row = elem("tr");
+  const cell = elem("td", message, "empty");
+  cell.colSpan = 9;
+  row.append(cell);
+  return row;
+}
+
+function renderCohorts(cohorts) {
+  const format = (value, formatter = String) => value == null ? "unknown" : formatter(value);
+  const rows = cohorts.map(cohort => {
+    const row = elem("tr");
+    const cells = [
+      format(cohort.agent), format(cohort.model), format(cohort.function),
+      `${format(cohort.completed_runs, integer)} / ${format(cohort.runs, integer)}`,
+      format(cohort.active_seconds, seconds), format(cohort.input_tokens, integer),
+      format(cohort.output_tokens, integer), format(cohort.cost_usd, money),
+      format(cohort.usage_reported_runs, integer),
+    ];
+    row.append(...cells.map(value => elem("td", value)));
+    return row;
+  });
+  byId("cohort-rows").replaceChildren(...(rows.length ? rows : [cohortNotice("No cohorts observed.")]));
+}
+
+function renderProposals(proposals, message = "No proposals") {
+  const rows = proposals.map(proposal => {
+    const kind = text(proposal.kind);
+    const issue = text(proposal.issue);
+    const title = text(proposal.title, "Untitled proposal");
+    const key = /^([\w.-]+\/[\w.-]+)#(\d+)$/.exec(issue);
+    const url = key ? `https://github.com/${key[1]}/issues/${key[2]}` : null;
+    const reason = proposal.reason && typeof proposal.reason === "object"
+      ? `Agent: ${text(proposal.reason.agent)}; last heartbeat: ${localTime(proposal.reason.last_heartbeat_at)}`
+      : text(proposal.reason);
+    const copy = elem("button", "Copy as issue");
+    copy.type = "button";
+    const status = elem("span");
+    status.setAttribute("role", "status");
+    copy.addEventListener("click", async () => {
+      status.textContent = "";
+      try {
+        await navigator.clipboard.writeText(`${title}\n\nKind: ${kind}\nSource issue: ${url ?? issue}\n\nReason: ${reason}`);
+        status.textContent = " Copied to clipboard.";
+      } catch {
+        status.textContent = " Could not copy to clipboard.";
+      }
+    });
+    const row = rowWith(kind, url ? evidenceLink(issue, url) : issue, title, reason, copy);
+    copy.parentNode.append(status);
+    return row;
+  });
+  byId("proposals").replaceChildren(...(rows.length ? rows : [emptyRow(5, message)]));
+}
+
+async function refreshCohorts() {
+  try {
+    const response = await fetch("/api/overview", {cache: "no-store"});
+    if (!response.ok) throw new Error("overview unavailable");
+    const overview = await response.json();
+    renderProposals(overview.proposals ?? []);
+    renderCohorts(overview.cohorts);
+  } catch {
+    byId("cohort-rows").replaceChildren(cohortNotice("Cohort data unavailable."));
+    renderProposals([], "Proposal data unavailable.");
+  }
+}
+
 async function refresh(manual) {
   if (refreshing) return;
   refreshing = true;
   byId("refresh").disabled = true;
+  const stalledRefresh = refreshStalled();
+  const cohortsRefresh = refreshCohorts();
   try {
     const response = await fetch("/api/snapshot", {cache: "no-store"});
     if (!response.ok) throw new Error("snapshot unavailable");
@@ -462,6 +563,8 @@ async function refresh(manual) {
     byId("load-error").hidden = false;
     byId("refresh-label").textContent = data ? `Stale · ${localTime(data.observed_at)}` : "Sources unavailable";
   } finally {
+    await stalledRefresh;
+    await cohortsRefresh;
     refreshing = false;
     byId("refresh").disabled = false;
     clearTimeout(timer);

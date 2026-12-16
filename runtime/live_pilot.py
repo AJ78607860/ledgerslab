@@ -325,6 +325,22 @@ class PilotRunner(TaskRunner):
         except (AppAuthError, KeyError, TypeError):
             self.events.append({"stage": "learn", "status": "error"})
 
+    def learn_failure(self, task, failures: list[dict], outcome: str) -> None:
+        """A task that failed or proved impossible becomes a candidate lesson
+        (runtime facts only), so failures teach the team too. Advisory: any
+        error here is recorded and never changes the task's outcome."""
+        if self.memory is None:
+            return
+        from .memory import lesson_from_failures
+        try:
+            lesson = lesson_from_failures(failures, issue=task.issue, title=task.title,
+                                          outcome=outcome)
+            recorded = bool(lesson) and self.memory.record(lesson)
+            self.events.append({"stage": "learn", "status": "failure lesson recorded"
+                                if recorded else "not recorded"})
+        except (AppAuthError, KeyError, TypeError, ValueError):
+            self.events.append({"stage": "learn", "status": "error"})
+
     def held_for_approval(self, task, head) -> list[str]:
         """Changed files that run in the Tower server or the signed-in /tower
         page: the verified PR waits for a person instead of merging itself,
@@ -518,6 +534,30 @@ def budget_reason(exc: BaseException) -> str:
     return "the budget refused a call"
 
 
+BLOCKED_PREFIX = "blocked by protected test "
+_PROTECTED_TEST = re.compile(r"tests/[A-Za-z0-9_./-]{1,150}\.py")
+# Builders from this many different vendors blocked by the same protected test
+# means the task is impossible as written: pause for a person instead of
+# handing it to yet another vendor (lesson of #55 and #59).
+IMPOSSIBLE_VENDORS = 2
+
+
+def impossible(failures: list[dict], stage: str = READY) -> str | None:
+    """The protected test that blocked builders from IMPOSSIBLE_VENDORS
+    different vendors at this stage, if any (runtime codes only)."""
+    by_file: dict[str, set] = {}
+    for item in failures:
+        reason = str(item.get("reason") or "")
+        if item.get("stage") != stage or BLOCKED_PREFIX not in reason:
+            continue
+        for name in reason.split(BLOCKED_PREFIX, 1)[1].split(";", 1)[0].split(","):
+            name = name.strip()
+            if _PROTECTED_TEST.fullmatch(name):
+                by_file.setdefault(name, set()).add(item.get("vendor"))
+    hits = sorted(f for f, vendors in by_file.items() if len(vendors - {None}) >= IMPOSSIBLE_VENDORS)
+    return hits[0] if hits else None
+
+
 def failure_summary(events: list[dict], vendor: str | None, stage: str = READY) -> str:
     """Why a stage attempt failed, from fixed runtime codes only (never model text)."""
     budget = [e["budget"] for e in events if e.get("stage") == stage
@@ -529,6 +569,10 @@ def failure_summary(events: list[dict], vendor: str | None, stage: str = READY) 
     reasons = sorted({str(e.get("failure")) for e in mine
                       if e.get("failure") in ("step limit reached", "the model kept sending empty replies")})
     parts += reasons
+    blocked = sorted({f for e in mine for f in (e.get("blocked_by") or [])
+                      if isinstance(f, str) and _PROTECTED_TEST.fullmatch(f)})
+    if blocked:
+        parts.append(BLOCKED_PREFIX + ", ".join(blocked[:3]))
     unreadable = sum(sum((e.get("invalid_reasons") or {}).values()) for e in mine)
     if unreadable:
         parts.append(f"{unreadable} unreadable replies")
@@ -703,6 +747,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             declined = ("every allowed builder has failed it" if not vendor
                         or not handoff.can_failover() else
                         "task budget too low" if left < needed else "weekly ceiling reached")
+            runner.learn_failure(task, handoff.failures, "builders-exhausted")
             raise AppAuthError(f"no builder could finish the build stage ({declined})")
         runner.revision = handoff.findings if handoff.round else None
         runner.earlier_failures = "; ".join(
@@ -840,5 +885,14 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       **reply_fields(mine)})
             if refused and autonomous:
                 raise AppAuthError(f"{refused} at the {MODE.get(handoff.stage, handoff.stage)} stage")
+            if autonomous and handoff.stage == READY:
+                reason = failure_summary(runner.events[settled_events:], peer.vendor, handoff.stage)
+                blocked = impossible([*handoff.failures, {"stage": READY, "vendor": peer.vendor,
+                                                          "reason": reason}])
+                if blocked:
+                    runner.learn_failure(task, [*handoff.failures, {
+                        "stage": READY, "vendor": peer.vendor, "reason": reason}], "impossible")
+                    raise AppAuthError(f"impossible as written: builders from two vendors were "
+                                       f"blocked by protected test {blocked}")
             return out
     raise AppAuthError("pilot did not reach CI within the bounded stage count")

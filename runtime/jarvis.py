@@ -61,6 +61,9 @@ WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
 # Labels JARVIS may only take off: removing needs-human is the administrator
 # letting a paused task continue. JARVIS never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
+DISMISSED_KEY = "proposals.dismissed"
+PROPOSAL_KIND = re.compile(r"[a-z][a-z-]{0,39}")
+PROPOSAL_ISSUE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,6}")
 
 
 def _safe(value, limit=300):
@@ -352,6 +355,24 @@ class EventLog:
 # The world model
 # --------------------------------------------------------------------------
 
+FAILURE_KINDS = {
+    "protected test": ("blocked by protected test", "blocked by a protected test"),
+    "tests failing": ("tests did not pass", "tests failing"),
+    "empty replies": ("empty replies", "unreadable"),
+    "step limit": ("step limit",),
+    "funds ran out": ("budget", "funds ran out"),
+    "safeguard refused": ("safeguard", "refused"),
+    "gave up": ("abandon", "gave up"),
+}
+
+
+def failure_kinds(reason) -> list:
+    """The fixed failure codes a journal reason contains, or ["other"]."""
+    text = (reason or "").lower()
+    found = [k for k, needles in FAILURE_KINDS.items() if any(n in text for n in needles)]
+    return found or ["other"]
+
+
 class Jarvis:
     def __init__(self, tower, events: EventLog, *, reader=None, writer: IssueWriter | None = None,
                  centre=None, handover_key: bytes | None = None, configured_models=(),
@@ -488,6 +509,8 @@ class Jarvis:
         state["stale"] = self._last_ok is None or now - self._last_ok > STALE_AFTER
         state["last_seq"] = self.events.last_seq()
         state["poll_error"] = self._last_error
+        dismissed = set(self.events.get(DISMISSED_KEY, []) or [])
+        state["proposals"] = [p for p in state.get("proposals") or [] if p["key"] not in dismissed]
         return state
 
     # -- model ----------------------------------------------------------------
@@ -586,11 +609,39 @@ class Jarvis:
             "signals": self._signals(tasks, agent_list, jobs, now),
             "summary": self._summary(tasks, agent_list, now),
             "performance": self._performance(agent_list),
+            "learning": self._learning(tasks, now),
             "sources": self._sources(snapshot, journals, jobs),
             "capabilities": self.capabilities(),
             "ledger": snapshot.get("ledger"),
             "runs": self._runs(jobs),
+            "proposals": self._proposals(snapshot),
         }
+
+    @staticmethod
+    def _proposals(snapshot, limit=50):
+        """Follow-up tasks the Control Tower suggests (``proposals`` in the
+        overview, when that build has them). Suggestions only: nothing is
+        created until the administrator approves one and confirms."""
+        try:
+            from .overview import build_overview
+            found = build_overview(snapshot).get("proposals") or []
+        except Exception:
+            return []
+        out, seen = [], set()
+        for item in found if isinstance(found, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind, issue = str(item.get("kind") or ""), str(item.get("issue") or "")
+            if not PROPOSAL_KIND.fullmatch(kind) or not PROPOSAL_ISSUE.fullmatch(issue):
+                continue
+            key = f"{kind}:{issue}"
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"key": key, "kind": kind, "issue": issue,
+                        "title": str(item.get("title") or "")[:110],
+                        "reason": str(item.get("reason") or "")[:300]})
+        return out[:limit]
 
     @staticmethod
     def _runs(jobs, limit=80):
@@ -772,6 +823,52 @@ class Jarvis:
             "verified_24h": sum(r["action"] == "passed" and r["stage"] == "review:2" for r in recent),
             "merged_24h": len(merged),
         }
+
+    @staticmethod
+    def _learning(tasks, now, weeks=8):
+        """Is the workforce getting better? Week by week, from the signed
+        journals: each vendor's build outcomes and first-time pass rate, and
+        why builds failed. Unknown stays null; a rate needs MIN_RATE_SAMPLES."""
+        start = now - weeks * 7 * 86400
+        week_of = lambda ts: time.strftime("%Y-%m-%d", time.gmtime(ts - (ts % 86400)
+                                            - time.gmtime(ts).tm_wday * 86400))
+        labels = [week_of(now - (weeks - 1 - i) * 7 * 86400) for i in range(weeks)]
+        builds = defaultdict(lambda: defaultdict(Counter))   # vendor -> week -> outcome
+        reasons = defaultdict(Counter)                        # week -> failure kind
+        first = defaultdict(lambda: defaultdict(Counter))     # vendor -> week -> first-try outcome
+        for task in tasks:
+            seen_build = False
+            for r in sorted(task.get("journal") or [], key=lambda r: r.get("ts") or 0):
+                if r.get("function") != "build" or r.get("action") not in ("passed", "rejected", "failed"):
+                    continue
+                ts, vendor = r.get("ts"), (r.get("vendor") or "unknown")
+                if not ts or ts < start:
+                    continue
+                week = week_of(ts)
+                builds[vendor][week][r["action"]] += 1
+                if not seen_build:
+                    first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
+                    seen_build = True
+                if r["action"] == "failed":
+                    for kind in failure_kinds(r.get("reason")):
+                        reasons[week][kind] += 1
+        vendors = []
+        for vendor in sorted(builds):
+            series = []
+            for week in labels:
+                c, f = builds[vendor][week], first[vendor][week]
+                ended = c["passed"] + c["rejected"] + c["failed"]
+                tried = f["passed"] + f["not"]
+                series.append({"week": week, "passed": c["passed"], "rejected": c["rejected"],
+                               "failed": c["failed"], "ended": ended,
+                               "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None,
+                               "first_try": f["passed"], "first_tries": tried})
+            vendors.append({"vendor": vendor, "weeks": series})
+        return {"weeks": labels, "vendors": vendors,
+                "failures": [{"week": w, **dict(reasons[w])} for w in labels],
+                "failure_kinds": list(FAILURE_KINDS),
+                "note": f"From the signed journals of the {len(tasks)} most recently active tasks this "
+                        f"dashboard reads; a weekly rate is shown only from {MIN_RATE_SAMPLES} ended builds."}
 
     @staticmethod
     def _performance(agents):
@@ -974,12 +1071,25 @@ class Jarvis:
             self._log_action(action, "done")
             return {"ok": True, "message": f"Master kill switch is on, version {result['version']}, "
                                           f"{reach}.{missions}"}
+        if kind == "dismiss_proposal":
+            dismissed = list(self.events.get(DISMISSED_KEY, []) or [])
+            if action["key"] not in dismissed:
+                dismissed = (dismissed + [action["key"]])[-500:]
+                self.events.put(DISMISSED_KEY, dismissed)
+            self._log_action(action, "done")
+            return {"ok": True, "message": "Dismissed. That suggestion won't be shown again."}
         if self.writer is None:
             raise PermissionError("GitHub writes are not configured on this host")
         number = action.get("number")
         if kind == "create_task":
             issue = self.writer.create(action["title"], action["body"], action["labels"])
             number = issue.get("number")
+            if action.get("proposal"):
+                # Approved: never offer the same suggestion again, even if the
+                # label check below fails, so a retry cannot open a duplicate.
+                dismissed = list(self.events.get(DISMISSED_KEY, []) or [])
+                if action["proposal"] not in dismissed:
+                    self.events.put(DISMISSED_KEY, (dismissed + [action["proposal"]])[-500:])
             try:
                 check = self.writer.issue(number)
                 labels = {l.get("name") for l in check.get("labels", [])}

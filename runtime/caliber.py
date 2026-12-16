@@ -30,7 +30,8 @@ from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REDTEAM,
 from .telemetry import WORKER_RUN_ID
 from .workspace import Workspace, WorkspaceError, default_test_command
 
-SAFE_FAILURES = frozenset({"step limit reached", "the model kept sending empty replies"})
+SAFE_FAILURES = frozenset({"step limit reached", "the model kept sending empty replies",
+                           "blocked by a protected test"})
 TASK_LABEL = "agent-task"
 CALIBER_BASE_BRANCH = "ledger/core"
 MARKER = re.compile(r"<!-- ledgerslab (\{.*?\}) -->")
@@ -388,7 +389,9 @@ class TaskRunner:
                                 # Fixed codes (INVALID_KINDS) only, never reply text.
                                 "invalid_reasons": dict(o.invalid),
                                 "refused_reasons": dict(o.refused),
-                                "free_retries": o.free_retries})
+                                "free_retries": o.free_retries,
+                                # Repository paths matched against the safeguard list.
+                                "blocked_by": list(o.blocked_by)[:5]})
             result = self._publish(task, job, provider, ws, o)
             outcome = result.outcome
             return result

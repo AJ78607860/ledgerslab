@@ -9,7 +9,7 @@ name: ledgerslab
 # changes only when a human merges the staging promotion PR.
 #
 # Elastic: one team of three agents per eligible task, up to the "parallel"
-# ceiling (default 3 teams, 9 agents; at most 16 teams, 48 agents, when set) and
+# ceiling ("auto" by default: as many as the queue needs, at most 100 teams) and
 # only while their task budgets fit under the weekly ceiling. A team that uses every review round may recruit one critic as a
 # fresh builder (see runtime/workforce.py). Idle queue: nothing runs.
 #

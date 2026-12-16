@@ -483,3 +483,45 @@ def test_an_occasional_empty_reply_is_retried_not_stopped(remote):
         assert o.status == "finished" and o.failure is None
     finally:
         ws.remove()
+
+
+FAILING_PROTECTED = "printf 'FAILED tests/test_hosting.py::test_overview - assert\\n'; exit 1"
+
+
+def test_protected_failures_names_only_files_agents_may_not_edit():
+    from runtime.agent import protected_failures
+    out = ("FAILED tests/test_hosting.py::test_a - x\nFAILED tests/test_overview.py::test_b\n"
+           "ERROR tests/test_jarvis.py\nFAILED tests/../etc/x.py::t\n")
+    assert protected_failures(out) == ["tests/test_hosting.py", "tests/test_jarvis.py"]
+    assert protected_failures("") == []
+
+
+def test_a_build_blocked_by_a_protected_test_is_told_then_stopped(remote):
+    from runtime.agent import BLOCKED_FAILURE
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Scripted(['{"action":"write","path":"docs/a.md","content":"# A"}',
+                          '{"action":"finish","summary":"done"}',
+                          '{"action":"finish","summary":"done again"}',
+                          '{"action":"list","path":"."}'])
+        o = Agent(model, ws, FAILING_PROTECTED, max_steps=30).run("build", "task")
+        assert o.failure == BLOCKED_FAILURE and o.status == "failed"
+        assert o.blocked_by == ["tests/test_hosting.py"]
+        assert len(model.prompts) == 3                      # stopped at the second blocked finish
+        told = model.prompts[2]
+        assert "tests/test_hosting.py are in files you may not edit" in told
+    finally:
+        ws.remove()
+
+
+def test_a_failing_writable_test_keeps_the_ordinary_message(remote):
+    ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
+    try:
+        model = Scripted(['{"action":"write","path":"docs/a.md","content":"# A"}',
+                          '{"action":"finish","summary":"x"}', '{"action":"finish","summary":"x"}',
+                          '{"action":"abandon","reason":"stuck"}'])
+        cmd = "printf 'FAILED tests/test_overview.py::t\\n'; exit 1"
+        o = Agent(model, ws, cmd, max_steps=30).run("build", "task")
+        assert o.status == "abandoned" and o.blocked_by == []
+    finally:
+        ws.remove()

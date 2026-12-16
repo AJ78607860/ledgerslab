@@ -4,7 +4,7 @@ team is stuck.
 A *team* is the three-vendor cycle for one task (a builder, an independent
 improver and an independent verifier). The workforce grows and shrinks with
 the queue: one task runs 3 agents, ten tasks 30, up to ``MAX_TEAMS`` teams
-(48 agents). Nothing runs permanently; with an empty queue nothing runs.
+(300 agents). Nothing runs permanently; with an empty queue nothing runs.
 
 Spending is task-based. Every task gets its own budget, sized to the task
 (``task_budget``): small, medium or large by its ``size:`` label or by how
@@ -34,7 +34,8 @@ from .handover import MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
 from .store import AWAITING_CI, READY, REDTEAM
 
 AGENTS_PER_TEAM = 3
-MAX_TEAMS = 16            # 48 agents; GitHub's concurrent-job limit is the outer bound
+MAX_TEAMS = 100           # 300 agents. GitHub queues jobs beyond the account's concurrent-job
+                          # limit, so a high ceiling only waits, it never fails.
 # Spending is per task. Each task's budget follows its size: enough for every
 # review round and one recruited builder. Live reference: a small docs task
 # cost about $0.30; a three-round API task about $5.40.

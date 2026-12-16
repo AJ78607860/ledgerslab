@@ -10,13 +10,14 @@ when nothing is eligible it does nothing and costs nothing.
 One control: the repository variable ``LEDGERSLAB`` (JSON). Missing keys fall
 back to the existing pilot variables, so nothing has to be re-entered:
 
-    {"on": true, "weekly_usd": 250, "parallel": 3,
+    {"on": true, "weekly_usd": 250, "parallel": "auto",
      "models": ["openai/...", "anthropic/...", "x-ai/..."],
      "trusted_ids": [218475713], "key_label": "..."}
 
 ``parallel`` is the most agent teams (three agents each) that may run at
-once (default 3, at most 16); the workforce scales between one team and that ceiling with the queue
-and the budget (see ``workforce.py``). ``on`` is the switch. ``weekly_usd``
+once: ``"auto"`` (the default) lets the queue and the weekly budget decide, up
+to 100 teams; a number from 1 to 100 caps it. The workforce scales between one
+team and that ceiling (see ``workforce.py``). ``on`` is the switch. ``weekly_usd``
 is the only budget figure; the
 OpenRouter key's own limit must not exceed it and stays the hard outer cap,
 so raising the figure here never raises what the provider will charge.
@@ -35,7 +36,8 @@ from .workforce import MAX_TEAMS, task_budget
 
 EXCLUDED_ISSUES = frozenset({8})
 MAX_PARALLEL = MAX_TEAMS
-DEFAULT_PARALLEL = 3
+AUTO = "auto"
+DEFAULT_PARALLEL = AUTO
 HANDOFF = "Signed independent QA and required CI passed at `{sha}`."
 DEPENDENCY = re.compile(r"\bdepends on #(\d+)", re.I)
 
@@ -87,11 +89,14 @@ def settings(env=os.environ) -> dict:
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
         raise SettingsError("models must be a list of model ids")
 
-    # Default: three teams (nine agents), as the Founding Bible's staged
-    # rollout asks. Up to 16 teams only when the administrator sets it.
+    # Default "auto": fully elastic. One team per eligible task, up to
+    # MAX_PARALLEL, limited only by the queue and the weekly budget (the
+    # founder's decision of 12 December 2026). A number caps it.
     parallel = control.get("parallel", DEFAULT_PARALLEL)
-    if type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
-        raise SettingsError(f"parallel must be a whole number from 1 to {MAX_PARALLEL}")
+    if parallel == AUTO:
+        parallel = MAX_PARALLEL
+    elif type(parallel) is not int or not 1 <= parallel <= MAX_PARALLEL:
+        raise SettingsError(f'parallel must be "auto" or a whole number from 1 to {MAX_PARALLEL}')
     on = control.get("on", False)
     if type(on) is not bool:
         raise SettingsError("on must be true or false")
