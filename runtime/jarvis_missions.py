@@ -18,12 +18,30 @@ import threading
 import time
 from pathlib import Path
 
-from .missions import MissionStore
+from .missions import ACTIVE, PLANNED, MissionStore
+from .project_settings import SettingsError, ready_to_start, settings_for
 from .tenancy import CredentialBroker, TenantError, tenant_dir, tenant_paths
+from .workforce import TASK_BUDGETS
 
 EXECUTION_NOTE = ("Planning only. Ledger's Lab does not yet run missions on connected "
                   "repositories: writes there are switched off until the reviewed execution "
                   "path is built.")
+QUEUED_NOTE = ("Approved and queued. The agents start on connected repositories once the "
+               "multi-project runner (issue #107) is switched on; until then nothing is written "
+               "to the repository.")
+# A task's budget cap by kind: the same caps the workforce uses for task sizes.
+KIND_CAP = {"build": TASK_BUDGETS["medium"], "fix_trunk": TASK_BUDGETS["medium"],
+            "improve": TASK_BUDGETS["small"], "finish_check": TASK_BUDGETS["small"],
+            "security_audit": TASK_BUDGETS["small"]}
+
+
+def estimate(plan: dict) -> dict:
+    """The most a plan may spend: each task's budget cap, by kind. A cap, not a
+    forecast; Ledger's Lab does not guess a duration it hasn't measured."""
+    caps = [KIND_CAP.get(t.get("kind"), TASK_BUDGETS["medium"]) for t in plan.get("tasks", [])]
+    return {"tasks": len(caps), "max_usd": round(sum(caps), 2),
+            "per_task": [{"id": t.get("id"), "max_usd": c}
+                         for t, c in zip(plan.get("tasks", []), caps)]}
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
 
 
@@ -75,7 +93,10 @@ class Missions:
             return None
         if self.registry.tenant(installation) is None:
             return None
-        return self._store(installation).get(mission_id)
+        found = self._store(installation).get(mission_id)
+        if found is not None:
+            found["estimate"] = estimate(found["plan"])
+        return found
 
     # -- operator actions ----------------------------------------------------
     def _need_app(self):
@@ -107,7 +128,85 @@ class Missions:
                                        "clarifications": len(plan.get("clarifications", []))})
         stored = self._store(iid).get(result["mission"]) or {}
         return {"mission": result["mission"], "installation": iid, "state": stored.get("state"),
-                "plan": plan, "execution": EXECUTION_NOTE}
+                "plan": plan, "estimate": estimate(plan), "execution": EXECUTION_NOTE}
+
+    # -- projects ------------------------------------------------------------
+    def projects(self) -> list[dict]:
+        """Every repository a connected installation authorised, with its settings
+        and mission counts. Operator only (the route checks)."""
+        out = []
+        for t in self.registry.tenants():
+            settings = settings_for(self.root, t.installation_id)
+            missions = self._store(t.installation_id).list()
+            for repo in t.repositories:
+                s = settings.get(repo)
+                mine = [m for m in missions if m["repository"] == repo]
+                out.append({"installation": t.installation_id, "account": t.account_login,
+                            "connection": t.status, "repository": repo, "settings": s,
+                            "blocked": None if t.active else "The GitHub connection is not active.",
+                            "start_blocked": ready_to_start(s) if t.active else
+                            "The GitHub connection is not active.",
+                            "missions": len(mine),
+                            "active": sum(1 for m in mine if m["state"] == ACTIVE)})
+        return out
+
+    def set_project(self, installation, repository: str, changes: dict, actor: str) -> dict:
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)       # only a repository the customer chose
+        try:
+            saved = settings_for(self.root, iid).update(repository, changes, actor)
+        except SettingsError as exc:
+            raise MissionsError(str(exc), 400) from None
+        self._log("projects.settings_changed", {"fields": sorted(changes or {})})
+        return saved
+
+    def start(self, installation, mission_id: str, task_ids, actor: str) -> dict:
+        """The operator approves a planned mission (all or some of its tasks).
+        Checks the connection, the project's settings and the plan's own gates;
+        records the approval in the mission's append-only history and marks it
+        active. Nothing is written to the repository here: the multi-project
+        runner picks approved missions up once it is switched on (#107)."""
+        if self.registry.tenant(installation) is None:
+            raise MissionsError("no such mission", 404)
+        store = self._store(installation)
+        m = self.get(installation, mission_id)
+        if m is None:
+            raise MissionsError("no such mission", 404)
+        repo = m["repository"]
+        self.registry.authorise(installation, repo)
+        if m["state"] != PLANNED:
+            raise MissionsError(f"This mission is {m['state']}; only a planned mission can start.", 409)
+        why = ready_to_start(settings_for(self.root, installation).get(repo))
+        if why:
+            raise MissionsError(why, 409)
+        plan = m["plan"]
+        if plan.get("clarifications"):
+            raise MissionsError("Answer the plan's open questions first: "
+                                + "; ".join(plan["clarifications"])[:300], 409)
+        if not plan.get("writes_allowed"):
+            raise MissionsError("This repository isn't ready for agents to write to it: "
+                                + ", ".join(plan.get("governance_gaps") or ["see the plan"])[:300], 409)
+        known = {t["id"] for t in plan.get("tasks", [])}
+        chosen = [str(t) for t in (task_ids or known)]
+        if not chosen or not set(chosen) <= known:
+            raise MissionsError("Choose one or more of the plan's tasks.", 400)
+        picked = {"tasks": [t for t in plan["tasks"] if t["id"] in chosen]}
+        est = estimate(picked)
+        store.record(mission_id, actor, "approved", tasks=sorted(chosen), max_usd=est["max_usd"])
+        store.set_state(mission_id, ACTIVE, actor)
+        self._log("missions.approved", {"tasks": len(chosen)})
+        return {"mission": mission_id, "state": ACTIVE, "tasks": sorted(chosen),
+                "estimate": est, "execution": QUEUED_NOTE}
+
+    def stop(self, installation, mission_id: str, actor: str) -> dict:
+        """Stop one mission. Finished work stays as open pull requests."""
+        m = self.get(installation, mission_id)
+        if m is None:
+            raise MissionsError("no such mission", 404)
+        if m["state"] in (PLANNED, ACTIVE):
+            self._store(installation).set_state(mission_id, "stopped", actor)
+            self._log("missions.stopped", {"missions": 1})
+        return {"mission": mission_id, "state": "stopped"}
 
     def stop_all(self, actor: str) -> int:
         """Emergency stop for every tenant's planned and active missions."""
@@ -139,4 +238,5 @@ def from_env(events=None, env=os.environ):
                     app_slug=env.get("LEDGERSLAB_APP_SLUG"))
 
 
-__all__ = ["Missions", "MissionsError", "EXECUTION_NOTE", "from_env", "TenantError"]
+__all__ = ["Missions", "MissionsError", "EXECUTION_NOTE", "QUEUED_NOTE", "estimate", "from_env",
+           "TenantError"]

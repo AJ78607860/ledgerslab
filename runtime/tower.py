@@ -711,6 +711,12 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if parsed.path == "/api/jarvis/memory":
                 ids = re.findall(r"\d+", os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", ""))
                 return self._json(200, jarvis.memory({int(i) for i in ids}))
+            if parsed.path == "/api/jarvis/projects":
+                if not self._operator():
+                    return self._json(401, {"error": "administrator sign-in required"})
+                if jarvis.missions is None:
+                    return self._json(404, {"error": "missions are switched off on this host"})
+                return self._json(200, {"projects": jarvis.missions.projects()})
             if parsed.path in ("/api/jarvis/missions", "/api/jarvis/mission"):
                 if not self._operator():
                     return self._json(401, {"error": "administrator sign-in required"})
@@ -776,9 +782,25 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if missions is None:
                 return self._json(404, {"error": "missions are switched off on this host"})
             try:
+                actor = "administrator via JARVIS"
                 if path.endswith("sync"):
-                    return self._json(200, missions.sync("administrator via JARVIS"))
+                    return self._json(200, missions.sync(actor))
                 inst = body.get("installation")
+                if path.endswith("projects/settings"):
+                    changes = body.get("settings")
+                    if not isinstance(changes, dict):
+                        return self._json(400, {"error": "settings required"})
+                    return self._json(200, missions.set_project(int(inst) if inst else None,
+                                                                str(body.get("repository") or ""),
+                                                                changes, actor))
+                if path.endswith("missions/start"):
+                    tasks = body.get("tasks")
+                    if tasks is not None and not (isinstance(tasks, list) and len(tasks) <= 50):
+                        return self._json(400, {"error": "tasks must be a list"})
+                    return self._json(200, missions.start(int(inst), str(body.get("id") or ""),
+                                                          tasks, actor))
+                if path.endswith("missions/stop"):
+                    return self._json(200, missions.stop(int(inst), str(body.get("id") or ""), actor))
                 return self._json(200, missions.plan(int(inst) if inst else None,
                                                      str(body.get("repository") or ""),
                                                      str(body.get("text") or ""),
@@ -827,7 +849,9 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 except Exception as exc:
                     return self._json(getattr(exc, "status", 502), {"error": str(exc)[:200]})
                 return self._reply(200, "audio/mpeg", audio)
-            if path in ("/api/jarvis/missions/plan", "/api/jarvis/missions/sync"):
+            if path in ("/api/jarvis/missions/plan", "/api/jarvis/missions/sync",
+                        "/api/jarvis/missions/start", "/api/jarvis/missions/stop",
+                        "/api/jarvis/projects/settings"):
                 return self._missions_post(path, body)
             if path == "/api/jarvis/command":
                 from .jarvis_commands import respond

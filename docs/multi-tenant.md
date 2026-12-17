@@ -9,7 +9,8 @@ Status: implemented and tested (read-only onboarding and mission planning). Exec
 1. **Connect GitHub.** The customer installs the existing Ledger's Lab GitHub App on a personal account or organisation and selects repositories. No personal access token is needed.
 2. **Discovery.** `installation` and `installation_repositories` webhooks (HMAC-verified) or `python -m runtime tenants sync` record each installation as a tenant with the repositories it authorised. Removing a repository, suspending or uninstalling the App takes effect immediately.
 3. **Select a repository and give a mission.** `python -m runtime mission --repo OWNER/NAME --text "..."` (the API that JARVIS and Slack call) profiles the repository, reads its backlog and stores a bounded plan in the tenant's own mission history.
-4. **Watch.** Missions keep an append-only event history for JARVIS to display and replay.
+4. **Set up the project and start.** On JARVIS → Projects the operator switches each connected repository on and sets its weekly budget and branch (stored in the tenant's own `projects.db`, with an append-only history). A planned mission shows each task's budget cap; the operator chooses tasks and presses **Go**, which records the approval in the mission history and marks it active. Nothing is written to the repository yet: the multi-project runner (issue #107) picks approved missions up once it is built and switched on. A plan never starts by itself.
+5. **Watch.** Missions keep an append-only event history for JARVIS to display and replay.
 
 ## Isolation
 
