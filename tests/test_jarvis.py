@@ -939,6 +939,16 @@ def test_learning_compares_builds_given_lessons_with_builds_without():
     tasks = [{"journal": [rec("passed", ["#55"]) for _ in range(4)] + [rec("failed", ["#55"])]
                          + [rec("failed", []), rec("passed", [])]
                          + [rec("passed"), rec("passed")]}]   # older records: not counted either way
+    # Counted per task (its first build that says), so one task cannot fill a side.
+    tasks = [{"journal": [rec("passed")] + [rec(a, ["#55"]), rec("failed", [])]} for a in ["passed"] * 4 + ["failed"]]
+    tasks += [{"journal": [rec(a, [])]} for a in ("failed", "passed")]
     effect = Jarvis._learning(tasks, now)["lessons_effect"]
     assert effect["with"] == {"passed": 4, "ended": 5, "pass_rate": 0.8}
     assert effect["without"] == {"passed": 1, "ended": 2, "pass_rate": None}
+
+
+def test_journal_keeps_only_lesson_references_and_none_when_unsaid():
+    from runtime.jarvis import _lesson_refs
+    assert _lesson_refs(["#55", "", 0, None, "drop table", "#12345678", {"x": 1}, "#7"]) == ["#55", "#7"]
+    assert _lesson_refs([]) == [] and _lesson_refs(None) is None and _lesson_refs("#5") is None
+    assert len(_lesson_refs([f"#{i}" for i in range(50)])) == 20

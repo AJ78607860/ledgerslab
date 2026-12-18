@@ -521,6 +521,18 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
         ws.remove()
     assert "LESSONS FROM EARLIER TASKS" in text and "X must be 2, not 1" in text
     assert runner.lessons_used == ["#7"]  # signed into the build's journal record
+    # Retrieval that runs but finds nothing records an empty list; without memory
+    # it never runs and the record does not say (#127: no biased comparison).
+    quiet = PilotRunner(gh, [], store, LOGIN, str(remote), 8, True, PROJECT)
+    quiet.memory = memory
+    plain = PilotRunner(gh, [], store, LOGIN, str(remote), 8, True, PROJECT)
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        quiet._brief(TaskRef(10, "Rename the logo", "Nothing to do with notes", "b", None), ws, "build")
+        plain._brief(TaskRef(11, "Set X in docs notes", "Change notes value", "b", None), ws, "build")
+    finally:
+        ws.remove()
+    assert quiet.lessons_used == [] and getattr(plain, "lessons_used", None) is None
 
 
 def test_rounds_are_bounded_and_never_skip_a_failed_review():

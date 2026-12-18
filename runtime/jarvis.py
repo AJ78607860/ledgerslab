@@ -251,10 +251,18 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
             "bot": _safe(user.get("login"), 60),
             # Lessons the builder was given (issue references only), signed with the record.
-            "lessons": [_safe(x, 12) for x in data.get("lessons")][:20] if isinstance(data.get("lessons"), list) else None,
+            "lessons": _lesson_refs(data.get("lessons")),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _lesson_refs(value) -> list | None:
+    """The lessons a build was given: issue references like "#55" only. None
+    when the record does not say (lesson retrieval did not run)."""
+    if not isinstance(value, list):
+        return None
+    return [x for x in value if isinstance(x, str) and re.fullmatch(r"#\d{1,7}", x)][:20]
 
 
 def _codes(value) -> dict | None:
@@ -843,7 +851,7 @@ class Jarvis:
         first = defaultdict(lambda: defaultdict(Counter))     # vendor -> week -> first-try outcome
         told = {True: Counter(), False: Counter()}            # builder given lessons? -> outcome
         for task in tasks:
-            seen_build = False
+            seen_build = counted = False
             for r in sorted(task.get("journal") or [], key=lambda r: r.get("ts") or 0):
                 if r.get("function") != "build" or r.get("action") not in ("passed", "rejected", "failed"):
                     continue
@@ -852,8 +860,11 @@ class Jarvis:
                     continue
                 week = week_of(ts)
                 builds[vendor][week][r["action"]] += 1
-                if r.get("lessons") is not None:   # older records did not say; left out, not guessed
+                if r.get("lessons") is not None and not counted:
+                    # Per task, its first build that says which lessons it got
+                    # (older records do not say and are left out, not guessed).
                     told[bool(r["lessons"])][r["action"]] += 1
+                    counted = True
                 if not seen_build:
                     first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
                     seen_build = True
