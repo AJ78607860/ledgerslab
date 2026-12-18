@@ -309,7 +309,7 @@ class TaskRunner:
 
     def _test_command(self, ws: Workspace) -> str:
         if self.project:
-            return "python -m pytest -q -p no:cacheprovider"
+            return self.project.test_command or "python -m pytest -q -p no:cacheprovider"
         return default_test_command(ws.root)
 
     def worker(self, provider: Provider, task: TaskRef):

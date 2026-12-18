@@ -27,8 +27,8 @@ from .tenancy import TenantError, _iid, _repo, tenant_dir
 
 BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 MAX_WEEKLY_USD = 1000.0
-FIELDS = ("base_branch", "weekly_usd", "enabled", "paused", "propose_tasks")
-DEFAULTS = {"base_branch": None, "weekly_usd": None, "enabled": False, "paused": False,
+FIELDS = ("base_branch", "test_command", "weekly_usd", "enabled", "paused", "propose_tasks")
+DEFAULTS = {"base_branch": None, "test_command": None, "weekly_usd": None, "enabled": False, "paused": False,
             "propose_tasks": False}
 
 
@@ -50,6 +50,14 @@ def validate(changes: dict) -> dict:
             value = str(value).strip()
             if not BRANCH.fullmatch(value) or ".." in value or value.startswith("/"):
                 raise SettingsError("branch name is not valid")
+            out[key] = value
+        elif key == "test_command":
+            if value in (None, ""):
+                out[key] = None
+                continue
+            value = str(value).strip()
+            if len(value) > 300 or "\n" in value or "\r" in value:
+                raise SettingsError("test command must be one line of at most 300 characters")
             out[key] = value
         elif key == "weekly_usd":
             if value in (None, ""):

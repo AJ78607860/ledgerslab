@@ -960,6 +960,22 @@
         try { show(Object.assign({installation}, await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id)))); }
         catch (err) { status.textContent = err.message; }
       }
+      const STATUS = {building: ["Building", ""], reviewing: ["Reviewing and testing", ""], waiting_for_merge: ["Waiting for you to merge", "warn"],
+        merged: ["Merged", "good"], needs_you: ["Needs you", "warn"], closed: ["Closed", ""], not_started: ["Not started", ""], unknown: ["Can't read GitHub", "warn"]};
+      function progressView(d) {
+        // Live view and report (approved screens, 17 Dec 2026): read from the repository each time.
+        const r = d.report || {}, out = [];
+        out.push(h("h4", {text: r.finished ? "Mission finished" : "Progress"}));
+        if (r.finished) out.push(h("p", {text: `${plural(r.merged || 0, "change")} merged by you · ${r.waiting || 0} waiting for you` + (r.needs_you ? ` · ${r.needs_you} need you` : "")}));
+        out.push(h("ul", {class: "items"}, (d.progress || []).map((p) => {
+          const [label, tone] = STATUS[p.status] || [p.status, ""];
+          return h("li", {}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
+            h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
+            p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: " pull request #" + p.pr.number}) : null);
+        })));
+        out.push(h("p", {class: "muted", text: "Each task: built, reviewed by a different AI, red-teamed and tested. Nothing reaches production until you merge it. Lessons stay with this repository."}));
+        return out;
+      }
       function startControls(d, ts) {
         // Estimate, task choice and Go (approved screens, 17 Dec 2026). The estimate is each task's budget cap.
         const est = d.estimate || {}, caps = {}, out = [];
@@ -981,7 +997,9 @@
             h("ul", {class: "ms-pick"}, ts.map((t, i) => h("li", {}, h("label", {}, boxes[i], " " + t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " · up to $" + (caps[t.id] || 0).toFixed(2))))),
             h("p", {}, "Estimate: ", sum, h("span", {class: "muted", text: " (each task’s budget cap; it stops there). Nothing reaches production until you merge it."})),
             h("div", {class: "btn-row"}, go, say));
-        } else if (d.state === "active") {
+        }
+        if ((d.progress || []).length) out.push(...progressView(d));
+        if (d.state === "active") {
           const stop = h("button", {type: "button", class: "btn danger", text: "Stop mission"});
           stop.addEventListener("click", async () => {
             stop.disabled = true;
@@ -1051,12 +1069,13 @@
         const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
         const branch = h("input", {value: s.base_branch || "", placeholder: "from the repository’s own rules", maxlength: "100"});
         const budget = h("input", {type: "number", min: "1", max: "1000", step: "1", value: s.weekly_usd == null ? "" : s.weekly_usd, placeholder: "not set"});
+        const testCmd = h("input", {value: s.test_command || "", placeholder: "e.g. npm test (empty: the repository’s CI decides)", maxlength: "300"});
         const box = (k, label) => { const c = h("input", {type: "checkbox", checked: !!s[k]}); c.dataset.k = k; return [c, h("label", {}, c, " " + label)]; };
         const [on, onL] = box("enabled", "Agents may work here"), [pause, pauseL] = box("paused", "Paused"), [prop, propL] = box("propose_tasks", "Agents may propose tasks (you approve each)");
         const save = h("button", {type: "button", class: "primary", text: "Save"});
         save.addEventListener("click", async () => {
           save.disabled = true; msg.textContent = "Saving…";
-          const settings = {base_branch: branch.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
+          const settings = {base_branch: branch.value.trim() || null, test_command: testCmd.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
           try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); msg.textContent = "Saved."; await load(); }
           catch (err) { msg.textContent = "Not saved: " + err.message; }
           finally { save.disabled = false; }
@@ -1066,6 +1085,7 @@
           p.start_blocked ? h("p", {class: "muted", text: p.start_blocked}) : null,
           h("p", {class: "muted", text: plural(p.missions, "mission") + (p.active ? " · " + p.active + " running" : "") + " · connected through " + p.account}),
           h("div", {class: "grid-2"}, h("label", {class: "ms-field"}, "Branch agents open pull requests against", branch), h("label", {class: "ms-field"}, "Weekly budget, USD", budget)),
+          h("label", {class: "ms-field"}, "Test command", testCmd),
           h("div", {class: "btn-row"}, onL, pauseL, propL), h("div", {class: "btn-row"}, save, msg));
       }
       load();

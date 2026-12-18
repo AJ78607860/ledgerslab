@@ -1,0 +1,139 @@
+name: missions
+
+# JARVIS missions on connected repositories (runtime/mission_run.py).
+#
+# The operator presses Go in JARVIS; the Control Tower posts a signed record to
+# the locked missions issue (vars.LEDGERSLAB_MISSIONS_ISSUE). This workflow
+# reads only records signed with the administrator control key by trusted ids,
+# then advances each approved task with the same three-vendor cycle, red team
+# and exact-head CI as Ledger's Lab's own work. It never merges: every change
+# waits as a pull request for a person. Nothing runs unless LEDGERSLAB has
+# "on": true. Stop a mission in JARVIS, set LEDGERSLAB_STOP=true, or label an
+# issue team:stop in the repository. No model ever moves money.
+
+on:
+  schedule:
+    - cron: "37 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: read  # the missions and control records
+
+concurrency:
+  group: ledgerslab-missions-discover
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main' && vars.LEDGERSLAB_MISSIONS_ISSUE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ledgerslab-missions
+    outputs:
+      tasks: ${{ steps.queue.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Find approved mission tasks
+        id: queue
+        env:
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_MISSIONS_ISSUE: ${{ vars.LEDGERSLAB_MISSIONS_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+          LEDGERSLAB_APP_ID: ${{ vars.LEDGERSLAB_APP_ID }}
+          LEDGERSLAB_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_APP_PRIVATE_KEY }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          code=0
+          python -m runtime --state :memory: missions --discover > queue.json || code=$?
+          cat queue.json
+          [ "$code" = 0 ] || exit 1
+          python - <<'PY'
+          import json, os
+          q = json.load(open("queue.json"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tasks={json.dumps(q.get('tasks', []))}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("## Missions queue\n\nNext: " + (", ".join(q.get("tasks", [])) or "nothing approved") + "\n")
+          PY
+
+  work:
+    needs: discover
+    if: needs.discover.outputs.tasks != '' && needs.discover.outputs.tasks != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment: ledgerslab-missions
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        task: ${{ fromJSON(needs.discover.outputs.tasks) }}
+    concurrency:
+      group: ledgerslab-mission-${{ matrix.task }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Prepare reviewed test dependencies
+        id: test-image
+        run: |
+          context="$RUNNER_TEMP/test-image-context"
+          mkdir -p "$context/wheels"
+          python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
+          cp .github/pilot-requirements.txt "$context/requirements.txt"
+          python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
+          FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+          COPY requirements.txt /tmp/requirements.txt
+          COPY wheels /tmp/wheels/
+          RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
+          EOF
+          printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
+      - name: Advance the mission task
+        env:
+          TASK: ${{ matrix.task }}
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+          LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
+          LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
+          LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
+          LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_TEST_IMAGE: ${{ steps.test-image.outputs.id }}
+          LEDGERSLAB_MISSIONS_ISSUE: ${{ vars.LEDGERSLAB_MISSIONS_ISSUE }}
+          LEDGERSLAB_APP_ID: ${{ vars.LEDGERSLAB_APP_ID }}
+          LEDGERSLAB_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_APP_PRIVATE_KEY }}
+          LEDGERSLAB_PILOT_HANDOVER_KEY: ${{ secrets.LEDGERSLAB_PILOT_HANDOVER_KEY }}
+          LEDGERSLAB_PILOT_OPENROUTER_KEY: ${{ secrets.LEDGERSLAB_PILOT_OPENROUTER_KEY || secrets.OPENROUTER_API_KEY }}
+          LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          LEDGERSLAB_CONTROL_REQUIRED: ${{ vars.LEDGERSLAB_CONTROL_REQUIRED }}
+          LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_PAID_CALLS: enabled
+        run: |
+          [[ "$TASK" =~ ^[a-f0-9]{16}:[1-9][0-9]{0,8}$ ]] || { echo "invalid task"; exit 1; }
+          rc=0
+          python -m runtime --state "$RUNNER_TEMP/ledger.db" missions --mission "${TASK%%:*}" --issue "${TASK##*:}" > report.json || rc=$?
+          { echo "## Mission task $TASK"; echo; echo '```json'; cat report.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Report to the Control Tower
+        if: always() && vars.LEDGERSLAB_TOWER_INGEST_URL != ''
+        continue-on-error: true
+        env:
+          LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
+          LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
+        run: python -m runtime --state "$RUNNER_TEMP/ledger.db" ledger-push

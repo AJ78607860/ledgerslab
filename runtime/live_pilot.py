@@ -624,7 +624,7 @@ def _team(load_providers, runner, task, rotate: int | None):
 
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
-                  autonomous=False, reserve=None, scores=None):
+                  autonomous=False, reserve=None, scores=None, lessons=False):
     """``reserve(usd)`` says whether that much weekly budget is still
     spendable; without it no builder is ever recruited."""
     if gh.repo.lower() != project.repository.lower():
@@ -652,7 +652,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
         runner.staging = project.base_branch == STAGING
-        if runner.staging:
+        # Ledger's Lab's own work, and missions (``lessons``): each repository
+        # keeps its own lessons, on its own ll-memory issue, never shared.
+        if runner.staging or lessons:
             from .memory import Memory
             runner.memory = Memory(gh, login, secret, trusted=authors)
     runner.journal = Journal(gh, number, digest, login, secret)
