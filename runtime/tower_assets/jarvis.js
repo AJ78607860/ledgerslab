@@ -967,7 +967,7 @@
         const r = d.report || {}, out = [];
         out.push(h("h4", {text: r.finished ? "Mission finished" : "Progress"}));
         if (r.finished) out.push(h("p", {text: `${plural(r.merged || 0, "change")} merged by you · ${r.waiting || 0} waiting for you` + (r.needs_you ? ` · ${r.needs_you} need you` : "")}));
-        out.push(h("ul", {class: "items"}, (d.progress || []).map((p) => {
+        out.push(h("ul", {class: "ms-prog"}, (d.progress || []).map((p) => {
           const [label, tone] = STATUS[p.status] || [p.status, ""];
           return h("li", {}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
             h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
@@ -1023,7 +1023,7 @@
             h("small", {text: t.reason + (t.depends_on.length ? " · after " + t.depends_on.join(", ") : "")})))) : null,
           (p.governance_gaps || []).length ? h("p", {class: "muted", text: "Governance gaps: " + p.governance_gaps.join("; ")}) : null,
           ...startControls(d, ts),
-          h("p", {class: "muted", text: d.state === "planned" ? "" : (d.execution || (missions && missions.execution) || "")})].filter((x) => x != null));
+          h("p", {class: "muted", text: d.state === "planned" || d.state === "active" ? (d.execution || "") : (d.execution || (missions && missions.execution) || "")})].filter((x) => x != null));
         detail.scrollIntoView({behavior: reduced() ? "auto" : "smooth", block: "nearest"});
       }
       repo.addEventListener("change", () => { plan.disabled = !(missions && missions.app === "configured" && repo.value); });
