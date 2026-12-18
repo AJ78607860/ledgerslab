@@ -1896,7 +1896,7 @@
         el.onpause = () => { if (!el.ended) finished("cut"); };   // browsers pause just before ended
         await el.play();
         return ended;
-      } catch (_) { /* fall back to the browser voice */ }
+      } catch (_) { audio = null; /* fall back to the browser voice */ }
     }
     if (gen !== speakGen) { finished(); return ended; }
     if (!window.speechSynthesis) { finished(); return ended; }

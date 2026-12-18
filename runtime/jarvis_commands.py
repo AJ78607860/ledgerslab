@@ -29,7 +29,9 @@ FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", 
 AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
                 "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
 AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
-NOT_SEND_RE = re.compile(r"\b(?:off|on hold|hold|pause|stop|away from|remove|take)\b")
+# Taking an agent away: a phrase straight after its name ("Claude on hold",
+# "GPT off this", "Grok to stop"), never words later in the sentence.
+NOT_SEND_RE = re.compile(r"^\s*(?:on hold\b|off\b|away\b|to stop\b|to pause\b|from\b)")
 SEND_RE = re.compile(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b")
 
 def _ago(ts, now):
@@ -515,7 +517,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     m = SEND_RE.search(low)
     # "put Claude on hold", "move GPT off this": those take an agent away,
     # so they belong to the controls below, never to sending.
-    if m and NOT_SEND_RE.search(low[m.end(1):]):
+    if m and (NOT_SEND_RE.match(low[m.end(1):]) or re.search(r"\b(?:take|remove)\s+\w+\s+(?:off|away|from)\b", low)):
         m = None
     if m:
         rest = low[m.end(1):]

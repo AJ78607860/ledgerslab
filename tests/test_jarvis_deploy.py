@@ -72,7 +72,8 @@ def test_send_reads_the_role_anywhere_and_comes_before_task_controls(tmp_path):
 
 
 @pytest.mark.parametrize("text", ["put Claude on hold", "move GPT off this task",
-                                  "assign Claude to stop working on #34", "take Gemini away from #34"])
+                                  "assign Claude to stop working on #34", "take Gemini away from #34",
+                                  "remove Grok from #34"])
 def test_taking_an_agent_away_is_never_read_as_sending_it(tmp_path, text):
     writer = Writer()
     j, _ = make_jarvis(tmp_path, writer=writer)
@@ -105,3 +106,27 @@ def test_a_new_choice_replaces_the_earlier_label_for_that_role(tmp_path):
     j.execute(r["proposal"]["token"])
     assert writer.calls == [("add", 34, "reviewer:xai"), ("remove", 34, "reviewer:openai")]
     assert "reviewer:meta" in writer.labels
+
+
+@pytest.mark.parametrize("text", ["send claude to #34 to take over the review",
+                                  "send gpt to #34 to kick off the review",
+                                  "deploy grok to #34 to review and remove the dead code",
+                                  "send gpt to review #34 and stop worrying"])
+def test_later_words_do_not_cancel_a_send(tmp_path, text):
+    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j.poll()
+    r = respond(j, text, can_write=True)
+    assert r["proposal"] and "reviewer:" in r["reply"], r["reply"]
+
+
+def test_a_builder_can_be_chosen_for_a_task_not_yet_started(tmp_path):
+    writer = Writer()
+    j, reader = make_jarvis(tmp_path, writer=writer)
+    reader.journal = []                      # no stage has run
+    real_get = reader.get
+    reader.get = lambda path: [] if "/pulls?" in path else real_get(path)
+    j.poll()
+    r = respond(j, "send Gemini to #34", can_write=True)
+    assert r["proposal"] and "`agent:google`" in r["reply"] and "first build only" in r["reply"], r["reply"]
+    j.execute(r["proposal"]["token"])
+    assert writer.calls == [("add", 34, "agent:google")]
