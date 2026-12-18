@@ -538,6 +538,11 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         if jarvis.writer is None or task["project"] != "Ledger’s Lab":
             out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
             return out
+        if not task.get("agent_task"):
+            # Settings issues (such as Missions) and ordinary issues are not agent work.
+            out["reply"] = (f"#{task['number']} isn't agent work (it has no `agent-task` label), so no agent would "
+                            "pick it up. Ask me to create a task, or label the issue agent-task and ready first.")
+            return out
         word = role_word.group(1) if role_word else None
         # The builder can be chosen only before the first build: after that
         # the runtime keeps whoever is fixing it, or hands it on (live_pilot).
