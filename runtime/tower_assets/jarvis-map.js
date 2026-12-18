@@ -250,7 +250,8 @@
 
     _toGraph(ev) {
       const r = this.root.getBoundingClientRect();
-      return {x: (ev.clientX - r.left - this.transform.x) / this.transform.k, y: (ev.clientY - r.top - this.transform.y) / this.transform.k};
+      const z = parseFloat(document.documentElement.style.zoom) || 1;   // page scaled to fit (fitZoom)
+      return {x: ((ev.clientX - r.left) / z - this.transform.x) / this.transform.k, y: ((ev.clientY - r.top) / z - this.transform.y) / this.transform.k};
     }
 
     _dragStart(ev, n) {
@@ -280,13 +281,13 @@
       });
       this.root.addEventListener("pointermove", (ev) => {
         if (!pan) return;
-        this.transform.x = pan.ox + ev.clientX - pan.x; this.transform.y = pan.oy + ev.clientY - pan.y; this._applyTransform();
+        const z = parseFloat(document.documentElement.style.zoom) || 1; this.transform.x = pan.ox + (ev.clientX - pan.x) / z; this.transform.y = pan.oy + (ev.clientY - pan.y) / z; this._applyTransform();
       });
       this.root.addEventListener("pointerup", () => { pan = null; });
       this.root.addEventListener("wheel", (ev) => {
         ev.preventDefault();
         const r = this.root.getBoundingClientRect();
-        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        const z = parseFloat(document.documentElement.style.zoom) || 1, mx = (ev.clientX - r.left) / z, my = (ev.clientY - r.top) / z;
         const k = Math.max(.2, Math.min(3, this.transform.k * Math.exp(-ev.deltaY * .0015)));
         this.transform.x = mx - (mx - this.transform.x) * k / this.transform.k;
         this.transform.y = my - (my - this.transform.y) * k / this.transform.k;

@@ -81,10 +81,16 @@
   // Laptop windows: keep the approved layout whole (menu with labels, page,
   // JARVIS panel) and scale it to fit, as the approved prototype does,
   // instead of folding the menu and hiding the panel. Phones keep their own layout.
+  // The window's own width (outerWidth) decides, so a reader who zooms the
+  // browser in keeps that zoom; the scale never goes below 0.75 so text and
+  // targets stay readable, and narrower windows use the compact columns.
   function fitZoom() {
-    const w = window.innerWidth, z = w >= 1360 || w <= 760 ? 1 : Math.max(0.56, w / 1360);
+    const w = Math.min(window.outerWidth || window.innerWidth, window.innerWidth * (window.devicePixelRatio || 1));
+    const z = w >= 1360 || window.innerWidth <= 760 ? 1 : Math.max(0.75, w / 1360);
     document.documentElement.style.zoom = z === 1 ? "" : String(z);
+    document.body && document.body.classList.toggle("compact", window.innerWidth / z < 1300);
   }
+  const pageZoom = () => parseFloat(document.documentElement.style.zoom) || 1;
   fitZoom(); window.addEventListener("resize", fitZoom);
   function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
   applyTheme();
@@ -178,6 +184,13 @@
 
   // ------------------------------------------------------------------ chrome
   function renderChrome() {
+    // Who is signed in, from the state (nothing personal is written in the page).
+    const who = document.querySelector(".nav-who");
+    if (who) {
+      const name = state && state.operator ? (state.operator_name || "Administrator") : null;
+      who.hidden = !name;
+      if (name) { $("who-name").textContent = state.operator_name ? `${state.operator_name} · administrator` : "Administrator"; $("who-av").textContent = name.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase(); }
+    }
     const f = $("freshness");
     f.classList.remove("live", "stale", "down");
     if (!state) { f.textContent = stateError ? "Unavailable · cannot reach JARVIS" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
@@ -218,7 +231,7 @@
   const go = (hash) => { if (location.hash === hash) mount(); else location.hash = hash; };
 
   // Fewer places in the menu: related pages share one place, with tabs.
-  const WITH_PANEL = new Set(["dashboard", "needs-you", "command", "missions"]);
+  const WITH_PANEL = new Set(["dashboard", "needs-you", "missions"]);
   const TAB_GROUPS = [
     [["needs-you", "Needs you"], ["command", "Conversation"]],
     [["deploy", "Live map"], ["map", "Agent map"]],
@@ -243,7 +256,7 @@
     // As drawn on the approved boards: the JARVIS panel sits beside Home,
     // Needs you, the conversation and a running mission; other pages use the full
     // width, with "Talk to JARVIS" to open the panel over them.
-    document.body.classList.toggle("page-wide", !(WITH_PANEL.has(r.name) || WITH_PANEL.has(page.nav)));
+    document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
       // On narrower windows the menu shows icons only: keep each name as a
       // hover tooltip and a screen-reader label so the icons stay readable.
@@ -254,7 +267,7 @@
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
     $("page-title").textContent = typeof page.title === "function" ? page.title(r) : page.title;
-    $("page-sub").textContent = page.sub || "";
+    $("page-sub").textContent = (page.subFor && page.subFor(r)) || page.sub || "";
     document.title = $("page-title").textContent + " · JARVIS";
     const group = TAB_GROUPS.find((g) => g.some(([n]) => n === r.name));
     if (group && !r.parts[1]) root.append(h("nav", {class: "chips tabs-row", "aria-label": "Sections"}, group.map(([n, label]) =>
@@ -540,11 +553,11 @@
         est.replaceChildren(h("b", {class: "muted", text: "#" + t.number + " · " + (t.phase && t.phase.stage ? t.phase.stage : "not started")}),
           h("div", {class: "f"}, h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
           rated ? h("div", {}, "Best record: ", h("b", {text: vendorName(rated.v)}), `, ${FIT(rated.v)}% pass review first time`) : h("div", {class: "muted", text: "Not enough history yet to say which agent fits best."}));
-        est.hidden = false; est.style.left = Math.min(e.clientX + 18, innerWidth - 246) + "px"; est.style.top = Math.min(e.clientY + 18, innerHeight - 140) + "px";
+        est.hidden = false; const z = pageZoom(); est.style.left = Math.min(e.clientX / z + 18, innerWidth / z - 246) + "px"; est.style.top = Math.min(e.clientY / z + 18, innerHeight / z - 140) + "px";
       }
       const move = (e) => {
         if (!drag) return;
-        const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+        const z = pageZoom(), dx = (e.clientX - drag.sx) / z, dy = (e.clientY - drag.sy) / z;   // pointer is in screen pixels, the map in page pixels
         if (!dragged && Math.hypot(dx, dy) < 6) return;
         if (!dragged) { dragged = true; picked = drag.v; draw(); drag.el = ags.querySelector(`[data-v="${drag.v}"]`); if (!drag.el) { cancel(); return; } }
         drag.el.classList.add("dragging"); drag.el.style.left = drag.ox + dx + "px"; drag.el.style.top = drag.oy + dy + "px";
@@ -600,7 +613,7 @@
 
   // ---- Needs you
   PAGES["needs-you"] = {
-    title: "Needs you", sub: "Decisions wait for you; nothing moves until you choose. Alerts are for your information, and every action asks you to confirm.",
+    title: "Needs you", sub: "Decisions wait for you; nothing moves until you choose. Alerts are for your information.",
     mount(root, r) {
       const tab = r.q.get("tab") || "decisions";
       const head = h("div", {class: "toolbar"}), body = h("div", {class: "stack"});
@@ -691,7 +704,7 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
@@ -700,7 +713,7 @@
     const head = h("div", {class: "toolbar"}), grid = h("div", {class: "agent-grid"});
     const board = h("div"), feed = h("div", {id: "agents-feed"});
     root.append(head, grid, h("div", {class: "grid-2"},
-      panel("This week’s leaderboard", {}, board),
+      panel("Leaderboard", {note: "all recorded work"}, board),
       panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed)));
     return {
       update() {
@@ -711,7 +724,7 @@
         grid.replaceChildren(...(list.length ? list.map(agentCard) : [stateBox(f === "working" ? "No agent is mid-stage right now." : "No agents observed yet. Agents appear when the runtime journals their first stage.")]));
         const ranked = [...all].sort((x, y) => (y.completed - x.completed) || (x.rejected - y.rejected));
         board.replaceChildren(...(ranked.length ? ranked.map((x, i) => { const v = vendorOf(x), fit = v ? FIT(v) : null;
-          return h("a", {class: "lb-row", href: agentHref(x.peer)}, h("span", {class: "rank", text: String(i + 1)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : x.label}),
+          return h("a", {class: "lb-row", href: agentHref(x.peer)}, h("span", {class: "rank", text: String(i + 1)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : x.label}), h("small", {class: "muted", text: x.peer}),
             h("span", {class: "spacer"}), h("span", {class: "muted", text: `${x.completed} passed`}), h("span", {class: "mono", text: fit == null ? "—" : fit + "%"})); }) : [h("p", {class: "muted", text: "No results yet."})]));
         const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-6).reverse();
         feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
@@ -728,10 +741,10 @@
     const stat = (k, val) => h("div", {class: "stat-box"}, h("span", {text: k}), h("b", {class: "mono", text: val}));
     const card = h("article", {class: "glass agent-card " + a.availability},
       h("header", {}, v ? vav(v, 48) : null,
-        h("div", {class: "who"}, h("h3", {}, h("a", {href: agentHref(a.peer), text: v ? vendorName(v) : a.label})), h("span", {class: "muted", text: v ? `${COMPANY[v]} peer` : a.label})),
+        h("div", {class: "who"}, h("h3", {}, h("a", {href: agentHref(a.peer), text: v ? vendorName(v) : a.label})), h("span", {class: "muted", text: v ? `${COMPANY[v]} · ${a.peer}` : a.peer})),
         badge(a.availability === "working" ? (FN[(a.current || {}).function] || "Working") : "Ready", a.availability === "working" ? "live" : "")),
       h("p", {class: "doing", text: a.current ? `#${a.current.number} · ${(FN[a.current.function] || a.current.function).toLowerCase()} · ${a.current.title}` : `Free to deploy · last active ${ago(a.last_active)}`}),
-      h("div", {class: "stat-row"}, stat("Passed", String(a.completed)), stat("Approved first", fit == null ? "—" : fit + "%"), stat("Rejected", String(a.rejected))),
+      h("div", {class: "stat-row"}, stat("Passed", String(a.completed)), stat("Pass rate (vendor)", fit == null ? "—" : fit + "%"), stat("Rejected", String(a.rejected))),
       bars,
       h("p", {class: "model", text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
       h("footer", {}, h("a", {class: "btn", href: agentHref(a.peer), text: "Open"}),
@@ -758,8 +771,11 @@
         const retries = Object.values(touched).filter((x) => x.rejected || x.attempts.size > 1).sort((p, q) => q.last - p.last);
         const blocked = Object.values(touched).map((x) => state.tasks.find((t) => t.project === x.project && t.number === x.task)).filter((t) => t && isOpen(t) && t.blockers.length);
         body.replaceChildren(
-          h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
-            h("div", {}, h("h2", {text: a.label}), h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))))),
+          ((v) => { const head = h("div", {class: "glass panel agent-head"}, h("div", {class: "detail-head"}, v ? vav(v, 56) : h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
+            h("div", {class: "who"}, h("h2", {class: "detail-title", text: v ? vendorName(v) : a.label}), h("div", {class: "muted", text: `${v ? COMPANY[v] + " · " : ""}${a.peer}`}),
+              h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))),
+            h("a", {class: "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+            if (v) head.style.setProperty("--vc", vendorColour(v)); return head; })(vendorOf(a)),
           h("div", {class: "grid-2"},
             panel("Current assignment", {}, cur ? dl([
               ["Task", h("a", {href: taskHrefN(cur.project, cur.number), text: `#${cur.number} ${cur.title}`})],
@@ -871,7 +887,7 @@
         }
         body.replaceChildren(
           h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
-            h("div", {class: "muted", text: t.project}), h("h2", {text: `#${t.number} ${t.title}`}),
+            h("div", {class: "muted", text: `${t.project} · #${t.number}`}), h("h2", {class: "detail-title", text: t.title}), steps(t),
             h("div", {class: "badges"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : "live"),
               badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
               t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null))),
@@ -954,7 +970,7 @@
         const unavailable = Object.entries(state.sources.actions || {}).filter(([, v]) => v !== "connected").map(([k]) => k);
         const repos = state.projects.filter((x) => x.repository && x.status !== "not authorised" && (!project || x.name === project));
         notice.replaceChildren(...(unavailable.length ? [h("div", {class: "notice warn", text: `Runs could not be read for ${unavailable.join(", ")}. Those projects are missing below, not empty.`})] : []),
-          h("p", {class: "muted"}, "Full history: ", repos.map((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
+          h("p", {class: "muted"}, "Full history: ", ...repos.flatMap((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
         const all = runs().filter((x) => within(x.completed || x.started, w));
         const counts = Object.fromEntries(Object.entries(RUN_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
         head.replaceChildren(filterChips("runs", RUN_FILTERS, f, counts, {w}));
@@ -1090,9 +1106,10 @@
         // As drawn on the approved Spend board: totals, then by project and by
         // model side by side; budgets and every model figure kept below.
         const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
-        const maxP = Math.max(1, ...led.projects.map((p) => p.committed_usd || 0));
+        // One scale for every bar (the largest of spend and limits); the limit is shown as text.
+        const maxP = Math.max(1, ...led.projects.map((p) => Math.max(p.committed_usd || 0, (lim(p.project) || {}).limit_usd || 0)));
         const byProject = led.projects.length ? led.projects.map((p) => { const b = lim(p.project), fill = h("i");
-          fill.style.width = Math.max(1, Math.min(100, Math.round(100 * (p.committed_usd || 0) / (b ? b.limit_usd : maxP)))) + "%";
+          fill.style.width = Math.max(1, Math.min(100, Math.round(100 * (p.committed_usd || 0) / maxP))) + "%";
           return h("div", {class: "sp-row"}, h("b", {text: p.project}), h("span", {class: "sp-bar"}, fill), h("span", {class: "mono muted", text: `${usd(p.committed_usd)}${b ? " / " + usd(b.limit_usd) : ""} · ${p.calls} calls`})); })
           : [h("p", {class: "muted", text: "No project spend this week."})];
         const byModel = led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
@@ -1314,12 +1331,12 @@
           const b = (p.settings || {}).weekly_usd, spent = p.spent_week_usd;
           const row = h("button", {type: "button", class: "pj-row" + (p.repository === chosen ? " on" : ""), "aria-pressed": String(p.repository === chosen)},
             h("span", {class: "pj-name"}, h("b", {text: p.repository.split("/").pop()}), h("small", {class: "mono", text: p.repository})),
-            h("span", {class: "mono muted", text: (p.settings || {}).base_branch || "default"}),
+            h("span", {class: "mono muted", title: "Branch", "aria-label": "Branch " + ((p.settings || {}).base_branch || "default"), text: (p.settings || {}).base_branch || "default"}),
             h("span", {class: "pill " + st[1], text: st[0]}),
-            h("span", {class: "mono", text: String(p.active || 0)}),
-            h("span", {class: "mono muted", text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
+            h("span", {class: "mono", title: "Missions running", "aria-label": plural(p.active || 0, "mission") + " running", text: String(p.active || 0)}),
+            h("span", {class: "mono muted", title: "Spent this week / weekly budget", "aria-label": `Spent ${spent == null ? "unknown" : "$" + Math.round(spent)} of ${b == null ? "no budget set" : "$" + b} this week`, text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
             h("span", {class: "muted", "aria-hidden": "true", text: "›"}));
-          row.addEventListener("click", () => { chosen = p.repository; load(); });
+          row.addEventListener("click", () => { chosen = p.repository; history.replaceState(null, "", link("projects", {repo: chosen})); load(); });
           return row;
         }));
         const pick = ps.find((p) => p.repository === chosen);
@@ -1483,9 +1500,10 @@
       const scrub = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
       const log = h("ol", {class: "feed replay-log"});
       const slot = h("div", {class: "map-slot"});
-      root.append(h("div", {class: "grid-dash"}, h("div", {class: "stack"}, slot),
-        panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, h("label", {}, "From ", range), play, h("label", {}, "Speed ", speed), scrub,
-          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"})), log)));
+      // As drawn: the Time Machine controls on top; the map and the timeline below.
+      root.append(panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, play, scrub, h("label", {}, "From ", range), h("label", {}, "Speed ", speed),
+          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"}))),
+        h("div", {class: "grid-2 replay-grid"}, h("div", {class: "stack"}, slot), panel("Timeline", {note: "historical, not live"}, log)));
       slot.append($("map-shell"));
       async function load() {
         const hours = Number(range.value), now = Date.now() / 1000;
@@ -1682,7 +1700,7 @@
 
   // ---- Command workspace
   PAGES.command = {
-    title: "Command", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
+    title: "Conversation", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
     mount(root) {
       const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
@@ -1893,7 +1911,7 @@
     text = (text || "").trim();
     // Talking to JARVIS keeps its panel open on every page until you close
     // it, so a reply or a confirmation never disappears when JARVIS opens a page.
-    if (text) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
+    if (text && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
@@ -2190,7 +2208,7 @@
   }
   $("full").addEventListener("click", enterFullscreen);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); $("ask-text").focus(); }
+    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); $("ask-text").focus(); }
     if (e.key === "Escape") { stopSpeaking(); closeNav(); $("map-shell").classList.remove("fullscreen"); if (conversation) endConversation("Conversation ended."); }
   });
 

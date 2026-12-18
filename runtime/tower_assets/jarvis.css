@@ -552,10 +552,8 @@ body.panel-closed .panel-open { display: inline-flex; }
 .lest { position: fixed; z-index: 60; width: 230px; padding: 12px; border-radius: 12px; background: var(--glass-strong); border: 1px solid var(--line-strong); font-size: 12px; pointer-events: none; }
 .lest .f { display: flex; gap: 16px; margin: 6px 0; } .lest .f span { display: block; font: 600 15px "JetBrains Mono", monospace; }
 
-/* Laptop widths keep the JARVIS panel, a little narrower; it folds away only on small screens. */
-@media (max-width: 1280px) { :root { --panel: 320px; } }
-@media (max-width: 1024px) { .nav-foot { align-items: center; } .nav-foot .estop { width: 48px; padding: 0; font-size: 0; } .nav-foot .estop::before { content: "■"; font-size: 15px; } }
-@media (max-width: 900px) { :root { --panel: 0px; } .dock { display: none; } .panel-open { display: inline-flex; } body.panel-shown .dock { display: flex; z-index: 50; width: min(380px, calc(100% - 24px)); } }
+/* Phones: the JARVIS panel opens over the page. */
+@media (max-width: 760px) { :root { --panel: 0px; } .dock { display: none; } .panel-open { display: inline-flex; } body.panel-shown .dock { display: flex; z-index: 50; width: min(380px, calc(100% - 24px)); } }
 @media (max-width: 760px) { .side-nav { inset: 0 auto 0 0; border-radius: 0; } main, .top { right: 0; } .lnode { width: 160px; } }
 @media (prefers-reduced-motion: reduce) { .lnode, .lagent .o::before, .pulse-ring b { animation: none !important; } .lagent { transition: none; } }
 
@@ -594,7 +592,6 @@ body.panel-closed .panel-open { display: inline-flex; }
 
 /* Laptops: the approved layout is kept whole and scaled to fit (zoom set in
    jarvis.js), instead of folding the menu and hiding the JARVIS panel. */
-@media (max-width: 1280px) { :root { --panel: 404px; } }
 @media (max-width: 1024px) { :root { --nav: 248px; }
   .brand span, .nav-head, .side-nav a[data-route] span { display: initial; }
   .side-nav { padding: 18px 14px; align-items: stretch; }
@@ -604,14 +601,13 @@ body.panel-closed .panel-open { display: inline-flex; }
   .nav-foot { align-items: stretch; } .nav-foot .estop { width: auto; padding: 0 12px; font-size: 13px; } .nav-foot .estop::before { content: none; }
   .grid-dash { grid-template-columns: minmax(0, 1fr); } }
 /* Between phone and laptop the whole layout is scaled (fitZoom), so the
-   tablet rules above must not fold it: the panel and subtitle stay. */
+   tablet rules above must not fold it. */
 @media (min-width: 761px) and (max-width: 900px) {
-  :root { --panel: 404px; }
-  .dock { display: flex; } .panel-open { display: none; }
   .title span { display: block; }
   .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 760px) { :root { --panel: 0px; } }
+/* Narrower scaled windows: slightly narrower menu and panel. */
+body.compact { --nav: 224px; --panel: 360px; }
 /* Work: the key figures as one compact strip; the steps stay on one line. */
 .kpis.compact { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 8px; }
 .kpis.compact .kpi { padding: 8px 10px; min-height: 0; }
@@ -688,3 +684,13 @@ input.switch:focus-visible { outline: 2px solid var(--indigo); outline-offset: 2
 .src-list li div { display: flex; flex-direction: column; min-width: 0; }
 .src-list li small { font-size: 12px; }
 .src-list .pill { white-space: nowrap; }
+.replay-scrub { flex: 1 1 240px; }
+.replay-grid { align-items: start; }
+.title #page-sub { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+/* Task and agent pages, as drawn. */
+.detail-title { font: 600 24px "Space Grotesk", sans-serif; margin: 2px 0 6px; }
+.detail-head .steps { margin-bottom: 8px; }
+.agent-head { border-top: 3px solid var(--vc, var(--line-strong)); }
+.agent-head .detail-head { display: flex; align-items: center; gap: 16px; }
+.agent-head .who { flex: 1; min-width: 0; }
+.feed li > span:only-child { display: block; color: var(--muted); }

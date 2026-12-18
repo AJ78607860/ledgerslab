@@ -691,7 +691,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 state = jarvis.state()
                 state["operator"] = self._operator()
                 # Display name only (for the greeting); never a credential.
-                state["operator_name"] = (os.environ.get("JARVIS_OPERATOR_NAME") or "")[:40] or None
+                state["operator_name"] = ((os.environ.get("JARVIS_OPERATOR_NAME") or "")[:40] or None) if state["operator"] else None
                 state["voice"] = voice.status() if voice else {"provider": "browser"}
                 # The spend meter: today's voice and language-model use on this host.
                 assistant = getattr(jarvis, "assistant", None)

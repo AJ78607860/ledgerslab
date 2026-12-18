@@ -870,3 +870,11 @@ def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
                 totals[k] = totals.get(k, 0) + n
     assert totals == {"empty replies": 1, "step limit": 1, "protected test": 1}
     assert failure_kinds("something odd") == ["other"] and failure_kinds(None) == ["other"]
+
+
+def test_operator_display_name_only_for_the_signed_in_administrator(server, monkeypatch):
+    base, cookie = server
+    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
+    state = json.loads(_call(base, "/api/jarvis/state", headers=cookie)[1])
+    assert state["operator"] is True and state["operator_name"] == "Operator Example"
+    assert _call(base, "/api/jarvis/state")[0] == 401          # no session: nothing at all
