@@ -942,6 +942,10 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       "usd": round(max(spent, sum(float(e.get("estimated_usd") or 0)
                                                                   for e in mine)), 6),
                                       **({"budget": True} if refused else {}),
+                                      # What the builder was told, so the effect of lessons
+                                      # can be measured on failures as well as passes.
+                                      **({"lessons": list(runner.lessons_used)}
+                                         if handoff.stage == READY and getattr(runner, "lessons_used", None) else {}),
                                       **reply_fields(mine)})
             if refused and autonomous:
                 raise AppAuthError(f"{refused} at the {MODE.get(handoff.stage, handoff.stage)} stage")

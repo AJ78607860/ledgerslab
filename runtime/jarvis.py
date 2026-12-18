@@ -250,6 +250,8 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
             "bot": _safe(user.get("login"), 60),
+            # Lessons the builder was given (issue references only), signed with the record.
+            "lessons": [_safe(x, 12) for x in data.get("lessons")][:20] if isinstance(data.get("lessons"), list) else None,
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
@@ -839,6 +841,7 @@ class Jarvis:
         builds = defaultdict(lambda: defaultdict(Counter))   # vendor -> week -> outcome
         reasons = defaultdict(Counter)                        # week -> failure kind
         first = defaultdict(lambda: defaultdict(Counter))     # vendor -> week -> first-try outcome
+        told = {True: Counter(), False: Counter()}            # builder given lessons? -> outcome
         for task in tasks:
             seen_build = False
             for r in sorted(task.get("journal") or [], key=lambda r: r.get("ts") or 0):
@@ -849,6 +852,7 @@ class Jarvis:
                     continue
                 week = week_of(ts)
                 builds[vendor][week][r["action"]] += 1
+                told[bool(r.get("lessons"))][r["action"]] += 1
                 if not seen_build:
                     first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
                     seen_build = True
@@ -867,7 +871,15 @@ class Jarvis:
                                "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None,
                                "first_try": f["passed"], "first_tries": tried})
             vendors.append({"vendor": vendor, "weeks": series})
+        def effect(c):
+            ended = c["passed"] + c["rejected"] + c["failed"]
+            return {"passed": c["passed"], "ended": ended,
+                    "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None}
         return {"weeks": labels, "vendors": vendors,
+                # Do lessons help? Builds whose builder was given confirmed lessons
+                # against builds without, over the same weeks. Recorded since 18 Dec 2026
+                # on passes and failures; earlier failures carry no lessons field.
+                "lessons_effect": {"with": effect(told[True]), "without": effect(told[False])},
                 "failures": [{"week": w, **dict(reasons[w])} for w in labels],
                 "failure_kinds": list(FAILURE_KINDS),
                 "note": f"From the signed journals of the {len(tasks)} most recently active tasks this "

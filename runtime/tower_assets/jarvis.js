@@ -1029,10 +1029,11 @@
   PAGES.learning = {
     title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
     mount(root) {
-      const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
+      const charts = h("div"), fails = h("div"), effect = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
       // As drawn: the lessons first; the trends that were here stay below.
       root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
         panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Do lessons help?", {note: "builds given confirmed lessons, against builds without"}, effect),
         panel("Why builds failed", {}, fails),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
       const short = (w) => w.slice(5).replace("-", "/");
@@ -1041,6 +1042,14 @@
         const L = state.learning;
         if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); return; }
         note.textContent = L.note;
+        const E = L.lessons_effect;
+        if (E) {
+          const side = (label, x) => h("article", {class: "glass stat"}, h("h3", {text: label}),
+            h("div", {class: "big mono", text: x.pass_rate == null ? "unknown" : Math.round(x.pass_rate * 100) + "%"}),
+            h("small", {text: x.ended ? `${x.passed} of ${x.ended} builds passed` + (x.pass_rate == null ? `; a rate needs 5` : "") : "no builds yet"}));
+          effect.replaceChildren(h("div", {class: "card-grid"}, side("With lessons", E.with), side("Without lessons", E.without)),
+            h("p", {class: "muted", text: "Over the weeks shown. Lessons are only those a person confirmed; builds record which ones they were given. Unknown until each side has 5 ended builds."}));
+        } else effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet."));
         charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
           const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
           const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
