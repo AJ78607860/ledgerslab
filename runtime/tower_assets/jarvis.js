@@ -447,24 +447,32 @@
       const ring = [[.62, .16], [.22, .22], [.78, .46], [.14, .52], [.64, .7], [.36, .74], [.86, .2], [.5, .86]];
       const team = () => Object.keys(VENDOR).map((v) => { const a = agents().filter((x) => vendorOf(x) === v); const busy = a.find((x) => x.availability === "working" && x.current);
         return {v, busy, at: busy ? (tasks().find((t) => t.number === busy.current.number && t.project === busy.current.project) || null) : null}; }).filter((x) => agents().some((a) => vendorOf(a) === x.v));
-      const blocked = (t, v) => t && v && t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
+      const blocked = (t, v) => !t || !v ? null
+        : t.project !== "Ledger’s Lab" ? "Agents can be sent to Ledger’s Lab work only, for now"
+        : t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
       const label = (t) => (t.prs.length ? "PR" : "TASK") + " #" + t.number;
       function send(v, t) {
         const why = blocked(t, v);
         if (why) { say("jarvis", why + ". A different model has to check it."); return; }
         picked = null; draw();
-        ask(`send ${vendorName(v)} to #${t.number}${t.prs.length ? " as review" : ""}`);
+        ask(`send ${vendorName(v)} to #${t.number}`);
       }
       function suggestion(list, tm) {
         const free = tm.filter((x) => !x.busy);
         if (!free.length) return null;
         const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:")) && x.project === "Ledger’s Lab");
         if (!t) return null;
-        const best = free.filter((x) => !blocked(t, x.v)).sort((a, b) => (FIT(b.v) || 0) - (FIT(a.v) || 0))[0];
+        // Suggest only on evidence: an agent with a measured record.
+        const best = free.filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
         return best ? {v: best.v, t} : null;
       }
       let drawn = "";
+      function refocus(sel) { if (sel) { const el = box.querySelector(sel); if (el) el.focus({preventScroll: true}); } }
       function draw(force) {
+        const was = document.activeElement && box.contains(document.activeElement) ? (document.activeElement.dataset.v ? `[data-v="${document.activeElement.dataset.v}"]` : document.activeElement.dataset.id ? `[data-id="${CSS.escape(document.activeElement.dataset.id)}"]` : null) : null;
+        drawNow(force); refocus(was);
+      }
+      function drawNow(force) {
         if (!needState(nodes)) return;
         const list = work(), tm = team();
         // Redraw only when something changed, so nothing jumps under your pointer.
@@ -494,22 +502,26 @@
         }));
         const sug = !declined && suggestion(list, tm);
         if (picked) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), `Tap a task or pull request for ${vendorName(picked)}, or drop it there. Anything it can’t take is greyed out with the reason.`), h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => { picked = null; draw(); }}}));
-        else if (sug) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS SUGGESTS"}), `${vendorName(sug.v)} is free. #${sug.t.number} ${sug.t.title} suits it best${FIT(sug.v) != null ? `: ${FIT(sug.v)}% of its work passes review first time` : ""}. Shall I send it?`),
+        else if (sug) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS SUGGESTS"}), `${vendorName(sug.v)} is free and has the best record for #${sug.t.number} ${sug.t.title}: ${FIT(sug.v)}% of its work passes review first time. Shall I send it?`),
           h("button", {class: "primary", type: "button", text: `Yes, send ${vendorName(sug.v)}`, on: {click: () => send(sug.v, sug.t)}}), h("button", {class: "btn", type: "button", text: "I’ll choose", on: {click: () => { declined = true; draw(); }}}));
         else bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), list.length ? "Drag an agent onto any task or pull request to change what it works on. I’ll suggest a move when one comes free." : "There’s no open work right now."));
       }
       function showEst(t, e) {
         const best = team().filter((x) => !blocked(t, x.v)).sort((a, b) => (FIT(b.v) || 0) - (FIT(a.v) || 0))[0];
-        est.replaceChildren(h("b", {class: "muted", text: "ESTIMATE FOR #" + t.number}),
-          h("div", {class: "f"}, h("div", {}, h("span", {text: t.prs.length ? "≤ $5" : "≤ $15"}), "cost cap"), h("div", {}, h("span", {text: t.prs.length ? "~20 min" : "~45 min"}), "typical time")),
-          best ? h("div", {}, "Best fit: ", h("b", {text: vendorName(best.v)}), FIT(best.v) != null ? `, ${FIT(best.v)}% pass review first time` : "") : null);
+        // Only measured figures: what this task has cost so far, and each
+        // agent's record. No guessed cost or time.
+        const spent = control && control.ledger && control.ledger.tasks ? (control.ledger.tasks.find((x) => x.task && x.task.endsWith("#" + t.number)) || {}).usd : null;
+        const rated = team().filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
+        est.replaceChildren(h("b", {class: "muted", text: "#" + t.number + " · " + (t.phase && t.phase.stage ? t.phase.stage : "not started")}),
+          h("div", {class: "f"}, h("div", {}, h("span", {text: spent != null ? usd(spent) : "unknown"}), "spent so far"), h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
+          rated ? h("div", {}, "Best record: ", h("b", {text: vendorName(rated.v)}), `, ${FIT(rated.v)}% pass review first time`) : h("div", {class: "muted", text: "Not enough history yet to say which agent fits best."}));
         est.hidden = false; est.style.left = Math.min(e.clientX + 18, innerWidth - 246) + "px"; est.style.top = Math.min(e.clientY + 18, innerHeight - 140) + "px";
       }
       const move = (e) => {
         if (!drag) return;
         const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
         if (!dragged && Math.hypot(dx, dy) < 6) return;
-        if (!dragged) { dragged = true; picked = drag.v; draw(); drag.el = ags.querySelector(`[data-v="${drag.v}"]`); }
+        if (!dragged) { dragged = true; picked = drag.v; draw(); drag.el = ags.querySelector(`[data-v="${drag.v}"]`); if (!drag.el) { cancel(); return; } }
         drag.el.classList.add("dragging"); drag.el.style.left = drag.ox + dx + "px"; drag.el.style.top = drag.oy + dy + "px";
         const x1 = drag.ox, y1 = drag.oy + 27, x2 = drag.ox + dx, y2 = drag.oy + dy + 27;
         beam.hidden = false; beam.style.left = x1 + "px"; beam.style.top = y1 + "px"; beam.style.width = Math.hypot(x2 - x1, y2 - y1) + "px"; beam.style.transform = `rotate(${Math.atan2(y2 - y1, x2 - x1)}rad)`;
@@ -524,9 +536,13 @@
         }
         drag = null;
       };
-      box.addEventListener("pointermove", move); box.addEventListener("pointerup", up);
+      // Listen on the window: the dragged element may be redrawn mid-drag.
+      const cancel = () => { if (drag) { drag = null; dragged = false; beam.hidden = true; picked = null; draw(true); } };
+      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", cancel);
+      const onKey = (e) => { if (e.key === "Escape" && picked) { picked = null; draw(); } };
+      window.addEventListener("keydown", onKey);
       const onResize = () => draw(); window.addEventListener("resize", onResize);
-      return {update: draw, leave() { window.removeEventListener("resize", onResize); est.remove(); }};
+      return {update: draw, leave() { window.removeEventListener("resize", onResize); window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", cancel); window.removeEventListener("keydown", onKey); est.remove(); }};
     },
   };
 
@@ -1635,34 +1651,24 @@
     return null;
   }
   function pulse(e) {
+    // Decorative: the backdrop sits under the page, so pulses are not
+    // clickable; the Live activity feed on Home is the record to open.
     const k = pulseKind(e); if (!k || reduced()) return;
     const back = document.querySelector(".backdrop"); if (!back) return;
     lastPulse = Date.now(); document.body.classList.remove("quiet");
-    const [label, col, ring] = k, vert = Math.random() < .35, W = innerWidth, H = innerHeight, g = 44;
-    const el = h("button", {type: "button", class: "pulse" + (vert ? " v" : ""), "aria-label": describeEvent(e)});
+    const [, col, ring] = k, vert = Math.random() < .35, W = innerWidth, H = innerHeight, g = 44;
+    const el = h("span", {class: "pulse" + (vert ? " v" : "")});
     el.style.background = `linear-gradient(${vert ? "180deg" : "90deg"}, transparent, ${col})`; el.style.boxShadow = `0 0 8px 0 ${col}`;
     const pos = g * (1 + Math.floor(Math.random() * Math.max(1, (vert ? W : H) / g - 2)));
     if (vert) { el.style.left = pos + "px"; el.style.top = "-140px"; } else { el.style.top = pos + "px"; el.style.left = "-140px"; }
-    el.addEventListener("click", (ev) => pulseCard(ev, e, label, col));
     back.append(el);
     const dist = (vert ? H : W) + 300;
     el.animate([{transform: "translate(0,0)"}, {transform: vert ? `translateY(${dist}px)` : `translateX(${dist}px)`}], {duration: 16000 + Math.random() * 8000, easing: "linear"}).onfinish = () => el.remove();
     if (ring) {
-      const r = h("button", {type: "button", class: "pulse-ring", "aria-label": describeEvent(e)}, h("b"), h("i"));
+      const r = h("span", {class: "pulse-ring"}, h("b"), h("i"));
       r.style.color = col; r.style.left = (.12 + .76 * Math.random()) * W + "px"; r.style.top = (.15 + .65 * Math.random()) * H + "px";
-      r.addEventListener("click", (ev) => pulseCard(ev, e, label, col));
       back.append(r); setTimeout(() => r.remove(), 14000);
     }
-  }
-  function pulseCard(ev, e, label, col) {
-    document.querySelector(".pulse-card")?.remove();
-    const target = eventHref(e);
-    const card = h("div", {class: "pulse-card", role: "dialog", "aria-label": "What happened"},
-      h("button", {class: "x", type: "button", "aria-label": "Close", text: "×", on: {click: () => card.remove()}}),
-      h("b", {text: label}), h("div", {text: describeEvent(e) + " · " + ago(e.ts)}), target ? h("a", {href: target, text: "Open", on: {click: () => card.remove()}}) : null);
-    card.querySelector("b").style.color = col;
-    card.style.left = Math.min(ev.clientX + 12, innerWidth - 276) + "px"; card.style.top = Math.min(ev.clientY + 12, innerHeight - 120) + "px";
-    document.body.append(card);
   }
   setInterval(() => { if (Date.now() - lastPulse > 300000) document.body.classList.add("quiet"); }, 15000);
   async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
@@ -1820,7 +1826,7 @@
       const file = attached; attached = null; renderAttachment();
       const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
       // Two-way conversation: once the answer has been spoken, listen again.
-      if (opts.voice && conversation) { await spoken; if (conversation && !pending) setTimeout(() => { if (conversation) listenNow(); }, 350); }
+      if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
   }
   $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
@@ -1841,6 +1847,7 @@
   // never routed into the mic analyser); a turn ends when you stop talking,
   // measured against the room's own noise level.
   let audio = null, recorder = null, recognition = null, audioCtx = null, micAnalyser = null, outAnalyser = null, level = 0, speaking = false;
+  let speakGen = 0, starting = false;
   const voiceLabel = (text) => { const v = $("voice-state"); if (v) v.textContent = text; };
   function ensureAudio() {
     if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
@@ -1848,6 +1855,7 @@
     return audioCtx;
   }
   function stopSpeaking() {
+    if (speaking) speakGen++;       // the reply now playing becomes stale
     if (audio) { const a = audio; audio = null; a.pause(); }
     if (window.speechSynthesis) window.speechSynthesis.cancel();
     if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
@@ -1858,8 +1866,14 @@
   async function speak(text, voice = false) {
     if (!text || !(voice || prefs.speakAll)) return;
     stopSpeaking(); pauseWake(true);
+    // Each reply has its own generation: a reply that was cut short must not
+    // touch the state of the next one, and its listeners learn it was
+    // interrupted, so hands-free doesn't start a second recording.
+    const gen = ++speakGen;
     let finished;
-    const ended = new Promise((resolve) => { finished = () => { speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); resolve(); }; });
+    const ended = new Promise((resolve) => { finished = (how) => {
+      if (gen !== speakGen) { resolve({interrupted: true}); return; }
+      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); resolve({interrupted: how === "cut"}); }; });
     speaking = true; voiceLabel("Answering"); orbWake();
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
@@ -1877,7 +1891,7 @@
           }
         } catch (_) { /* level falls back */ }
         el.onended = () => { URL.revokeObjectURL(url); finished(); };
-        el.onpause = () => finished();
+        el.onpause = () => finished("cut");
         await el.play();
         return ended;
       } catch (_) { /* fall back to the browser voice */ }
@@ -1888,26 +1902,35 @@
     const voices = window.speechSynthesis.getVoices();
     const v = voices.find((x) => x.lang === "en-GB" && /male|daniel|arthur|george|google uk english male/i.test(x.name)) || voices.find((x) => x.lang === "en-GB");
     if (v) u.voice = v;
-    u.onend = u.onerror = () => finished();
+    u.onend = () => finished(); u.onerror = () => finished("cut");
     window.speechSynthesis.speak(u);
-    setTimeout(() => { if (speaking && !audio) finished(); }, Math.min(60000, 2500 + text.length * 90));
+    setTimeout(() => { if (gen === speakGen && speaking && !audio) finished(); }, Math.min(60000, 2500 + text.length * 90));
     return ended;
   }
   function listening() { return !!(recorder || recognition); }
   function stopListening() { if (recorder && recorder.state !== "inactive") recorder.stop(); else if (recognition) recognition.stop(); }
   async function startListening() {
+    if (listening() || starting) return;   // one recording at a time
+    starting = true;
+    try { await startListeningNow(); } finally { starting = false; }
+  }
+  async function startListeningNow() {
     stopSpeaking(); pauseWake(true);
     if (state && state.voice.provider === "elevenlabs" && state.operator && window.MediaRecorder) {
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}}); }
       catch (err) { listenState(false); pauseWake(false); say("jarvis", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true}); endConversation(); return; }
       const ctx = ensureAudio();
+      const metered = ctx.state === "running";
       micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 1024;
       ctx.createMediaStreamSource(stream).connect(micAnalyser);   // analysed only, never played
       const chunks = []; recorder = new MediaRecorder(stream);
       recorder.ondataavailable = (e) => chunks.push(e.data);
-      let heard = false;
-      const note = say("jarvis", "Listening… speak now. I'll send it when you stop talking.", {busy: true});
+      // Without a running audio context (no click yet, e.g. after the wake
+      // word in some browsers) levels can't be read: record up to 15 s and
+      // send it, or stop when the mic is pressed again.
+      let heard = !metered;
+      const note = say("jarvis", metered ? "Listening… speak now. I'll send it when you stop talking." : "Listening… speak now, then press the mic to send (I'll stop after 15 seconds).", {busy: true});
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const type = recorder.mimeType || "audio/webm"; recorder = null; micAnalyser = null; listenState(false);
@@ -1926,13 +1949,16 @@
       // floor after speech ends the turn. 20 s at most; 7 s of nothing stops.
       const data = new Uint8Array(micAnalyser.fftSize);
       const began = performance.now(); let floor = null, loud = 0, quiet = 0;
+      if (!metered) { setTimeout(() => { if (recorder) stopListening(); }, 15000); return; }
       const watch = () => {
         if (!recorder || !micAnalyser) return;
         micAnalyser.getByteTimeDomainData(data);
         let sum = 0; for (const v of data) sum += (v - 128) * (v - 128);
         const rms = Math.sqrt(sum / data.length); level = Math.min(1, rms / 40);
         const t = performance.now() - began;
-        if (t < 300) floor = floor == null ? rms : Math.min(floor, rms) * .7 + rms * .3;
+        // A turn that starts at once (hands-free, the wake word) must not set
+        // the floor at speech level: cap it at a quiet room's level.
+        if (t < 300) floor = Math.min(6, floor == null ? rms : Math.min(floor, rms) * .7 + rms * .3);
         else {
           const speech = rms > Math.max(4, (floor || 1) * 2.6);
           if (speech) { loud += 50; quiet = 0; if (loud >= 150) heard = true; } else { quiet += 50; }
@@ -2089,7 +2115,8 @@
       else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); }
     },
     onDropTask: (task, agent) => {
-      ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to ${task.label}`);
+      const n = (String(task.id).match(/#(\d+)$/) || [])[1];
+      if (n) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
     },
   });
   window.addEventListener("error", (e) => say("jarvis", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));

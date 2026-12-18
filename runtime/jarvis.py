@@ -1119,12 +1119,17 @@ class Jarvis:
         if kind in ("add_label", "remove_label"):
             label = action["label"]
             if kind == "add_label":
+                # Choosing another agent replaces the earlier choice for that
+                # role, so only one preference label is ever on the issue.
+                for old in action.get("replace", []):
+                    if old in AGENT_LABELS and old != label:
+                        self.writer.remove_label(number, old)
                 self.writer.add_label(number, label)
             else:
                 self.writer.remove_label(number, label)
             check = self.writer.issue(number)
             labels = {l.get("name") for l in check.get("labels", [])}
-            if (label in labels) != (kind == "add_label"):
+            if (label in labels) != (kind == "add_label") or labels & (set(action.get("replace", [])) - {label}):
                 raise RuntimeError("GitHub did not show the label change")
             if action.get("note"):
                 self.writer.comment(number, action["note"])

@@ -29,6 +29,7 @@ FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", 
 AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
                 "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
 AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+SEND_RE = re.compile(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b")
 
 def _ago(ts, now):
     if not ts:
@@ -510,6 +511,40 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                        f"I'll remove `needs-human` from #{subject['number']} so the runtime may continue it. "
                        "If every review round has been used, it will not restart on its own; read the findings first.")
 
+    m = SEND_RE.search(low)
+    if m:
+        rest = low[m.end(1):]
+        num = re.search(r"#(\d+)", rest)
+        role_word = re.search(r"\b(review|build|fix)", rest)
+        vendor = AGENT_VENDOR[m.group(1)]
+        number = int(num.group(1)) if num else (subject["number"] if kind == "task" else None)
+        same = [t for t in state["tasks"] if t["number"] == number] if number else []
+        task = (next((t for t in same if kind == "task" and t["project"] == subject["project"]), None)
+                or next((t for t in same if t["project"] == "Ledger’s Lab"), None)
+                or (same[0] if same else None))
+        if task is None:
+            out["reply"] = "Which task or pull request? Say its number, or drop the agent on it on the live map."
+            return out
+        if task["status"] in ("merged", "closed"):
+            out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
+            return out
+        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
+            out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
+            return out
+        word = role_word.group(1) if role_word else None
+        role = "reviewer" if (word == "review" or (not word and task["prs"] and str(task["phase"].get("stage") or "").startswith("review"))) else "agent"
+        label = f"{role}:{vendor}"
+        if label in task["labels"]:
+            out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
+            return out
+        ui("select", id=task["id"])
+        replace = sorted(l for l in task["labels"] if l.startswith(role + ":"))
+        return propose({"kind": "add_label", "label": label, "replace": replace, "number": task["number"], "project": task["project"]},
+                       f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
+                       f"#{task['number']} by adding the `{label}` label" + (f" in place of `{', '.join(replace)}`" if replace else "") + ". The runtime gives it the next "
+                       f"{'review' if role == 'reviewer' else 'build or fix'} stage, unless {AGENT_NAME[vendor]} already "
+                       "worked on this change: no model reviews its own work, and budgets still apply.")
+
     # -- task controls -----------------------------------------------------------
     control = None
     if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
@@ -550,33 +585,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "and only an administrator can change it: GitHub → Settings → Secrets and variables → "
                         "Actions → Variables. I can't change it from here, and I won't pretend to.")
         return out
-    m = re.search(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b"
-                  r"(?:.*?#(\d+))?(?:.*?\b(review|build|fix))?", low)
-    if m:
-        vendor = AGENT_VENDOR[m.group(1)]
-        number = int(m.group(2)) if m.group(2) else (subject["number"] if kind == "task" else None)
-        task = next((t for t in state["tasks"] if t["number"] == number
-                     and (kind != "task" or t["project"] == subject["project"])), None) if number else None
-        if task is None:
-            out["reply"] = "Which task or pull request? Say its number, or drop the agent on it on the live map."
-            return out
-        if task["status"] in ("merged", "closed"):
-            out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
-            return out
-        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
-            out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
-            return out
-        role = "reviewer" if (m.group(3) == "review" or (not m.group(3) and task["prs"] and task["phase"].get("stage", "").startswith("review"))) else "agent"
-        label = f"{role}:{vendor}"
-        if label in task["labels"]:
-            out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
-            return out
-        ui("select", id=task["id"])
-        return propose({"kind": "add_label", "label": label, "number": task["number"], "project": task["project"]},
-                       f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
-                       f"#{task['number']} by adding the `{label}` label. The runtime gives it the next "
-                       f"{'review' if role == 'reviewer' else 'build or fix'} stage, unless {AGENT_NAME[vendor]} already "
-                       "worked on this change: no model reviews its own work, and budgets still apply.")
+
 
     # -- questions ------------------------------------------------------------------
     if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):

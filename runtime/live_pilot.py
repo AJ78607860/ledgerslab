@@ -871,6 +871,13 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         # preference: `used` still excludes every vendor already involved, so
         # no model ever reviews its own work.
         wanted = preferred_vendor(issue, handoff.stage)
+        if wanted and handoff.stage == READY and (handoff.builders or handoff.builder is not None
+                                                   or handoff.failed_builders or attempts):
+            # Only the first build can be chosen by hand: a fix round, a
+            # failover or a recruited builder must not be redirected, or a
+            # vendor that already wrote, failed or was replaced on this change
+            # could take it back (and later stages could run out of vendors).
+            wanted = None
         if wanted:
             team = sorted(team, key=lambda pair: pair[0].vendor != wanted)
             out["preferred_vendor"] = wanted
