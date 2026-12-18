@@ -135,6 +135,45 @@ class RulesTest(unittest.TestCase):
         self.assertIn("Eligible tasks: 1", alerts[0].text)
 
 
+class InvestigationTest(unittest.TestCase):
+    """Every failure alert says why and what to do, read from the failed jobs."""
+
+    def failing(self, notes):
+        f = facts(runs=[run("failure", NOW - 60, created=NOW - 120), run("failure", NOW - 300, created=NOW - 400)],
+                  failure_notes=notes)
+        [alert] = wd.evaluate(f)
+        return alert.text
+
+    def test_lost_branch_protection_is_named_with_its_fix(self):
+        # 18 Dec 2026: the ruleset lost its required check; every run refused to start.
+        text = self.failing(["Process completed with exit code 2.",
+                             'error="main must require the trusted GitHub Actions checks"'])
+        self.assertIn("no longer requires the `tests` check", text)
+        self.assertIn("add the required status check `tests`", text)
+
+    def test_billing_budget_and_provider_causes(self):
+        self.assertIn("billing", self.failing(["The job was not started because your account is locked due to a billing issue."]))
+        self.assertIn("weekly AI budget", self.failing(['error="weekly budget reached"']))
+        self.assertIn("AI provider", self.failing(["OpenRouter returned 429"]))
+
+    def test_unknown_cause_is_quoted_not_guessed(self):
+        text = self.failing(["Process completed with exit code 1.", "something odd happened"])
+        self.assertIn("Cause not recognised", text)
+        self.assertIn("something odd happened", text)
+        self.assertIn("unknown", self.failing([]))
+
+    def test_reader_collects_annotations_of_the_newest_failed_run(self):
+        t = FakeTransport({"/actions/runs/7/jobs": {"jobs": [{"id": 70, "conclusion": "failure"},
+                                                              {"id": 71, "conclusion": "success"}]},
+                           "/check-runs/70/annotations": [{"message": "Process completed with exit code 2."},
+                                                          {"message": 'error="main must require the trusted GitHub Actions checks"'}]})
+        notes = wd.GitHubReader("o/r", "tok", t).failure_notes([run("success", id=6), run("failure", id=7)])
+        self.assertEqual(len(notes), 2)
+        self.assertFalse(any("/check-runs/71/" in c[1] for c in t.calls))
+        # Unreadable: no notes, never an error.
+        self.assertEqual(wd.GitHubReader("o/r", "tok", FakeTransport({})).failure_notes([run("failure", id=8)]), [])
+
+
 class FakeTransport:
     def __init__(self, routes, webhook_status=200):
         self.routes, self.webhook_status, self.calls = routes, webhook_status, []

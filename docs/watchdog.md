@@ -24,6 +24,23 @@ Code: [`runtime/watchdog.py`](../runtime/watchdog.py). Tests: `tests/test_watchd
 | `needs-human` | decision | An open issue labelled `needs-human` |
 | `daily` | ok | At 08:00 UTC, when nothing else is wrong, a one-line all-clear. If it stops arriving, the watchdog itself has stopped |
 
+### Investigation: every failure says why and what to do
+
+For `actions-failing` the watchdog reads the messages the newest failed run's
+failed jobs left (their check-run annotations, read-only) and matches them
+against known causes. The alert then says what went wrong and what a person
+should do, for example:
+
+> 6 `ledgerslab` runs in a row have failed (last success 4.6 h ago). Why:
+> Branch protection on `main` no longer requires the `tests` check, so the
+> agents refuse to start (a safe stop: no model spend). What to do: in GitHub,
+> Settings → Rules → the `main` ruleset, add the required status check `tests`.
+
+Known causes: lost branch protection, GitHub billing, the weekly AI budget,
+the kill switch, the AI provider refusing or limiting calls, and job time-outs.
+An unknown cause is quoted, never guessed. Add a cause in `CAUSES` in
+`runtime/watchdog.py`, with a test, when a new one turns up.
+
 A missed hourly schedule alone is not alerted, because GitHub's schedule is
 best effort; a ready task that nobody picks up is.
 

@@ -81,6 +81,7 @@ class Facts:
     open_issues: list[dict] = field(default_factory=list)
     last_task_closed_at: float | None = None
     trusted: set[int] = field(default_factory=set)
+    failure_notes: list[str] = field(default_factory=list)  # annotations of the newest failed run
 
 
 def ts(value) -> float | None:
@@ -104,6 +105,44 @@ def _hours(seconds: float) -> str:
     return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} days"
 
 
+# Investigation: known causes, read from the failed jobs' own messages, each
+# with what it means and what a person should do. Unknown causes are quoted.
+CAUSES = [
+    (re.compile(r"main must require the trusted GitHub Actions checks", re.I),
+     "Branch protection on `main` no longer requires the `tests` check, so the agents refuse "
+     "to start (a safe stop: no model spend).",
+     "In GitHub, Settings → Rules → the `main` ruleset, add the required status check "
+     "`tests` from GitHub Actions."),
+    (re.compile(r"billing|spending limit|account is locked|payment", re.I),
+     "GitHub Actions is blocked for billing, so no job can start.",
+     "Fix billing in GitHub → Settings → Billing and plans."),
+    (re.compile(r"weekly budget|budget (?:reached|exhausted|refused)|over budget", re.I),
+     "The weekly AI budget is used up, so the agents stopped before spending more.",
+     "Raise the weekly budget in JARVIS → Settings → Controls, or wait for the new week."),
+    (re.compile(r"kill switch|paused by the control", re.I),
+     "The kill switch or a pause in the Control Centre is on.",
+     "Switch it off in JARVIS → Settings → Controls if the pause is no longer needed."),
+    (re.compile(r"openrouter|rate limit|\b429\b|provider (?:error|unavailable)", re.I),
+     "The AI provider refused or limited the calls.",
+     "Check the provider's status and the key's limit; the run retries on the next sweep."),
+    (re.compile(r"timed out|timeout|exceeded the maximum execution time", re.I),
+     "A job ran past its time limit (55 minutes) and was stopped.",
+     "Split the task into smaller ones, or see docs on long-running agents."),
+]
+
+
+def diagnose(notes: list[str]) -> tuple[str, str] | None:
+    """What went wrong and what to do, from the failed jobs' messages."""
+    for note in notes:
+        for pattern, cause, fix in CAUSES:
+            if pattern.search(note):
+                return cause, fix
+    useful = [n for n in notes if not re.fullmatch(r"Process completed with exit code \d+\.?", n.strip())]
+    if useful:
+        return f"Cause not recognised. First message: “{useful[0][:200]}”.", "Open the run to investigate."
+    return None
+
+
 def evaluate(f: Facts, t: Thresholds = Thresholds()) -> list[Alert]:
     interval = t.interval_minutes * 60
     repeat = t.repeat_hours * 3600
@@ -125,10 +164,12 @@ def evaluate(f: Facts, t: Thresholds = Thresholds()) -> list[Alert]:
         if since is not None and due(f.now - since, 0, interval, repeat):
             last = f"{_hours(f.now - last_ok)} ago" if last_ok is not None else "unknown"
             more = "+" if len(streak) == len(real) else ""
+            found = diagnose(f.failure_notes)
+            why = (f" Why: {found[0]} What to do: {found[1]}" if found
+                   else " Why: unknown (the failed jobs left no message). Check GitHub Actions billing and the workflow.")
             alerts.append(Alert("actions-failing", "critical",
                                 f"{len(streak)}{more} `ledgerslab` runs in a row have failed "
-                                f"(newest: {streak[0].get('conclusion')}; last success {last}). "
-                                "Check GitHub Actions billing and the workflow.",
+                                f"(newest: {streak[0].get('conclusion')}; last success {last}).{why}",
                                 streak[0].get("html_url")))
 
     # run-stuck: queued or in progress far longer than any job may run.
@@ -212,7 +253,26 @@ class GitHubReader:
         closed_at = [ts(i.get("closed_at")) for i in closed if "pull_request" not in i]
         closed_at = [c for c in closed_at if c is not None]
         return Facts(now=now, runs=runs, active_runs=active, open_issues=issues,
-                     last_task_closed_at=max(closed_at) if closed_at else None, trusted=trusted)
+                     last_task_closed_at=max(closed_at) if closed_at else None, trusted=trusted,
+                     failure_notes=self.failure_notes(runs))
+
+    def failure_notes(self, runs: list[dict]) -> list[str]:
+        """The messages the newest failed run's failed jobs left (read-only;
+        best effort: an unreadable run gives no notes, never an error)."""
+        failed = next((r for r in runs if r.get("conclusion") == "failure"), None)
+        if not failed:
+            return []
+        notes: list[str] = []
+        try:
+            jobs = self.get(f"/actions/runs/{int(failed['id'])}/jobs?per_page=30").get("jobs") or []
+            for job in [j for j in jobs if j.get("conclusion") == "failure"][:3]:
+                for a in self.get(f"/check-runs/{int(job['id'])}/annotations") or []:
+                    msg = str(a.get("message") or "").strip()
+                    if msg and msg not in notes:
+                        notes.append(msg[:300])
+        except Exception:
+            return notes
+        return notes
 
 
 # -- notifying -----------------------------------------------------------
