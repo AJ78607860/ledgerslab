@@ -479,7 +479,10 @@
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
           if (!feed.querySelector(".feed-row")) {
-            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
+            // Newest first by when it happened: events are stored in the order JARVIS noticed
+            // them, and a merge found on a later poll can be older than what came before it.
+            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
+              .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
             feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
           const nNeed = att.length, nRun = busy.length;
