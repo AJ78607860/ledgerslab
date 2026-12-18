@@ -795,3 +795,5 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .feed-row .did { font: 600 11px "JetBrains Mono", monospace; letter-spacing: .08em; color: var(--muted); }
 .feed-row .num { font: 600 13px "JetBrains Mono", monospace; color: var(--indigo); }
 .dock-collapse { width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--faint); display: grid; place-items: center; }
+.page-composer.ask.composer { margin-top: 12px; align-items: stretch; }
+.page-composer .composer-row { justify-content: space-between; }

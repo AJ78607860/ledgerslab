@@ -1730,7 +1730,15 @@
       const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
       const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
-      const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
+      // Same composer as the panel: box on top, a row below with the hint and a round Send arrow.
+      input.rows = 1;
+      const grow = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 160) + "px"; };
+      input.addEventListener("input", grow);
+      const sendBtn = h("button", {type: "button", class: "send-btn", "aria-label": "Send", on: {click: () => { send(); grow(); }}});
+      const arrow = document.querySelector("#ask .send-btn svg");      // the panel's arrow, same icon
+      if (arrow) sendBtn.append(arrow.cloneNode(true)); else sendBtn.textContent = "↑";
+      const composer = h("div", {class: "ask composer page-composer"}, input,
+        h("div", {class: "composer-row"}, h("span", {class: "hint", text: "Enter to send · Shift+Enter for a new line"}), sendBtn));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
         h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
