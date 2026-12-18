@@ -1677,15 +1677,15 @@
         update() {
           if (!needState(sources)) return;
           const s = state.sources, row = (name, level, status, help) => h("li", {}, h("div", {}, h("b", {text: name}), h("small", {class: "muted", text: help})), h("span", {class: "pill " + (level === "ok" ? "good" : level), text: status}));
-          const actions = Object.values(s.actions || {});
+          const actions = Object.values(s.actions || {}), why = s.why || {};
           sources.replaceChildren(
             ...s.github.filter((g) => g.status !== "not authorised").map((g) => row("GitHub · " + g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", g.status, `Issues and pull requests, read ${ago(g.fetched_at)} via ${s.github_access}.`)),
-            row("Journal", s.journal.startsWith("signature") ? "ok" : "warn", s.journal.startsWith("signature") ? "verified" : "unverified", s.journal),
+            row("Journal", s.journal.startsWith("signature") ? "ok" : "warn", s.journal.startsWith("signature") ? "verified" : "unverified", why.journal || s.journal),
             row("Runs", actions.length && actions.every((v) => v === "connected") ? "ok" : "warn", actions.length ? (actions.every((v) => v === actions[0]) ? actions[0] : Object.entries(s.actions).map(([k, v]) => `${k}: ${v}`).join(", ")) : "unknown", "GitHub Actions jobs per project."),
-            row("Ledger", s.ledger === "connected" ? "ok" : "warn", s.ledger || "unknown", "Spending and model usage from the runtime."),
-            row("Controls", s.controls === "confirmed" ? "ok" : "warn", s.controls || "unknown", "Whether Control Centre changes reach the hosted runners."),
-            row("Writes", s.writes === "enabled" ? "ok" : "warn", s.writes || "unknown", "Task creation, labels and replies on GitHub."),
-            row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", "Free-form questions beyond the built-in commands."));
+            row("Ledger", s.ledger === "connected" ? "ok" : "warn", s.ledger || "unknown", why.ledger || "Spending and model usage from the runtime."),
+            row("Controls", s.controls === "confirmed" ? "ok" : "warn", s.controls || "unknown", why.controls || "Whether Control Centre changes reach the hosted runners."),
+            row("Writes", s.writes === "enabled" ? "ok" : "warn", s.writes || "unknown", why.writes || "Task creation, labels and replies on GitHub."),
+            row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", why.assistant || "Free-form questions beyond the built-in commands."));
           caps.replaceChildren(dl([
             ["You", state.operator ? "signed in as the administrator" : "read-only (not the administrator)"],
             ["GitHub writes", state.capabilities.write_repository || "off: set LEDGERSLAB_JARVIS_TOKEN"],

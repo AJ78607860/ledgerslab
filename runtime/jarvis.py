@@ -907,7 +907,33 @@ class Jarvis:
             "writes": "enabled" if self.writer else "not configured",
             "controls": (self.centre.publication.get("status") if self.centre else "not configured"),
             "assistant": "language model" if self.assistant else "built-in commands only",
+            "why": self._source_reasons(snapshot),
         }
+
+    def _source_reasons(self, snapshot):
+        """What each degraded source is missing on this host, by setting name
+        only (never a value), so Settings says what to fix instead of a bare
+        status. Unknown stays unknown: nothing here invents a figure."""
+        why = {}
+        if snapshot.get("ledger", {}).get("status") != "connected":
+            why["ledger"] = ("No run records have reached this host, so spending is unknown (not zero). "
+                             "Runs send their records only to the address in LEDGERSLAB_TOWER_INGEST_URL, "
+                             "signed with LEDGERSLAB_TOWER_INGEST_SECRET, which this host must also hold.")
+        if not self.key:
+            why["journal"] = ("Journal entries are shown but their signatures are not checked: this host "
+                              "has no journal key (LEDGERSLAB_PILOT_HANDOVER_KEY, 32+ characters).")
+        if not self.centre:
+            why["controls"] = "No Control Centre on this host (LEDGERSLAB_CONTROL_DB)."
+        elif self.centre.publication.get("status") == "not configured":
+            why["controls"] = ("Controls apply on this host only and are not published to the hosted runners "
+                               "(needs LEDGERSLAB_CONTROL_ISSUE, LEDGERSLAB_CONTROL_KEY and "
+                               "LEDGERSLAB_CONTROL_PUBLISH_TOKEN).")
+        if not self.writer:
+            why["writes"] = "No GitHub write token on this host (LEDGERSLAB_JARVIS_TOKEN)."
+        if not self.assistant:
+            why["assistant"] = ("Only built-in commands: no language model is set up on this host "
+                                "(JARVIS_OPENROUTER_KEY and JARVIS_MODEL, with spend controls).")
+        return why
 
     def capabilities(self):
         return {

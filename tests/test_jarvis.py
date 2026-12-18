@@ -893,3 +893,18 @@ def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, 
         assert status == 200 and state["operator"] is False and state["operator_name"] is None
     finally:
         httpd.shutdown(); httpd.server_close()
+
+
+def test_settings_says_what_each_degraded_source_needs_by_name_only(tmp_path, monkeypatch):
+    # A host without the ledger, journal key, writes or assistant says which
+    # setting is missing, never a value, and spending stays unknown, not zero.
+    monkeypatch.setenv("LEDGERSLAB_PILOT_HANDOVER_KEY", "s3cret-value-that-must-not-appear-0123456789")
+    j, _ = make_jarvis(tmp_path, key=None)
+    why = j.state()["sources"]["why"]
+    assert set(why) >= {"ledger", "journal", "controls", "writes", "assistant"}
+    assert "LEDGERSLAB_TOWER_INGEST_URL" in why["ledger"] and "not zero" in why["ledger"]
+    assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in why["journal"]
+    assert "s3cret" not in repr(why)
+    (tmp_path / "k").mkdir()
+    full, _ = make_jarvis(tmp_path / "k", writer=Writer())
+    assert "journal" not in full.state()["sources"]["why"]
