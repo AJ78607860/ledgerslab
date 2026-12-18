@@ -57,7 +57,10 @@ TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
-WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
+# Operator's choice of agent (JARVIS live map): an order preference the
+# runtime applies only where the independence rules allow (live_pilot).
+AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai")}
+WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
 # Labels JARVIS may only take off: removing needs-human is the administrator
 # letting a paused task continue. JARVIS never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
@@ -1115,13 +1118,19 @@ class Jarvis:
                     "message": f"Posted your reply on #{number}. The runtime reads replies on its next wake."}
         if kind in ("add_label", "remove_label"):
             label = action["label"]
+            replaced = [old for old in action.get("replace", []) if old in AGENT_LABELS and old != label]
             if kind == "add_label":
+                # Choosing another agent replaces the earlier choice for that
+                # role, so only one preference label is ever on the issue. Add
+                # first: a failed add leaves the earlier choice in place.
                 self.writer.add_label(number, label)
+                for old in replaced:
+                    self.writer.remove_label(number, old)
             else:
                 self.writer.remove_label(number, label)
             check = self.writer.issue(number)
             labels = {l.get("name") for l in check.get("labels", [])}
-            if (label in labels) != (kind == "add_label"):
+            if (label in labels) != (kind == "add_label") or labels & set(replaced):
                 raise RuntimeError("GitHub did not show the label change")
             if action.get("note"):
                 self.writer.comment(number, action["note"])
