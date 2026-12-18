@@ -72,11 +72,41 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(wd.evaluate(f), [])
 
     def test_failing_alert_not_repeated_every_run(self):
-        f = facts(runs=[run("failure", NOW - 60, created=NOW - H),
+        # Anchored on the run that made it a streak (the second failure here).
+        f = facts(runs=[run("failure", NOW - H, created=NOW - H - 60),
                         run("failure", NOW - 2 * H, created=NOW - 2 * H)])
         self.assertEqual(wd.evaluate(f), [])
-        f.runs[-1]["created_at"] = iso(NOW - 12 * H - 60)
+        f.runs[0]["updated_at"] = iso(NOW - 12 * H - 60)
         self.assertEqual(keys(wd.evaluate(f)), ["actions-failing"])
+
+    def test_first_failing_alert_comes_promptly_with_hourly_runs(self):
+        # QA #131 finding 1: hourly failures, a 15-minute watchdog. The alert must
+        # come in the first run after the second failure, not 12 hours later.
+        sent = []
+        for step in range(0, 13 * 4):                       # 13 hours of 15-minute runs
+            now = NOW + step * 900
+            fails = [run("failure", NOW + h * H, created=NOW + h * H - 300, id=100 + h)
+                     for h in range(0, 13) if NOW + h * H <= now]
+            f = facts(now=now, runs=list(reversed(fails)) + [run("success", NOW - H)])
+            if "actions-failing" in keys(wd.evaluate(f)):
+                sent.append((now - NOW) / H)
+        self.assertTrue(sent and sent[0] <= 1.25, sent)       # second failure at +1 h
+        self.assertLessEqual(len(sent), 2)                    # then only every 12 h
+
+    def test_no_all_clear_while_something_is_wrong(self):
+        # QA #131 finding 2: failing, but between repeat windows, at 08:05.
+        eight = datetime(2026, 12, 18, 8, 5, tzinfo=timezone.utc).timestamp()
+        f = facts(now=eight, runs=[run("failure", eight - 3 * H), run("failure", eight - 4 * H)],
+                  open_issues=[issue(1, updated=eight - 60)], last_task_closed_at=eight - 60)
+        self.assertNotIn("daily", keys(wd.evaluate(f)))
+
+    def test_without_trusted_ids_task_rules_say_so_instead_of_guessing(self):
+        # QA #131 finding 5: no trusted ids made every ready task look ineligible.
+        f = facts(now=NOW - NOW % 86400 + 60, trusted=set(), open_issues=[issue(1)],
+                  last_task_closed_at=NOW - 10 * H)
+        found = keys(wd.evaluate(f))
+        self.assertIn("watchdog-config", found)
+        self.assertNotIn("queue-empty", found)
 
     def test_skipped_cancelled_and_running_are_ignored(self):
         f = facts(runs=[run("skipped", NOW - 60), run("cancelled", NOW - 70),
@@ -132,7 +162,7 @@ class RulesTest(unittest.TestCase):
                   open_issues=[issue(1, updated=eight - 60)], last_task_closed_at=eight - 60)
         alerts = wd.evaluate(f)
         self.assertEqual(keys(alerts), ["daily"])
-        self.assertIn("Eligible tasks: 1", alerts[0].text)
+        self.assertIn("Watchdog OK", alerts[0].text)
 
 
 class InvestigationTest(unittest.TestCase):
@@ -167,11 +197,21 @@ class InvestigationTest(unittest.TestCase):
                                                               {"id": 71, "conclusion": "success"}]},
                            "/check-runs/70/annotations": [{"message": "Process completed with exit code 2."},
                                                           {"message": 'error="main must require the trusted GitHub Actions checks"'}]})
-        notes = wd.GitHubReader("o/r", "tok", t).failure_notes([run("success", id=6), run("failure", id=7)])
+        notes = wd.GitHubReader("o/r", "tok", t).failure_notes([run("failure", id=7), run("failure", id=6)])
         self.assertEqual(len(notes), 2)
         self.assertFalse(any("/check-runs/71/" in c[1] for c in t.calls))
-        # Unreadable: no notes, never an error.
-        self.assertEqual(wd.GitHubReader("o/r", "tok", FakeTransport({})).failure_notes([run("failure", id=8)]), [])
+        # Unreadable: None, reported as "could not be read", never an error.
+        self.assertIsNone(wd.GitHubReader("o/r", "tok", FakeTransport({})).failure_notes([run("failure", id=8)]))
+        self.assertIn("could not be read", wd.diagnose(None)[0])
+        # A failure from before the last success is not the current cause.
+        self.assertEqual(wd.GitHubReader("o/r", "tok", t).failure_notes([run("success", id=6), run("failure", id=7)]), [])
+
+    def test_causes_do_not_misfire_on_ordinary_test_names(self):
+        # QA #131 finding 8.
+        self.assertIsNone(wd.diagnose(["Process completed with exit code 1."]))
+        for note in ("FAILED tests/test_payment_run.py::test_ok", "FAILED test_timeout_handling",
+                     "SyntaxError at line 429"):
+            self.assertIn("Cause not recognised", wd.diagnose([note])[0], note)
 
 
 class FakeTransport:
@@ -239,6 +279,28 @@ class RunTest(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(wd.run("o/r", ENV, t, now=NOW, out=out), 1)
         self.assertNotIn("hooks.example", out.getvalue().split("delivery failed")[1])
+
+    def test_webhook_url_never_printed_even_when_malformed(self):
+        # QA #131 finding 3: a stray space made urllib quote the secret path.
+        def boom(method, url, headers, body, timeout):
+            if method == "POST":
+                raise ValueError(f"URL can't contain control characters. {url!r}")
+            return FakeTransport(routes([], [run("failure", NOW - 60, created=NOW - 60),
+                                             run("failure", NOW - 90, created=NOW - 90)]))(method, url, headers, body, timeout)
+        out = io.StringIO()
+        env = dict(ENV, LEDGERSLAB_ALERT_WEBHOOK="https://hooks.example/T0/B0/secretpath ")
+        self.assertEqual(wd.run("o/r", env, boom, now=NOW, out=out), 1)
+        self.assertNotIn("secretpath", out.getvalue())
+
+    def test_titles_and_messages_cannot_ping_or_disguise_links(self):
+        # QA #131 finding 4: Slack mrkdwn injection.
+        text = wd.message("o/r", [wd.Alert("needs-human:1", "decision",
+                                           "#1 needs your decision: <!channel> <https://evil|Sign in>",
+                                           "https://github.example/issues/1")])
+        self.assertNotIn("<!channel>", text)
+        self.assertNotIn("<https://evil", text)
+        self.assertIn("&lt;!channel&gt;", text)
+        self.assertIn("<https://github.example/issues/1|open>", text)
 
     def test_rejects_plain_http_webhook_and_bad_repo(self):
         with self.assertRaises(ValueError):
