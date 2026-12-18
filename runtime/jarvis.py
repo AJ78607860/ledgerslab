@@ -57,7 +57,10 @@ TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
-WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
+# Operator's choice of agent (JARVIS live map): an order preference the
+# runtime applies only where the independence rules allow (live_pilot).
+AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai")}
+WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
 # Labels JARVIS may only take off: removing needs-human is the administrator
 # letting a paused task continue. JARVIS never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}

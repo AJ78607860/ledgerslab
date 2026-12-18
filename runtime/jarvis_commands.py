@@ -26,6 +26,10 @@ PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "L
 FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "verify": "verifying"}
 
 
+AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
+                "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
+AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+
 def _ago(ts, now):
     if not ts:
         return "at an unknown time"
@@ -546,11 +550,33 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "and only an administrator can change it: GitHub → Settings → Secrets and variables → "
                         "Actions → Variables. I can't change it from here, and I won't pretend to.")
         return out
-    if re.search(r"\breassign\b|\bassign\b.*\bto (the )?(openai|anthropic|google|xai)", low):
-        out["reply"] = ("The runtime assigns functions itself, rotating vendors so no model reviews its own work; "
-                        "pinning a task to a particular agent isn't supported yet. I can pause it, prioritise it, "
-                        "or open a new task instead.")
-        return out
+    m = re.search(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b"
+                  r"(?:.*?#(\d+))?(?:.*?\b(review|build|fix))?", low)
+    if m:
+        vendor = AGENT_VENDOR[m.group(1)]
+        number = int(m.group(2)) if m.group(2) else (subject["number"] if kind == "task" else None)
+        task = next((t for t in state["tasks"] if t["number"] == number
+                     and (kind != "task" or t["project"] == subject["project"])), None) if number else None
+        if task is None:
+            out["reply"] = "Which task or pull request? Say its number, or drop the agent on it on the live map."
+            return out
+        if task["status"] in ("merged", "closed"):
+            out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
+            return out
+        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
+            out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
+            return out
+        role = "reviewer" if (m.group(3) == "review" or (not m.group(3) and task["prs"] and task["phase"].get("stage", "").startswith("review"))) else "agent"
+        label = f"{role}:{vendor}"
+        if label in task["labels"]:
+            out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
+            return out
+        ui("select", id=task["id"])
+        return propose({"kind": "add_label", "label": label, "number": task["number"], "project": task["project"]},
+                       f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
+                       f"#{task['number']} by adding the `{label}` label. The runtime gives it the next "
+                       f"{'review' if role == 'reviewer' else 'build or fix'} stage, unless {AGENT_NAME[vendor]} already "
+                       "worked on this change: no model reviews its own work, and budgets still apply.")
 
     # -- questions ------------------------------------------------------------------
     if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):

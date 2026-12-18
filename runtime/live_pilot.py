@@ -17,7 +17,7 @@ from .github_app import AppAuthError
 from . import redteam
 from .handover import (MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
                        approved_issue)
-from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW2
+from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW1, REVIEW2
 from .workspace import WorkspaceError
 
 STAGING = "staging"
@@ -616,6 +616,25 @@ def _gate(gh, store, key, task, project, handoff) -> dict:
     return gate
 
 
+PREFER = {READY: "agent:", REVIEW1: "reviewer:", REVIEW2: "reviewer:"}
+
+
+def preferred_vendor(issue: dict, stage: str) -> str | None:
+    """The vendor the operator asked for at this stage, from the issue's
+    `agent:<vendor>` (build and fix) or `reviewer:<vendor>` (reviews) label."""
+    prefix = PREFER.get(stage)
+    if not prefix:
+        return None
+    for label in issue.get("labels") or []:
+        name = (label or {}).get("name", "") if isinstance(label, dict) else str(label)
+        if name.startswith(prefix) and name[len(prefix):] in VENDOR_LABELS:
+            return name[len(prefix):]
+    return None
+
+
+VENDOR_LABELS = ("anthropic", "openai", "google", "xai")
+
+
 def _team(load_providers, runner, task, rotate: int | None):
     providers = load_providers()
     if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
@@ -847,6 +866,14 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         assigned = attempts[-1]["vendor"] if attempts else None
         # A recruited builder builds first; the others review, as before.
         team = sorted(zip(runner.peers, providers), key=lambda pair: pair[0].vendor != handoff.builder)
+        # The operator may ask for a particular agent from JARVIS (an
+        # `agent:<vendor>` or `reviewer:<vendor>` label). It is only an order
+        # preference: `used` still excludes every vendor already involved, so
+        # no model ever reviews its own work.
+        wanted = preferred_vendor(issue, handoff.stage)
+        if wanted:
+            team = sorted(team, key=lambda pair: pair[0].vendor != wanted)
+            out["preferred_vendor"] = wanted
         pair = next(((p, model) for p, model in team
                      if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
         if pair is None:
