@@ -878,3 +878,18 @@ def test_operator_display_name_only_for_the_signed_in_administrator(server, monk
     state = json.loads(_call(base, "/api/jarvis/state", headers=cookie)[1])
     assert state["operator"] is True and state["operator_name"] == "Operator Example"
     assert _call(base, "/api/jarvis/state")[0] == 401          # no session: nothing at all
+
+
+def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
+    j, _ = make_jarvis(tmp_path, writer=Writer())          # local mode, no control centre: read-only
+    j.poll()
+    handler = make_handler(j.tower, {"127.0.0.1", HOST}, None, None, j, Voice(lambda *a: (500, b""), env={}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        status, raw = _call(f"http://127.0.0.1:{httpd.server_address[1]}", "/api/jarvis/state")
+        state = json.loads(raw)
+        assert status == 200 and state["operator"] is False and state["operator_name"] is None
+    finally:
+        httpd.shutdown(); httpd.server_close()

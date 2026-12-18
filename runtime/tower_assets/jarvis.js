@@ -88,6 +88,8 @@
     const w = Math.min(window.outerWidth || window.innerWidth, window.innerWidth * (window.devicePixelRatio || 1));
     const z = w >= 1360 || window.innerWidth <= 760 ? 1 : Math.max(0.75, w / 1360);
     document.documentElement.style.zoom = z === 1 ? "" : String(z);
+    // Unscaled but narrow (the reader zoomed the browser in): fold the panel away.
+    document.body && document.body.classList.toggle("folded", z === 1 && window.innerWidth > 760 && window.innerWidth < 1100);
     document.body && document.body.classList.toggle("compact", window.innerWidth / z < 1300);
   }
   const pageZoom = () => parseFloat(document.documentElement.style.zoom) || 1;
@@ -257,6 +259,7 @@
     // Needs you, the conversation and a running mission; other pages use the full
     // width, with "Talk to JARVIS" to open the panel over them.
     document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
+    document.body.classList.toggle("on-conversation", r.name === "command");   // it has its own box to type in
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
       // On narrower windows the menu shows icons only: keep each name as a
       // hover tooltip and a screen-reader label so the icons stay readable.
@@ -1703,12 +1706,17 @@
     title: "Conversation", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
     mount(root) {
       const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
+      // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
+      const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
+      const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+      const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
         h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
-        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log)));
+        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log, composer)));
       renderConvo();
-      setTimeout(() => $("ask-text").focus(), 50);
+      setTimeout(() => input.focus(), 50);
       return {};
     },
   };
@@ -1911,7 +1919,7 @@
     text = (text || "").trim();
     // Talking to JARVIS keeps its panel open on every page until you close
     // it, so a reply or a confirmation never disappears when JARVIS opens a page.
-    if (text && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
+    if (text && !opts.inPage && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
