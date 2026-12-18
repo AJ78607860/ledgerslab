@@ -839,3 +839,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
   .run-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
 }
 .page-composer .page-ask { flex: none; min-height: 26px; }
+/* The Ledger's Lab logo (the website's mark and outlined wordmark, never retyped). */
+.brand small.ll-logo-line { display: flex; align-items: center; margin-top: 3px; color: var(--muted); }
+.ll-logo { display: block; flex: none; }

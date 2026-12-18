@@ -39,3 +39,26 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
   error.hidden = false;
   field.focus();
 });
+
+// The moving lines behind the page, the same as inside JARVIS: streaks along
+// the 44 px grid and soft rings (decorative; hidden for reduced motion).
+(function ambient() {
+  const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
+  const el = (cls) => { const e = document.createElement("span"); e.className = cls; return e; };
+  const layer = document.createElement("div"); layer.className = "fx";
+  const G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
+  let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
+  const H = Math.max(900, window.innerHeight), W = Math.max(1440, window.innerWidth);
+  for (let i = 0; i < 7; i++) { const e = el("fx-h"), c = cols[i % 3];
+    e.style.top = G * rnd(1, Math.floor(H / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+    e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+  for (let i = 0; i < 4; i++) { const e = el("fx-v"), c = cols[(i + 1) % 3];
+    e.style.left = G * rnd(1, Math.floor(W / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+    e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+  [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
+    const r = el("fx-ring"), d = el("fx-dot");
+    r.style.left = (G * x - 60) + "px"; r.style.top = (G * y - 60) + "px"; r.style.borderColor = c; r.style.boxShadow = `0 0 24px ${c}`; r.style.animationDelay = (-i * 2.3) + "s";
+    d.style.left = (G * x - 3) + "px"; d.style.top = (G * y - 3) + "px"; d.style.background = c; d.style.boxShadow = `0 0 10px 2px ${c}`;
+    layer.append(r, d); });
+  back.append(layer);
+})();

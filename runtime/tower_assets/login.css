@@ -77,3 +77,23 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .error { margin: 0; padding: 9px 12px; border-radius: 10px; color: var(--bad); background: var(--bad-bg); font-size: 13.5px; }
 .foot { margin: 20px 0 0; color: var(--faint); font-size: 12.5px; }
 @media (prefers-reduced-motion: reduce) { .orb { animation: none; } }
+/* The Ledger's Lab logo, as on the website. */
+.eyebrow { display: flex; justify-content: center; color: var(--ink); margin-bottom: 4px; }
+.ll-logo { display: block; }
+/* The moving lines, as in JARVIS: they run behind the sign-in card. */
+:root { --cyan: #8FD8EA; --good: #7DD9AE; }
+:root[data-theme="light"] { --cyan: #1F7E96; --good: #1D7F5C; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --cyan: #1F7E96; --good: #1D7F5C; } }
+.backdrop .fx { position: absolute; inset: 0; overflow: hidden; opacity: .55; }
+[data-theme=light] .backdrop .fx { opacity: .45; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .45; } }
+.fx-h { position: absolute; left: 0; width: 140px; height: 2px; border-radius: 2px; animation: fxx 12s linear infinite; }
+.fx-v { position: absolute; top: 0; width: 2px; height: 120px; border-radius: 2px; animation: fxy 14s linear infinite; }
+.fx-ring { position: absolute; width: 120px; height: 120px; border-radius: 50%; border: 1.5px solid; opacity: .25; animation: fxr 7s ease-out infinite; }
+.fx-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; }
+@keyframes fxx { from { transform: translateX(-160px); } to { transform: translateX(100vw); } }
+@keyframes fxy { from { transform: translateY(-140px); } to { transform: translateY(100vh); } }
+@keyframes fxr { from { transform: scale(.15); opacity: .9; } to { transform: scale(1.6); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .backdrop .fx { display: none; } }
+/* As on the boards: the card is see-through glass, so the lines show through it. */
+.card { backdrop-filter: none; -webkit-backdrop-filter: none; }
