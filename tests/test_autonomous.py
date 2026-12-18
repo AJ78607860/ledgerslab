@@ -1273,3 +1273,24 @@ def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
     assert len(mine) == 2 and roles == []
     report = {"error": str(first)}
     assert pause_class(report) == "scout" and "scout:skip" in pause_advice(report)
+
+
+@pytest.mark.parametrize("text,blocked", [
+    ("Read `runtime/jarvis.py`, add a page in `docs/a.md`.", []),
+    ("Add a page in `docs/a.md`, following the layout of `runtime/tower.py`.", []),
+    ("Add a page in `docs/a.md`, keeping `runtime/jarvis.py` as it is.", []),
+    ("Add docs in `docs/a.md`, but leave `runtime/jarvis.py` alone.", []),
+    ("Add docs, see `runtime/jarvis.py`.", []),
+    ("Check `runtime/jarvis.py` for where the timeout is set.", []),
+    ("Reuse the set of fixtures in `tests/conftest.py`.", []),
+    ("Edit `deploy/Dockerfile`.", ["deploy/Dockerfile"]),
+    ("Files to change: `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+    ("Update the following: `runtime/jarvis.py`, `docs/a.md`.", ["runtime/jarvis.py"]),
+    ("Change `docs/a.md`, `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+    ("Change `docs/a.md` and `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+])
+def test_the_scout_judges_only_what_a_clause_asks_to_change(text, blocked):
+    # QA probes on #126 (second follow-up): read, see, keep and leave are not
+    # edits; a bare list continues the clause before it.
+    from runtime.scout import scout
+    assert scout(text)["blocked_by"] == blocked

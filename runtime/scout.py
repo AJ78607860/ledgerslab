@@ -25,14 +25,15 @@ ROOT_FILES = frozenset({"pyproject.toml", "requirements.txt", "requirements-dev.
                         "setup.py", "package.json", "package-lock.json", "render.yaml",
                         "Dockerfile", "Makefile", "LICENSE", "README.md"})
 MARKER = "<!-- ll-scout -->"
-_PATH = re.compile(r"`((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}|Dockerfile|Makefile|LICENSE)`")
+_PATH = re.compile(r"`((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}|(?:[A-Za-z0-9_.-]+/)*(?:Dockerfile|Makefile|LICENSE))`")
 _NEGATED = re.compile(r"\b(do not|don't|never|without|outside|not allowed|must not|cannot|can't|"
                       r"no changes? to|leave .{0,40} unchanged|read[- ]only)\b", re.I)
 _CHECK = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+\S", re.M)
 
 
 _EDIT = re.compile(r"\b(change|changes|edit|modify|update|add|fix|rewrite|remove|delete|create|"
-                   r"refactor|rename|move|replace|implement|write|extend|bump|set|upgrade|downgrade|install|configure)\b", re.I)
+                   r"refactor|rename|move|replace|implement|write|extend|bump|upgrade|downgrade|install|configure)\b", re.I)
+_LIST = re.compile(r"\s*(?:(?:and|or)\s+)?(?:`[^`]+`\s*(?:(?:and|or)\s+)?)+[.!?]?\s*", re.I)
 _NOT_BEFORE = re.compile(r"\bnot\s*$|\bexcept\s*$|\bbut not\s*$", re.I)
 
 
@@ -79,10 +80,18 @@ def files_to_change(body: str) -> list[str]:
         if _NEGATED.search(sentence):
             continue
         # Judge each clause on its own: "Read `a`, then edit `b`" asks to change b only.
-        # Commas join lists of files ("Change `a`, `b`"), so they do not split clauses.
-        for clause in re.split(r"[;:]\s*|,?\s+(?:then|and then|after that)\s+", sentence):
-            if not _EDIT.search(clause):
-                continue
+        # Judge each clause on its own ("Read `a`, add `b`" asks to change b only).
+        # A clause that is nothing but a list of paths continues the clause before
+        # it: "Change `a`, `b`" and "Files to change: `a`, `b`" both mean a and b.
+        editing = False
+        for clause in re.split(r"[,;:]\s*|\s+(?:then|and then|after that)\s+", sentence):
+            if _LIST.fullmatch(clause):
+                if not editing:
+                    continue
+            else:
+                editing = bool(_EDIT.search(clause))
+                if not editing:
+                    continue
             for path in _paths(clause):
                 if ("/" in path or path in GOVERNANCE_FILES or path in ROOT_FILES) and path not in found:
                     found.append(path)
