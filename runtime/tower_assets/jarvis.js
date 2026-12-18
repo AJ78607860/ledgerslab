@@ -452,7 +452,9 @@
           if (att.length > 3) needs.append(h("a", {class: "glass need-card more", href: link("needs-you"), text: `${att.length - 3} more in Needs you`}));
           const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
-          if (!feed.children.length) {
+          // Fill from history until the first real row is there (the stream adds rows after that);
+          // a placeholder shown before history arrived must not block it.
+          if (!feed.querySelector(".feed-row")) {
             const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
             feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
@@ -1752,8 +1754,8 @@
     if (fresh && added) setTimeout(refresh, 400);
   }
   // ---- live pulses: the background shows real work. A build or run starting
-  // is teal, a review or verification violet, a merge green with a ring. Tap
-  // one to see what happened. With nothing for five minutes the grid dims.
+  // is teal, a review or verification violet, a merge green with a ring.
+  // (decorative; Live activity is the record).
   function pulseKind(e) {
     if (e.kind === "pr.merged") return ["MERGED", "var(--good)", true];
     if (e.kind === "stage.passed" || e.kind === "stage.rejected") return [e.kind === "stage.passed" ? "PASSED" : "REJECTED", "var(--indigo)", false];
@@ -1802,7 +1804,16 @@
       layer.append(r, d); });
     back.append(layer);
   })();
-  async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
+  // History arrives 500 at a time, oldest first: read every page so the
+  // newest events (the ones Home shows) are always loaded.
+  async function loadEvents() {
+    for (let i = 0; i < 20; i++) {
+      const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null);
+      if (!data) return;
+      handleEvents(data.events, false);
+      if ((data.events || []).length < 500) return;
+    }
+  }
   function connectStream() {
     if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
     const open = () => {
@@ -1963,7 +1974,7 @@
       if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
   }
-  $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
+  $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; $("ask-text").dispatchEvent(new Event("input")); ask(t); });
   // Enter sends; Shift+Enter starts a new line.
   $("ask-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("ask").requestSubmit(); } });
   $("chips").addEventListener("click", (e) => { const b = e.target.closest("[data-ask]"); if (b) ask(b.dataset.ask); });
