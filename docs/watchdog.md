@@ -1,0 +1,64 @@
+# Watchdog and alerts
+
+On 13 December 2026 GitHub Actions was locked for a billing problem. Every
+Ledger's Lab run failed before it started, and nothing reached a person for
+days. The watchdog makes sure that cannot happen silently again. It reads
+GitHub (read-only) and posts alerts to Slack, outside GitHub.
+
+```
+python -m runtime watchdog --repo AJ78607860/ledgerslab            # check and alert
+python -m runtime watchdog --repo AJ78607860/ledgerslab --dry-run  # print only
+```
+
+Code: [`runtime/watchdog.py`](../runtime/watchdog.py). Tests: `tests/test_watchdog.py`.
+
+## What it alerts on
+
+| Alert | Severity | When |
+|---|---|---|
+| `actions-failing` | critical | Two or more `ledgerslab` runs in a row have failed (skipped and cancelled runs are ignored) |
+| `run-stuck` | critical | Any workflow run queued or in progress for more than 75 minutes (agent jobs time out at 55) |
+| `watchdog-error` | critical | The watchdog could not read GitHub |
+| `queue-empty` | warning | No eligible agent task (`agent-task` + `ready`, trusted author, not held, no open `depends on`) for 6 hours: the agents are idle |
+| `not-picked-up` | warning | An eligible task untouched for 3 hours: sweeps are not reaching it |
+| `needs-human` | decision | An open issue labelled `needs-human` |
+| `daily` | ok | At 08:00 UTC, when nothing else is wrong, a one-line all-clear. If it stops arriving, the watchdog itself has stopped |
+
+A missed hourly schedule alone is not alerted, because GitHub's schedule is
+best effort; a ready task that nobody picks up is.
+
+## How often, and repeats
+
+The watchdog keeps no state, so it runs on hosts without a disk. Each rule
+knows since when its condition has held. An alert is sent in the first run
+after it crosses its threshold, then again every 12 hours while it lasts
+(decisions every 24 hours). Set `LEDGERSLAB_WATCHDOG_INTERVAL_MIN` to the
+schedule's interval (default 15) so each alert is sent once per window.
+
+## Where to run it
+
+Run it **outside GitHub Actions**, or a locked Actions account silences it
+too. The recommended host is a Render cron job:
+
+| Setting | Value |
+|---|---|
+| Build command | `pip install -r requirements.txt` |
+| Command | `python -m runtime watchdog --repo AJ78607860/ledgerslab` |
+| Schedule | `*/15 * * * *` |
+
+## Configuration
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `LEDGERSLAB_ALERT_WEBHOOK` | secret | Slack incoming-webhook URL (https only). Without it the run prints alerts and exits 1, so the cron job shows as failed |
+| `LEDGERSLAB_WATCHDOG_TOKEN` | secret | Fine-grained, read-only GitHub token for this repository: Actions read, Issues read, Metadata read. Falls back to `LEDGERSLAB_TOWER_TOKEN` |
+| `LEDGERSLAB_WATCHDOG_TRUSTED_IDS` | setting | Trusted author ids, as for autonomous runs. Falls back to `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
+| `LEDGERSLAB_WATCHDOG_INTERVAL_MIN` | setting | Minutes between runs (default 15) |
+| `LEDGERSLAB_WATCHDOG_REPO` | setting | Repository to watch (default `AJ78607860/ledgerslab`) |
+
+## Limits
+
+- It never writes to GitHub, changes controls or spends model budget.
+- The webhook URL is a credential: it is never printed, even when delivery fails.
+- "Queue empty since" is the time the last agent task closed, an approximation.
+- Issues with `depends on #N` are not counted as eligible, whether or not #N is closed.

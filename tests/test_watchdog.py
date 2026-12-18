@@ -1,0 +1,212 @@
+"""Watchdog rules, reading and delivery, with synthetic data only."""
+import io
+import json
+import unittest
+from datetime import datetime, timezone
+
+from runtime import watchdog as wd
+
+TRUSTED = 1001
+H = 3600
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# 2026-12-18 12:05 UTC: away from the daily all-clear window (08:00).
+NOW = datetime(2026, 12, 18, 12, 5, tzinfo=timezone.utc).timestamp()
+
+
+def issue(n, labels=("agent-task", "ready"), updated=NOW - 60, body="", user=TRUSTED):
+    return {"number": n, "title": f"Task {n}", "state": "open", "body": body,
+            "labels": [{"name": x} for x in labels], "updated_at": iso(updated),
+            "user": {"id": user, "type": "User"}, "author_association": "OWNER",
+            "html_url": f"https://github.example/issues/{n}"}
+
+
+def run(conclusion="success", updated=NOW - 600, **kw):
+    return {"id": kw.get("id", 1), "name": "ledgerslab", "conclusion": conclusion,
+            "status": kw.get("status", "completed"), "updated_at": iso(updated),
+            "created_at": iso(kw.get("created", updated)), "html_url": "https://github.example/run"}
+
+
+def facts(**kw):
+    base = dict(now=NOW, runs=[run()], active_runs=[], open_issues=[issue(1)],
+                last_task_closed_at=NOW - 600, trusted={TRUSTED})
+    base.update(kw)
+    return wd.Facts(**base)
+
+
+def keys(alerts):
+    return [a.key for a in alerts]
+
+
+class DueTest(unittest.TestCase):
+    def test_fires_once_after_threshold_then_on_repeat(self):
+        th, iv, rep = 3 * H, 900, 12 * H
+        self.assertFalse(wd.due(th - 1, th, iv, rep))
+        self.assertTrue(wd.due(th, th, iv, rep))
+        self.assertTrue(wd.due(th + 899, th, iv, rep))
+        self.assertFalse(wd.due(th + 900, th, iv, rep))
+        self.assertFalse(wd.due(th + 6 * H, th, iv, rep))
+        self.assertTrue(wd.due(th + 12 * H + 10, th, iv, rep))
+
+
+class RulesTest(unittest.TestCase):
+    def test_healthy_factory_is_quiet(self):
+        self.assertEqual(wd.evaluate(facts()), [])
+
+    def test_actions_failing_after_two_failures_in_a_row(self):
+        f = facts(runs=[run("startup_failure", NOW - 60, created=NOW - 120),
+                        run("failure", NOW - 300, created=NOW - 400),
+                        run("success", NOW - 5 * H)])
+        alerts = wd.evaluate(f)
+        self.assertEqual(keys(alerts), ["actions-failing"])
+        self.assertEqual(alerts[0].severity, "critical")
+        self.assertIn("2 `ledgerslab` runs in a row", alerts[0].text)
+        self.assertIn("startup_failure", alerts[0].text)
+
+    def test_one_failure_is_not_an_outage(self):
+        f = facts(runs=[run("failure", NOW - 60, created=NOW - 120), run("success", NOW - H)])
+        self.assertEqual(wd.evaluate(f), [])
+
+    def test_failing_alert_not_repeated_every_run(self):
+        f = facts(runs=[run("failure", NOW - 60, created=NOW - H),
+                        run("failure", NOW - 2 * H, created=NOW - 2 * H)])
+        self.assertEqual(wd.evaluate(f), [])
+        f.runs[-1]["created_at"] = iso(NOW - 12 * H - 60)
+        self.assertEqual(keys(wd.evaluate(f)), ["actions-failing"])
+
+    def test_skipped_cancelled_and_running_are_ignored(self):
+        f = facts(runs=[run("skipped", NOW - 60), run("cancelled", NOW - 70),
+                        run(None, NOW - 80, status="in_progress"),
+                        run("failure", NOW - 90, created=NOW - 100), run("success", NOW - 600)])
+        self.assertEqual(wd.evaluate(f), [])
+
+    def test_quiet_schedule_alone_is_not_alerted(self):
+        f = facts(runs=[run("success", NOW - 10 * H)])
+        self.assertEqual(wd.evaluate(f), [])
+
+    def test_stuck_run(self):
+        stuck = run(None, NOW - 80 * 60, status="queued", id=7, created=NOW - 80 * 60)
+        stuck["run_started_at"] = iso(NOW - 76 * 60)
+        alerts = wd.evaluate(facts(active_runs=[stuck]))
+        self.assertEqual(keys(alerts), ["run-stuck:7"])
+
+    def test_queue_empty_after_six_hours(self):
+        f = facts(open_issues=[], last_task_closed_at=NOW - 6 * H - 120)
+        self.assertEqual(keys(wd.evaluate(f)), ["queue-empty"])
+        f.last_task_closed_at = NOW - 5 * H
+        self.assertEqual(wd.evaluate(f), [])
+
+    def test_held_untrusted_or_dependent_issues_do_not_count_as_queued(self):
+        f = facts(open_issues=[issue(2, ("agent-task", "ready", "hold")),
+                               issue(3, user=999),
+                               issue(4, body="depends on #2")],
+                  last_task_closed_at=NOW - 6 * H - 60)
+        self.assertEqual(keys(wd.evaluate(f)), ["queue-empty"])
+
+    def test_not_picked_up(self):
+        f = facts(open_issues=[issue(5, updated=NOW - 3 * H - 60)])
+        alerts = wd.evaluate(f)
+        self.assertEqual(keys(alerts), ["not-picked-up:5"])
+        self.assertEqual(alerts[0].url, "https://github.example/issues/5")
+
+    def test_needs_human_once_then_daily(self):
+        f = facts(open_issues=[issue(1), issue(6, ("agent-task", "needs-human"), updated=NOW - 120)])
+        self.assertEqual(keys(wd.evaluate(f)), ["needs-human:6"])
+        f.open_issues[1] = issue(6, ("agent-task", "needs-human"), updated=NOW - 2 * H)
+        self.assertEqual(wd.evaluate(f), [])
+
+    def test_critical_first(self):
+        f = facts(runs=[run("failure", NOW - 60, created=NOW - 60),
+                        run("failure", NOW - 70, created=NOW - 70)],
+                  open_issues=[issue(6, ("needs-human",), updated=NOW - 60)],
+                  last_task_closed_at=NOW - 6 * H - 60)
+        self.assertEqual([a.severity for a in wd.evaluate(f)], ["critical", "warning", "decision"])
+
+    def test_daily_all_clear(self):
+        eight = datetime(2026, 12, 18, 8, 3, tzinfo=timezone.utc).timestamp()
+        f = facts(now=eight, runs=[run("success", eight - 600)],
+                  open_issues=[issue(1, updated=eight - 60)], last_task_closed_at=eight - 60)
+        alerts = wd.evaluate(f)
+        self.assertEqual(keys(alerts), ["daily"])
+        self.assertIn("Eligible tasks: 1", alerts[0].text)
+
+
+class FakeTransport:
+    def __init__(self, routes, webhook_status=200):
+        self.routes, self.webhook_status, self.calls = routes, webhook_status, []
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append((method, url, headers, body))
+        if method == "POST":
+            return self.webhook_status, b"ok"
+        assert method == "GET", "the watchdog must never write to GitHub"
+        for prefix, payload in self.routes.items():
+            if prefix in url:
+                return 200, json.dumps(payload).encode()
+        return 404, b"{}"
+
+
+def routes(open_issues, workflow_runs, closed=()):
+    return {"/actions/workflows/ledgerslab.yml/runs": {"workflow_runs": workflow_runs},
+            "/actions/runs?status=": {"workflow_runs": []},
+            "/issues?state=open": open_issues,
+            "/issues?state=closed": list(closed)}
+
+
+ENV = {"LEDGERSLAB_WATCHDOG_TOKEN": "tok", "LEDGERSLAB_ALERT_WEBHOOK": "https://hooks.example/x",
+       "LEDGERSLAB_WATCHDOG_TRUSTED_IDS": str(TRUSTED)}
+
+
+class RunTest(unittest.TestCase):
+    def test_quiet_run_sends_nothing(self):
+        t = FakeTransport(routes([issue(1)], [run()]))
+        self.assertEqual(wd.run("o/r", ENV, t, now=NOW, out=io.StringIO()), 0)
+        self.assertFalse([c for c in t.calls if c[0] == "POST"])
+        self.assertTrue(all(c[2]["Authorization"] == "Bearer tok" for c in t.calls))
+
+    def test_alert_is_posted_to_webhook(self):
+        t = FakeTransport(routes([], [run("failure", NOW - 60, created=NOW - 60),
+                                      run("failure", NOW - 90, created=NOW - 90)],
+                                 closed=[{"closed_at": iso(NOW - 600)}]))
+        self.assertEqual(wd.run("o/r", ENV, t, now=NOW, out=io.StringIO()), 0)
+        posts = [c for c in t.calls if c[0] == "POST"]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0][1], "https://hooks.example/x")
+        self.assertIn("runs in a row have failed", json.loads(posts[0][3])["text"])
+
+    def test_missing_webhook_fails_the_run(self):
+        t = FakeTransport(routes([], [run()], closed=[{"closed_at": iso(NOW - 6 * H - 60)}]))
+        env = {k: v for k, v in ENV.items() if k != "LEDGERSLAB_ALERT_WEBHOOK"}
+        self.assertEqual(wd.run("o/r", env, t, now=NOW, out=io.StringIO()), 1)
+
+    def test_dry_run_never_posts(self):
+        t = FakeTransport(routes([], [run()], closed=[{"closed_at": iso(NOW - 6 * H - 60)}]))
+        self.assertEqual(wd.run("o/r", ENV, t, now=NOW, dry_run=True, out=io.StringIO()), 0)
+        self.assertFalse([c for c in t.calls if c[0] == "POST"])
+
+    def test_github_unreachable_is_alerted(self):
+        t = FakeTransport({})
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", ENV, t, now=NOW, out=out), 0)
+        self.assertIn("could not read GitHub", out.getvalue())
+
+    def test_webhook_failure_does_not_leak_url(self):
+        t = FakeTransport(routes([], [run()], closed=[{"closed_at": iso(NOW - 6 * H - 60)}]),
+                          webhook_status=500)
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", ENV, t, now=NOW, out=out), 1)
+        self.assertNotIn("hooks.example", out.getvalue().split("delivery failed")[1])
+
+    def test_rejects_plain_http_webhook_and_bad_repo(self):
+        with self.assertRaises(ValueError):
+            wd.send("http://hooks.example/x", "hi", FakeTransport({}))
+        with self.assertRaises(ValueError):
+            wd.GitHubReader("not a repo", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

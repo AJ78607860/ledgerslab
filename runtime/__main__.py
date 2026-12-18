@@ -1013,6 +1013,11 @@ def cmd_control(args) -> int:
         return 2
 
 
+def cmd_watchdog(args) -> int:
+    from . import watchdog
+    return watchdog.run(args.repo, dry_run=args.dry_run)
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1189,6 +1194,11 @@ def main(argv=None) -> int:
     s.add_argument("--text", required=True)
     s.add_argument("--max-tasks", type=int, default=10)
     s.set_defaults(fn=cmd_mission)
+    s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
+    s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
+                                                    "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
+    s.add_argument("--dry-run", action="store_true", help="print alerts without sending them")
+    s.set_defaults(fn=cmd_watchdog)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")
