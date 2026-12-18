@@ -78,6 +78,22 @@
   let project = sessionStorage.getItem("jarvis.project") || "";
   const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
   const savePrefs = () => { try { localStorage.setItem("jarvis.prefs", JSON.stringify(prefs)); } catch (_) { /* private mode */ } };
+  // Laptop windows: keep the approved layout whole (menu with labels, page,
+  // JARVIS panel) and scale it to fit, as the approved prototype does,
+  // instead of folding the menu and hiding the panel. Phones keep their own layout.
+  // The window's own width (outerWidth) decides, so a reader who zooms the
+  // browser in keeps that zoom; the scale never goes below 0.75 so text and
+  // targets stay readable, and narrower windows use the compact columns.
+  function fitZoom() {
+    const w = Math.min(window.outerWidth || window.innerWidth, window.innerWidth * (window.devicePixelRatio || 1));
+    const z = w >= 1360 || window.innerWidth <= 760 ? 1 : Math.max(0.75, w / 1360);
+    document.documentElement.style.zoom = z === 1 ? "" : String(z);
+    // Unscaled but narrow (the reader zoomed the browser in): fold the panel away.
+    document.body && document.body.classList.toggle("folded", z === 1 && window.innerWidth > 760 && window.innerWidth < 1100);
+    document.body && document.body.classList.toggle("compact", window.innerWidth / z < 1300);
+  }
+  const pageZoom = () => parseFloat(document.documentElement.style.zoom) || 1;
+  fitZoom(); window.addEventListener("resize", fitZoom);
   function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
   applyTheme();
   const events = []; let lastSeq = 0;
@@ -146,7 +162,7 @@
   const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
   const vendorColour = (v) => (VENDOR[v] || [null, "var(--indigo)"])[1];
-  function vav(v, size) { const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; } return e; }
+  function vav(v, size) { const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
   const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
     : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
@@ -170,6 +186,13 @@
 
   // ------------------------------------------------------------------ chrome
   function renderChrome() {
+    // Who is signed in, from the state (nothing personal is written in the page).
+    const who = document.querySelector(".nav-who");
+    if (who) {
+      const name = state && state.operator ? (state.operator_name || "Administrator") : null;
+      who.hidden = !name;
+      if (name) { $("who-name").textContent = state.operator_name ? `${state.operator_name} · administrator` : "Administrator"; $("who-av").textContent = name.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase(); }
+    }
     const f = $("freshness");
     f.classList.remove("live", "stale", "down");
     if (!state) { f.textContent = stateError ? "Unavailable · cannot reach JARVIS" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
@@ -210,7 +233,10 @@
   const go = (hash) => { if (location.hash === hash) mount(); else location.hash = hash; };
 
   // Fewer places in the menu: related pages share one place, with tabs.
+  const WITH_PANEL = new Set(["dashboard", "needs-you", "missions"]);
   const TAB_GROUPS = [
+    [["needs-you", "Needs you"], ["command", "Conversation"]],
+    [["deploy", "Live map"], ["map", "Agent map"]],
     [["tasks", "Tasks"], ["prs", "Pull requests"], ["runs", "Runs"], ["journal", "Journal"], ["replay", "History and replay"]],
     [["projects", "Projects"], ["missions", "Missions"]],
     [["ledger", "Spend"], ["performance", "Performance"]],
@@ -229,6 +255,11 @@
     view.scrollTop = 0;
     const root = h("div", {class: "page"});
     view.append(root);
+    // As drawn on the approved boards: the JARVIS panel sits beside Home,
+    // Needs you, the conversation and a running mission; other pages use the full
+    // width, with "Talk to JARVIS" to open the panel over them.
+    document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
+    document.body.classList.toggle("on-conversation", r.name === "command");   // it has its own box to type in
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
       // On narrower windows the menu shows icons only: keep each name as a
       // hover tooltip and a screen-reader label so the icons stay readable.
@@ -239,7 +270,7 @@
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
     $("page-title").textContent = typeof page.title === "function" ? page.title(r) : page.title;
-    $("page-sub").textContent = page.sub || "";
+    $("page-sub").textContent = (page.subFor && page.subFor(r)) || page.sub || "";
     document.title = $("page-title").textContent + " · JARVIS";
     const group = TAB_GROUPS.find((g) => g.some(([n]) => n === r.name));
     if (group && !r.parts[1]) root.append(h("nav", {class: "chips tabs-row", "aria-label": "Sections"}, group.map(([n, label]) =>
@@ -401,27 +432,38 @@
     return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
   }
   PAGES.dashboard = {
-    title: "Home", sub: "What needs you, what’s running, and what just happened",
+    title() { const hr = new Date().getHours(); const name = state && state.operator_name; return (hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening") + (name ? ", " + name : ""); },
+    sub: "",
     mount(root) {
-      const needs = h("div", {class: "need-cards"}), run = h("div", {}), feed = h("div", {id: "dash-feed"}), kpis = h("div", {class: "kpis"});
+      const needs = h("div", {class: "need-cards"}), run = h("div", {}), feed = h("div", {id: "dash-feed"});
+      const runCount = h("span", {class: "pill c", hidden: true});
+      const runPanel = panel("Running now", {more: ["All work", link("tasks")]}, run);
+      runPanel.querySelector("h2").after(runCount);
+      const feedPanel = panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed);
       root.append(
         h("section", {class: "stack", "aria-label": "Needs you"}, h("header", {class: "btn-row"}, h("h2", {text: "Needs you"}), h("span", {class: "muted", text: "Nothing moves until you decide"}), h("span", {class: "spacer"}), h("a", {href: link("needs-you"), text: "Open Needs you"})), needs),
-        panel("Running now", {more: ["All work", link("tasks")]}, run),
-        panel("Live activity", {more: ["History and replay", link("replay")]}, feed),
-        kpis);
+        runPanel, feedPanel);
       loadControl().then(() => current && current.update && current.update());
       return {
         update() {
           if (!needState(needs)) return;
           const att = tasks().filter(needsYou);
           needs.replaceChildren(...(att.length ? att.slice(0, 3).map(needCard) : [h("div", {class: "glass need-card"}, h("p", {class: "muted", text: "Nothing needs you right now."}))]));
+          if (att.length > 3) needs.append(h("a", {class: "glass need-card more", href: link("needs-you"), text: `${att.length - 3} more in Needs you`}));
           const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
           if (!feed.children.length) {
             const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
             feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
-          renderKpis(kpis);
+          const nNeed = att.length, nRun = busy.length;
+          runCount.hidden = !nRun; runCount.textContent = `${nRun} task${nRun === 1 ? "" : "s"}`;
+          const led = control && control.ledger, wk = led && led.status === "connected" ? led.windows.week : null;
+          const lim = led && (led.budgets || []).find((b) => b.window === "week");
+          $("page-title").textContent = PAGES.dashboard.title();
+          $("page-sub").textContent = [nNeed ? `${nNeed} thing${nNeed === 1 ? "" : "s"} need${nNeed === 1 ? "s" : ""} you` : "Nothing needs you",
+            `${nRun} task${nRun === 1 ? "" : "s"} running`,
+            wk ? `${usd(wk.committed_usd)}${lim ? " of " + usd(lim.limit_usd) : ""} spent this week` : "spend unknown"].join(" · ");
         },
         onEvent(e) { const f = $("dash-feed"); if (f && VERB[e.kind]) { f.querySelector("p.muted")?.remove(); f.prepend(feedRow(e)); while (f.children.length > 8) f.lastChild.remove(); } },
       };
@@ -514,11 +556,11 @@
         est.replaceChildren(h("b", {class: "muted", text: "#" + t.number + " · " + (t.phase && t.phase.stage ? t.phase.stage : "not started")}),
           h("div", {class: "f"}, h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
           rated ? h("div", {}, "Best record: ", h("b", {text: vendorName(rated.v)}), `, ${FIT(rated.v)}% pass review first time`) : h("div", {class: "muted", text: "Not enough history yet to say which agent fits best."}));
-        est.hidden = false; est.style.left = Math.min(e.clientX + 18, innerWidth - 246) + "px"; est.style.top = Math.min(e.clientY + 18, innerHeight - 140) + "px";
+        est.hidden = false; const z = pageZoom(); est.style.left = Math.min(e.clientX / z + 18, innerWidth / z - 246) + "px"; est.style.top = Math.min(e.clientY / z + 18, innerHeight / z - 140) + "px";
       }
       const move = (e) => {
         if (!drag) return;
-        const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+        const z = pageZoom(), dx = (e.clientX - drag.sx) / z, dy = (e.clientY - drag.sy) / z;   // pointer is in screen pixels, the map in page pixels
         if (!dragged && Math.hypot(dx, dy) < 6) return;
         if (!dragged) { dragged = true; picked = drag.v; draw(); drag.el = ags.querySelector(`[data-v="${drag.v}"]`); if (!drag.el) { cancel(); return; } }
         drag.el.classList.add("dragging"); drag.el.style.left = drag.ox + dx + "px"; drag.el.style.top = drag.oy + dy + "px";
@@ -544,6 +586,7 @@
       return {update: draw, leave() { window.removeEventListener("resize", onResize); window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", cancel); window.removeEventListener("keydown", onKey); est.remove(); }};
     },
   };
+
 
   function renderKpis(box) {
     const ts = tasks(), j = journal(), rs = runs();
@@ -573,11 +616,11 @@
 
   // ---- Needs you
   PAGES["needs-you"] = {
-    title: "Needs you", sub: "Decisions that need a human, and alerts for your information",
+    title: "Needs you", sub: "Decisions wait for you; nothing moves until you choose. Alerts are for your information.",
     mount(root, r) {
       const tab = r.q.get("tab") || "decisions";
       const head = h("div", {class: "toolbar"}), body = h("div", {class: "stack"});
-      root.append(h("p", {class: "lede", text: "Decisions need your approval before work continues. Alerts are for information; nothing waits on them. Every action here asks you to confirm and is checked on GitHub."}), head, body);
+      root.append(head, body);
       return {
         update() {
           if (!needState(body)) return;
@@ -664,14 +707,17 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", sub: "Model peers identified by the runtime journal",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
     const f = r.q.get("f") || "all";
     const filters = {all: ["All", () => true], working: ["Working", (a) => a.availability === "working"], idle: ["Not working", (a) => a.availability !== "working"]};
     const head = h("div", {class: "toolbar"}), grid = h("div", {class: "agent-grid"});
-    root.append(h("p", {class: "lede", text: "Functions are allocated per task; nobody holds a permanent role. Open an agent for its assignment, evidence and controls."}), head, grid);
+    const board = h("div"), feed = h("div", {id: "agents-feed"});
+    root.append(head, grid, h("div", {class: "grid-2"},
+      panel("Leaderboard", {note: "all recorded work"}, board),
+      panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed)));
     return {
       update() {
         if (!needState(grid)) return;
@@ -679,18 +725,35 @@
         head.replaceChildren(filterChips("agents", filters, f, counts));
         const list = all.filter((filters[f] || filters.all)[1]);
         grid.replaceChildren(...(list.length ? list.map(agentCard) : [stateBox(f === "working" ? "No agent is mid-stage right now." : "No agents observed yet. Agents appear when the runtime journals their first stage.")]));
+        const ranked = [...all].sort((x, y) => (y.completed - x.completed) || (x.rejected - y.rejected));
+        board.replaceChildren(...(ranked.length ? ranked.map((x, i) => { const v = vendorOf(x), fit = v ? FIT(v) : null;
+          return h("a", {class: "lb-row", href: agentHref(x.peer)}, h("span", {class: "rank", text: String(i + 1)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : x.label}), h("small", {class: "muted", text: x.peer}),
+            h("span", {class: "spacer"}), h("span", {class: "muted", text: `${x.completed} passed`}), h("span", {class: "mono", text: fit == null ? "—" : fit + "%"})); }) : [h("p", {class: "muted", text: "No results yet."})]));
+        const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-6).reverse();
+        feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
       },
     };
   }
+  const COMPANY = {anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google"};
   function agentCard(a) {
+    // As drawn on the approved Agents board, keeping every fact the old card
+    // showed (model, recent results, link to the agent's page).
+    const v = vendorOf(a), fit = v ? FIT(v) : null;
     const bars = h("div", {class: "bars", "aria-hidden": "true"});
     a.history.filter((x) => x.action !== "start").slice(-24).forEach((x) => { const i = h("i", {class: x.action === "rejected" ? "rej" : "", title: `${x.action} ${x.function} #${x.task}`}); i.style.height = x.action === "rejected" ? "100%" : "70%"; bars.append(i); });
-    return h("a", {class: "glass agent-card " + a.availability, href: agentHref(a.peer)},
-      h("header", {}, vav(vendorOf(a), 40),
-        h("div", {}, h("h3", {text: a.label}), badge(a.availability, a.availability === "working" ? "live" : ""))),
-      h("p", {text: a.current ? `${FN[a.current.function] || a.current.function} #${a.current.number} · ${a.current.title}` : `Last active ${ago(a.last_active)}`}),
-      h("p", {text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
-      bars, h("p", {text: `${a.completed} passed · ${a.rejected} rejected`}));
+    const stat = (k, val) => h("div", {class: "stat-box"}, h("span", {text: k}), h("b", {class: "mono", text: val}));
+    const card = h("article", {class: "glass agent-card " + a.availability},
+      h("header", {}, v ? vav(v, 48) : null,
+        h("div", {class: "who"}, h("h3", {}, h("a", {href: agentHref(a.peer), text: v ? vendorName(v) : a.label})), h("span", {class: "muted", text: v ? `${COMPANY[v]} · ${a.peer}` : a.peer})),
+        badge(a.availability === "working" ? (FN[(a.current || {}).function] || "Working") : "Ready", a.availability === "working" ? "live" : "")),
+      h("p", {class: "doing", text: a.current ? `#${a.current.number} · ${(FN[a.current.function] || a.current.function).toLowerCase()} · ${a.current.title}` : `Free to deploy · last active ${ago(a.last_active)}`}),
+      h("div", {class: "stat-row"}, stat("Passed", String(a.completed)), stat("Pass rate (vendor)", fit == null ? "—" : fit + "%"), stat("Rejected", String(a.rejected))),
+      bars,
+      h("p", {class: "model", text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
+      h("footer", {}, h("a", {class: "btn", href: agentHref(a.peer), text: "Open"}),
+        h("a", {class: a.availability === "working" ? "btn" : "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+    if (v) card.style.setProperty("--vc", vendorColour(v));
+    return card;
   }
   function agentDetail(root, peer) {
     const body = h("div", {class: "stack"});
@@ -711,8 +774,11 @@
         const retries = Object.values(touched).filter((x) => x.rejected || x.attempts.size > 1).sort((p, q) => q.last - p.last);
         const blocked = Object.values(touched).map((x) => state.tasks.find((t) => t.project === x.project && t.number === x.task)).filter((t) => t && isOpen(t) && t.blockers.length);
         body.replaceChildren(
-          h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
-            h("div", {}, h("h2", {text: a.label}), h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))))),
+          ((v) => { const head = h("div", {class: "glass panel agent-head"}, h("div", {class: "detail-head"}, v ? vav(v, 56) : h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
+            h("div", {class: "who"}, h("h2", {class: "detail-title", text: v ? vendorName(v) : a.label}), h("div", {class: "muted", text: `${v ? COMPANY[v] + " · " : ""}${a.peer}`}),
+              h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))),
+            h("a", {class: "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+            if (v) head.style.setProperty("--vc", vendorColour(v)); return head; })(vendorOf(a)),
           h("div", {class: "grid-2"},
             panel("Current assignment", {}, cur ? dl([
               ["Task", h("a", {href: taskHrefN(cur.project, cur.number), text: `#${cur.number} ${cur.title}`})],
@@ -764,12 +830,15 @@
     const agent = r.q.get("agent") || "";
     const head = h("div", {class: "toolbar"}), tools = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"});
     const tbody = h("tbody"), wrap = h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"},
-      h("thead", {}, h("tr", {}, ["Task", "Status", "Stage", "Agent", "Pull request", "Updated"].map((x) => h("th", {text: x})))), tbody));
+      h("thead", {}, h("tr", {}, ["Task", "Status", "Progress", "Agent", "Pull request", "Updated"].map((x) => h("th", {text: x})))), tbody));
     const agentSel = h("select", {"aria-label": "Agent", on: {change: (e) => go(link("tasks", {f, q, agent: e.target.value}))}}, h("option", {value: "", text: "Any agent"}));
     tools.append(searchBox("Search tasks by number, title, status or blocker…", q, (v) => { q = v; draw(); }), agentSel);
-    root.append(head, tools, count, wrap);
+    // The figures that used to sit on Home (moved here 18 Dec 2026, not removed).
+    const kpis = h("div", {class: "kpis compact", "aria-label": "Key figures; each opens its records"});
+    root.append(kpis, head, tools, count, wrap);
     function draw() {
       if (!needState(tbody)) return;
+      renderKpis(kpis);
       const all = tasks();
       const counts = Object.fromEntries(Object.entries(TASK_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
       head.replaceChildren(filterChips("tasks", TASK_FILTERS, f, counts, {agent}));
@@ -782,8 +851,8 @@
         const tr = h("tr", {},
           h("td", {class: "title-cell"}, h("a", {class: "rec", href: taskHref(t), text: `#${t.number} ${t.title}`}), h("div", {class: "muted", text: t.project + (t.blockers.length && f === "blocked" ? " · " + t.blockers.join("; ") : "")})),
           h("td", {"data-label": "Status"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : t.phase.state === "working" ? "live" : "")),
-          h("td", {"data-label": "Stage", text: t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state}),
-          h("td", {"data-label": "Agent"}, t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "—"),
+          h("td", {"data-label": "Stage", title: t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state}, steps(t)),
+          h("td", {"data-label": "Agent"}, t.phase.state === "working" && t.phase.peer ? ((v) => h("a", {class: "who-link", href: agentHref(t.phase.peer), title: t.phase.peer}, v ? vav(v, 22) : null, v ? vendorName(v) : t.phase.peer))(vendorOf({peer: t.phase.peer})) : "—"),
           h("td", {"data-label": "PR"}, t.prs[0] ? h("span", {}, ext("#" + t.prs[0].number, t.prs[0].url), " ", badge(t.prs[0].state)) : "—"),
           h("td", {"data-label": "Updated", text: t.updated_at ? ago(isoTs(t.updated_at)) : "unknown"}));
         rowLink(tr, taskHref(t));
@@ -821,7 +890,7 @@
         }
         body.replaceChildren(
           h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
-            h("div", {class: "muted", text: t.project}), h("h2", {text: `#${t.number} ${t.title}`}),
+            h("div", {class: "muted", text: `${t.project} · #${t.number}`}), h("h2", {class: "detail-title", text: t.title}), steps(t),
             h("div", {class: "badges"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : "live"),
               badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
               t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null))),
@@ -831,7 +900,7 @@
               ["Current agent", t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "none"],
               ["Since", t.phase.since ? `${stamp(t.phase.since)} (${ago(t.phase.since)})` : "—"],
               ["Correction rounds", t.phase.rounds], ["Rejections", t.phase.rejections],
-              ["Depends on", t.dependencies.length ? h("span", {}, t.dependencies.map((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
+              ["Depends on", t.dependencies.length ? h("span", {}, ...t.dependencies.flatMap((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
               ["Labels", t.labels.join(", ") || "none"],
               ["Run", t.job ? ext(t.job.name, t.job.url) : "no active run observed"],
               ["Created", t.created_at ? stamp(isoTs(t.created_at)) : "unknown"], ["Updated", t.updated_at ? stamp(isoTs(t.updated_at)) : "unknown"],
@@ -904,7 +973,7 @@
         const unavailable = Object.entries(state.sources.actions || {}).filter(([, v]) => v !== "connected").map(([k]) => k);
         const repos = state.projects.filter((x) => x.repository && x.status !== "not authorised" && (!project || x.name === project));
         notice.replaceChildren(...(unavailable.length ? [h("div", {class: "notice warn", text: `Runs could not be read for ${unavailable.join(", ")}. Those projects are missing below, not empty.`})] : []),
-          h("p", {class: "muted"}, "Full history: ", repos.map((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
+          h("p", {class: "muted"}, "Full history: ", ...repos.flatMap((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
         const all = runs().filter((x) => within(x.completed || x.started, w));
         const counts = Object.fromEntries(Object.entries(RUN_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
         head.replaceChildren(filterChips("runs", RUN_FILTERS, f, counts, {w}));
@@ -933,10 +1002,10 @@
     title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
     mount(root) {
       const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
-      root.append(note,
+      // As drawn: the lessons first; the trends that were here stay below.
+      root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
         panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
         panel("Why builds failed", {}, fails),
-        panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
       const short = (w) => w.slice(5).replace("-", "/");
       function draw() {
@@ -1020,7 +1089,7 @@
 
   // ---- Ledger
   PAGES.ledger = {
-    title: "Spend", sub: "What the agents cost: spending and model usage from the runtime ledger",
+    title: "Spend", sub: "What the agents cost, by project and by model",
     mount(root) {
       const body = h("div", {class: "stack"}, stateBox("Loading the ledger…"));
       root.append(body);
@@ -1035,18 +1104,28 @@
               h("a", {class: "btn", href: "/admin", text: "Manage budgets in Control Centre"})));
           return;
         }
-        const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big", text: usd(w.committed_usd)}),
+        const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big mono", text: usd(w.committed_usd)}),
           h("small", {text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)} · ${w.calls} calls${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
+        // As drawn on the approved Spend board: totals, then by project and by
+        // model side by side; budgets and every model figure kept below.
+        const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
+        // One scale for every bar (the largest of spend and limits); the limit is shown as text.
+        const maxP = Math.max(1, ...led.projects.map((p) => Math.max(p.committed_usd || 0, (lim(p.project) || {}).limit_usd || 0)));
+        const byProject = led.projects.length ? led.projects.map((p) => { const b = lim(p.project), fill = h("i");
+          fill.style.width = Math.max(1, Math.min(100, Math.round(100 * (p.committed_usd || 0) / maxP))) + "%";
+          return h("div", {class: "sp-row"}, h("b", {text: p.project}), h("span", {class: "sp-bar"}, fill), h("span", {class: "mono muted", text: `${usd(p.committed_usd)}${b ? " / " + usd(b.limit_usd) : ""} · ${p.calls} calls`})); })
+          : [h("p", {class: "muted", text: "No project spend this week."})];
+        const byModel = led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
+            h("tbody", {}, led.models.map((m) => { const v = vendorOf({vendor: String(m.model).split("/")[0]});
+              return h("tr", {}, h("td", {}, h("span", {class: "who-link"}, v ? vav(v, 24) : null, h("span", {class: "mono", text: m.model}))), h("td", {"data-label": "Spend", class: "mono", text: usd(m.committed_usd)}), h("td", {"data-label": "Calls", text: m.calls}),
+              h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"})); }))))
+          : h("p", {class: "muted", text: "No model calls this week."});
         body.replaceChildren(
-          h("div", {class: "card-grid"}, win("This hour", led.windows.hour), win("Today", led.windows.day), win("This week", led.windows.week), win("This month", led.windows.month)),
+          h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month)),
+          h("div", {class: "grid-2"}, panel("By project", {note: "this week"}, ...byProject), panel("By model", {note: "this week"}, byModel)),
           panel("Budgets", {more: ["Change in Control Centre", "/admin"]}, led.budgets.length ? h("ul", {class: "items"}, led.budgets.map((b) => h("li", {}, h("div", {class: "item"},
             h("b", {text: `${b.scope} · ${b.window}`}), h("div", {class: "meter"}, h("i", {style: `width:${Math.min(100, Math.round((b.utilisation || 0) * 100))}%`})),
             h("small", {text: `${usd(b.committed_usd)} of ${usd(b.limit_usd)} · ${usd(b.remaining_usd)} left`}))))) : h("p", {class: "muted", text: "No budgets configured. Provider limits still apply."})),
-          panel("Models this week", {}, led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
-            h("tbody", {}, led.models.map((m) => h("tr", {}, h("td", {class: "mono", text: m.model}), h("td", {"data-label": "Spend", text: usd(m.committed_usd)}), h("td", {"data-label": "Calls", text: m.calls}),
-              h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"}))))))
-            : h("p", {class: "muted", text: "No model calls this week."})),
-          panel("Projects this week", {}, h("ul", {class: "items"}, led.projects.map((p) => h("li", {}, h("div", {class: "item"}, h("b", {text: p.project}), h("small", {text: `${usd(p.committed_usd)} · ${p.calls} calls`})))))),
         );
       }
       return {update: () => {}};
@@ -1231,12 +1310,16 @@
 
   // ---- Projects (approved screens, 17 Dec 2026): every connected repository and how the agents work there
   PAGES.projects = {
-    title: "Projects", sub: "Repositories the agents may work on. Only you add one; each stays isolated.",
-    mount(root) {
-      const list = h("div", {class: "pj-list"}), say = h("p", {class: "muted", role: "status"});
+    title: "Projects", sub: "Repositories the agents may work on, and their missions. Only you add one; each stays isolated.",
+    mount(root, r) {
+      // As drawn: the repositories on the left, the chosen one on the right
+      // (its missions and every setting it had before).
+      const rows = h("div", {class: "glass pj-rows"}), detail = h("div", {class: "pj-detail"}), say = h("p", {class: "muted", role: "status"});
       const tour = h("button", {type: "button", class: "btn", text: "Replay the tour"});
       tour.addEventListener("click", () => showTour(true));
-      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "primary", href: "#/missions", text: "Connect a repository"}), tour), say, list,
+      let chosen = r && r.q.get("repo");
+      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "btn", href: "#/missions", text: "+ Connect a repository"}), tour), say,
+        h("div", {class: "pj-split"}, rows, detail),
         h("p", {class: "muted", text: "Fixed, not settings: production merges are always a person’s; the branch must be protected with required checks; no AI ever makes a payment. AI runs on Ledger’s Lab’s own account for now."}));
       async function load() {
         let d;
@@ -1244,7 +1327,23 @@
         catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
         const ps = d.projects || [];
         say.textContent = ps.length ? "" : "No connected repository yet. Connect one from Missions.";
-        list.replaceChildren(...ps.map(card));
+        if (!ps.some((p) => p.repository === chosen)) chosen = ps.length ? ps[0].repository : null;
+        rows.hidden = !ps.length;
+        rows.replaceChildren(...ps.map((p) => {
+          const st = p.start_blocked ? ["Not ready", "warn"] : p.active ? ["Running", "good"] : (p.settings || {}).enabled ? ["Ready", ""] : ["Off", ""];
+          const b = (p.settings || {}).weekly_usd, spent = p.spent_week_usd;
+          const row = h("button", {type: "button", class: "pj-row" + (p.repository === chosen ? " on" : ""), "aria-pressed": String(p.repository === chosen)},
+            h("span", {class: "pj-name"}, h("b", {text: p.repository.split("/").pop()}), h("small", {class: "mono", text: p.repository})),
+            h("span", {class: "mono muted", title: "Branch", "aria-label": "Branch " + ((p.settings || {}).base_branch || "default"), text: (p.settings || {}).base_branch || "default"}),
+            h("span", {class: "pill " + st[1], text: st[0]}),
+            h("span", {class: "mono", title: "Missions running", "aria-label": plural(p.active || 0, "mission") + " running", text: String(p.active || 0)}),
+            h("span", {class: "mono muted", title: "Spent this week / weekly budget", "aria-label": `Spent ${spent == null ? "unknown" : "$" + Math.round(spent)} of ${b == null ? "no budget set" : "$" + b} this week`, text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
+            h("span", {class: "muted", "aria-hidden": "true", text: "›"}));
+          row.addEventListener("click", () => { chosen = p.repository; history.replaceState(null, "", link("projects", {repo: chosen})); load(); });
+          return row;
+        }));
+        const pick = ps.find((p) => p.repository === chosen);
+        detail.replaceChildren(...(pick ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
       }
       function card(p) {
         const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
@@ -1404,9 +1503,10 @@
       const scrub = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
       const log = h("ol", {class: "feed replay-log"});
       const slot = h("div", {class: "map-slot"});
-      root.append(h("div", {class: "grid-dash"}, h("div", {class: "stack"}, slot),
-        panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, h("label", {}, "From ", range), play, h("label", {}, "Speed ", speed), scrub,
-          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"})), log)));
+      // As drawn: the Time Machine controls on top; the map and the timeline below.
+      root.append(panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, play, scrub, h("label", {}, "From ", range), h("label", {}, "Speed ", speed),
+          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"}))),
+        h("div", {class: "grid-2 replay-grid"}, h("div", {class: "stack"}, slot), panel("Timeline", {note: "historical, not live"}, log)));
       slot.append($("map-shell"));
       async function load() {
         const hours = Number(range.value), now = Date.now() / 1000;
@@ -1552,26 +1652,29 @@
 
   // ---- Settings
   PAGES.settings = {
-    title: "Settings", sub: "Data sources, capabilities and your preferences",
+    title: "Settings", sub: "Your preferences and where JARVIS gets its data",
     mount(root) {
-      const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), session = h("div");
-      root.append(h("div", {class: "grid-2"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps)),
-        h("div", {class: "grid-2"}, panel("Preferences", {note: "kept in this browser"}, prefsBox), panel("Session", {}, session)));
+      // As drawn: Voice and Appearance on the left, Data sources on the
+      // right; capabilities and the session controls kept below them.
+      const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), looks = h("div"), session = h("div");
+      root.append(h("div", {class: "grid-2 settings-grid"},
+        h("div", {class: "stack"}, panel("Voice", {note: "kept in this browser"}, prefsBox), panel("Appearance", {}, looks)),
+        h("div", {class: "stack"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps), panel("Session", {}, session))));
       const saved = h("p", {class: "muted", role: "status"});
-      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
+      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
       prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: JARVIS only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
         pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
-        h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
-          h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Pauses while you’re talking to JARVIS. Off unless you switch it on; it asks first."}))),
-        h("div", {class: "pref"}, h("span", {}, h("b", {text: "Appearance"}), h("br"), h("span", {class: "muted", text: "Motion is kept to a minimum, and switched off when your device asks for reduced motion."})),
-          h("div", {class: "btn-row", role: "group", "aria-label": "Appearance"}, [["dark", "Dark"], ["light", "Light"], ["system", "Match my system"]].map(([k, l]) =>
-            h("button", {type: "button", class: "btn" + ((prefs.theme || "system") === k ? " go" : ""), "aria-pressed": (prefs.theme || "system") === k ? "true" : "false", text: l,
-              on: {click: () => { prefs.theme = k; savePrefs(); applyTheme(); saved.textContent = `Saved: appearance ${l.toLowerCase()}.`; mount(); }}})))), saved);
+        h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
+          h("span", {}, h("b", {text: "Wake word “Jarvis”"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Pauses while you’re talking to JARVIS. Off unless you switch it on; it asks first."}))), saved);
+      looks.append(h("div", {class: "btn-row", role: "group", "aria-label": "Appearance"}, [["dark", "Dark"], ["light", "Light"], ["system", "Match my system"]].map(([k, l]) =>
+            h("button", {type: "button", class: "chip" + ((prefs.theme || "system") === k ? " on" : ""), "aria-pressed": (prefs.theme || "system") === k ? "true" : "false", text: l,
+              on: {click: () => { prefs.theme = k; savePrefs(); applyTheme(); saved.textContent = `Saved: appearance ${l.toLowerCase()}.`; mount(); }}}))),
+        h("p", {class: "muted", text: "Motion is kept to a minimum, and switched off when your device asks for reduced motion."}));
       return {
         update() {
           if (!needState(sources)) return;
-          const s = state.sources, row = (name, level, status, help) => h("li", {}, h("b", {}, h("span", {class: "dot " + level}), name), h("span", {text: status}), h("span", {class: "muted", text: help}));
+          const s = state.sources, row = (name, level, status, help) => h("li", {}, h("div", {}, h("b", {text: name}), h("small", {class: "muted", text: help})), h("span", {class: "pill " + (level === "ok" ? "good" : level), text: status}));
           const actions = Object.values(s.actions || {});
           sources.replaceChildren(
             ...s.github.filter((g) => g.status !== "not authorised").map((g) => row("GitHub · " + g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", g.status, `Issues and pull requests, read ${ago(g.fetched_at)} via ${s.github_access}.`)),
@@ -1591,6 +1694,7 @@
           ]));
           session.replaceChildren(h("p", {class: "muted", text: state.operator ? "You can act: every change asks you to confirm and is checked on GitHub." : "You can look but not act."}),
             h("div", {class: "btn-row"}, h("a", {class: "btn", href: "/admin", text: "Control Centre"}), h("a", {class: "btn", href: "/tower", text: "Classic tables"}),
+              h("button", {class: "btn", type: "button", text: "Replay the tour", on: {click: () => showTour(true)}}),
               h("button", {class: "btn", type: "button", text: "Sign out", on: {click: async () => { try { await api("/logout", {}); } catch (_) { /* local mode has no session */ } window.location.assign("/login"); }}})));
         },
       };
@@ -1599,15 +1703,20 @@
 
   // ---- Command workspace
   PAGES.command = {
-    title: "Command", nav: "dashboard", sub: "Talk to JARVIS: questions, instructions and navigation",
+    title: "Conversation", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
     mount(root) {
       const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
+      // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
+      const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
+      const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+      const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
         h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
-        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log)));
+        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log, composer)));
       renderConvo();
-      setTimeout(() => $("ask-text").focus(), 50);
+      setTimeout(() => input.focus(), 50);
       return {};
     },
   };
@@ -1808,6 +1917,9 @@
   let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
+    // Talking to JARVIS keeps its panel open on every page until you close
+    // it, so a reply or a confirmation never disappears when JARVIS opens a page.
+    if (text && !opts.inPage && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
@@ -2104,7 +2216,7 @@
   }
   $("full").addEventListener("click", enterFullscreen);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); $("ask-text").focus(); }
+    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); $("ask-text").focus(); }
     if (e.key === "Escape") { stopSpeaking(); closeNav(); $("map-shell").classList.remove("fullscreen"); if (conversation) endConversation("Conversation ended."); }
   });
 

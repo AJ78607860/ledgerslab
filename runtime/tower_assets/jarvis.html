@@ -15,24 +15,25 @@
   <div class="backdrop" aria-hidden="true"></div>
 
   <nav class="side-nav" id="nav" aria-label="JARVIS sections">
-    <a class="brand" href="#/dashboard"><img src="/jarvis-mark.svg" alt="" width="32" height="32"><span><strong>JARVIS</strong><small>Ledger’s Lab</small></span></a>
+    <a class="brand" href="#/dashboard"><span class="brand-orb" aria-hidden="true"></span><span><strong>JARVIS</strong><small>Ledger’s Lab</small></span></a>
     <div class="nav-group"><span class="nav-head">OPERATE</span>
-      <a href="#/dashboard" data-route="dashboard"><i aria-hidden="true">⌂</i><span>Home</span></a>
-      <a href="#/needs-you" data-route="needs-you"><i aria-hidden="true">!</i><span>Needs you</span><b class="nav-count" id="nav-needs" hidden></b></a>
-      <a href="#/agents" data-route="agents"><i aria-hidden="true">◉</i><span>Agents</span></a>
-      <a href="#/tasks" data-route="tasks"><i aria-hidden="true">☰</i><span>Work</span></a>
+      <a href="#/dashboard" data-route="dashboard"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg><span>Home</span></a>
+      <a href="#/needs-you" data-route="needs-you"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.5"/></svg><span>Needs you</span><b class="nav-count" id="nav-needs" hidden></b></a>
+      <a href="#/agents" data-route="agents"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg><span>Agents</span></a>
+      <a href="#/tasks" data-route="tasks"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/></svg><span>Work</span></a>
     </div>
     <div class="nav-group"><span class="nav-head">BUILD</span>
-      <a href="#/projects" data-route="projects"><i aria-hidden="true">▦</i><span>Projects</span></a>
-      <a href="#/deploy" data-route="deploy"><i aria-hidden="true">⚡</i><span>Deploy</span></a>
+      <a href="#/projects" data-route="projects"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a1 1 0 0 1 1-1h5l2 2h9a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z"/></svg><span>Projects</span></a>
+      <a href="#/deploy" data-route="deploy"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg><span>Deploy</span></a>
     </div>
     <div class="nav-group"><span class="nav-head">GOVERN</span>
-      <a href="#/ledger" data-route="ledger"><i aria-hidden="true">$</i><span>Spend</span></a>
-      <a href="#/learning" data-route="learning"><i aria-hidden="true">✦</i><span>Learning</span></a>
-      <a href="#/settings" data-route="settings"><i aria-hidden="true">⚙</i><span>Settings</span></a>
+      <a href="#/ledger" data-route="ledger"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M15 9.5c-.5-1-1.6-1.5-3-1.5-1.8 0-3 .9-3 2.2 0 3 6 1.6 6 4.6 0 1.3-1.3 2.2-3 2.2-1.5 0-2.6-.6-3.1-1.6M12 6v2M12 16v2"/></svg><span>Spend</span></a>
+      <a href="#/learning" data-route="learning"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6"/></svg><span>Learning</span></a>
+      <a href="#/settings" data-route="settings"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>Settings</span></a>
     </div>
     <div class="nav-foot">
-      <button type="button" id="estop" class="estop" title="Engage the master kill switch (asks you to confirm)">■ Stop all agents</button>
+      <button type="button" id="estop" class="estop" title="Engage the master kill switch (asks you to confirm)"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>Stop all agents</span></button>
+      <div class="nav-who" hidden><span class="who-av" id="who-av" aria-hidden="true"></span><span id="who-name"></span></div>
     </div>
   </nav>
   <div class="nav-scrim" id="nav-scrim" hidden></div>
@@ -40,10 +41,10 @@
   <header class="top">
     <button type="button" class="menu-btn" id="menu-btn" aria-controls="nav" aria-expanded="false" aria-label="Open navigation">☰</button>
     <div class="title"><h1 id="page-title">Dashboard</h1><span id="page-sub" class="muted"></span></div>
+    <a href="#/settings" class="fresh" id="freshness" role="status" title="Data freshness and sources">Connecting…</a>
     <label class="project-pick"><span class="sr-only">Project</span>
       <select id="project"><option value="">All projects</option></select>
     </label>
-    <a href="#/settings" class="fresh" id="freshness" role="status" title="Data freshness and sources">Connecting…</a>
   </header>
 
   <main id="view" tabindex="-1" aria-live="polite"></main>

@@ -501,10 +501,11 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     """``hosting`` (hosted mode): {"session": SessionAuth, "auth": AdminAuth,
     "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool}.
     Every page then requires a signed-in administrator."""
-    public = {"/login", "/login.js", "/admin.css", "/jarvis-mark.svg", "/healthz"}
+    public = {"/login", "/login.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
         "/login.js": ("text/javascript; charset=utf-8", "login.js"),
+        "/login.css": ("text/css; charset=utf-8", "login.css"),
         "/": ("text/html; charset=utf-8", "jarvis.html" if jarvis is not None else "index.html"),
         "/tower": ("text/html; charset=utf-8", "index.html"),
         "/jarvis.css": ("text/css; charset=utf-8", "jarvis.css"),
@@ -689,6 +690,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if parsed.path == "/api/jarvis/state":
                 state = jarvis.state()
                 state["operator"] = self._operator()
+                # Display name only (for the greeting); never a credential.
+                state["operator_name"] = ((os.environ.get("JARVIS_OPERATOR_NAME") or "")[:40] or None) if state["operator"] else None
                 state["voice"] = voice.status() if voice else {"provider": "browser"}
                 # The spend meter: today's voice and language-model use on this host.
                 assistant = getattr(jarvis, "assistant", None)
