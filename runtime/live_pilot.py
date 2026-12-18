@@ -252,8 +252,10 @@ class PilotRunner(TaskRunner):
             raise AppAuthError("published branch differs from the signed task history")
         record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
                   "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
-        if job.stage == READY and getattr(self, "lessons_used", None):
-            record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
+        if job.stage == READY:
+            # Auditable: what the builder was told (an empty list when none), so the
+            # Learning page can compare builds with and without lessons fairly.
+            record["lessons"] = list(getattr(self, "lessons_used", None) or [])
         self.journal.write(record)
         if task.pr and job.stage != READY:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
@@ -944,8 +946,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       **({"budget": True} if refused else {}),
                                       # What the builder was told, so the effect of lessons
                                       # can be measured on failures as well as passes.
-                                      **({"lessons": list(runner.lessons_used)}
-                                         if handoff.stage == READY and getattr(runner, "lessons_used", None) else {}),
+                                      **({"lessons": list(getattr(runner, "lessons_used", None) or [])}
+                                         if handoff.stage == READY else {}),
                                       **reply_fields(mine)})
             if refused and autonomous:
                 raise AppAuthError(f"{refused} at the {MODE.get(handoff.stage, handoff.stage)} stage")

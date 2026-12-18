@@ -935,9 +935,10 @@ def test_learning_compares_builds_given_lessons_with_builds_without():
     now = NOW
     def rec(action, lessons=None):
         return {"function": "build", "action": action, "ts": now - 3600, "vendor": "openai",
-                **({"lessons": lessons} if lessons else {})}
+                "lessons": lessons}
     tasks = [{"journal": [rec("passed", ["#55"]) for _ in range(4)] + [rec("failed", ["#55"])]
-                         + [rec("failed"), rec("passed")]}]
+                         + [rec("failed", []), rec("passed", [])]
+                         + [rec("passed"), rec("passed")]}]   # older records: not counted either way
     effect = Jarvis._learning(tasks, now)["lessons_effect"]
     assert effect["with"] == {"passed": 4, "ended": 5, "pass_rate": 0.8}
     assert effect["without"] == {"passed": 1, "ended": 2, "pass_rate": None}

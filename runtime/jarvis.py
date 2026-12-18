@@ -852,7 +852,8 @@ class Jarvis:
                     continue
                 week = week_of(ts)
                 builds[vendor][week][r["action"]] += 1
-                told[bool(r.get("lessons"))][r["action"]] += 1
+                if r.get("lessons") is not None:   # older records did not say; left out, not guessed
+                    told[bool(r["lessons"])][r["action"]] += 1
                 if not seen_build:
                     first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
                     seen_build = True
@@ -877,8 +878,8 @@ class Jarvis:
                     "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None}
         return {"weeks": labels, "vendors": vendors,
                 # Do lessons help? Builds whose builder was given confirmed lessons
-                # against builds without, over the same weeks. Recorded since 18 Dec 2026
-                # on passes and failures; earlier failures carry no lessons field.
+                # against builds without, over the same weeks. Only builds whose record says
+                # which lessons it was given (an empty list counts as none).
                 "lessons_effect": {"with": effect(told[True]), "without": effect(told[False])},
                 "failures": [{"week": w, **dict(reasons[w])} for w in labels],
                 "failure_kinds": list(FAILURE_KINDS),
