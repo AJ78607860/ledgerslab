@@ -916,20 +916,31 @@ class Jarvis:
         status. Unknown stays unknown: nothing here invents a figure."""
         why = {}
         if snapshot.get("ledger", {}).get("status") != "connected":
-            why["ledger"] = ("No run records have reached this host, so spending is unknown (not zero). "
-                             "Runs send their records only to the address in LEDGERSLAB_TOWER_INGEST_URL, "
-                             "signed with LEDGERSLAB_TOWER_INGEST_SECRET, which this host must also hold.")
+            why["ledger"] = ("This host has no readable run ledger, so spending is unknown (not zero). "
+                             "Usually no run has sent its records here: runs send them only to the address in "
+                             "LEDGERSLAB_TOWER_INGEST_URL, signed with LEDGERSLAB_TOWER_INGEST_SECRET "
+                             "(32+ characters), which this host must also hold. Otherwise the ledger file "
+                             "could not be read.")
         if not self.key:
             why["journal"] = ("Journal entries are shown but their signatures are not checked: this host "
                               "has no journal key (LEDGERSLAB_PILOT_HANDOVER_KEY, 32+ characters).")
         if not self.centre:
             why["controls"] = "No Control Centre on this host (LEDGERSLAB_CONTROL_DB)."
-        elif self.centre.publication.get("status") == "not configured":
-            why["controls"] = ("Controls apply on this host only and are not published to the hosted runners "
-                               "(needs LEDGERSLAB_CONTROL_ISSUE, LEDGERSLAB_CONTROL_KEY and "
-                               "LEDGERSLAB_CONTROL_PUBLISH_TOKEN).")
+        else:
+            status = self.centre.publication.get("status")
+            if status == "not configured":
+                why["controls"] = ("Controls apply on this host only and are not published to the hosted runners "
+                                   "(needs LEDGERSLAB_CONTROL_ISSUE, LEDGERSLAB_CONTROL_KEY and "
+                                   "LEDGERSLAB_CONTROL_PUBLISH_TOKEN).")
+            elif status == "failed":
+                why["controls"] = ("The last control change could not be published to the control issue; "
+                                   "check LEDGERSLAB_CONTROL_PUBLISH_TOKEN can write to it, then save the change again.")
+            elif status != "confirmed":
+                why["controls"] = ("Not yet confirmed that the hosted runners have the current controls: "
+                                   "nothing has been published since this host started.")
         if not self.writer:
-            why["writes"] = "No GitHub write token on this host (LEDGERSLAB_JARVIS_TOKEN)."
+            why["writes"] = ("No GitHub writes on this host: needs LEDGERSLAB_JARVIS_TOKEN (or "
+                             "LEDGERSLAB_CONTROL_PUBLISH_TOKEN) and the Ledger's Lab repository configured.")
         if not self.assistant:
             why["assistant"] = ("Only built-in commands: no language model is set up on this host "
                                 "(JARVIS_OPENROUTER_KEY and JARVIS_MODEL, with spend controls).")
