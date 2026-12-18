@@ -630,6 +630,161 @@ def cmd_run(args) -> int:
     return cmd_dispatch(args)
 
 
+def cmd_missions(args) -> int:
+    """JARVIS missions on connected repositories (``mission_run``).
+    ``--discover`` lists approved tasks (free); ``--mission M --issue N``
+    advances one of them (paid, writes; never merges)."""
+    import fcntl
+
+    from .autonomous import SettingsError, apply, settings
+    from .budget import WEEK_SECONDS
+    from .caliber import open_flag
+    from .control import gate_from_env
+    from .github_app import InstallationClient, write_client
+    from .handover import approved_issue
+    from .live_pilot import advance_pilot
+    from .mission_records import RecordError
+    from .mission_run import (MissionConfig, discover, installation_for, policy_for, project_for,
+                              record_for, verify_context, week_spend)
+    from .pilot_gates import verify_branch_rules
+    from .pilot_spend import pilot_providers
+    from .providers import urllib_transport
+
+    try:
+        control = settings()
+        cfg = MissionConfig()
+    except (SettingsError, ValueError) as exc:
+        _emit({"error": str(exc)})
+        return 2
+    reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
+
+    def blocked() -> str | None:
+        """The administrator's switches: off, LEDGERSLAB_STOP, master stop."""
+        if not control["on"] or _env_stop():
+            return "switched off"
+        gate = gate_from_env(os.environ, reader)
+        return gate.execution_block() if gate is not None else None
+
+    if args.discover:
+        why = blocked()
+        if why:
+            _emit({"on": False, "tasks": [], "reason": why[:80]})
+            return 0
+        try:
+            tasks = discover(cfg, reader)
+        except (RecordError, AppAuthError, OSError, RuntimeError) as exc:
+            _emit({"error": str(exc)[:160], "tasks": []})
+            return 2
+        _emit({"on": True, "tasks": [f"{t['mission']}:{t['issue']}" for t in tasks][:50]})
+        return 0
+    why = blocked()
+    if why:
+        _emit({"switched_off": True, "reason": why[:80]})
+        return 0
+    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
+        _emit({"error": "paid calls disabled"})
+        return 2
+    if not (args.issue and args.issue > 0) or not 1 <= args.max_steps <= 40 \
+            or not 1 <= args.ci_timeout <= 1200:
+        _emit({"error": "--issue must be positive, --max-steps 1-40, --ci-timeout 1-1200"})
+        return 2
+    if args.state == ":memory:":
+        _emit({"error": "missions need a ledger file (--state), not :memory:"})
+        return 2
+    apply(control)          # models, key label and Ledger's Lab's own weekly ceiling
+    store = lock = None
+    try:
+        verify_context(os.environ)
+        records = cfg.records(reader)
+        rec, task = record_for(cfg, reader, args.mission, args.issue)
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("configure a dedicated pilot handover signing secret")
+        project = project_for(rec, os.environ.get("LEDGERSLAB_TEST_IMAGE"))
+        app = cfg.app()
+        installation = installation_for(app, rec)
+        gh = write_client(app, installation, rec["repository"])
+        logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
+        login = app.app()["slug"] + "[bot]"
+        verify_branch_rules(gh, project)          # a person merges; checks required; no bypass
+        if open_flag(gh, "team:stop"):
+            _emit({"stopped": True})
+            return 0
+        authors = {task["author_id"]}
+        approved_issue(gh, args.issue, task["digest"], authors)   # unchanged since approval
+        policy = policy_for(rec, BudgetPolicy.from_env())
+        lock = open(os.path.realpath(args.state) + ".missions.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another mission pass owns this ledger") from None
+        store = Store(args.state, lease_ttl=3600)
+        started = store.clock()
+        # Spend that carries across runs: every mission task on this
+        # repository, from its signed journal, over the past week.
+        earlier = week_spend(gh, [r for r in records.values()
+                                  if r["repository"] == rec["repository"]],
+                             login, secret, started - WEEK_SECONDS)
+        cap = policy.weekly_cap
+        if earlier >= cap:
+            _emit({"error": "the project's weekly budget is spent", "mission": rec["mission"]})
+            return 0
+        # This run's ledger may spend only what is left of the week.
+        import dataclasses as _dc
+        policy = _dc.replace(policy, weekly_usd=round(cap - earlier, 4))
+        budget = Budget(store, policy, prices={})
+        loaded = []
+
+        def week_total() -> float:
+            return earlier + budget.spent(since=started - 1)
+
+        def load_providers():
+            if week_total() >= cap:
+                raise ValueError("weekly budget exhausted")
+            loaded[:] = pilot_providers(os.environ, budget)
+            return loaded
+
+        def reserve(usd):
+            if not loaded or week_total() + usd > cap:
+                return False
+            try:
+                return loaded[0].verify_cap() >= usd
+            except ProviderError:
+                return False
+
+        def still_approved() -> bool:
+            """Re-read the signed records: a stop reaches a running task at its
+            next stage. Unreadable counts as stopped."""
+            try:
+                live = cfg.records(reader).get(rec["mission"])
+            except (RecordError, AppAuthError, OSError, RuntimeError):
+                return False
+            return bool(live) and not live["stopped"] and blocked() is None
+
+        report = _advance_autonomously(
+            gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
+                                      task["digest"], authors, secret, args.max_steps,
+                                      args.ci_timeout, autonomous=True, reserve=reserve,
+                                      lessons=True, mission_cap_usd=task["cap_usd"],
+                                      mission_live=still_approved),
+            args.issue)
+        report["mission"], report["weekly_cap_usd"] = rec["mission"], cap
+        report["week_spent_usd"] = round(week_total(), 4)
+        _emit(report)
+        return 2 if report.get("stage_failed") or report.get("error") else 0
+    except (AppAuthError, RecordError, ValueError, ProviderError, OSError, RuntimeError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    finally:
+        if store is not None:
+            try:
+                store.db.close()
+            except Exception:
+                pass
+        if lock is not None:
+            lock.close()
+
+
 def cmd_tower(args) -> int:
     from .github_app import InstallationClient
     from .pilot_telemetry import caliber_pilot_usage
@@ -735,6 +890,8 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
     from .jarvis_missions import from_env as missions_from_env
     try:
         jarvis.missions = missions_from_env(jarvis.events)
+        if jarvis.missions is not None:
+            jarvis.missions.ledger = state_path      # runs pushed by the mission runner
     except Exception as exc:  # missions are optional; JARVIS still runs
         _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
     jarvis.start()
@@ -993,6 +1150,14 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
+    g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")
+    s.add_argument("--issue", type=int, default=0)
+    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--ci-timeout", type=int, default=900)
+    s.set_defaults(fn=cmd_missions)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=3000)

@@ -145,7 +145,8 @@ class MissionStore:
     def submit(self, repository: str, text: str, actor: str, plan: dict) -> str:
         now = self.clock()
         mid = hashlib.sha256(f"{repository}\n{text}\n{now}".encode()).hexdigest()[:16]
-        state = IDLE if plan.get("idle") else (ACTIVE if plan.get("writes_allowed") else PLANNED)
+        # A plan never starts by itself: the operator approves it in JARVIS (Missions.start).
+        state = IDLE if plan.get("idle") else PLANNED
         with self._lock:
             self.db.execute("INSERT INTO missions VALUES (?,?,?,?,?,?,?,?)",
                             (mid, repository.lower(), str(text)[:4000], actor, state,

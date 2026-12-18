@@ -115,7 +115,9 @@ class PilotRunner(TaskRunner):
 
     def check_live(self, task, job=None):
         approved_issue(self.gh, task.issue, self.digest, self.author_ids)
-        if (self.store.stopped() or open_flag(self.gh, "team:stop") or task_held(self.gh, task)
+        if (self.store.stopped() or open_flag(self.gh, "team:stop")
+                or task_held(self.gh, task, not getattr(self, "mission", False))
+                or not getattr(self, "mission_live", lambda: True)()
                 or (job and not self.store.owns_lease(job.key, job.peer_id, job.fence))):
             raise AppAuthError("pilot task stopped, held or lease expired")
 
@@ -370,6 +372,12 @@ class PilotRunner(TaskRunner):
         return held
 
     def handoff_to_human(self, task, head):
+        # Missions (and any hand-off with memory): corrections that passed
+        # independent review and CI become candidate lessons here, as they do
+        # at merge on staging. Advisory: errors are recorded, never fatal.
+        if getattr(self, "memory", None) is not None and not getattr(self, "_learned", False):
+            self._learned = True
+            self.learn(task, head, task.pr["number"])
         path = f"/issues/{task.pr['number']}/comments"
         body = (f"Signed independent QA and required CI passed at `{head}`. "
                 "A maintainer can review the evidence, mark the draft ready, and obtain "
@@ -624,9 +632,16 @@ def _team(load_providers, runner, task, rotate: int | None):
 
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
-                  autonomous=False, reserve=None, scores=None):
+                  autonomous=False, reserve=None, scores=None, lessons=False,
+                  mission_cap_usd=None, mission_live=None):
     """``reserve(usd)`` says whether that much weekly budget is still
-    spendable; without it no builder is ever recruited."""
+    spendable; without it no builder is ever recruited.
+
+    ``mission_cap_usd`` marks a JARVIS mission task: its signed record approves
+    it (no queue labels needed), and its budget is the lower of the issue's
+    own and the per-task cap the operator approved. ``mission_live()`` says
+    whether its mission is still approved and unstopped; checked before every
+    stage, so a stop reaches a task already running."""
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -636,7 +651,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     task = task_ref(gh, issue, project.base_branch, stop_after_closure=True,
                     superseded=lambda pr: retired_pr(pr, signed, login))
     key = project.key(number)
-    if task_held(gh, task):
+    mission = mission_cap_usd is not None
+    if task_held(gh, task, not mission):
         return {"held": True}
     for dependency in sorted({int(n) for n in re.findall(r"\bdepends on #(\d+)", task.body, re.I)}):
         linked = gh.get(f"{gh.base}/issues/{dependency}")
@@ -646,13 +662,20 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     url = clone_url if allow_local and clone_url else f"https://github.com/{project.repository}.git"
     runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)
     runner.digest, runner.author_ids = digest, authors
+    runner.mission = mission
+    if mission_live is not None:
+        runner.mission_live = mission_live
+        if not mission_live():
+            return {"stopped": True}
     if sleep:
         runner.sleep = sleep
     if autonomous:
         runner.docs_only = False
         runner.reviewer = (issue.get("user") or {}).get("login")
         runner.staging = project.base_branch == STAGING
-        if runner.staging:
+        # Ledger's Lab's own work, and missions (``lessons``): each repository
+        # keeps its own lessons, on its own ll-memory issue, never shared.
+        if runner.staging or lessons:
             from .memory import Memory
             runner.memory = Memory(gh, login, secret, trusted=authors)
     runner.journal = Journal(gh, number, digest, login, secret)
@@ -661,7 +684,10 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     task_usd = None
     if autonomous:
         from .workforce import task_budget
-        task_usd = out["task_budget_usd"] = task_budget(issue)
+        task_usd = task_budget(issue)
+        if mission:
+            task_usd = min(task_usd, float(mission_cap_usd))
+        out["task_budget_usd"] = task_usd
 
     for _ in range(4 * MAX_ROUNDS):
         handoff = Handover(runner.journal.read())

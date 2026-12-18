@@ -534,7 +534,7 @@ def test_submit_mission_end_to_end_is_read_only_and_tenant_scoped(tmp_path):
                                        "phase": "clear_backlog", "depends_on": [],
                                        "reason": "labelled review:2"}
     stored = MissionStore(tenant_paths(str(tmp_path), 101)["missions"]).get(out["mission"])
-    assert stored["state"] == "active" and stored["events"][0]["kind"] == "submitted"
+    assert stored["state"] == "planned" and stored["events"][0]["kind"] == "submitted"
     assert MissionStore(tenant_paths(str(tmp_path), 202)["missions"]).list() == []
     assert not (tenant_dir(str(tmp_path), 202) / "profiles").exists()
     assert MissionStore(tenant_paths(str(tmp_path), 101)["missions"]).stop_all("admin") == 1

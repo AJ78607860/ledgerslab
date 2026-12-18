@@ -18,12 +18,82 @@ import threading
 import time
 from pathlib import Path
 
-from .missions import MissionStore
+from .missions import ACTIVE, PLANNED, MissionStore
+from .project_settings import SettingsError, ready_to_start, settings_for
 from .tenancy import CredentialBroker, TenantError, tenant_dir, tenant_paths
+from .workforce import TASK_BUDGETS
 
-EXECUTION_NOTE = ("Planning only. Ledger's Lab does not yet run missions on connected "
-                  "repositories: writes there are switched off until the reviewed execution "
-                  "path is built.")
+EXECUTION_NOTE = ("A plan does nothing by itself. When you press Go, the agents build the chosen "
+                  "tasks as pull requests on this repository; a person always merges.")
+SUGGEST_TEXT = ("Suggest the most valuable next tasks for this repository: clear the open backlog "
+                "first, then build the next most useful feature.")
+NO_RUNNER = ("The mission runner isn't switched on for this host yet, so nothing can start. "
+             "The mission stays planned; press Go once it is.")
+SENT_NOTE = ("Approved and sent to the mission runner. Each task is built by one AI, reviewed "
+             "by a different one, red-teamed and tested on the exact change, then waits as a "
+             "pull request for a person to merge it.")
+# A task's budget cap by kind: the same caps the workforce uses for task sizes.
+KIND_CAP = {"build": TASK_BUDGETS["medium"], "fix_trunk": TASK_BUDGETS["medium"],
+            "improve": TASK_BUDGETS["small"], "finish_check": TASK_BUDGETS["small"],
+            "security_audit": TASK_BUDGETS["small"]}
+
+
+DONE = {"merged", "closed"}
+
+
+STEPS = ("Build", "Review", "Red team and final check", "Tests", "Your merge")
+STAGE_STEP = {"ready": 0, "review:1": 1, "redteam": 2, "review:2": 2, "awaiting:ci": 3,
+              "merge:ready": 4, "done": 5}
+VENDORS = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+
+
+def steps_for(progress: dict, led: dict) -> dict:
+    """The four steps and a plain line saying what is happening now, from the
+    runner's ledger when it has reported, else from the repository alone."""
+    status = progress.get("status")
+    if status in ("merged", "closed"):
+        at = 5
+    elif status == "waiting_for_merge":
+        at = 4
+    else:
+        at = STAGE_STEP.get(led.get("stage") or "", 0 if status == "building" else 1)
+    who = VENDORS.get((led.get("vendor") or "").lower(), led.get("vendor") or "")
+    if status == "needs_you":
+        now = "Stopped and waiting for you: see the issue on GitHub"
+    elif status == "held":
+        now = "Not running: " + str(progress.get("detail") or "not eligible")
+    elif at >= 5:
+        now = "Done"
+    elif at == 4:
+        now = "Waiting for you to review and merge the pull request"
+    elif at == 3:
+        now = "Tests are running on the exact change"
+    else:
+        now = {0: "Building the change", 1: "A different AI is reviewing the change",
+               2: "Red team and final check"}[at] + (f" ({who})" if who else "")
+    return {"steps": [{"name": n, "state": "done" if i < at else "now" if i == at else "next"}
+                      for i, n in enumerate(STEPS)],
+            "now": now, "spend_usd": led.get("spend_usd")}
+
+
+def report(progress: list[dict]) -> dict:
+    """A finished mission's summary: what merged, what waits for a person."""
+    counts = {}
+    for p in progress:
+        counts[p["status"]] = counts.get(p["status"], 0) + 1
+    finished = bool(progress) and all(p["status"] in DONE | {"waiting_for_merge"} for p in progress)
+    return {"finished": finished, "counts": counts,
+            "merged": counts.get("merged", 0), "waiting": counts.get("waiting_for_merge", 0),
+            "needs_you": counts.get("needs_you", 0)}
+
+
+def estimate(plan: dict) -> dict:
+    """The most a plan may spend: each task's budget cap, by kind. A cap, not a
+    forecast; Ledger's Lab does not guess a duration it hasn't measured."""
+    caps = [KIND_CAP.get(t.get("kind"), TASK_BUDGETS["medium"]) for t in plan.get("tasks", [])]
+    return {"tasks": len(caps), "max_usd": round(sum(caps), 2),
+            "per_task": [{"id": t.get("id"), "max_usd": c}
+                         for t, c in zip(plan.get("tasks", []), caps)]}
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
 
 
@@ -35,10 +105,13 @@ class MissionsError(Exception):
 
 class Missions:
     def __init__(self, registry, state_root: str, app=None, events=None, app_slug=None,
-                 clock=time.time, submit=None):
+                 clock=time.time, submit=None, executor=None):
         self.registry, self.root, self.app = registry, state_root, app
+        self.executor = executor          # MissionPublisher, or None: Go only queues
+        self.ledger = None                # the Tower's ledger (runs pushed by the runner), read-only
         self.events, self.clock = events, clock
         slug = (app_slug or "").strip().lower()
+        self.app_slug = slug if SLUG.fullmatch(slug) else None
         self.install_url = (f"https://github.com/apps/{slug}/installations/new"
                             if SLUG.fullmatch(slug) else None)
         self._broker = CredentialBroker(app, registry) if app is not None else None
@@ -75,7 +148,82 @@ class Missions:
             return None
         if self.registry.tenant(installation) is None:
             return None
-        return self._store(installation).get(mission_id)
+        found = self._store(installation).get(mission_id)
+        if found is not None:
+            found["estimate"] = estimate(found["plan"])
+            issues = next(((e.get("detail") or {}).get("issues")
+                           for e in reversed(found.get("events", []))
+                           if e.get("kind") == "approved" and (e.get("detail") or {}).get("issues")),
+                          None)
+            if issues and self._broker is not None:
+                repo = found["repository"]
+                digests = next(((e.get("detail") or {}).get("digests")
+                                for e in reversed(found.get("events", []))
+                                if e.get("kind") == "approved"), None)
+                found["progress"] = self.progress(installation, repo, issues, found["state"],
+                                                  digests)
+                led = self._ledger([f"{repo}#{int(n)}" for n in issues])["tasks"]
+                for p in found["progress"]:
+                    p.update(steps_for(p, led.get(f"{repo}#{p['issue']}") or {}))
+                found["spend_usd"] = round(sum((led.get(f"{repo}#{int(n)}") or {}).get("spend_usd", 0)
+                                               for n in issues), 4)
+                found["report"] = report(found["progress"])
+                if found["report"]["finished"]:
+                    found["report"]["lessons"] = self.lessons(installation, repo, issues)
+        return found
+
+    def _approved_issues(self, installation, mission_id):
+        m = self._store(installation).get(mission_id) or {}
+        return next(((e.get("detail") or {}).get("issues") for e in reversed(m.get("events", []))
+                     if e.get("kind") == "approved" and (e.get("detail") or {}).get("issues")), None)
+
+    def progress(self, installation, repo: str, issues, state: str, digests=None) -> list[dict]:
+        """Where each approved task stands, read live from the repository:
+        building, being reviewed and tested, waiting for a person, merged, or
+        held (changed since approval, or no longer eligible)."""
+        from .handover import task_digest
+        from .mission_records import ineligible
+        try:
+            reader = self._broker.reader(installation, repo)
+        except Exception:
+            return [{"issue": n, "status": "unknown", "detail": "GitHub could not be read"}
+                    for n in issues]
+        base, owner = reader.repo_path(repo), repo.split("/")[0]
+        out = []
+        for n in issues[:20]:
+            try:
+                issue = reader.get(f"{base}/issues/{int(n)}") or {}
+                prs = reader.get(f"{base}/pulls?state=all&per_page=5&head="
+                                 f"{owner}:agent/issue-{int(n)}") or []
+            except Exception:
+                out.append({"issue": n, "status": "unknown", "detail": "GitHub could not be read"})
+                continue
+            labels = {(lb or {}).get("name") for lb in issue.get("labels") or []}
+            pr = prs[0] if prs else None
+            if pr and pr.get("merged_at"):
+                status = "merged"
+            elif "needs-human" in labels:
+                status = "needs_you"
+            elif pr and pr.get("state") == "open" and not pr.get("draft"):
+                status = "waiting_for_merge"
+            elif pr and pr.get("state") == "open":
+                status = "reviewing"
+            elif issue.get("state") == "closed":
+                status = "closed"
+            else:
+                status = "building" if state == ACTIVE else "not_started"
+            detail = None
+            if status in ("building", "not_started"):
+                want = (digests or {}).get(str(int(n)))
+                detail = ineligible(issue) or (
+                    "changed since approval: plan and approve it again"
+                    if want and task_digest(repo, issue) != want else None)
+                if detail:
+                    status = "held"
+            out.append({"issue": int(n), "title": str(issue.get("title") or "")[:200],
+                        "status": status, "detail": detail,
+                        "pr": {"number": pr["number"], "url": pr.get("html_url")} if pr else None})
+        return out
 
     # -- operator actions ----------------------------------------------------
     def _need_app(self):
@@ -107,15 +255,317 @@ class Missions:
                                        "clarifications": len(plan.get("clarifications", []))})
         stored = self._store(iid).get(result["mission"]) or {}
         return {"mission": result["mission"], "installation": iid, "state": stored.get("state"),
-                "plan": plan, "execution": EXECUTION_NOTE}
+                "plan": plan, "estimate": estimate(plan), "execution": EXECUTION_NOTE}
+
+    # -- projects ------------------------------------------------------------
+    def projects(self) -> list[dict]:
+        """Every repository a connected installation authorised, with its settings
+        and mission counts. Operator only (the route checks)."""
+        out = []
+        for t in self.registry.tenants():
+            settings = settings_for(self.root, t.installation_id)
+            missions = self._store(t.installation_id).list()
+            for repo in t.repositories:
+                s = settings.get(repo)
+                mine = [m for m in missions if m["repository"] == repo]
+                keys = [f"{repo}#{int(n)}" for m in mine if m["state"] == ACTIVE
+                        for n in (self._approved_issues(t.installation_id, m["id"]) or [])]
+                led = self._ledger(keys, repo)
+                waiting = sum(1 for v in led["tasks"].values()
+                              if v.get("needs_human") or v.get("stage") == "merge:ready")
+                out.append({"spent_week_usd": led["week_usd"], "needs_you": waiting,"installation": t.installation_id, "account": t.account_login,
+                            "connection": t.status, "repository": repo, "settings": s,
+                            "blocked": None if t.active else "The GitHub connection is not active.",
+                            "start_blocked": ready_to_start(s) if t.active else
+                            "The GitHub connection is not active.",
+                            "missions": len(mine),
+                            "active": sum(1 for m in mine if m["state"] == ACTIVE)})
+        return out
+
+    def set_project(self, installation, repository: str, changes: dict, actor: str) -> dict:
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)       # only a repository the customer chose
+        try:
+            saved = settings_for(self.root, iid).update(repository, changes, actor)
+        except SettingsError as exc:
+            raise MissionsError(str(exc), 400) from None
+        self._log("projects.settings_changed", {"fields": sorted(changes or {})})
+        if saved.get("paused") or not saved.get("enabled"):
+            # Pausing or switching off reaches the runner: every running
+            # mission on the project gets a signed stop record.
+            for m in self._store(iid).list():
+                if m["repository"] == repository.lower() and m["state"] in (PLANNED, ACTIVE) \
+                        and any(e.get("kind") in ("approved", "send_failed")
+                                for e in (self._store(iid).get(m["id"]) or {}).get("events", [])):
+                    self.stop(iid, m["id"], actor)
+        return saved
+
+    def start(self, installation, mission_id: str, task_ids, actor: str) -> dict:
+        """The operator approves a planned mission (all or some of its tasks).
+        Checks the connection, the project's settings and the plan's own gates;
+        records the approval in the mission's append-only history and marks it
+        active. Nothing is written to the repository here: the multi-project
+        runner picks approved missions up once it is switched on (#107)."""
+        if self.registry.tenant(installation) is None:
+            raise MissionsError("no such mission", 404)
+        store = self._store(installation)
+        m = self.get(installation, mission_id)
+        if m is None:
+            raise MissionsError("no such mission", 404)
+        repo = m["repository"]
+        self.registry.authorise(installation, repo)
+        if m["state"] != PLANNED:
+            raise MissionsError(f"This mission is {m['state']}; only a planned mission can start.", 409)
+        why = ready_to_start(settings_for(self.root, installation).get(repo))
+        if why:
+            raise MissionsError(why, 409)
+        plan = m["plan"]
+        if plan.get("clarifications"):
+            raise MissionsError("Answer the plan's open questions first: "
+                                + "; ".join(plan["clarifications"])[:300], 409)
+        if not plan.get("writes_allowed"):
+            raise MissionsError("This repository isn't ready for agents to write to it: "
+                                + ", ".join(plan.get("governance_gaps") or ["see the plan"])[:300], 409)
+        known = {t["id"] for t in plan.get("tasks", [])}
+        chosen = [str(t) for t in (task_ids or known)]
+        if not chosen or not set(chosen) <= known:
+            raise MissionsError("Choose one or more of the plan's tasks.", 400)
+        picked = {"tasks": [t for t in plan["tasks"] if t["id"] in chosen]}
+        est = estimate(picked)
+        settings = settings_for(self.root, installation).get(repo)
+        if self.executor is None:
+            raise MissionsError(NO_RUNNER, 503)     # stays planned: Go works once it's on
+        if any(e.get("kind") == "send_failed" for e in m.get("events", [])):
+            # The earlier send may have reached GitHub. The runner keeps the
+            # first approval for an id, so a new Go under it could differ.
+            raise MissionsError("An earlier Go for this mission may have reached the runner. Stop "
+                                "it, then plan the mission again to start afresh.", 409)
+        # Read, check and fingerprint each task now, so the runner builds
+        # exactly what the operator approved; checked again before any write.
+        record = self._approval(installation, repo, mission_id, plan, picked["tasks"],
+                                settings, actor)
+        try:
+            self.executor.publish(record)
+        except Exception as exc:
+            # It may have reached GitHub (a timeout after the write): withdraw it.
+            store.record(mission_id, actor, "send_failed", error=type(exc).__name__)
+            try:
+                self.executor.publish({"kind": "stopped", "mission": mission_id, "actor": actor})
+                store.set_state(mission_id, "stopped", actor)
+                msg = ("Sending the approval failed, so it was withdrawn and nothing will run. "
+                       "Plan the mission again to start afresh.")
+            except Exception:
+                msg = ("Sending the approval failed, and it may have reached the runner. Press "
+                       "Stop on this mission, then plan it again.")
+            raise MissionsError(msg, 502) from None
+        store.record(mission_id, actor, "approved", tasks=sorted(chosen), max_usd=est["max_usd"],
+                     issues=[t["issue"] for t in record["tasks"]],
+                     digests={str(t["issue"]): t["digest"] for t in record["tasks"]},
+                     skipped=record.pop("_skipped", []), sent=True)
+        store.set_state(mission_id, ACTIVE, actor)
+        self._log("missions.approved", {"tasks": len(record["tasks"])})
+        return {"mission": mission_id, "state": ACTIVE, "tasks": sorted(chosen),
+                "estimate": est, "execution": SENT_NOTE,
+                "skipped": self._approved_detail(installation, mission_id, "skipped") or []}
+
+    def _approved_detail(self, installation, mission_id, field):
+        m = self._store(installation).get(mission_id) or {}
+        return next(((e.get("detail") or {}).get(field) for e in reversed(m.get("events", []))
+                     if e.get("kind") == "approved"), None)
+
+    def _approval(self, installation, repo, mission_id, plan, tasks, settings, actor) -> dict:
+        """The signed record's contents, after the same checks the runner
+        makes: a base branch it accepts (never staging), rules it accepts,
+        and only eligible issues. Anything the runner would refuse every hour
+        is refused here, with the reason."""
+        from urllib.parse import quote
+        from .github_app import AppAuthError
+        from .handover import task_digest
+        from .mission_records import ineligible
+        from .pilot_gates import verify_branch_rules
+        from .projects import Project
+        if self._broker is None:
+            raise MissionsError("The GitHub App isn't configured on this host.", 503)
+        reader = self._broker.reader(installation, repo)
+        base = reader.repo_path(repo)
+        branch = settings.get("base_branch") or plan.get("development_branch") or plan.get("default_branch")
+        if not branch:
+            raise MissionsError("Set the branch agents open pull requests against.", 409)
+        if branch.lower() == "staging":
+            raise MissionsError("Agents never merge, so they can't target a branch named staging "
+                                "(Ledger's Lab merges its own work there). Choose another branch.", 409)
+        rules = reader.get(f"{base}/rules/branches/{quote(branch, safe='')}") or []
+        checks = sorted({c["context"] for r in rules if r.get("type") == "required_status_checks"
+                         for c in (r.get("parameters") or {}).get("required_status_checks", [])
+                         if c.get("context")})
+        if not checks:
+            raise MissionsError(f"Protect {branch} with required checks first, so every change "
+                                "is tested before a person merges it.", 409)
+
+        class _Repo:          # verify_branch_rules reads through gh.base and gh.get
+            def __init__(self):
+                self.base, self.get = base, reader.get
+        try:
+            verify_branch_rules(_Repo(), Project(repo, branch, frozenset(checks), None, None))
+        except (AppAuthError, KeyError, TypeError) as exc:
+            raise MissionsError(
+                f"{branch} isn't protected the way agents need: a ruleset (not classic branch "
+                "protection) that requires a person's approval of the latest push, dismisses stale "
+                "approvals, requires checks from GitHub Actions, and lets nobody bypass it. "
+                f"({str(exc)[:120]})", 409) from None
+        weekly = float(settings["weekly_usd"])
+        caps = {t.get("id"): min(KIND_CAP.get(t.get("kind"), TASK_BUDGETS["medium"]), weekly)
+                for t in tasks}
+        out, skipped = [], []
+        for t in tasks:
+            if not isinstance(t.get("ref"), int) or t["ref"] <= 0:
+                skipped.append({"task": t.get("id"), "why": "not a GitHub issue"})
+                continue
+            issue = reader.get(f"{base}/issues/{t['ref']}") or {}
+            why = ineligible(issue)
+            if why:
+                skipped.append({"task": t.get("id"), "issue": t["ref"], "why": why})
+                continue
+            out.append({"issue": issue["number"], "digest": task_digest(repo, issue),
+                        "author_id": issue["user"]["id"], "cap_usd": caps[t.get("id")]})
+        if not out:
+            raise MissionsError("None of the chosen tasks can be built by the agents: "
+                                + "; ".join(f"#{s.get('issue', '?')} {s['why']}" for s in skipped)[:300],
+                                409)
+        return {"kind": "approved", "mission": mission_id, "installation": int(installation),
+                "repository": repo, "base_branch": branch, "checks": checks,
+                "weekly_usd": weekly, "tasks": out,
+                "test_command": settings.get("test_command"), "actor": actor, "_skipped": skipped}
+
+    def stop(self, installation, mission_id: str, actor: str) -> dict:
+        """Stop one mission. Finished work stays as open pull requests."""
+        m = self.get(installation, mission_id)
+        if m is None:
+            raise MissionsError("no such mission", 404)
+        if m["state"] in (PLANNED, ACTIVE):
+            # Any approval that may have reached the runner gets a signed stop:
+            # sent, or attempted and failed (possibly after GitHub wrote it).
+            sent = any(e.get("kind") in ("approved", "send_failed") for e in m.get("events", []))
+            if sent:
+                # The signed stop goes first: the mission shows stopped only
+                # once the runner can see it. On failure it stays active and
+                # Stop can be pressed again.
+                if self.executor is None:
+                    raise MissionsError("The mission runner can't be reached from this host, so "
+                                        "the stop wasn't sent. Use the emergency stop.", 503)
+                try:
+                    self.executor.publish({"kind": "stopped", "mission": mission_id, "actor": actor})
+                except Exception as exc:
+                    self._store(installation).record(mission_id, actor, "stop_send_failed",
+                                                     error=type(exc).__name__)
+                    raise MissionsError("Sending the stop to the runner failed, so the mission is "
+                                        "still running. Press Stop again.", 502) from None
+            self._store(installation).set_state(mission_id, "stopped", actor)
+            self._log("missions.stopped", {"missions": 1})
+        return {"mission": mission_id, "state": "stopped"}
+
+    # -- the runner's own record, as pushed to the Tower ---------------------
+    def _ledger(self, keys: list[str], repo_prefix: str | None = None) -> dict:
+        """Read-only view of the Tower's ledger: stage, spend and the latest
+        agent per task key (``owner/repo#N``), and the repository's spend this
+        week. Missing or unreadable: an empty answer, never a guess."""
+        out = {"tasks": {}, "week_usd": None}
+        if not self.ledger or not Path(self.ledger).is_file():
+            return out
+        import sqlite3
+        try:
+            db = sqlite3.connect(f"file:{Path(self.ledger).resolve()}?mode=ro", uri=True)
+            db.row_factory = sqlite3.Row
+            for k in keys:
+                t = db.execute("SELECT stage, needs_human FROM tasks WHERE key=?", (k,)).fetchone()
+                usd = db.execute("SELECT COALESCE(SUM(COALESCE(actual_usd, reserved_usd)),0) "
+                                 "FROM spend WHERE task=?", (k,)).fetchone()[0]
+                last = db.execute("SELECT vendor, stage FROM touches WHERE key=? ORDER BY ts DESC "
+                                  "LIMIT 1", (k,)).fetchone()
+                out["tasks"][k] = {"stage": t["stage"] if t else None,
+                                   "needs_human": bool(t and t["needs_human"]),
+                                   "spend_usd": round(float(usd or 0), 4),
+                                   "vendor": last["vendor"] if last else None}
+            if repo_prefix:
+                out["week_usd"] = round(float(db.execute(
+                    "SELECT COALESCE(SUM(COALESCE(actual_usd, reserved_usd)),0) FROM spend "
+                    "WHERE substr(task, 1, ?) = ? AND ts > ?",
+                    (len(repo_prefix) + 1, repo_prefix + "#", self.clock() - 7 * 86400)
+                ).fetchone()[0] or 0), 4)
+            db.close()
+        except sqlite3.Error:
+            return {"tasks": {}, "week_usd": None}
+        return out
+
+    def lessons(self, installation, repo: str, issues) -> list[dict]:
+        """Lessons the runner recorded for these tasks on the repository's own
+        ``ll-memory`` issue. Untrusted text, shown as recorded; a lesson guides
+        agents only after a person confirms it on GitHub (thumbs-up)."""
+        import base64
+        import json as _json
+        from .memory import ENVELOPE, LABEL
+        if self._broker is None or not self.app_slug:
+            return []
+        try:
+            reader = self._broker.reader(installation, repo)
+            base = reader.repo_path(repo)
+            vols = reader.get(f"{base}/issues?labels={LABEL}&state=all&per_page=5") or []
+            out, wanted = [], {int(n) for n in issues}
+            for vol in vols[:5]:
+                for c in reader.get(f"{base}/issues/{vol['number']}/comments?per_page=100") or []:
+                    if (c.get("user") or {}).get("login") != self.app_slug + "[bot]":
+                        continue
+                    m = ENVELOPE.search(c.get("body") or "")
+                    if not m:
+                        continue
+                    data = _json.loads(base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)))
+                    if int((data.get("evidence") or {}).get("issue") or 0) in wanted:
+                        out.append({"text": str(data.get("text") or "")[:500],
+                                    "kind": str(data.get("kind") or "")[:20]})
+            return out[:5]
+        except Exception:
+            return []
+
+    def suggest(self, installation, repository: str, actor: str) -> dict:
+        """Agents propose tasks (when the project allows it): a plan like any
+        other, which does nothing until the operator presses Go."""
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)
+        if not settings_for(self.root, iid).get(repository).get("propose_tasks"):
+            raise MissionsError("Switch on \"Agents may propose tasks\" for this project first.", 409)
+        return self.plan(iid, repository, SUGGEST_TEXT, actor)
+
+    def remove(self, installation, repository: str, actor: str) -> dict:
+        """Take a project away from the agents: switched off, paused, and every
+        running mission on it stopped. Uninstalling the App is on GitHub."""
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)
+        saved = settings_for(self.root, iid).update(repository, {"enabled": False, "paused": True},
+                                                    actor)
+        stopped = 0
+        for m in self._store(iid).list():
+            if m["repository"] == repository.lower() and m["state"] in (PLANNED, ACTIVE):
+                self.stop(iid, m["id"], actor)
+                stopped += 1
+        self._log("projects.removed", {"missions_stopped": stopped})
+        return {"settings": saved, "missions_stopped": stopped}
 
     def stop_all(self, actor: str) -> int:
         """Emergency stop for every tenant's planned and active missions."""
-        stopped = 0
-        for _t, store in self._stores():
-            stopped += store.stop_all(actor)
+        stopped, failed = 0, 0
+        for t, store in self._stores():
+            for m in store.list():
+                if m["state"] not in (PLANNED, ACTIVE):
+                    continue
+                try:      # each running mission gets its signed stop record
+                    self.stop(t.installation_id, m["id"], actor)
+                    stopped += 1
+                except MissionsError:
+                    failed += 1
         if stopped:
             self._log("missions.stopped", {"missions": stopped})
+        if failed:
+            raise RuntimeError(f"{failed} mission stop(s) could not be sent to the runner")
         return stopped
 
     def _log(self, kind, data):
@@ -135,8 +585,12 @@ def from_env(events=None, env=os.environ):
     app_id = env.get("LEDGERSLAB_APP_ID") or ""
     key = env.get("LEDGERSLAB_APP_PRIVATE_KEY") or ""
     app = GitHubApp(app_id, key) if app_id and key else None
+    from .mission_records import publisher_from_env
+    from .providers import urllib_transport
     return Missions(registry_from_env(env), root, app=app, events=events,
-                    app_slug=env.get("LEDGERSLAB_APP_SLUG"))
+                    app_slug=env.get("LEDGERSLAB_APP_SLUG"),
+                    executor=publisher_from_env(env, urllib_transport))
 
 
-__all__ = ["Missions", "MissionsError", "EXECUTION_NOTE", "from_env", "TenantError"]
+__all__ = ["steps_for", "Missions", "MissionsError", "EXECUTION_NOTE", "NO_RUNNER", "SENT_NOTE", "estimate", "from_env",
+           "TenantError"]
