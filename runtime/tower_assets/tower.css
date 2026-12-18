@@ -173,3 +173,4 @@ footer span { margin: 0 4px; }
   .timeline li { grid-template-columns: 90px 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+.brand .ll-logo { display: block; margin-bottom: 3px; }

@@ -105,3 +105,4 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .bar-right { margin-left: 0; }
 }
 section.login { margin: 0 auto; padding-inline: 24px; }
+.ll-logo { display: block; margin-bottom: 3px; }
