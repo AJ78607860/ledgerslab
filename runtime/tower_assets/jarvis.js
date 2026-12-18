@@ -1107,7 +1107,8 @@
           return;
         }
         const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big mono", text: usd(w.committed_usd)}),
-          h("small", {title: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)}${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`, text: `${w.calls} calls`}));
+          h("small", {text: `${w.calls} calls`}),
+          h("small", {class: "stat-detail", text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)}${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
         // As drawn on the approved Spend board: totals, then by project and by
         // model side by side; budgets and every model figure kept below.
         const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
@@ -1753,7 +1754,6 @@
   // ---- live pulses: the background shows real work. A build or run starting
   // is teal, a review or verification violet, a merge green with a ring. Tap
   // one to see what happened. With nothing for five minutes the grid dims.
-  let lastPulse = Date.now();
   function pulseKind(e) {
     if (e.kind === "pr.merged") return ["MERGED", "var(--good)", true];
     if (e.kind === "stage.passed" || e.kind === "stage.rejected") return [e.kind === "stage.passed" ? "PASSED" : "REJECTED", "var(--indigo)", false];
@@ -1765,7 +1765,6 @@
     // clickable; the Live activity feed on Home is the record to open.
     const k = pulseKind(e); if (!k || reduced()) return;
     const back = document.querySelector(".backdrop"); if (!back) return;
-    lastPulse = Date.now(); document.body.classList.remove("quiet");
     const [, col, ring] = k, vert = Math.random() < .35, W = innerWidth, H = innerHeight, g = 44;
     const el = h("span", {class: "pulse" + (vert ? " v" : "")});
     el.style.background = `linear-gradient(${vert ? "180deg" : "90deg"}, transparent, ${col})`; el.style.boxShadow = `0 0 8px 0 ${col}`;
@@ -1780,6 +1779,9 @@
       back.append(r); setTimeout(() => r.remove(), 14000);
     }
   }
+  // The message box grows with what you type (up to its maximum height).
+  (function autoGrow() { const t = $("ask-text"); if (!t) return; const fit = () => { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 160) + "px"; };
+    t.addEventListener("input", fit); $("ask").addEventListener("submit", () => setTimeout(fit, 0)); })();
   // The background as drawn on the approved boards: streaks running along the
   // grid and soft rings, always there (decorative); real events add their own
   // pulses on top. Positions follow the board's grid of 44 px.
@@ -1787,7 +1789,6 @@
     const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
     const layer = h("div", {class: "fx"}), G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
     let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
-    const H = () => Math.max(window.innerHeight, 900), W = () => Math.max(window.innerWidth, 1440);
     for (let i = 0; i < 7; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
       e.style.top = G * rnd(1, Math.floor(900 / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
       e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
@@ -1799,7 +1800,7 @@
       r.style.left = (G * x - 60) + "px"; r.style.top = (G * y - 60) + "px"; r.style.borderColor = c; r.style.boxShadow = `0 0 24px ${c}`; r.style.animationDelay = (-i * 2.3) + "s";
       d.style.left = (G * x - 3) + "px"; d.style.top = (G * y - 3) + "px"; d.style.background = c; d.style.boxShadow = `0 0 10px 2px ${c}`;
       layer.append(r, d); });
-    back.append(layer); void H; void W;
+    back.append(layer);
   })();
   async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
   function connectStream() {

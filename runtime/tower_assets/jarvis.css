@@ -727,7 +727,7 @@ body.on-conversation:not(.panel-shown) .panel-open { display: none; }
 .icon-btn { width: 36px; height: 36px; flex: none; display: inline-grid; place-items: center; border-radius: 50%; border: 0; background: transparent; color: var(--muted); cursor: pointer; transition: background .15s, color .15s; position: static; }
 .icon-btn:hover, .icon-btn:focus-visible { background: var(--hover); color: var(--ink); }
 .ask.composer .attach { position: static; width: 36px; height: 36px; border: 1px solid var(--line-strong); background: transparent; }
-.mic[aria-pressed="true"], .mic.listening { background: color-mix(in srgb, var(--bad) 14%, transparent); color: var(--bad); }
+.mic[aria-pressed="true"] { background: color-mix(in srgb, var(--indigo) 16%, transparent); color: var(--indigo); box-shadow: 0 0 0 4px color-mix(in srgb, var(--indigo) 12%, transparent); }
 .send-btn { width: 36px; height: 36px; flex: none; display: inline-grid; place-items: center; border-radius: 50%; border: 0; background: var(--grad); color: #fff; cursor: pointer; transition: filter .15s, opacity .15s; }
 .send-btn:hover { filter: brightness(1.08); }
 .send-btn:disabled { opacity: .45; cursor: default; }
@@ -755,3 +755,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 @media (max-width: 1100px) { .kpis.compact { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 /* Agents: the recent-results strip, slim. */
 .agent-card .bars { height: 6px; opacity: .7; }
+
+@media (prefers-reduced-motion: reduce) { .backdrop .fx { display: none; } }
+.stat .stat-detail { display: block; font-size: 11.5px; color: var(--faint); margin-top: 2px; }
