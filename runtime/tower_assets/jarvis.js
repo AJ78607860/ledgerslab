@@ -1032,7 +1032,7 @@
       const charts = h("div"), fails = h("div"), effect = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
       // As drawn: the lessons first; the trends that were here stay below.
       root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
-        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds the builder finished with tests passing, per week (independent review comes after). A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
         panel("Do lessons help?", {note: "tasks whose builder got confirmed lessons, against tasks whose builder got none"}, effect),
         panel("Why builds failed", {}, fails),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
