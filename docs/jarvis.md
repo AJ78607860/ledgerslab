@@ -56,6 +56,15 @@ and an approved or dismissed suggestion is not offered again. The same works
 by command: `approve proposal <kind> <owner/repo#N>` or `dismiss proposal …`.
 Nothing is created or spent without your confirmation.
 
+## Deploying an agent
+
+The Deploy page shows agents as coloured balls and open agent tasks as cards.
+Drag or tap an agent onto a task, or accept JARVIS’s suggestion.
+JARVIS asks you to confirm before adding an `agent:<vendor>` label for a build
+or a `reviewer:<vendor>` label for a review. The label sets a preference for
+the first build only. No model reviews its own work.
+Only issues with both the `agent-task` and `ready` labels are picked up.
+
 ## Talking to it
 
 - **The orb** (and the microphone button) asks one question by voice: JARVIS listens, answers on screen and aloud, and stops. Press either while JARVIS is talking to cut it short and ask again.
