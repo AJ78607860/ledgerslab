@@ -485,7 +485,8 @@
       root.append(box); document.body.append(est);
       let picked = null, drag = null, dragged = false, declined = false, layout = {};
       const W = () => box.clientWidth, H = () => box.clientHeight;
-      const work = () => tasks().filter(isOpen).sort((a, b) => (needsYou(b) - needsYou(a)) || (((b.phase || {}).since || 0) - ((a.phase || {}).since || 0))).slice(0, 8);
+      // Only real agent work (labelled agent-task): settings issues such as Missions never appear.
+      const work = () => tasks().filter((t) => isOpen(t) && t.agent_task).sort((a, b) => (needsYou(b) - needsYou(a)) || (((b.phase || {}).since || 0) - ((a.phase || {}).since || 0))).slice(0, 8);
       const ring = [[.62, .16], [.22, .22], [.78, .46], [.14, .52], [.64, .7], [.36, .74], [.86, .2], [.5, .86]];
       const team = () => Object.keys(VENDOR).map((v) => { const a = agents().filter((x) => vendorOf(x) === v); const busy = a.find((x) => x.availability === "working" && x.current);
         return {v, busy, at: busy ? (tasks().find((t) => t.number === busy.current.number && t.project === busy.current.project) || null) : null}; }).filter((x) => agents().some((a) => vendorOf(a) === x.v));
@@ -522,7 +523,8 @@
         if (sig === drawn && force !== true) return;
         drawn = sig;
         layout = {};
-        nodes.replaceChildren(...list.map((t, i) => {
+        if (!list.length) { nodes.replaceChildren(h("p", {class: "lmap-empty", text: "No agent work is ready. An issue appears here once it is labelled agent-task."})); }
+        else nodes.replaceChildren(...list.map((t, i) => {
           const [fx, fy] = ring[i % ring.length], x = fx * W(), y = fy * H(); layout[t.id] = [x, y];
           const why = blocked(t, picked), hot = picked && !why;
           const b = h("button", {type: "button", class: `lnode ${t.prs.length ? "pr" : ""} ${hot ? "hot" : ""} ${why ? "no" : ""}`, "aria-label": `${label(t)}, ${t.title}`, dataset: {id: t.id}},

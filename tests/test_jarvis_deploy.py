@@ -130,3 +130,12 @@ def test_a_builder_can_be_chosen_for_a_task_not_yet_started(tmp_path):
     assert r["proposal"] and "`agent:google`" in r["reply"] and "first build only" in r["reply"], r["reply"]
     j.execute(r["proposal"]["token"])
     assert writer.calls == [("add", 34, "agent:google")]
+
+
+def test_an_agent_is_never_sent_to_an_issue_that_is_not_agent_work(tmp_path):
+    writer = Writer()
+    j, reader = make_jarvis(tmp_path, writer=writer)
+    reader.issue["labels"] = [x for x in reader.issue["labels"] if x["name"] != "agent-task"]
+    j.poll()
+    r = respond(j, "send Claude to #34", can_write=True)
+    assert r["proposal"] is None and "isn't agent work" in r["reply"] and writer.calls == []
