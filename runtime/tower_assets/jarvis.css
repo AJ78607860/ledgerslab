@@ -698,10 +698,10 @@ input.switch:focus-visible { outline: 2px solid var(--indigo); outline-offset: 2
 body.folded:not(.panel-shown) { --panel: 0px; }
 body.folded:not(.panel-shown) .dock { display: none; }
 body.folded:not(.panel-shown) .panel-open { display: inline-flex; }
-body.folded.panel-shown .dock { z-index: 50; box-shadow: 0 30px 60px -20px rgba(5, 8, 30, .6); }
+body.folded.panel-shown .dock { display: flex; z-index: 50; width: min(380px, calc(100% - 24px)); box-shadow: 0 30px 60px -20px rgba(5, 8, 30, .6); }
 body.folded.panel-shown { --panel: 0px; }
 .page-composer { display: flex; gap: 8px; align-items: flex-end; margin-top: 12px; }
 .page-ask { flex: 1; min-height: 56px; border-radius: 14px; border: 1px solid var(--line-strong); background: var(--field); padding: 12px 14px; font: inherit; color: var(--ink); resize: none; }
-.convo.full { max-height: calc(100vh - 420px); overflow-y: auto; }
+.convo.full { overflow-y: auto; }
 body.on-conversation:not(.panel-shown) .panel-open { display: none; }
 .convo.full { max-height: calc(100vh - 470px); }

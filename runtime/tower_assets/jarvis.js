@@ -1709,7 +1709,7 @@
       // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
       const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
       const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
       const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
