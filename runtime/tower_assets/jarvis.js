@@ -961,7 +961,7 @@
         catch (err) { status.textContent = err.message; }
       }
       const STATUS = {building: ["Building", ""], reviewing: ["Reviewing and testing", ""], waiting_for_merge: ["Waiting for you to merge", "warn"],
-        merged: ["Merged", "good"], needs_you: ["Needs you", "warn"], closed: ["Closed", ""], not_started: ["Not started", ""], unknown: ["Can't read GitHub", "warn"]};
+        merged: ["Merged", "good"], needs_you: ["Needs you", "warn"], closed: ["Closed", ""], not_started: ["Not started", ""], held: ["Not running", "warn"], unknown: ["Can't read GitHub", "warn"]};
       function progressView(d) {
         // Live view and report (approved screens, 17 Dec 2026): read from the repository each time.
         const r = d.report || {}, out = [];
@@ -999,7 +999,12 @@
           go.addEventListener("click", async () => {
             const tasks = boxes.filter((b) => b.checked).map((b) => b.value);
             go.disabled = true; say.textContent = "Starting…";
-            try { const r = await api("/api/jarvis/missions/start", {installation: inst, id, tasks}); say.textContent = r.execution; await load(); await open(inst, id); }
+            try {
+              const r = await api("/api/jarvis/missions/start", {installation: inst, id, tasks});
+              const skipped = (r.skipped || []).map((x) => (x.issue ? "#" + x.issue + " " : "") + x.why);
+              say.textContent = r.execution + (skipped.length ? " Left out: " + skipped.join("; ") + "." : "");
+              await load(); await open(inst, id);
+            }
             catch (err) { say.textContent = "Not started: " + err.message; go.disabled = false; }
           });
           out.push(h("h4", {text: "Choose the tasks to build"}),
@@ -1099,7 +1104,11 @@
         const suggest = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
         suggest.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggest));
         const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
-        remove.addEventListener("click", () => act("/api/jarvis/projects/remove", "Removing", remove));
+        let armed = false;   // two presses, no browser dialog
+        remove.addEventListener("click", () => {
+          if (!armed) { armed = true; remove.textContent = "Press again to remove"; msg.textContent = "This switches the project off and stops its missions."; return; }
+          act("/api/jarvis/projects/remove", "Removing", remove);
+        });
         return h("section", {class: "glass panel pj"}, h("header", {}, h("h2", {text: p.repository + " "}), state, needs),
           p.start_blocked ? h("p", {class: "muted", text: p.start_blocked}) : null,
           h("p", {class: "muted", text: plural(p.missions, "mission") + (p.active ? " · " + p.active + " running" : "") + " · spent this week: " + (p.spent_week_usd == null ? "not reported yet" : "$" + Number(p.spent_week_usd).toFixed(2)) + " · connected through " + p.account}),

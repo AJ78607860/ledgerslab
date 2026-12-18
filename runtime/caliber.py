@@ -55,17 +55,19 @@ def open_flag(gh: WriteClient, label: str) -> bool:
     return any("pull_request" not in item for item in items)
 
 
-def issue_queue_blocked(issue: dict) -> bool:
-    """True when an issue is not an open, unheld agent-task that is ready."""
+def issue_queue_blocked(issue: dict, require_labels: bool = True) -> bool:
+    """True when an issue is not an open, unheld agent-task that is ready.
+    A JARVIS mission's task is approved by its signed record instead of the
+    queue labels (``require_labels=False``); the hold labels still apply."""
     labels = {label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)}
-    if issue.get("state") != "open" or not {TASK_LABEL, "ready"} <= labels:
+    if issue.get("state") != "open" or (require_labels and not {TASK_LABEL, "ready"} <= labels):
         return True
     return bool(labels & BLOCKED_LABELS)
 
 
-def task_held(gh: WriteClient, task: TaskRef) -> bool:
+def task_held(gh: WriteClient, task: TaskRef, require_labels: bool = True) -> bool:
     issue = gh.get(f"{gh.base}/issues/{task.issue}")
-    if issue_queue_blocked(issue):
+    if issue_queue_blocked(issue, require_labels):
         return True
     if task.pr:
         pr = gh.get(f"{gh.base}/pulls/{task.pr['number']}")

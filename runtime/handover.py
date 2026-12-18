@@ -89,12 +89,16 @@ class Journal:
         marker = f"<!-- ll-pilot-v1 {encoded} {self._mac(payload)} -->"
         self.gh.write("POST", self.path, {"body": marker})
 
-    def read(self) -> list[dict]:
+    def read(self, since: float | None = None) -> list[dict]:
+        """Verified records, oldest first. ``since`` (a Unix time) keeps only
+        those posted at or after it: for spend over a window, not for replay."""
         records = []
         for page in range(1, 11):
             comments = self.gh.get(f"{self.gh.base}{self.path}?per_page=100&page={page}")
             for comment in comments:
                 if (comment.get("user") or {}).get("login") != self.login:
+                    continue
+                if since is not None and _posted(comment) < since:
                     continue
                 body = comment.get("body") or ""
                 match = ENVELOPE.fullmatch(body)
@@ -115,6 +119,15 @@ class Journal:
             if len(comments) < 100:
                 return records
         raise AppAuthError("pilot journal exceeds safe pagination limit")
+
+
+def _posted(comment: dict) -> float:
+    """A comment's creation time; unreadable counts as now (never excluded)."""
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(comment["created_at"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return float("inf")
 
 
 def _usd(event: dict) -> float:

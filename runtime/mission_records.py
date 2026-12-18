@@ -13,12 +13,19 @@ each task's issue number with the SHA-256 digest of its text at approval
 time. If the issue's text changes afterwards, the runner refuses it.
 
 A later "stopped" record for the same mission stops it.
+
+The missions issue may live in a public repository, so a record's contents
+(the customer's repository, branch, checks, issues and budget) are encrypted
+with a key derived from the control key (AES-GCM); the comment's visible title
+names only the mission id. The HMAC covers the plaintext, as before.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
+import os
 import re
 import time
 
@@ -33,6 +40,34 @@ MAX_PAGES = 10
 
 class RecordError(ValueError):
     """A mission record that is malformed or not trusted."""
+
+
+def missions_repository(env=os.environ) -> str:
+    """Where mission records live: one setting for the Tower that posts them
+    and the runner that reads them."""
+    return (env.get("LEDGERSLAB_CONTROL_REPOSITORY") or env.get("LEDGERSLAB_REPOSITORY") or "").strip()
+
+
+def _cipher(key: bytes):
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    derived = HKDF(hashes.SHA256(), 32, salt=None, info=b"ll-mission-enc-v1").derive(key)
+    return AESGCM(derived)
+
+
+def seal(plain: bytes, key: bytes) -> str:
+    nonce = os.urandom(12)
+    return base64.urlsafe_b64encode(nonce + _cipher(key).encrypt(nonce, plain, b"ll-mission-v1")).decode()
+
+
+def unseal(sealed: str, key: bytes) -> bytes:
+    from cryptography.exceptions import InvalidTag
+    try:
+        raw = base64.urlsafe_b64decode(sealed.encode())
+        return _cipher(key).decrypt(raw[:12], raw[12:], b"ll-mission-v1")
+    except (InvalidTag, ValueError, TypeError):
+        raise RecordError("mission record does not decrypt") from None
 
 
 def _canonical(payload: dict) -> bytes:
@@ -68,9 +103,11 @@ def validate(payload: dict) -> dict:
         clean = []
         for t in tasks:
             issue, digest, author = int(t["issue"]), str(t["digest"]), int(t["author_id"])
-            if issue <= 0 or author <= 0 or not DIGEST.fullmatch(digest):
+            cap = float(t["cap_usd"])     # the per-task cap the operator saw at Go
+            if issue <= 0 or author <= 0 or not DIGEST.fullmatch(digest) or not 0 < cap <= usd:
                 raise RecordError("mission task out of range")
-            clean.append({"issue": issue, "digest": digest, "author_id": author})
+            clean.append({"issue": issue, "digest": digest, "author_id": author,
+                          "cap_usd": round(cap, 2)})
         test = payload.get("test_command")
         if test is not None and (not isinstance(test, str) or len(test) > 300 or "\n" in test):
             raise RecordError("test command out of range")
@@ -89,10 +126,9 @@ def validate(payload: dict) -> dict:
 def comment(payload: dict, key: bytes, issued_at: float | None = None) -> str:
     payload = dict(payload, issued_at=round(time.time() if issued_at is None else issued_at, 6))
     clean = validate(payload)
-    record = {"payload": clean, "sig": sign(clean, key)}
-    title = (f"Mission {clean['mission']} approved: {len(clean['tasks'])} task(s) on "
-             f"{clean['repository']}" if clean["kind"] == "approved"
-             else f"Mission {clean['mission']} stopped")
+    record = {"enc": seal(_canonical(clean), key), "sig": sign(clean, key)}
+    # Only the mission id is visible: no customer repository, branch or issue.
+    title = f"Mission {clean['mission']} {clean['kind']}"
     return f"{title}\n\n<!-- ledgerslab-mission {json.dumps(record, sort_keys=True)} -->"
 
 
@@ -106,7 +142,7 @@ def read(comments, key: bytes, trusted: set[int]) -> dict[str, dict]:
         for m in MARKER.finditer(c.get("body") or ""):
             try:
                 rec = json.loads(m.group(1))
-                payload = validate(rec["payload"])
+                payload = validate(json.loads(unseal(str(rec["enc"]), key)))
             except (ValueError, KeyError, TypeError):
                 continue
             if not hmac.compare_digest(str(rec.get("sig", "")), sign(payload, key)):
@@ -138,6 +174,30 @@ def fetch(reader, repository: str, issue: int, key: bytes, trusted: set[int]) ->
     return read(comments, key, trusted)
 
 
+def ineligible(issue: dict) -> str | None:
+    """Why the runner would refuse this issue (``handover.approved_issue`` and
+    the hold labels), checked at Go and before each run; None if eligible."""
+    from .caliber import BLOCKED_LABELS
+    from .handover import AUTHORS
+    user = issue.get("user") or {}
+    labels = {(l or {}).get("name") for l in issue.get("labels") or [] if isinstance(l, dict)}
+    if "pull_request" in issue:
+        return "a pull request (reviews of existing pull requests aren't run by missions yet)"
+    if issue.get("state") != "open":
+        return "not open"
+    if issue.get("number") == 8:
+        return "issue #8 is reserved"
+    if user.get("type") != "User":
+        return "opened by a bot"
+    if issue.get("author_association") not in AUTHORS:
+        return "opened by someone outside the repository's owners, members and collaborators"
+    if len(issue.get("body") or "") > 8000:
+        return "description longer than 8,000 characters"
+    if labels & (BLOCKED_LABELS | {"team:stop"}):
+        return "on hold (" + ", ".join(sorted(labels & (BLOCKED_LABELS | {"team:stop"}))) + ")"
+    return None
+
+
 class MissionPublisher:
     """Posts mission records with the Tower's administrator token."""
 
@@ -166,7 +226,7 @@ def publisher_from_env(env, transport):
     issue = env.get("LEDGERSLAB_MISSIONS_ISSUE")
     key = env.get("LEDGERSLAB_CONTROL_KEY", "")
     token = env.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "")
-    repo = env.get("LEDGERSLAB_CONTROL_REPOSITORY") or env.get("LEDGERSLAB_REPOSITORY") or ""
+    repo = missions_repository(env)
     if not (issue and issue.isdigit() and len(key) >= 32 and token and REPO.fullmatch(repo)):
         return None
     return MissionPublisher(transport, repo, int(issue), key.encode(), token)

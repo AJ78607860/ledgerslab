@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-from runtime.jarvis_missions import QUEUED_NOTE, MissionsError, estimate
+from runtime.jarvis_missions import NO_RUNNER, MissionsError, estimate
 from runtime.missions import MissionStore
 from runtime.project_settings import ProjectSettings, ready_to_start, validate, SettingsError
 from runtime.tenancy import TenantError, tenant_paths
@@ -42,6 +42,7 @@ def test_settings_are_validated_and_never_made_up():
         {"weekly_usd": 25.0, "base_branch": "main", "enabled": True}
     for bad in ({"weekly_usd": 0}, {"weekly_usd": -5}, {"weekly_usd": 5000}, {"weekly_usd": "lots"},
                 {"base_branch": "../main"}, {"base_branch": "a b"}, {"enabled": "yes"},
+                {"base_branch": "Staging"},
                 {"merge_to_production": True}):
         with pytest.raises(SettingsError):
             validate(bad)
@@ -101,15 +102,10 @@ def test_start_needs_a_ready_project_and_records_the_approval(tmp_path):
     m.set_project(7, "acme/app", {"enabled": True, "weekly_usd": 50}, "op")
     with pytest.raises(MissionsError):
         m.start(7, out["mission"], ["t9"], "op")                     # not a task of this plan
-    started = m.start(7, out["mission"], ["t1"], "op")
-    assert started["state"] == "active" and started["tasks"] == ["t1"]
-    assert started["estimate"]["max_usd"] == 5.0 and started["execution"] == QUEUED_NOTE
-    got = m.get(7, out["mission"])
-    assert got["state"] == "active"
-    assert [e["kind"] for e in got["events"]][-2:] == ["approved", "state_active"]
     with pytest.raises(MissionsError) as e:
-        m.start(7, out["mission"], None, "op")                       # already active
-    assert e.value.status == 409
+        m.start(7, out["mission"], ["t1"], "op")                     # no runner on this host
+    assert e.value.status == 503 and str(e.value) == NO_RUNNER
+    assert m.get(7, out["mission"])["state"] == "planned"            # Go works once it's on
     assert m.stop(7, out["mission"], "op")["state"] == "stopped"
     assert m.get(7, out["mission"])["state"] == "stopped"
 

@@ -50,6 +50,8 @@ def validate(changes: dict) -> dict:
             value = str(value).strip()
             if not BRANCH.fullmatch(value) or ".." in value or value.startswith("/"):
                 raise SettingsError("branch name is not valid")
+            if value.lower() == "staging":
+                raise SettingsError("agents never merge, so they can't target a branch named staging")
             out[key] = value
         elif key == "test_command":
             if value in (None, ""):

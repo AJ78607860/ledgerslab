@@ -633,18 +633,19 @@ def cmd_run(args) -> int:
 def cmd_missions(args) -> int:
     """JARVIS missions on connected repositories (``mission_run``).
     ``--discover`` lists approved tasks (free); ``--mission M --issue N``
-    advances one of them with the three-vendor cycle (paid, writes)."""
+    advances one of them (paid, writes; never merges)."""
     import fcntl
 
     from .autonomous import SettingsError, apply, settings
     from .budget import WEEK_SECONDS
     from .caliber import open_flag
+    from .control import gate_from_env
     from .github_app import InstallationClient, write_client
     from .handover import approved_issue
     from .live_pilot import advance_pilot
     from .mission_records import RecordError
     from .mission_run import (MissionConfig, discover, installation_for, policy_for, project_for,
-                              record_for, verify_context)
+                              record_for, verify_context, week_spend)
     from .pilot_gates import verify_branch_rules
     from .pilot_spend import pilot_providers
     from .providers import urllib_transport
@@ -656,27 +657,45 @@ def cmd_missions(args) -> int:
         _emit({"error": str(exc)})
         return 2
     reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
-    if args.discover:
+
+    def blocked() -> str | None:
+        """The administrator's switches: off, LEDGERSLAB_STOP, master stop."""
         if not control["on"] or _env_stop():
-            _emit({"on": False, "tasks": []})
+            return "switched off"
+        gate = gate_from_env(os.environ, reader)
+        return gate.execution_block() if gate is not None else None
+
+    if args.discover:
+        why = blocked()
+        if why:
+            _emit({"on": False, "tasks": [], "reason": why[:80]})
             return 0
         try:
             tasks = discover(cfg, reader)
-        except (RecordError, AppAuthError) as exc:
+        except (RecordError, AppAuthError, OSError, RuntimeError) as exc:
             _emit({"error": str(exc)[:160], "tasks": []})
             return 2
         _emit({"on": True, "tasks": [f"{t['mission']}:{t['issue']}" for t in tasks][:50]})
         return 0
-    if not control["on"] or _env_stop():
-        _emit({"switched_off": True})
+    why = blocked()
+    if why:
+        _emit({"switched_off": True, "reason": why[:80]})
         return 0
     if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
         _emit({"error": "paid calls disabled"})
+        return 2
+    if not (args.issue and args.issue > 0) or not 1 <= args.max_steps <= 40 \
+            or not 1 <= args.ci_timeout <= 1200:
+        _emit({"error": "--issue must be positive, --max-steps 1-40, --ci-timeout 1-1200"})
+        return 2
+    if args.state == ":memory:":
+        _emit({"error": "missions need a ledger file (--state), not :memory:"})
         return 2
     apply(control)          # models, key label and Ledger's Lab's own weekly ceiling
     store = lock = None
     try:
         verify_context(os.environ)
+        records = cfg.records(reader)
         rec, task = record_for(cfg, reader, args.mission, args.issue)
         secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
         if len(secret) < 32:
@@ -700,17 +719,33 @@ def cmd_missions(args) -> int:
         except BlockingIOError:
             raise ValueError("another mission pass owns this ledger") from None
         store = Store(args.state, lease_ttl=3600)
+        started = store.clock()
+        # Spend that carries across runs: every mission task on this
+        # repository, from its signed journal, over the past week.
+        earlier = week_spend(gh, [r for r in records.values()
+                                  if r["repository"] == rec["repository"]],
+                             login, secret, started - WEEK_SECONDS)
+        cap = policy.weekly_cap
+        if earlier >= cap:
+            _emit({"error": "the project's weekly budget is spent", "mission": rec["mission"]})
+            return 0
+        # This run's ledger may spend only what is left of the week.
+        import dataclasses as _dc
+        policy = _dc.replace(policy, weekly_usd=round(cap - earlier, 4))
         budget = Budget(store, policy, prices={})
         loaded = []
 
+        def week_total() -> float:
+            return earlier + budget.spent(since=started - 1)
+
         def load_providers():
-            if budget.spent(since=store.clock() - WEEK_SECONDS) >= policy.weekly_cap:
+            if week_total() >= cap:
                 raise ValueError("weekly budget exhausted")
             loaded[:] = pilot_providers(os.environ, budget)
             return loaded
 
         def reserve(usd):
-            if not loaded or budget.spent(since=store.clock() - WEEK_SECONDS) + usd > policy.weekly_cap:
+            if not loaded or week_total() + usd > cap:
                 return False
             try:
                 return loaded[0].verify_cap() >= usd
@@ -721,15 +756,21 @@ def cmd_missions(args) -> int:
             gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                       task["digest"], authors, secret, args.max_steps,
                                       args.ci_timeout, autonomous=True, reserve=reserve,
-                                      lessons=True),
+                                      lessons=True, mission_cap_usd=task["cap_usd"]),
             args.issue)
-        report["mission"], report["weekly_cap_usd"] = rec["mission"], policy.weekly_cap
+        report["mission"], report["weekly_cap_usd"] = rec["mission"], cap
+        report["week_spent_usd"] = round(week_total(), 4)
         _emit(report)
         return 2 if report.get("stage_failed") or report.get("error") else 0
-    except (AppAuthError, RecordError, ValueError, ProviderError) as exc:
+    except (AppAuthError, RecordError, ValueError, ProviderError, OSError, RuntimeError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
     finally:
+        if store is not None:
+            try:
+                store.db.close()
+            except Exception:
+                pass
         if lock is not None:
             lock.close()
 

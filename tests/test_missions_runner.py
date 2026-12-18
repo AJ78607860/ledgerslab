@@ -51,7 +51,8 @@ class Reader:
 def approved(**over):
     base = {"kind": "approved", "mission": MID, "installation": 7, "repository": "acme/app",
             "base_branch": "main", "checks": ["tests"], "weekly_usd": 40,
-            "tasks": [{"issue": 14, "digest": "a" * 64, "author_id": 9}], "test_command": "npm test",
+            "tasks": [{"issue": 14, "digest": "a" * 64, "author_id": 9, "cap_usd": 15}],
+            "test_command": "npm test",
             "actor": "op"}
     base.update(over)
     return base
@@ -68,7 +69,9 @@ def test_records_verify_only_trusted_signed_and_untampered():
     forged = as_comment(approved(mission="cd" * 8), key=b"x" * 40)
     stranger = as_comment(approved(mission="ef" * 8), author=99)
     tampered = as_comment(approved(mission="12" * 8))
-    tampered["body"] = tampered["body"].replace('"weekly_usd": 40.0', '"weekly_usd": 999.0')
+    sealed = json.loads(tampered["body"].split("ledgerslab-mission ", 1)[1].rsplit(" -->", 1)[0])["enc"]
+    flipped = sealed[:20] + ("A" if sealed[20] != "A" else "B") + sealed[21:]
+    tampered["body"] = tampered["body"].replace(sealed, flipped)
     out = mr.read([good, forged, stranger, tampered], KEY, {ADMIN})
     assert list(out) == [MID] and out[MID]["stopped"] is False and out[MID]["weekly_usd"] == 40.0
     stop = as_comment({"kind": "stopped", "mission": MID, "actor": "op"}, at=NOW + 5)
@@ -78,7 +81,9 @@ def test_records_verify_only_trusted_signed_and_untampered():
 def test_records_refuse_out_of_range_payloads():
     for bad in (approved(repository="not a repo"), approved(base_branch="../x"), approved(checks=[]),
                 approved(weekly_usd=0), approved(weekly_usd=5000), approved(tasks=[]),
-                approved(tasks=[{"issue": 1, "digest": "nope", "author_id": 9}]),
+                approved(tasks=[{"issue": 1, "digest": "nope", "author_id": 9, "cap_usd": 5}]),
+                approved(tasks=[{"issue": 1, "digest": "a" * 64, "author_id": 9}]),            # no cap
+                approved(tasks=[{"issue": 1, "digest": "a" * 64, "author_id": 9, "cap_usd": 41}]),
                 approved(test_command="a\nb"), approved(mission="../../x"), approved(kind="merge")):
         with pytest.raises(mr.RecordError):
             mr.comment(bad, KEY)
@@ -159,7 +164,11 @@ def test_project_budget_and_test_command():
     assert (p.repository, p.base_branch, p.checks, p.test_command) == ("acme/app", "main", frozenset({"tests"}), "npm test")
     with pytest.raises(ValueError):
         run.project_for(rec, "latest")
-    assert run.project_for(dict(rec, test_command=None), None).test_command == run.CI_ONLY
+    image = "sha256:" + "0" * 64
+    assert run.project_for(dict(rec, test_command=None), image).test_command == run.CI_ONLY
+    for missing in (None, ""):          # third-party code never runs on the runner itself
+        with pytest.raises(ValueError):
+            run.project_for(rec, missing)
     assert run.weekly_cap(rec, BudgetPolicy(None, {}, None, None, 250)) == 40.0
     assert run.weekly_cap(dict(rec, weekly_usd=500.0), BudgetPolicy(None, {}, None, None, 250)) == 250
     assert run.policy_for(rec, None).weekly_cap == 40.0
@@ -193,9 +202,11 @@ def test_installation_must_include_the_repository_with_write_scopes(monkeypatch)
 def test_discover_lists_open_issue_tasks_of_unstopped_missions(monkeypatch):
     monkeypatch.setattr(run, "select_installation", lambda app, iid: app.installations()[0])
     target = Reader({"/repos/acme/app/issues/14": issue(14), "/repos/acme/app/issues/15": issue(15, state="closed")})
-    other = approved(mission="cd" * 8, tasks=[{"issue": 15, "digest": "b" * 64, "author_id": 9}])
+    good = [{"issue": 14, "digest": task_digest("acme/app", issue(14)), "author_id": 9, "cap_usd": 5}]
+    other = approved(mission="cd" * 8, tasks=[{"issue": 15, "digest": task_digest("acme/app", issue(15)),
+                                               "author_id": 9, "cap_usd": 5}])
     stopped = approved(mission="ef" * 8)
-    reader = records_reader(as_comment(approved()), as_comment(other),
+    reader = records_reader(as_comment(approved(tasks=good)), as_comment(other),
                             as_comment(stopped), as_comment({"kind": "stopped", "mission": "ef" * 8, "actor": "op"}))
     got = run.discover(config(), reader, app_factory=lambda: App(reader=target))
     assert got == [{"mission": MID, "issue": 14, "repository": "acme/app"}]
@@ -212,7 +223,7 @@ def test_cli_does_nothing_while_switched_off(monkeypatch, capsys):
     assert main(["--state", ":memory:", "missions", "--discover"]) == 0
     assert json.loads(capsys.readouterr().out)["tasks"] == []
     assert main(["--state", ":memory:", "missions", "--mission", MID, "--issue", "14"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"switched_off": True}
+    assert json.loads(capsys.readouterr().out)["switched_off"] is True
 
 
 # ---- the Tower: Go sends a fingerprinted record; progress and report -----------
@@ -233,12 +244,18 @@ def ready_tower(tmp_path, routes, publish):
     return m
 
 
-RULES = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "tests"}]}}]
+RULES = [{"type": "pull_request", "ruleset_id": 1,
+          "parameters": {"required_approving_review_count": 1, "dismiss_stale_reviews_on_push": True,
+                         "require_last_push_approval": True}},
+         {"type": "required_status_checks", "ruleset_id": 1,
+          "parameters": {"required_status_checks": [{"context": "tests", "integration_id": 15368}]}}]
+RULESET = {"/repos/acme/app/rulesets/1": {"enforcement": "active", "current_user_can_bypass": "never",
+                                          "bypass_actors": []}}
 
 
 def test_go_sends_a_record_fingerprinting_each_issue(tmp_path):
     sent = []
-    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES,
+    m = ready_tower(tmp_path, {**RULESET, "/repos/acme/app/rules/branches/main": RULES,
                                "/repos/acme/app/issues/14": issue(14), "/repos/acme/app/issues/12": issue(12, pr=True)},
                     sent.append)
     plan = m.plan(None, "acme/app", "clear the backlog then build", "op")
@@ -246,7 +263,9 @@ def test_go_sends_a_record_fingerprinting_each_issue(tmp_path):
     assert out["execution"] == SENT_NOTE
     [rec] = sent
     assert rec["repository"] == "acme/app" and rec["checks"] == ["tests"] and rec["weekly_usd"] == 30.0
-    assert rec["tasks"] == [{"issue": 14, "digest": task_digest("acme/app", issue(14)), "author_id": 9}]
+    assert rec["tasks"] == [{"issue": 14, "digest": task_digest("acme/app", issue(14)), "author_id": 9,
+                             "cap_usd": 15.0}]
+    assert out["skipped"] == [{"task": "t1", "issue": 12, "why": mr.ineligible(issue(12, pr=True))}]
     assert rec["test_command"] == "npm test"                         # the PR (#12) is not built by missions
     mr.comment(rec, KEY)                                             # and it is a valid record
 
@@ -263,7 +282,7 @@ def test_go_refuses_an_unprotected_branch_and_reverts_on_send_failure(tmp_path):
     def boom(record):
         raise RuntimeError("down")
     (tmp_path / "b").mkdir()
-    m2 = ready_tower(tmp_path / "b", {"/repos/acme/app/rules/branches/main": RULES,
+    m2 = ready_tower(tmp_path / "b", {**RULESET, "/repos/acme/app/rules/branches/main": RULES,
                                       "/repos/acme/app/issues/14": issue(14)}, boom)
     m2.set_project(7, "acme/app", {"base_branch": "main"}, "op")
     plan = m2.plan(None, "acme/app", "build", "op")
@@ -275,7 +294,7 @@ def test_go_refuses_an_unprotected_branch_and_reverts_on_send_failure(tmp_path):
 def test_progress_reads_the_repository_and_reports(tmp_path):
     sent = []
     pr_open = {"number": 77, "state": "open", "draft": False, "html_url": "https://github.com/acme/app/pull/77"}
-    routes = {"/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14),
+    routes = {**RULESET, "/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14),
               "/repos/acme/app/pulls?state=all": [pr_open]}
     m = ready_tower(tmp_path, routes, sent.append)
     m.set_project(7, "acme/app", {"base_branch": "main"}, "op")
@@ -294,7 +313,7 @@ def test_progress_reads_the_repository_and_reports(tmp_path):
 
 def test_stop_sends_a_stop_record(tmp_path):
     sent = []
-    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES,
+    m = ready_tower(tmp_path, {**RULESET, "/repos/acme/app/rules/branches/main": RULES,
                                "/repos/acme/app/issues/14": issue(14)}, sent.append)
     m.set_project(7, "acme/app", {"base_branch": "main"}, "op")
     plan = m.plan(None, "acme/app", "build", "op")
@@ -335,7 +354,7 @@ def seeded_ledger(path):
 def test_spend_and_needs_you_come_from_the_runners_ledger(tmp_path):
     sent = []
     pr_open = {"number": 77, "state": "open", "draft": False, "html_url": "u"}
-    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14),
+    m = ready_tower(tmp_path, {**RULESET, "/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14),
                                "/repos/acme/app/pulls?state=all": [pr_open]}, sent.append)
     seeded_ledger(tmp_path / "ledger.db")
     m.ledger = str(tmp_path / "ledger.db")
@@ -365,7 +384,7 @@ def test_lessons_are_read_from_the_repositorys_own_memory_issue(tmp_path):
 
 
 def test_suggest_needs_the_switch_and_remove_stops_missions(tmp_path):
-    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14)},
+    m = ready_tower(tmp_path, {**RULESET, "/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14)},
                     lambda r: None)
     with pytest.raises(MissionsError):
         m.suggest(7, "acme/app", "op")
