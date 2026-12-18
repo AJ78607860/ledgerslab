@@ -1107,6 +1107,23 @@
   };
 
   // ---- Ledger
+  // The approved Spend board's four headline boxes. Figures this host cannot
+  // know stay "unknown", never zero.
+  function spendTiles(led) {
+    const ok = led && led.status === "connected", week = ok ? led.windows.week : null;
+    const caps = ok ? led.budgets.filter((b) => b.window === "week") : [];
+    const cap = caps.reduce((a, b) => a + (b.limit_usd || 0), 0);
+    const since = nowS() - 7 * 86400;
+    const merged = state ? state.prs.filter(inProject).filter((p) => p.state === "merged" && (isoTs(p.merged) || 0) >= since).length : 0;
+    const redone = state ? journal().filter((r) => (r.action === "rejected" || r.action === "failed") && (r.ts || 0) >= since).length : 0;
+    const tile = (label, value, note) => h("article", {class: "glass stat"}, h("h3", {text: label}), h("div", {class: "big mono", text: value}), h("small", {text: note}));
+    return h("div", {class: "card-grid"},
+      tile("This week", week ? usd(week.committed_usd) : "unknown", week ? (cap ? `of ${usd(cap)} across projects` : "no weekly budget set") : "this host has not received the ledger"),
+      tile("Per merged change", week && merged ? usd(week.committed_usd / merged) : "unknown", merged ? `${plural(merged, "change")} merged in 7 days` : "no change merged in 7 days"),
+      tile("Failed or redone", String(redone), "rejected or failed attempts in 7 days, counted, never hidden"),
+      tile("Key limit left", "unknown", "set at OpenRouter, unchanged; not read here"));
+  }
+
   PAGES.ledger = {
     title: "Spend", sub: "What the agents cost, by project and by model",
     mount(root) {
@@ -1117,7 +1134,7 @@
         if (!control) { body.replaceChildren(stateBox(controlError || "The ledger is unavailable.", "", h("a", {class: "btn", href: "/admin", text: "Open Control Centre"}))); return; }
         const led = control.ledger;
         if (led.status !== "connected") {
-          body.replaceChildren(h("div", {class: "notice warn"}, "Spending is unknown: this host has not received the runtime ledger, so no figure is shown rather than a zero. ",
+          body.replaceChildren(spendTiles(led), h("div", {class: "notice warn"}, "Spending is unknown: this host has not received the runtime ledger, so no figure is shown rather than a zero. ",
             "The hosted runners send it when telemetry ingest is configured (see docs/hosting.md)."),
             panel("Budgets", {}, h("p", {class: "muted", text: Object.keys((control.control.state || {}).budgets || {}).length ? "Budgets are configured; utilisation needs the ledger." : "No budgets configured. Provider limits still apply."}),
               h("a", {class: "btn", href: "/admin", text: "Manage budgets in Control Centre"})));
@@ -1141,11 +1158,13 @@
               h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"})); }))))
           : h("p", {class: "muted", text: "No model calls this week."});
         body.replaceChildren(
-          h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month)),
+          spendTiles(led),
           h("div", {class: "grid-2"}, panel("By project", {note: "this week"}, ...byProject), panel("By model", {note: "this week"}, byModel)),
           panel("Budgets", {more: ["Change in Control Centre", "/admin"]}, led.budgets.length ? h("ul", {class: "items"}, led.budgets.map((b) => h("li", {}, h("div", {class: "item"},
             h("b", {text: `${b.scope} · ${b.window}`}), h("div", {class: "meter"}, h("i", {style: `width:${Math.min(100, Math.round((b.utilisation || 0) * 100))}%`})),
             h("small", {text: `${usd(b.committed_usd)} of ${usd(b.limit_usd)} · ${usd(b.remaining_usd)} left`}))))) : h("p", {class: "muted", text: "No budgets configured. Provider limits still apply."})),
+          // Kept from before the redesign: every time window, with its detail.
+          panel("By time window", {}, h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month))),
         );
       }
       return {update: () => {}};
@@ -1439,20 +1458,70 @@
     mount(root, r) {
       agentFilter = r.q.get("agent") ? "agent:" + r.q.get("agent") : null;
       const chips = h("div", {class: "chips"});
+      // As drawn: agents, their tasks and pull requests as cards joined by
+      // curved lines. The full graph (execution, dependencies, collaboration)
+      // is kept one click away.
+      const graphOn = r.q.get("view") === "graph";
+      const views = h("div", {class: "chips"},
+        h("a", {class: "chip" + (!graphOn ? " on" : ""), href: link("map", r.q.get("agent") ? {agent: r.q.get("agent")} : {}), text: "Cards"}),
+        h("a", {class: "chip" + (graphOn ? " on" : ""), href: link("map", {...(r.q.get("agent") ? {agent: r.q.get("agent")} : {}), view: "graph"}), text: "Full graph"}));
       const slot = h("div", {class: "map-slot tall"});
-      root.append(h("div", {class: "toolbar"}, h("span", {class: "muted", text: "Show work by:"}), chips), slot);
-      slot.append($("map-shell")); renderMap.fitted = false;
+      const board = h("div", {class: "flow-board glass"});
+      root.append(h("div", {class: "toolbar"}, h("span", {class: "muted", text: "Show work by:"}), chips, h("span", {class: "spacer"}), views), graphOn ? slot : board);
+      if (graphOn) { slot.append($("map-shell")); renderMap.fitted = false; }
       return {
         update() {
           if (!state) return;
-          chips.replaceChildren(h("a", {class: "chip" + (!agentFilter ? " on" : ""), href: link("map"), text: "Everyone"}),
-            ...agents().map((a) => h("a", {class: "chip" + (agentFilter === a.id ? " on" : ""), href: link("map", {agent: a.peer}), text: a.label})));
-          renderMap();
+          chips.replaceChildren(h("a", {class: "chip" + (!agentFilter ? " on" : ""), href: link("map", graphOn ? {view: "graph"} : {}), text: "Everyone"}),
+            ...agents().map((a) => { const v = vendorOf(a); return h("a", {class: "chip" + (agentFilter === a.id ? " on" : ""), href: link("map", {agent: a.peer, ...(graphOn ? {view: "graph"} : {})}), text: v ? vendorName(v) : a.label}); }));
+          if (graphOn) renderMap(); else drawFlow(board);
         },
         leave() { agentFilter = null; },
       };
     },
   };
+  // The approved Agent map: three columns of cards (agents, tasks, pull
+  // requests and dependants) with curved links drawn in SVG behind them.
+  function drawFlow(board) {
+    const ts = state.tasks.filter((t) => inProject(t) && (isOpen(t) || t.phase.state === "working"));
+    const working = agents().filter((a) => a.current && (!agentFilter || agentFilter === a.id));
+    const shown = agentFilter ? ts.filter((t) => working.some((a) => a.current.number === t.number && a.current.project === t.project) || t.journal.some((x) => "agent:" + x.peer === agentFilter)) : ts;
+    if (!shown.length && !working.length) { board.replaceChildren(stateBox("No agent is working on anything right now. Deploy one from the Live map.", "", h("a", {class: "btn", href: link("deploy"), text: "Open the Live map"}))); return; }
+    const key = (t) => t.project + "#" + t.number;
+    const byKey = Object.fromEntries(ts.map((t) => [key(t), t]));
+    const col = (cls) => h("div", {class: "flow-col " + cls});
+    const left = col("agents"), mid = col("tasks"), right = col("outs");
+    const links = [];
+    const card = (id, title, sub, href, extra) => { const c = h(href ? "a" : "div", {class: "flow-card", "data-id": id, ...(href ? {href} : {})}, extra || null, h("div", {}, h("b", {text: title}), h("small", {class: "muted", text: sub}))); return c; };
+    for (const a of working) {
+      const v = vendorOf(a), c = a.current;
+      left.append(card("a:" + a.id, v ? vendorName(v) : a.label, `${(FN[c.function] || c.function).toLowerCase()} #${c.number}`, agentHref(a.peer), v ? vav(v, 26) : null));
+      links.push(["a:" + a.id, "t:" + c.project + "#" + c.number]);
+    }
+    const dependants = [];
+    for (const t of shown) {
+      mid.append(card("t:" + key(t), `#${t.number} ${t.title}`, `${t.project}${t.phase.rounds ? " · round " + t.phase.rounds : ""}`, taskHref(t)));
+      for (const pr of t.prs) { right.append(card("p:" + pr.id, `PR #${pr.number}`, `${pr.state}${pr.branch ? " · " + pr.branch : ""}`, pr.url)); links.push(["t:" + key(t), "p:" + pr.id]); }
+      for (const o of ts) if (o !== t && o.dependencies.includes(t.number) && o.project === t.project && !dependants.includes(o)) { dependants.push(o); links.push(["t:" + key(t), "d:" + key(o)]); }
+    }
+    for (const o of dependants) right.append(card("d:" + key(o), `#${o.number} ${o.title}`, `depends on ${o.dependencies.filter((n) => byKey[o.project + "#" + n]).map((n) => "#" + n).join(", ")}`, taskHref(o)));
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "flow-lines"); svg.setAttribute("aria-hidden", "true");
+    board.replaceChildren(svg, h("div", {class: "flow-cols"}, left, mid, right));
+    requestAnimationFrame(() => {
+      const box = board.getBoundingClientRect(), z = pageZoom();
+      svg.setAttribute("viewBox", `0 0 ${box.width / z} ${box.height / z}`);
+      const at = (id) => board.querySelector(`[data-id="${CSS.escape(id)}"]`);
+      for (const [a, b] of links) {
+        const ea = at(a), eb = at(b); if (!ea || !eb) continue;
+        const ra = ea.getBoundingClientRect(), rb = eb.getBoundingClientRect();
+        const x1 = (ra.right - box.left) / z, y1 = (ra.top + ra.height / 2 - box.top) / z, x2 = (rb.left - box.left) / z, y2 = (rb.top + rb.height / 2 - box.top) / z, mx = (x1 + x2) / 2;
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+        svg.append(path);
+      }
+    });
+  }
   function graphModel(snapshot) {
     const nodes = [], edges = [];
     const view = map.view;

@@ -797,3 +797,15 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .dock-collapse { width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--faint); display: grid; place-items: center; }
 .page-composer.ask.composer { margin-top: 12px; align-items: stretch; }
 .page-composer .composer-row { justify-content: space-between; }
+/* Agent map, as drawn: card columns joined by curved lines. */
+.flow-board { position: relative; min-height: 520px; padding: 28px; border-radius: 16px; overflow: hidden; }
+.flow-lines { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.flow-lines path { fill: none; stroke: color-mix(in srgb, var(--indigo) 55%, transparent); stroke-width: 1.5; }
+.flow-cols { position: relative; display: grid; grid-template-columns: 1fr 1.1fr 1fr; gap: 72px; align-items: center; min-height: 460px; }
+.flow-col { display: flex; flex-direction: column; gap: 28px; justify-content: center; }
+.flow-card { display: flex; gap: 10px; align-items: center; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line-strong); background: color-mix(in srgb, var(--bg-solid) 70%, transparent); color: var(--ink); text-decoration: none; max-width: 260px; }
+.flow-col.tasks .flow-card { margin: 0 auto; }
+.flow-col.outs .flow-card { margin-left: auto; }
+.flow-card b { display: block; font-size: 13.5px; }
+.flow-card small { display: block; font-size: 11.5px; }
+.flow-card:hover { border-color: var(--indigo); }
