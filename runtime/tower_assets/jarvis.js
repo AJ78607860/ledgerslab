@@ -483,7 +483,8 @@
             // them, and a merge found on a later poll can be older than what came before it.
             const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
               .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
-            feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
+            // (rows carry their time so live events can be slotted in order; see onEvent)
+            feed.replaceChildren(...(shown.length ? shown.map((e) => { const r = feedRow(e); r.dataset.ts = String(e.ts || 0); return r; }) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
           const nNeed = att.length, nRun = busy.length;
           runCount.hidden = !nRun; runCount.textContent = `${nRun} task${nRun === 1 ? "" : "s"}`;
@@ -494,7 +495,15 @@
             `${nRun} task${nRun === 1 ? "" : "s"} running`,
             wk ? `${usd(wk.committed_usd)}${lim ? " of " + usd(lim.limit_usd) : ""} spent this week` : "spend unknown"].join(" · ");
         },
-        onEvent(e) { const f = $("dash-feed"); if (f && VERB[e.kind]) { f.querySelector("p.muted")?.remove(); f.prepend(feedRow(e)); while (f.children.length > 8) f.lastChild.remove(); } },
+        onEvent(e) {
+          const f = $("dash-feed"); if (!f || !VERB[e.kind]) return;
+          f.querySelector("p.muted")?.remove();
+          // Keep newest-first by when it happened: a late-found merge goes below newer rows.
+          const row = feedRow(e); row.dataset.ts = String(e.ts || 0);
+          const after = [...f.querySelectorAll(".feed-row")].find((x) => Number(x.dataset.ts || 0) < (e.ts || 0));
+          if (after) f.insertBefore(row, after); else f.append(row);
+          while (f.children.length > 8) f.lastChild.remove();
+        },
       };
     },
   };
