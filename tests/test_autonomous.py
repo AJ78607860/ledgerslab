@@ -1237,6 +1237,10 @@ def test_the_scout_ignores_files_that_are_only_read_or_excluded():
     assert scout("- `tests/test_jarvis.py` still passes")["ok"]
     assert scout("Edit `docs/x.md` (not `runtime/jarvis.py`).")["ok"]
     assert scout("Edit `./runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    # QA re-review on #126: lists of paths and bare root files are judged too.
+    assert scout("Change `docs/a.md`, `runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    assert scout("Edit `Dockerfile`.")["blocked_by"] == ["Dockerfile"]
+    assert scout("Edit `README.md`.")["ok"]                          # writable root file
 
 
 def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
