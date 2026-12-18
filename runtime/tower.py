@@ -518,6 +518,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
         "/admin.css": ("text/css; charset=utf-8", "admin.css"),
         "/admin.js": ("text/javascript; charset=utf-8", "admin.js"),
     }
+    # The approved typefaces, served from here (SIL Open Font Licence; licences in fonts/).
+    for _font in sorted((ASSETS / "fonts").glob("*.woff2")):
+        assets["/fonts/" + _font.name] = ("font/woff2", "fonts/" + _font.name)
+        public.add("/fonts/" + _font.name)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ControlTower"
@@ -532,7 +536,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'self'; style-src 'self'; "
-                             "connect-src 'self'; img-src 'self'; media-src 'self' blob:; base-uri 'none'; "
+                             "connect-src 'self'; img-src 'self'; font-src 'self'; media-src 'self' blob:; base-uri 'none'; "
                              "form-action 'none'; frame-ancestors 'none'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")

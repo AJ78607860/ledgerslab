@@ -422,13 +422,28 @@
       steps(t), h("span", {class: "muted", text: ago((t.phase || {}).since)}));
   }
   const VERB = {"stage.started": "STARTED", "stage.passed": "PASSED", "stage.rejected": "REJECTED", "stage.failed": "FAILED", "pr.merged": "MERGED", "job.started": "RUN", "job.completed": "RUN DONE"};
+  // Live activity rows as drawn: who, what they did (mono caps), the task, its
+  // project, and the outcome as a tag. Other events keep their sentence.
+  const DID = {build: ["BUILDING", "BUILT"], challenge: ["RED-TEAMING", "RED-TEAMED"], verify: ["REVIEWING", "REVIEWED"]};
   function feedRow(e) {
     const v = vendorOf({peer: peerOf(e.agent)}), target = eventHref(e);
     const verb = VERB[e.kind] || e.kind.split(".").pop().toUpperCase();
-    const col = e.kind === "pr.merged" || e.kind === "stage.passed" ? "var(--good)" : e.kind === "stage.rejected" || e.kind === "stage.failed" ? "var(--warn)" : "var(--indigo)";
-    const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
-    const inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
-      h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+    const good = e.kind === "pr.merged" || e.kind === "stage.passed", warn = e.kind === "stage.rejected" || e.kind === "stage.failed";
+    const col = good ? "var(--good)" : warn ? "var(--warn)" : "var(--indigo)";
+    const did = DID[e.function];
+    let inner;
+    if (did && e.kind.startsWith("stage.") && v) {
+      const word = e.kind === "stage.started" ? did[0] : did[1];
+      const out = e.kind === "stage.started" ? "LIVE" : e.kind === "stage.passed" ? (e.function === "build" ? (e.tests_passed ? "TESTS GREEN" : "BUILT") : "APPROVED")
+        : e.kind === "stage.rejected" ? (e.function === "challenge" ? "BREAK FOUND" : "CHANGES ASKED") : "NOT FINISHED";
+      const tg = h("span", {class: "tag", text: out}); tg.style.color = col;
+      inner = [h("span", {class: "t", text: ago(e.ts)}), vav(v, 26), h("b", {text: vendorName(v)}), h("span", {class: "did", text: word}),
+        e.task ? h("span", {class: "num", text: "#" + e.task}) : null, h("span", {class: "spacer muted", text: e.project || ""}), tg];
+    } else {
+      const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
+      inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
+        h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+    }
     return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
   }
   PAGES.dashboard = {

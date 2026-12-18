@@ -1,4 +1,14 @@
 /* JARVIS command centre: light glass, blue → indigo → purple accents. */
+/* The approved typefaces, served by JARVIS itself (SIL Open Font Licence). */
+@font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 700; font-display: swap; src: url(/fonts/inter-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 500; font-display: swap; src: url(/fonts/space-grotesk-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 600; font-display: swap; src: url(/fonts/space-grotesk-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 700; font-display: swap; src: url(/fonts/space-grotesk-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400; font-display: swap; src: url(/fonts/jetbrains-mono-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 600; font-display: swap; src: url(/fonts/jetbrains-mono-latin-600-normal.woff2) format("woff2"); }
 :root {
   font: 14px/1.5 Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color-scheme: dark;
@@ -758,3 +768,30 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 
 @media (prefers-reduced-motion: reduce) { .backdrop .fx { display: none; } }
 .stat .stat-detail { display: block; font-size: 11.5px; color: var(--faint); margin-top: 2px; }
+
+/* ---- Board parity (18 Dec 2026): the approved boards, value for value. ----
+   Panels are see-through glass with no blur, so the background lines run
+   behind everything, as drawn. */
+.glass, .side-nav, .dock, .panel, .need-card, .agent-card, .stat, .kpi, .pj-rows, .src-list, .composer {
+  -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+.glass, .side-nav, .dock { background: linear-gradient(180deg, color-mix(in srgb, var(--indigo) 7%, transparent), transparent 38%), var(--glass); border: 1px solid var(--line); box-shadow: var(--shadow); }
+.side-nav { border-radius: 18px; }
+.dock { border-radius: 18px; }
+.panel-open { backdrop-filter: none; }
+:root[data-theme="light"] { --glass: rgba(255, 255, 255, .74); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --glass: rgba(255, 255, 255, .74); } }
+.side-nav a[data-route].active { background: var(--hover); box-shadow: inset 3px 0 0 var(--indigo); border-radius: 10px; }
+.title h1 { font: 600 22px "Space Grotesk", sans-serif; letter-spacing: -.02em; }
+.panel header h2, h2 { font-family: "Space Grotesk", Inter, sans-serif; }
+/* Avatars as drawn: rounded squares in the vendor colour, ringed. */
+.vav { border-radius: 25%; font-family: "Space Grotesk", sans-serif; font-weight: 700; color: #1A1D3A;
+  background: linear-gradient(145deg, var(--vc, var(--indigo)), color-mix(in srgb, var(--vc, var(--indigo)) 70%, #FFFFFF));
+  box-shadow: 0 0 0 2px var(--bg-solid), 0 0 0 3px var(--vc, var(--indigo)); }
+/* Tags as drawn. */
+.tag { font: 700 11px "JetBrains Mono", monospace; letter-spacing: .06em; border: 1px solid color-mix(in srgb, currentColor 45%, transparent); border-radius: 5px; padding: 2px 6px; background: none; }
+/* Background streaks as drawn: 2 px with a soft glow. */
+.fx-h { height: 2px; }
+.fx-v { width: 2px; }
+.feed-row .did { font: 600 11px "JetBrains Mono", monospace; letter-spacing: .08em; color: var(--muted); }
+.feed-row .num { font: 600 13px "JetBrains Mono", monospace; color: var(--indigo); }
+.dock-collapse { width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--faint); display: grid; place-items: center; }
