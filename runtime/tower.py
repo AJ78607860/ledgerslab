@@ -786,6 +786,12 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 if path.endswith("sync"):
                     return self._json(200, missions.sync(actor))
                 inst = body.get("installation")
+                if path.endswith("projects/suggest"):
+                    return self._json(200, missions.suggest(int(inst) if inst else None,
+                                                            str(body.get("repository") or ""), actor))
+                if path.endswith("projects/remove"):
+                    return self._json(200, missions.remove(int(inst) if inst else None,
+                                                           str(body.get("repository") or ""), actor))
                 if path.endswith("projects/settings"):
                     changes = body.get("settings")
                     if not isinstance(changes, dict):
@@ -851,7 +857,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 return self._reply(200, "audio/mpeg", audio)
             if path in ("/api/jarvis/missions/plan", "/api/jarvis/missions/sync",
                         "/api/jarvis/missions/start", "/api/jarvis/missions/stop",
-                        "/api/jarvis/projects/settings"):
+                        "/api/jarvis/projects/settings", "/api/jarvis/projects/suggest",
+                        "/api/jarvis/projects/remove"):
                 return self._missions_post(path, body)
             if path == "/api/jarvis/command":
                 from .jarvis_commands import respond

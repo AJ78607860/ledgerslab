@@ -26,6 +26,8 @@ from .workforce import TASK_BUDGETS
 EXECUTION_NOTE = ("Planning only. Ledger's Lab does not yet run missions on connected "
                   "repositories: writes there are switched off until the reviewed execution "
                   "path is built.")
+SUGGEST_TEXT = ("Suggest the most valuable next tasks for this repository: clear the open backlog "
+                "first, then build the next most useful feature.")
 QUEUED_NOTE = ("Approved and queued. The agents start on connected repositories once the "
                "mission runner is switched on; until then nothing is written to the repository.")
 SENT_NOTE = ("Approved and sent to the mission runner. Each task is built, reviewed by a "
@@ -37,6 +39,39 @@ KIND_CAP = {"build": TASK_BUDGETS["medium"], "fix_trunk": TASK_BUDGETS["medium"]
 
 
 DONE = {"merged", "closed"}
+
+
+STEPS = ("Build", "Review", "Red team and final check", "Tests", "Your merge")
+STAGE_STEP = {"ready": 0, "review:1": 1, "redteam": 2, "review:2": 2, "awaiting:ci": 3,
+              "merge:ready": 4, "done": 5}
+VENDORS = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+
+
+def steps_for(progress: dict, led: dict) -> dict:
+    """The four steps and a plain line saying what is happening now, from the
+    runner's ledger when it has reported, else from the repository alone."""
+    status = progress.get("status")
+    if status in ("merged", "closed"):
+        at = 5
+    elif status == "waiting_for_merge":
+        at = 4
+    else:
+        at = STAGE_STEP.get(led.get("stage") or "", 0 if status == "building" else 1)
+    who = VENDORS.get((led.get("vendor") or "").lower(), led.get("vendor") or "")
+    if status == "needs_you":
+        now = "Stopped and waiting for you: see the issue on GitHub"
+    elif at >= 5:
+        now = "Done"
+    elif at == 4:
+        now = "Waiting for you to review and merge the pull request"
+    elif at == 3:
+        now = "Tests are running on the exact change"
+    else:
+        now = {0: "Building the change", 1: "A different AI is reviewing the change",
+               2: "Red team and final check"}[at] + (f" ({who})" if who else "")
+    return {"steps": [{"name": n, "state": "done" if i < at else "now" if i == at else "next"}
+                      for i, n in enumerate(STEPS)],
+            "now": now, "spend_usd": led.get("spend_usd")}
 
 
 def report(progress: list[dict]) -> dict:
@@ -71,8 +106,10 @@ class Missions:
                  clock=time.time, submit=None, executor=None):
         self.registry, self.root, self.app = registry, state_root, app
         self.executor = executor          # MissionPublisher, or None: Go only queues
+        self.ledger = None                # the Tower's ledger (runs pushed by the runner), read-only
         self.events, self.clock = events, clock
         slug = (app_slug or "").strip().lower()
+        self.app_slug = slug if SLUG.fullmatch(slug) else None
         self.install_url = (f"https://github.com/apps/{slug}/installations/new"
                             if SLUG.fullmatch(slug) else None)
         self._broker = CredentialBroker(app, registry) if app is not None else None
@@ -117,10 +154,22 @@ class Missions:
                            if e.get("kind") == "approved" and (e.get("detail") or {}).get("issues")),
                           None)
             if issues and self._broker is not None:
-                found["progress"] = self.progress(installation, found["repository"], issues,
-                                                  found["state"])
+                repo = found["repository"]
+                found["progress"] = self.progress(installation, repo, issues, found["state"])
+                led = self._ledger([f"{repo}#{int(n)}" for n in issues])["tasks"]
+                for p in found["progress"]:
+                    p.update(steps_for(p, led.get(f"{repo}#{p['issue']}") or {}))
+                found["spend_usd"] = round(sum((led.get(f"{repo}#{int(n)}") or {}).get("spend_usd", 0)
+                                               for n in issues), 4)
                 found["report"] = report(found["progress"])
+                if found["report"]["finished"]:
+                    found["report"]["lessons"] = self.lessons(installation, repo, issues)
         return found
+
+    def _approved_issues(self, installation, mission_id):
+        m = self._store(installation).get(mission_id) or {}
+        return next(((e.get("detail") or {}).get("issues") for e in reversed(m.get("events", []))
+                     if e.get("kind") == "approved" and (e.get("detail") or {}).get("issues")), None)
 
     def progress(self, installation, repo: str, issues, state: str) -> list[dict]:
         """Where each approved task stands, read live from the repository:
@@ -202,7 +251,12 @@ class Missions:
             for repo in t.repositories:
                 s = settings.get(repo)
                 mine = [m for m in missions if m["repository"] == repo]
-                out.append({"installation": t.installation_id, "account": t.account_login,
+                keys = [f"{repo}#{int(n)}" for m in mine if m["state"] == ACTIVE
+                        for n in (self._approved_issues(t.installation_id, m["id"]) or [])]
+                led = self._ledger(keys, repo)
+                waiting = sum(1 for v in led["tasks"].values()
+                              if v.get("needs_human") or v.get("stage") == "merge:ready")
+                out.append({"spent_week_usd": led["week_usd"], "needs_you": waiting,"installation": t.installation_id, "account": t.account_login,
                             "connection": t.status, "repository": repo, "settings": s,
                             "blocked": None if t.active else "The GitHub connection is not active.",
                             "start_blocked": ready_to_start(s) if t.active else
@@ -326,6 +380,91 @@ class Missions:
                     self._store(installation).record(mission_id, actor, "stop_send_failed")
         return {"mission": mission_id, "state": "stopped"}
 
+    # -- the runner's own record, as pushed to the Tower ---------------------
+    def _ledger(self, keys: list[str], repo_prefix: str | None = None) -> dict:
+        """Read-only view of the Tower's ledger: stage, spend and the latest
+        agent per task key (``owner/repo#N``), and the repository's spend this
+        week. Missing or unreadable: an empty answer, never a guess."""
+        out = {"tasks": {}, "week_usd": None}
+        if not self.ledger or not Path(self.ledger).is_file():
+            return out
+        import sqlite3
+        try:
+            db = sqlite3.connect(f"file:{Path(self.ledger).resolve()}?mode=ro", uri=True)
+            db.row_factory = sqlite3.Row
+            for k in keys:
+                t = db.execute("SELECT stage, needs_human FROM tasks WHERE key=?", (k,)).fetchone()
+                usd = db.execute("SELECT COALESCE(SUM(COALESCE(actual_usd, reserved_usd)),0) "
+                                 "FROM spend WHERE task=?", (k,)).fetchone()[0]
+                last = db.execute("SELECT vendor, stage FROM touches WHERE key=? ORDER BY ts DESC "
+                                  "LIMIT 1", (k,)).fetchone()
+                out["tasks"][k] = {"stage": t["stage"] if t else None,
+                                   "needs_human": bool(t and t["needs_human"]),
+                                   "spend_usd": round(float(usd or 0), 4),
+                                   "vendor": last["vendor"] if last else None}
+            if repo_prefix:
+                out["week_usd"] = round(float(db.execute(
+                    "SELECT COALESCE(SUM(COALESCE(actual_usd, reserved_usd)),0) FROM spend "
+                    "WHERE task LIKE ? AND ts > ?", (repo_prefix + "#%", self.clock() - 7 * 86400)
+                ).fetchone()[0] or 0), 4)
+            db.close()
+        except sqlite3.Error:
+            return {"tasks": {}, "week_usd": None}
+        return out
+
+    def lessons(self, installation, repo: str, issues) -> list[dict]:
+        """Lessons the runner recorded for these tasks on the repository's own
+        ``ll-memory`` issue. Untrusted text, shown as recorded; a lesson guides
+        agents only after a person confirms it on GitHub (thumbs-up)."""
+        import base64
+        import json as _json
+        from .memory import ENVELOPE, LABEL
+        if self._broker is None or not self.app_slug:
+            return []
+        try:
+            reader = self._broker.reader(installation, repo)
+            base = reader.repo_path(repo)
+            vols = reader.get(f"{base}/issues?labels={LABEL}&state=all&per_page=5") or []
+            out, wanted = [], {int(n) for n in issues}
+            for vol in vols[:5]:
+                for c in reader.get(f"{base}/issues/{vol['number']}/comments?per_page=100") or []:
+                    if (c.get("user") or {}).get("login") != self.app_slug + "[bot]":
+                        continue
+                    m = ENVELOPE.search(c.get("body") or "")
+                    if not m:
+                        continue
+                    data = _json.loads(base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)))
+                    if int((data.get("evidence") or {}).get("issue") or 0) in wanted:
+                        out.append({"text": str(data.get("text") or "")[:500],
+                                    "kind": str(data.get("kind") or "")[:20]})
+            return out[:5]
+        except Exception:
+            return []
+
+    def suggest(self, installation, repository: str, actor: str) -> dict:
+        """Agents propose tasks (when the project allows it): a plan like any
+        other, which does nothing until the operator presses Go."""
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)
+        if not settings_for(self.root, iid).get(repository).get("propose_tasks"):
+            raise MissionsError("Switch on \"Agents may propose tasks\" for this project first.", 409)
+        return self.plan(iid, repository, SUGGEST_TEXT, actor)
+
+    def remove(self, installation, repository: str, actor: str) -> dict:
+        """Take a project away from the agents: switched off, paused, and every
+        running mission on it stopped. Uninstalling the App is on GitHub."""
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)
+        saved = settings_for(self.root, iid).update(repository, {"enabled": False, "paused": True},
+                                                    actor)
+        stopped = 0
+        for m in self._store(iid).list():
+            if m["repository"] == repository.lower() and m["state"] in (PLANNED, ACTIVE):
+                self.stop(iid, m["id"], actor)
+                stopped += 1
+        self._log("projects.removed", {"missions_stopped": stopped})
+        return {"settings": saved, "missions_stopped": stopped}
+
     def stop_all(self, actor: str) -> int:
         """Emergency stop for every tenant's planned and active missions."""
         stopped = 0
@@ -359,5 +498,5 @@ def from_env(events=None, env=os.environ):
                     executor=publisher_from_env(env, urllib_transport))
 
 
-__all__ = ["Missions", "MissionsError", "EXECUTION_NOTE", "QUEUED_NOTE", "SENT_NOTE", "estimate", "from_env",
+__all__ = ["steps_for", "Missions", "MissionsError", "EXECUTION_NOTE", "QUEUED_NOTE", "SENT_NOTE", "estimate", "from_env",
            "TenantError"]

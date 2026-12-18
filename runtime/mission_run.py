@@ -38,6 +38,7 @@ from .projects import Project
 WORKFLOW = "missions.yml"
 EVENTS = frozenset({"workflow_dispatch", "schedule"})
 NEEDED = ("contents", "pull_requests", "issues")
+CI_ONLY = "echo 'No local test command is set: the repository required checks test the pull request.'"
 
 
 class MissionConfig:
@@ -135,8 +136,10 @@ def record_for(cfg: MissionConfig, reader, mission: str, issue: int) -> tuple[di
 def project_for(rec: dict, test_image: str | None) -> Project:
     if test_image and not re.fullmatch(r"sha256:[0-9a-f]{64}", test_image):
         raise ValueError("the mission test image must be a local immutable Docker image ID")
+    # No test command set: the repository's required checks are the test, on
+    # the pull request's exact head. (The offline sandbox only has Python.)
     return Project(rec["repository"], rec["base_branch"], frozenset(rec["checks"]),
-                   test_image, rec.get("test_command"))
+                   test_image, rec.get("test_command") or CI_ONLY)
 
 
 def weekly_cap(rec: dict, policy) -> float:

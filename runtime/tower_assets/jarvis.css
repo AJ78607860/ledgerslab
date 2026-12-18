@@ -423,3 +423,12 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .ms-prog { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
 .ms-prog li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255, 255, 255, .6); }
 .ms-prog li a { margin-left: auto; }
+.ms-prog li { flex-direction: column; align-items: stretch; }
+.ms-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ms-row a { margin-left: auto; }
+.ms-now { margin: 0; font-size: 13px; color: var(--ink); }
+.ms-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.ms-steps li { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--muted); }
+.ms-steps li.done { color: var(--good); border-color: rgba(15, 143, 107, .3); background: rgba(15, 143, 107, .08); }
+.ms-steps li.now { color: #fff; border-color: transparent; background: linear-gradient(135deg, #3b6cf6, #6d5dfc); }
+.ms-lessons { margin: 0 0 6px; padding-left: 18px; font-size: 13px; line-height: 1.5; }

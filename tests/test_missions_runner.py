@@ -13,6 +13,7 @@ from runtime.github_app import AppAuthError
 from runtime.handover import task_digest
 from runtime.jarvis_missions import SENT_NOTE, MissionsError, report
 from tests.test_projects_and_start import missions as make
+from tests.test_jarvis import server  # noqa: F401  (fixture)
 
 KEY = b"k" * 40
 ADMIN = 42
@@ -158,6 +159,7 @@ def test_project_budget_and_test_command():
     assert (p.repository, p.base_branch, p.checks, p.test_command) == ("acme/app", "main", frozenset({"tests"}), "npm test")
     with pytest.raises(ValueError):
         run.project_for(rec, "latest")
+    assert run.project_for(dict(rec, test_command=None), None).test_command == run.CI_ONLY
     assert run.weekly_cap(rec, BudgetPolicy(None, {}, None, None, 250)) == 40.0
     assert run.weekly_cap(dict(rec, weekly_usd=500.0), BudgetPolicy(None, {}, None, None, 250)) == 250
     assert run.policy_for(rec, None).weekly_cap == 40.0
@@ -280,8 +282,11 @@ def test_progress_reads_the_repository_and_reports(tmp_path):
     plan = m.plan(None, "acme/app", "build", "op")
     m.start(7, plan["mission"], None, "op")
     got = m.get(7, plan["mission"])
-    assert got["progress"] == [{"issue": 14, "title": "Task 14", "status": "waiting_for_merge",
-                                "pr": {"number": 77, "url": pr_open["html_url"]}}]
+    [p] = got["progress"]
+    assert {k: p[k] for k in ("issue", "title", "status", "pr")} == {
+        "issue": 14, "title": "Task 14", "status": "waiting_for_merge",
+        "pr": {"number": 77, "url": pr_open["html_url"]}}
+    assert p["now"].startswith("Waiting for you") and p["spend_usd"] is None
     assert got["report"]["finished"] is True and got["report"]["waiting"] == 1
     assert report([{"status": "building"}])["finished"] is False
     assert report([{"status": "merged"}, {"status": "closed"}])["merged"] == 1
@@ -296,3 +301,87 @@ def test_stop_sends_a_stop_record(tmp_path):
     m.start(7, plan["mission"], None, "op")
     m.stop(7, plan["mission"], "op")
     assert sent[-1] == {"kind": "stopped", "mission": plan["mission"], "actor": "op"}
+
+
+# ---- spend, steps, lessons, suggest, remove (approved screens, 17 Dec 2026) ----
+
+from runtime.jarvis_missions import steps_for  # noqa: E402
+
+
+def test_steps_and_now_line_follow_the_runner_and_the_repository():
+    s = steps_for({"status": "reviewing"}, {"stage": "review:1", "vendor": "openai", "spend_usd": 1.5})
+    assert [x["state"] for x in s["steps"]] == ["done", "now", "next", "next", "next"]
+    assert s["now"] == "A different AI is reviewing the change (GPT)" and s["spend_usd"] == 1.5
+    assert steps_for({"status": "waiting_for_merge"}, {})["now"].startswith("Waiting for you")
+    assert all(x["state"] == "done" for x in steps_for({"status": "merged"}, {})["steps"])
+    assert steps_for({"status": "building"}, {})["now"] == "Building the change"
+    assert "waiting for you" in steps_for({"status": "needs_you"}, {"stage": "ready"})["now"]
+
+
+def seeded_ledger(path):
+    import sqlite3 as sq
+    from runtime.store import Store
+    Store(str(path))                                   # the runner's schema
+    db = sq.connect(str(path))
+    db.execute("INSERT INTO tasks(key, stage, needs_human, created_at, updated_at) VALUES "
+               "('acme/app#14','merge:ready',0,?,?)", (NOW, NOW))
+    db.execute("INSERT INTO spend(ts, day, provider, model, task, reserved_usd, actual_usd, status) VALUES "
+               "(?, 'd', 'openrouter', 'm', 'acme/app#14', 2.0, 1.25, 'ok')", (NOW,))
+    db.execute("INSERT INTO touches(key, peer, vendor, stage, ts) VALUES ('acme/app#14','p','xai','review:2',?)", (NOW,))
+    db.commit()
+    db.close()
+
+
+def test_spend_and_needs_you_come_from_the_runners_ledger(tmp_path):
+    sent = []
+    pr_open = {"number": 77, "state": "open", "draft": False, "html_url": "u"}
+    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14),
+                               "/repos/acme/app/pulls?state=all": [pr_open]}, sent.append)
+    seeded_ledger(tmp_path / "ledger.db")
+    m.ledger = str(tmp_path / "ledger.db")
+    m.clock = lambda: NOW + 60
+    plan = m.plan(None, "acme/app", "build", "op")
+    m.start(7, plan["mission"], None, "op")
+    got = m.get(7, plan["mission"])
+    assert got["spend_usd"] == 1.25 and got["progress"][0]["spend_usd"] == 1.25
+    [p] = m.projects()
+    assert p["needs_you"] == 1 and p["spent_week_usd"] == 1.25
+    m.ledger = str(tmp_path / "missing.db")
+    assert m.projects()[0]["spent_week_usd"] is None             # not reported: not zero
+
+
+def test_lessons_are_read_from_the_repositorys_own_memory_issue(tmp_path):
+    import base64
+    payload = base64.urlsafe_b64encode(json.dumps({"text": "Set the simulator first", "kind": "failure",
+                                                   "evidence": {"issue": 14}}).encode()).decode().rstrip("=")
+    other = base64.urlsafe_b64encode(json.dumps({"text": "x", "evidence": {"issue": 99}}).encode()).decode().rstrip("=")
+    comments = [{"user": {"login": "ll-app[bot]"}, "body": f"<!-- ll-lesson-v1 {payload} {'a' * 64} -->"},
+                {"user": {"login": "someone"}, "body": f"<!-- ll-lesson-v1 {payload} {'a' * 64} -->"},
+                {"user": {"login": "ll-app[bot]"}, "body": f"<!-- ll-lesson-v1 {other} {'a' * 64} -->"}]
+    m = ready_tower(tmp_path, {"/repos/acme/app/issues?labels=ll-memory": [{"number": 3}],
+                               "/repos/acme/app/issues/3/comments": comments}, lambda r: None)
+    m.app_slug = "ll-app"
+    assert m.lessons(7, "acme/app", [14]) == [{"text": "Set the simulator first", "kind": "failure"}]
+
+
+def test_suggest_needs_the_switch_and_remove_stops_missions(tmp_path):
+    m = ready_tower(tmp_path, {"/repos/acme/app/rules/branches/main": RULES, "/repos/acme/app/issues/14": issue(14)},
+                    lambda r: None)
+    with pytest.raises(MissionsError):
+        m.suggest(7, "acme/app", "op")
+    m.set_project(7, "acme/app", {"propose_tasks": True}, "op")
+    planned = m.suggest(7, "acme/app", "op")
+    assert m.get(7, planned["mission"])["state"] == "planned"        # nothing runs without Go
+    m.start(7, planned["mission"], None, "op")
+    out = m.remove(7, "acme/app", "op")
+    assert out["missions_stopped"] == 1 and out["settings"]["enabled"] is False
+    assert m.get(7, planned["mission"])["state"] == "stopped"
+    assert m.projects()[0]["start_blocked"]
+
+
+def test_new_project_routes_are_operator_only(server):
+    from tests.test_jarvis import _call
+    base, cookie = server
+    anon = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    for path in ("/api/jarvis/projects/suggest", "/api/jarvis/projects/remove"):
+        assert _call(base, path, "POST", b'{}', anon)[0] == 401

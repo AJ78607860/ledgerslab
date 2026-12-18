@@ -966,13 +966,22 @@
         // Live view and report (approved screens, 17 Dec 2026): read from the repository each time.
         const r = d.report || {}, out = [];
         out.push(h("h4", {text: r.finished ? "Mission finished" : "Progress"}));
+        const usd = (v) => v == null ? "not reported yet" : "$" + Number(v).toFixed(2);
         if (r.finished) out.push(h("p", {text: `${plural(r.merged || 0, "change")} merged by you · ${r.waiting || 0} waiting for you` + (r.needs_you ? ` · ${r.needs_you} need you` : "")}));
+        out.push(h("p", {class: "muted", text: "Spent so far: " + usd(d.spend_usd) + (d.estimate && d.estimate.max_usd ? " of up to $" + Number(d.estimate.max_usd).toFixed(2) : "")}));
         out.push(h("ul", {class: "ms-prog"}, (d.progress || []).map((p) => {
           const [label, tone] = STATUS[p.status] || [p.status, ""];
-          return h("li", {}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
-            h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
-            p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: " pull request #" + p.pr.number}) : null);
+          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
+              h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
+              p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: "pull request #" + p.pr.number}) : null),
+            p.now ? h("p", {class: "ms-now", text: p.now + (p.spend_usd ? " · $" + Number(p.spend_usd).toFixed(2) + " so far" : "")}) : null,
+            p.steps ? h("ol", {class: "ms-steps", "aria-label": "Steps"}, p.steps.map((st) => h("li", {class: st.state, text: st.name}))) : null);
         })));
+        if (r.finished && (r.lessons || []).length) {
+          out.push(h("h4", {text: "Lessons kept for this repository"}),
+            h("ul", {class: "ms-lessons"}, r.lessons.map((l) => h("li", {text: l.text}))),
+            h("p", {class: "muted", text: "A lesson guides the agents only after you confirm it with a thumbs-up on its GitHub comment."}));
+        }
         out.push(h("p", {class: "muted", text: "Each task: built, reviewed by a different AI, red-teamed and tested. Nothing reaches production until you merge it. Lessons stay with this repository."}));
         return out;
       }
@@ -1081,12 +1090,24 @@
           finally { save.disabled = false; }
         });
         const state = p.start_blocked ? h("span", {class: "pill warn", text: "Not ready"}) : p.active ? h("span", {class: "pill good", text: "Running"}) : h("span", {class: "pill", text: "Ready"});
-        return h("section", {class: "glass panel pj"}, h("header", {}, h("h2", {text: p.repository + " "}), state),
+        const needs = p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null;
+        const act = async (path, label, btn) => {
+          btn.disabled = true; msg.textContent = label + "…";
+          try { const r = await api(path, {installation: p.installation, repository: p.repository}); msg.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed. ${plural(r.missions_stopped || 0, "mission")} stopped.`; await load(); }
+          catch (err) { msg.textContent = err.message; btn.disabled = false; }
+        };
+        const suggest = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
+        suggest.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggest));
+        const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
+        remove.addEventListener("click", () => act("/api/jarvis/projects/remove", "Removing", remove));
+        return h("section", {class: "glass panel pj"}, h("header", {}, h("h2", {text: p.repository + " "}), state, needs),
           p.start_blocked ? h("p", {class: "muted", text: p.start_blocked}) : null,
-          h("p", {class: "muted", text: plural(p.missions, "mission") + (p.active ? " · " + p.active + " running" : "") + " · connected through " + p.account}),
+          h("p", {class: "muted", text: plural(p.missions, "mission") + (p.active ? " · " + p.active + " running" : "") + " · spent this week: " + (p.spent_week_usd == null ? "not reported yet" : "$" + Number(p.spent_week_usd).toFixed(2)) + " · connected through " + p.account}),
           h("div", {class: "grid-2"}, h("label", {class: "ms-field"}, "Branch agents open pull requests against", branch), h("label", {class: "ms-field"}, "Weekly budget, USD", budget)),
           h("label", {class: "ms-field"}, "Test command", testCmd),
-          h("div", {class: "btn-row"}, onL, pauseL, propL), h("div", {class: "btn-row"}, save, msg));
+          h("div", {class: "btn-row"}, onL, pauseL, propL),
+          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggest : null, remove, msg),
+          h("p", {class: "muted"}, "Removing switches the project off and stops its missions. To take away GitHub access, ", h("a", {href: "https://github.com/settings/installations", target: "_blank", rel: "noopener", text: "uninstall the App on GitHub"}), "."));
       }
       load();
       return {update: () => {}};
