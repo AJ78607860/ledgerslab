@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 
-from .workspace import is_safeguard
+from .workspace import GOVERNANCE_FILES, is_safeguard
 
 SKIP_LABEL = "scout:skip"
 MARKER = "<!-- ll-scout -->"
@@ -27,22 +27,60 @@ _NEGATED = re.compile(r"\b(do not|don't|never|without|outside|not allowed|must n
 _CHECK = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+\S", re.M)
 
 
+_EDIT = re.compile(r"\b(change|changes|edit|modify|update|add|fix|rewrite|remove|delete|create|"
+                   r"refactor|rename|move|replace|implement|write|extend)\b", re.I)
+_NOT_BEFORE = re.compile(r"\bnot\s*$|\bexcept\s*$|\bbut not\s*$", re.I)
+
+
 def _sentences(text: str) -> list[str]:
     return [s for s in re.split(r"(?<=[.!?])\s+|\n+", text or "") if s.strip()]
 
 
-def files_to_change(body: str) -> list[str]:
-    """Repository paths the issue names in a sentence that does not say to
-    leave them alone, in order of first mention."""
+def _paths(sentence: str) -> list[str]:
+    """Backticked repository paths in a sentence, skipping one introduced by
+    "not"/"except" ("Edit `a.py` (not `b.md`)"), with a leading ./ removed."""
+    out = []
+    for m in _PATH.finditer(sentence):
+        if _NOT_BEFORE.search(sentence[max(0, m.start() - 12):m.start()].rstrip("(` ")):
+            continue
+        path = m.group(1)
+        path = path[2:] if path.startswith("./") else path
+        if ".." in path or path.startswith("/"):
+            continue
+        out.append(path)
+    return out
+
+
+def named_files(body: str) -> list[str]:
+    """Every repository path the issue names outside a "leave it alone"
+    sentence, in order of first mention (used for the size estimate)."""
     found: list[str] = []
     for sentence in _sentences(body):
         if _NEGATED.search(sentence):
             continue
-        for path in _PATH.findall(sentence):
-            # Full repository paths only: a bare name such as `tower.js`
-            # cannot be checked against the safeguard list reliably.
-            if "/" in path and ".." not in path and not path.startswith("/") and path not in found:
+        for path in _paths(sentence):
+            if path not in found:
                 found.append(path)
+    return found
+
+
+def files_to_change(body: str) -> list[str]:
+    """Paths the issue asks to change: named in a sentence with an editing
+    verb ("change", "edit", "add", "fix"…) and no "leave it alone" wording.
+    A path that is only read or mentioned ("Read `x`", "`y` still passes")
+    is not counted. Bare names are counted only for the root governance
+    files, which can be judged without a folder."""
+    found: list[str] = []
+    for sentence in _sentences(body):
+        if _NEGATED.search(sentence):
+            continue
+        # Judge each clause on its own: "Read `a`, then edit `b`" asks to change b only.
+        for clause in re.split(r"[,;:]\s*|\s+(?:then|and then|after that)\s+", sentence):
+            if not _EDIT.search(clause):
+                continue
+            for path in _paths(clause):
+                if ("/" in path or path in GOVERNANCE_FILES) and path not in found:
+                    found.append(path)
     return found
 
 
@@ -61,20 +99,28 @@ def scout(body: str, labels=()) -> dict:
     files = files_to_change(body)
     blocked = [f for f in files if is_safeguard(f)]
     return {"ok": not blocked, "skipped": False, "blocked_by": blocked,
-            "size": size(body, files), "files": files}
+            "size": size(body, named_files(body)), "files": files}
 
 
-def report(verdict: dict) -> str:
+def marker(body: str) -> str:
+    """The scout's comment marker for this wording of the issue: a reworded
+    issue gets a fresh verdict, the same wording never gets a second one."""
+    import hashlib
+    return f"<!-- ll-scout:{hashlib.sha256((body or '').encode()).hexdigest()[:12]} -->"
+
+
+def report(verdict: dict, body: str = "") -> str:
     """The issue comment the scout leaves (once) before the first build."""
     if verdict["blocked_by"]:
-        return (f"{MARKER}\n**Scout: paused before any spend.** This task asks for changes to "
+        return (f"{MARKER}{marker(body)}\n**Scout: paused before any spend.** This task asks for changes to "
                 f"{', '.join('`' + f + '`' for f in verdict['blocked_by'][:5])}, which the agents "
                 "may not edit, so every builder would fail (the lesson of #55 and #59). A "
                 "maintainer can make that change first in a human-reviewed PR, or reword the "
-                "issue, then remove `needs-human`. If the scout misread the issue, add the "
-                f"`{SKIP_LABEL}` label.")
+                "issue (editing it restarts the task). Removing `needs-human` alone pauses it again. "
+                f"If the scout misread the issue, add the `{SKIP_LABEL}` label (it skips only this free "
+                "check: the agents still cannot edit protected files).")
     advice = (" It is large: consider splitting it into smaller issues so each fits one builder."
               if verdict["size"] == "large" else "")
     named = f" It names {len(verdict['files'])} file(s)." if verdict["files"] else ""
-    return (f"{MARKER}\n**Scout:** no protected files in the way; estimated size "
+    return (f"{MARKER}{marker(body)}\n**Scout:** no protected files in the way; estimated size "
             f"**{verdict['size']}**.{named}{advice}")

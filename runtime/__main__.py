@@ -508,7 +508,9 @@ def pause_advice(report: dict) -> str:
         return ("The scout read this task before any spend and found it asks for changes to "
                 "files the agents may not edit. Make that change in a human-reviewed PR or "
                 "reword the issue (editing it restarts the task), or add the `scout:skip` "
-                "label if the scout misread it, then remove `needs-human`.")
+                "label if the scout misread it, then remove `needs-human`. Removing "
+                "`needs-human` alone pauses it again. `scout:skip` skips only this free "
+                "check: the agents still cannot edit protected files.")
     if kind == "impossible":
         return ("A test the agents may not edit kept failing for builders from two vendors, "
                 "so the task cannot be finished as written and no further vendor was tried. "

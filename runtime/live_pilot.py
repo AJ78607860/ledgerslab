@@ -681,13 +681,22 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             and not any(signed.attempts.values())):
         # The scout: a free read of the issue before the first build. A task
         # that needs files agents may not edit pauses before any spend.
-        from .scout import MARKER, report, scout
+        from .scout import marker, report, scout
         verdict = scout(task.body, [str(l.get("name")) for l in issue.get("labels") or []])
         if not verdict["skipped"]:
-            comments = gh.get(f"{gh.base}/issues/{number}/comments?per_page=100") or []
-            if not any(MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") == login
-                       for c in comments):
-                gh.write("POST", f"/issues/{number}/comments", {"body": report(verdict)})
+            # One verdict per wording of the issue, from this runtime's own login only.
+            mine = marker(task.body)
+            seen = False
+            for page in range(1, 6):
+                batch = gh.get(f"{gh.base}/issues/{number}/comments?per_page=100&page={page}") or []
+                if any(mine in (c.get("body") or "") and (c.get("user") or {}).get("login") == login
+                       for c in batch):
+                    seen = True
+                    break
+                if len(batch) < 100:
+                    break
+            if not seen:
+                gh.write("POST", f"/issues/{number}/comments", {"body": report(verdict, task.body)})
             if not verdict["ok"]:
                 raise AppAuthError("scout: the task asks for changes to protected files "
                                    + ", ".join(verdict["blocked_by"][:3]))
