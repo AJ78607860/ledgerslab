@@ -709,7 +709,7 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
@@ -1107,7 +1107,7 @@
           return;
         }
         const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big mono", text: usd(w.committed_usd)}),
-          h("small", {text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)} · ${w.calls} calls${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
+          h("small", {title: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)}${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`, text: `${w.calls} calls`}));
         // As drawn on the approved Spend board: totals, then by project and by
         // model side by side; budgets and every model figure kept below.
         const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
@@ -1780,7 +1780,27 @@
       back.append(r); setTimeout(() => r.remove(), 14000);
     }
   }
-  setInterval(() => { if (Date.now() - lastPulse > 300000) document.body.classList.add("quiet"); }, 15000);
+  // The background as drawn on the approved boards: streaks running along the
+  // grid and soft rings, always there (decorative); real events add their own
+  // pulses on top. Positions follow the board's grid of 44 px.
+  (function ambient() {
+    const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
+    const layer = h("div", {class: "fx"}), G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
+    let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
+    const H = () => Math.max(window.innerHeight, 900), W = () => Math.max(window.innerWidth, 1440);
+    for (let i = 0; i < 7; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
+      e.style.top = G * rnd(1, Math.floor(900 / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+      e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+    for (let i = 0; i < 4; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
+      e.style.left = G * rnd(1, Math.floor(1440 / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+      e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+    [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
+      const r = h("span", {class: "fx-ring"}), d = h("span", {class: "fx-dot"});
+      r.style.left = (G * x - 60) + "px"; r.style.top = (G * y - 60) + "px"; r.style.borderColor = c; r.style.boxShadow = `0 0 24px ${c}`; r.style.animationDelay = (-i * 2.3) + "s";
+      d.style.left = (G * x - 3) + "px"; d.style.top = (G * y - 3) + "px"; d.style.background = c; d.style.boxShadow = `0 0 10px 2px ${c}`;
+      layer.append(r, d); });
+    back.append(layer); void H; void W;
+  })();
   async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
   function connectStream() {
     if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
@@ -2186,6 +2206,7 @@
     else if (listening()) target = level;
     level += (target - level) * .2;
     g.clearRect(0, 0, 120, 120);
+    if (!active) return;   // at rest the button's own sphere shows, as drawn
     const r = 30 + (active ? level * 16 : 0);
     const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
     grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#9C8CF2"); grad.addColorStop(1, "rgba(91,79,184,0)");

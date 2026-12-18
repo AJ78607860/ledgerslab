@@ -83,21 +83,21 @@
     <div class="dock-main">
       <div id="convo-peek" class="convo-peek" aria-live="polite"></div>
       <div class="chips-row" id="chips"><button type="button" data-ask="brief me">Brief me</button><button type="button" data-ask="what needs me?">What needs me?</button><button type="button" data-ask="what's stuck?">What’s stuck?</button></div>
-      <form id="ask" class="ask">
-        <div class="ask-box">
-          <label class="sr-only" for="ask-text">Message JARVIS</label>
-          <textarea id="ask-text" rows="2" autocomplete="off" placeholder="Ask JARVIS, or tell it what to do" maxlength="500"></textarea>
-          <label class="attach" title="Attach a text file (log, CSV, Markdown, code) for JARVIS to read" aria-label="Attach a file for JARVIS to read">⎘<input type="file" id="attach-file" accept=".txt,.log,.md,.csv,.json,.yml,.yaml,.py,.js,.ts,.html,.css,text/*" hidden></label>
-        </div>
+      <form id="ask" class="ask composer">
         <span id="attach-chip" class="attach-chip" hidden></span>
+        <label class="sr-only" for="ask-text">Message JARVIS</label>
+        <textarea id="ask-text" rows="1" autocomplete="off" placeholder="Ask JARVIS anything" maxlength="500"></textarea>
         <datalist id="ask-suggest"></datalist>
-        <span class="hint">Enter to send · Shift+Enter for a new line</span>
-        <button type="button" id="mic" class="mic" title="Ask one question by voice; press while JARVIS is talking to interrupt" aria-label="Ask JARVIS one question by voice" aria-pressed="false">🎙</button>
-        <button type="submit" class="primary send">Send</button>
+        <div class="composer-row">
+          <label class="icon-btn attach" title="Attach a text file (log, CSV, Markdown, code) for JARVIS to read" aria-label="Attach a file for JARVIS to read"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><input type="file" id="attach-file" accept=".txt,.log,.md,.csv,.json,.yml,.yaml,.py,.js,.ts,.html,.css,text/*" hidden></label>
+          <span class="hint">Enter to send · Shift+Enter for a new line</span>
+          <button type="button" id="mic" class="icon-btn mic" title="Ask one question by voice; press while JARVIS is talking to interrupt" aria-label="Ask JARVIS one question by voice" aria-pressed="false"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+          <button type="submit" class="send-btn" aria-label="Send"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
+        </div>
       </form>
       <div id="spend-meter" class="spend-meter" aria-live="off"></div>
     </div>
   </section>
-  <button type="button" class="primary panel-open" id="panel-open">Talk to JARVIS</button>
+  <button type="button" class="panel-open" id="panel-open" title="Talk to JARVIS" aria-label="Talk to JARVIS"><span class="po-orb" aria-hidden="true"></span><span class="po-label">Talk to JARVIS</span></button>
 </body>
 </html>
