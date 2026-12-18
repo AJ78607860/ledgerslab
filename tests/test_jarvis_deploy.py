@@ -28,11 +28,19 @@ def test_send_an_agent_asks_first_and_writes_one_allowed_label(tmp_path):
     assert r["proposal"] and writer.calls == []                  # nothing happens before confirmation
     assert "GPT" in r["reply"] and "no model reviews its own work" in r["reply"]
     j.execute(r["proposal"]["token"])
-    [(op, number, label)] = writer.calls
-    assert op == "add" and number == 34 and label in ("agent:openai", "reviewer:openai")
+    # #34 is already built, so the only thing that can be chosen is a reviewer.
+    assert writer.calls == [("add", 34, "reviewer:openai")]
     r = respond(j, "deploy Grok to #34 as review", can_write=True)
     j.execute(r["proposal"]["token"])
-    assert writer.calls[-1] == ("add", 34, "reviewer:xai")
+    assert writer.calls[-1] == ("add", 34, "reviewer:xai")   # the fixture's issue labels are fixed
+
+
+def test_a_builder_cannot_be_chosen_once_a_task_is_built(tmp_path):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    r = respond(j, "send Gemini to #34 to build", can_write=True)
+    assert r["proposal"] is None and "already been built" in r["reply"] and writer.calls == []
 
 
 def test_send_needs_a_task_and_writes(tmp_path):
@@ -59,32 +67,41 @@ def test_send_reads_the_role_anywhere_and_comes_before_task_controls(tmp_path):
     j.execute(r["proposal"]["token"])
     assert writer.calls[-1] == ("add", 34, "reviewer:xai")
     # Words like "urgent" or "continue" must not take a send sentence over.
-    r = respond(j, "urgent: send Gemini to #34 to build, then continue", can_write=True)
-    assert r["proposal"] and "Gemini" in r["reply"]
-    j.execute(r["proposal"]["token"])
-    assert writer.calls[-1] == ("add", 34, "agent:google")
+    r = respond(j, "urgent: send Gemini to #34 to review, then continue", can_write=True)
+    assert r["proposal"] and "Gemini" in r["reply"] and "`reviewer:google`" in r["reply"]
+
+
+@pytest.mark.parametrize("text", ["put Claude on hold", "move GPT off this task",
+                                  "assign Claude to stop working on #34", "take Gemini away from #34"])
+def test_taking_an_agent_away_is_never_read_as_sending_it(tmp_path, text):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    respond(j, "open #34", can_write=True)
+    r = respond(j, text, can_write=True)
+    assert not r["proposal"] or "agent:" not in r["reply"] and "reviewer:" not in r["reply"], r["reply"]
+
+
+def test_execute_removes_only_agent_labels_and_adds_before_removing(tmp_path):
+    writer = Writer()
+    writer.labels |= {"reviewer:openai", "reviewer:meta"}
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    # A forged pending action cannot widen what is removed.
+    token = j.propose({"kind": "add_label", "label": "reviewer:xai", "number": 34, "project": "Ledger’s Lab",
+                       "replace": ["agent-task", "ready", "reviewer:meta", "reviewer:openai"]}, "test")["token"]
+    out = j.execute(token)
+    assert out["ok"] and writer.calls == [("add", 34, "reviewer:xai"), ("remove", 34, "reviewer:openai")]
+    assert {"agent-task", "ready", "reviewer:meta"} <= writer.labels
 
 
 def test_a_new_choice_replaces_the_earlier_label_for_that_role(tmp_path):
     writer = Writer()
     j, reader = make_jarvis(tmp_path, writer=writer)
-    reader.issue["labels"].append({"name": "reviewer:openai"})
-    writer.labels.add("reviewer:openai")
+    reader.issue["labels"] += [{"name": "reviewer:openai"}, {"name": "reviewer:meta"}]
+    writer.labels |= {"reviewer:openai", "reviewer:meta"}
     j.poll()
     r = respond(j, "send Grok to #34 to review", can_write=True)
-    assert "in place of `reviewer:openai`" in r["reply"]
+    assert "in place of `reviewer:openai`" in r["reply"] and "meta" not in r["reply"]
     j.execute(r["proposal"]["token"])
-    assert ("remove", 34, "reviewer:openai") in writer.calls and writer.calls[-1][:3] == ("add", 34, "reviewer:xai") \
-        or writer.calls[-2:] == [("remove", 34, "reviewer:openai"), ("add", 34, "reviewer:xai")]
-    assert "reviewer:openai" not in writer.labels and "reviewer:xai" in writer.labels
-
-
-def test_replace_never_removes_labels_outside_the_agent_set(tmp_path):
-    writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
-    j.poll()
-    r = respond(j, "send Claude to #34 to build", can_write=True)
-    token = r["proposal"]["token"]
-    j.execute(token)
-    assert all(not (op == "remove" and label in ("agent-task", "ready")) for op, _, label in
-               [c for c in writer.calls if len(c) == 3])
+    assert writer.calls == [("add", 34, "reviewer:xai"), ("remove", 34, "reviewer:openai")]
+    assert "reviewer:meta" in writer.labels

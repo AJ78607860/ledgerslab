@@ -507,13 +507,12 @@
         else bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), list.length ? "Drag an agent onto any task or pull request to change what it works on. I’ll suggest a move when one comes free." : "There’s no open work right now."));
       }
       function showEst(t, e) {
-        const best = team().filter((x) => !blocked(t, x.v)).sort((a, b) => (FIT(b.v) || 0) - (FIT(a.v) || 0))[0];
-        // Only measured figures: what this task has cost so far, and each
-        // agent's record. No guessed cost or time.
-        const spent = control && control.ledger && control.ledger.tasks ? (control.ledger.tasks.find((x) => x.task && x.task.endsWith("#" + t.number)) || {}).usd : null;
+        // Only measured figures: the stages run and each agent's record.
+        // The ledger does not yet record spend per task, so none is shown,
+        // and no cost or time is guessed.
         const rated = team().filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
         est.replaceChildren(h("b", {class: "muted", text: "#" + t.number + " · " + (t.phase && t.phase.stage ? t.phase.stage : "not started")}),
-          h("div", {class: "f"}, h("div", {}, h("span", {text: spent != null ? usd(spent) : "unknown"}), "spent so far"), h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
+          h("div", {class: "f"}, h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
           rated ? h("div", {}, "Best record: ", h("b", {text: vendorName(rated.v)}), `, ${FIT(rated.v)}% pass review first time`) : h("div", {class: "muted", text: "Not enough history yet to say which agent fits best."}));
         est.hidden = false; est.style.left = Math.min(e.clientX + 18, innerWidth - 246) + "px"; est.style.top = Math.min(e.clientY + 18, innerHeight - 140) + "px";
       }
@@ -1878,7 +1877,10 @@
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
-        const url = URL.createObjectURL(await r.blob());
+        const blob = await r.blob();
+        // Cut short while the audio was still downloading: never play it.
+        if (gen !== speakGen) { finished(); return ended; }
+        const url = URL.createObjectURL(blob);
         const el = new Audio(url); audio = el;
         try {
           const ctx = ensureAudio();
@@ -1891,12 +1893,13 @@
           }
         } catch (_) { /* level falls back */ }
         el.onended = () => { URL.revokeObjectURL(url); finished(); };
-        el.onpause = () => finished("cut");
+        el.onpause = () => { if (!el.ended) finished("cut"); };   // browsers pause just before ended
         await el.play();
         return ended;
       } catch (_) { /* fall back to the browser voice */ }
     }
-    if (!window.speechSynthesis) { finished(); return; }
+    if (gen !== speakGen) { finished(); return ended; }
+    if (!window.speechSynthesis) { finished(); return ended; }
     const u = new SpeechSynthesisUtterance(text.replace(/#(\d+)/g, "number $1"));
     u.lang = "en-GB"; u.rate = 1.02;
     const voices = window.speechSynthesis.getVoices();
@@ -1949,7 +1952,7 @@
       // floor after speech ends the turn. 20 s at most; 7 s of nothing stops.
       const data = new Uint8Array(micAnalyser.fftSize);
       const began = performance.now(); let floor = null, loud = 0, quiet = 0;
-      if (!metered) { setTimeout(() => { if (recorder) stopListening(); }, 15000); return; }
+      if (!metered) { const rec = recorder; setTimeout(() => { if (recorder && recorder === rec) stopListening(); }, 15000); return; }
       const watch = () => {
         if (!recorder || !micAnalyser) return;
         micAnalyser.getByteTimeDomainData(data);

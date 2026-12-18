@@ -462,9 +462,6 @@ h1, h2, .brand strong { font-family: "Space Grotesk", Inter, sans-serif; letter-
 .pulse-ring b { position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid currentColor; animation: pring 3.6s ease-out infinite; }
 @keyframes pring { from { transform: scale(.4); opacity: .9; } to { transform: scale(4); opacity: 0; } }
 body.quiet .backdrop { opacity: .45; }
-.pulse-card { position: fixed; z-index: 70; width: 260px; padding: 12px 14px; border-radius: 14px; background: var(--glass-strong); border: 1px solid var(--line-strong); box-shadow: 0 20px 44px -20px rgba(0, 0, 0, .6); font-size: 13px; }
-.pulse-card b { display: block; font-size: 11px; letter-spacing: .08em; margin-bottom: 3px; }
-.pulse-card .x { float: right; border: 0; background: none; color: var(--faint); font-size: 16px; line-height: 1; }
 
 /* navigation: nine places, Stop all agents on its own at the bottom */
 .side-nav { background: var(--glass); border: 1px solid var(--line); border-radius: 18px; inset: 12px auto 12px 12px; width: calc(var(--nav) - 12px); box-shadow: var(--shadow); }
@@ -489,7 +486,7 @@ main { left: var(--nav); right: var(--panel); bottom: 0; padding: 4px var(--gap)
 .hands { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .hands input { width: 38px; height: 22px; accent-color: var(--indigo); }
 .dock-main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
-.convo-peek { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px; position: static; max-height: none; background: none; border: 0; box-shadow: none; }
+.convo-peek { pointer-events: auto; flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 2px; position: static; max-height: none; background: none; border: 0; box-shadow: none; }
 .convo-peek .msg { max-width: 92%; padding: 10px 13px; border-radius: 16px 16px 16px 4px; background: var(--glass-strong); border: 1px solid var(--line); font-size: 14px; line-height: 1.55; }
 .convo-peek .msg.you { align-self: flex-end; background: var(--grad); color: #fff; border: 0; border-radius: 16px 16px 4px 16px; }
 .convo-peek .msg.you a { color: #fff; text-decoration: underline; }

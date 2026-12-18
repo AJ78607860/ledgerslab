@@ -1118,18 +1118,19 @@ class Jarvis:
                     "message": f"Posted your reply on #{number}. The runtime reads replies on its next wake."}
         if kind in ("add_label", "remove_label"):
             label = action["label"]
+            replaced = [old for old in action.get("replace", []) if old in AGENT_LABELS and old != label]
             if kind == "add_label":
                 # Choosing another agent replaces the earlier choice for that
-                # role, so only one preference label is ever on the issue.
-                for old in action.get("replace", []):
-                    if old in AGENT_LABELS and old != label:
-                        self.writer.remove_label(number, old)
+                # role, so only one preference label is ever on the issue. Add
+                # first: a failed add leaves the earlier choice in place.
                 self.writer.add_label(number, label)
+                for old in replaced:
+                    self.writer.remove_label(number, old)
             else:
                 self.writer.remove_label(number, label)
             check = self.writer.issue(number)
             labels = {l.get("name") for l in check.get("labels", [])}
-            if (label in labels) != (kind == "add_label") or labels & (set(action.get("replace", [])) - {label}):
+            if (label in labels) != (kind == "add_label") or labels & set(replaced):
                 raise RuntimeError("GitHub did not show the label change")
             if action.get("note"):
                 self.writer.comment(number, action["note"])

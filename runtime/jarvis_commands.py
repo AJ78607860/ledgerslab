@@ -29,6 +29,7 @@ FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", 
 AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
                 "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
 AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+NOT_SEND_RE = re.compile(r"\b(?:off|on hold|hold|pause|stop|away from|remove|take)\b")
 SEND_RE = re.compile(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b")
 
 def _ago(ts, now):
@@ -512,6 +513,10 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                        "If every review round has been used, it will not restart on its own; read the findings first.")
 
     m = SEND_RE.search(low)
+    # "put Claude on hold", "move GPT off this": those take an agent away,
+    # so they belong to the controls below, never to sending.
+    if m and NOT_SEND_RE.search(low[m.end(1):]):
+        m = None
     if m:
         rest = low[m.end(1):]
         num = re.search(r"#(\d+)", rest)
@@ -532,17 +537,25 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
             return out
         word = role_word.group(1) if role_word else None
-        role = "reviewer" if (word == "review" or (not word and task["prs"] and str(task["phase"].get("stage") or "").startswith("review"))) else "agent"
+        # The builder can be chosen only before the first build: after that
+        # the runtime keeps whoever is fixing it, or hands it on (live_pilot).
+        started = bool(task["prs"] or task.get("attempts") or (task.get("phase") or {}).get("stage"))
+        if word in ("build", "fix") and started:
+            out["reply"] = (f"#{task['number']} has already been built, so its builder can't be chosen now: "
+                            "the runtime keeps whoever is fixing it, or hands it to another agent if they can't. "
+                            f"You can send {AGENT_NAME[vendor]} to review it instead.")
+            return out
+        role = "reviewer" if (word == "review" or (not word and started)) else "agent"
         label = f"{role}:{vendor}"
         if label in task["labels"]:
             out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
             return out
         ui("select", id=task["id"])
-        replace = sorted(l for l in task["labels"] if l.startswith(role + ":"))
+        replace = sorted(l for l in task["labels"] if l.startswith(role + ":") and l.split(":", 1)[1] in AGENT_NAME)
         return propose({"kind": "add_label", "label": label, "replace": replace, "number": task["number"], "project": task["project"]},
                        f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
                        f"#{task['number']} by adding the `{label}` label" + (f" in place of `{', '.join(replace)}`" if replace else "") + ". The runtime gives it the next "
-                       f"{'review' if role == 'reviewer' else 'build or fix'} stage, unless {AGENT_NAME[vendor]} already "
+                       f"{'review' if role == 'reviewer' else 'build (the first build only)'} stage, unless {AGENT_NAME[vendor]} already "
                        "worked on this change: no model reviews its own work, and budgets still apply.")
 
     # -- task controls -----------------------------------------------------------
