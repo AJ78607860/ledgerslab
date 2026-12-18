@@ -893,3 +893,37 @@ def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, 
         assert status == 200 and state["operator"] is False and state["operator_name"] is None
     finally:
         httpd.shutdown(); httpd.server_close()
+
+
+def test_settings_says_what_each_degraded_source_needs_by_name_only(tmp_path, monkeypatch):
+    # A degraded host says which setting is missing, by name, never by value,
+    # and spending stays unknown, not zero.
+    names = ("LEDGERSLAB_PILOT_HANDOVER_KEY", "LEDGERSLAB_TOWER_INGEST_SECRET", "LEDGERSLAB_TOWER_INGEST_URL",
+             "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "LEDGERSLAB_JARVIS_TOKEN",
+             "JARVIS_OPENROUTER_KEY", "LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_DB", "JARVIS_MODEL")
+    for i, name in enumerate(names):
+        monkeypatch.setenv(name, f"leakcheck-{i}-value-that-must-never-appear")
+    j, _ = make_jarvis(tmp_path, key=None)
+    why = j.state()["sources"]["why"]
+    assert set(why) >= {"ledger", "journal", "controls", "writes", "assistant"}
+    assert "LEDGERSLAB_TOWER_INGEST_URL" in why["ledger"] and "not zero" in why["ledger"]
+    assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in why["journal"]
+    assert "leakcheck" not in repr(j.state())
+    (tmp_path / "k").mkdir()
+    full, _ = make_jarvis(tmp_path / "k", writer=Writer())
+    assert "journal" not in full.state()["sources"]["why"] and "writes" not in full.state()["sources"]["why"]
+
+
+@pytest.mark.parametrize("status,expected", [("not configured", "LEDGERSLAB_CONTROL_ISSUE"),
+                                             ("failed", "could not be published"),
+                                             ("unknown", "Not yet confirmed"), ("confirmed", None)])
+def test_settings_explains_each_control_publication_state(tmp_path, status, expected):
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    centre.publication = {"status": status}
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    why = j.state()["sources"]["why"]
+    if expected is None:
+        assert "controls" not in why
+    else:
+        assert expected in why["controls"]
