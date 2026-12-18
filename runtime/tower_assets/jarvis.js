@@ -957,13 +957,78 @@
           : [h("li", {class: "empty", text: m.error ? "Unavailable." : "No missions yet."})]));
       }
       async function open(installation, id) {
-        try { show(await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id))); }
+        try { show(Object.assign({installation}, await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id)))); }
         catch (err) { status.textContent = err.message; }
+      }
+      const STATUS = {building: ["Building", ""], reviewing: ["Reviewing and testing", ""], waiting_for_merge: ["Waiting for you to merge", "warn"],
+        merged: ["Merged", "good"], needs_you: ["Needs you", "warn"], closed: ["Closed", ""], not_started: ["Not started", ""], held: ["Not running", "warn"], unknown: ["Can't read GitHub", "warn"]};
+      function progressView(d) {
+        // Live view and report (approved screens, 17 Dec 2026): read from the repository each time.
+        const r = d.report || {}, out = [];
+        out.push(h("h4", {text: r.finished ? "Mission finished" : "Progress"}));
+        const usd = (v) => v == null ? "not reported yet" : "$" + Number(v).toFixed(2);
+        if (r.finished) out.push(h("p", {text: `${plural(r.merged || 0, "change")} merged by you · ${r.waiting || 0} waiting for you` + (r.needs_you ? ` · ${r.needs_you} need you` : "")}));
+        out.push(h("p", {class: "muted", text: "Spent so far: " + usd(d.spend_usd) + (d.estimate && d.estimate.max_usd ? " of up to $" + Number(d.estimate.max_usd).toFixed(2) : "")}));
+        out.push(h("ul", {class: "ms-prog"}, (d.progress || []).map((p) => {
+          const [label, tone] = STATUS[p.status] || [p.status, ""];
+          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
+              h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
+              p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: "pull request #" + p.pr.number}) : null),
+            p.now ? h("p", {class: "ms-now", text: p.now + (p.spend_usd ? " · $" + Number(p.spend_usd).toFixed(2) + " so far" : "")}) : null,
+            p.steps ? h("ol", {class: "ms-steps", "aria-label": "Steps"}, p.steps.map((st) => h("li", {class: st.state, text: st.name}))) : null);
+        })));
+        if (r.finished && (r.lessons || []).length) {
+          out.push(h("h4", {text: "Lessons kept for this repository"}),
+            h("ul", {class: "ms-lessons"}, r.lessons.map((l) => h("li", {text: l.text}))),
+            h("p", {class: "muted", text: "A lesson guides the agents only after you confirm it with a thumbs-up on its GitHub comment."}));
+        }
+        out.push(h("p", {class: "muted", text: "Each task: built, reviewed by a different AI, red-teamed and tested. Nothing reaches production until you merge it. Lessons stay with this repository."}));
+        return out;
+      }
+      function startControls(d, ts) {
+        // Estimate, task choice and Go (approved screens, 17 Dec 2026). The estimate is each task's budget cap.
+        const est = d.estimate || {}, caps = {}, out = [];
+        (est.per_task || []).forEach((t) => { caps[t.id] = t.max_usd; });
+        const inst = d.installation, id = d.mission || d.id, say = h("span", {class: "muted", role: "status"});
+        if (d.state === "planned" && ts.length) {
+          const boxes = ts.map((t) => h("input", {type: "checkbox", checked: true, value: t.id, "aria-label": "Include " + t.id}));
+          const total = () => boxes.filter((b) => b.checked).reduce((n, b) => n + (caps[b.value] || 0), 0);
+          const sum = h("b", {text: "Up to $" + total().toFixed(2)});
+          boxes.forEach((b) => b.addEventListener("change", () => { sum.textContent = "Up to $" + total().toFixed(2); go.disabled = !boxes.some((x) => x.checked); }));
+          const go = h("button", {type: "button", class: "primary", text: "Go: start building"});
+          go.addEventListener("click", async () => {
+            const tasks = boxes.filter((b) => b.checked).map((b) => b.value);
+            go.disabled = true; say.textContent = "Starting…";
+            try {
+              const r = await api("/api/jarvis/missions/start", {installation: inst, id, tasks});
+              const skipped = (r.skipped || []).map((x) => (x.issue ? "#" + x.issue + " " : "") + x.why);
+              say.textContent = r.execution + (skipped.length ? " Left out: " + skipped.join("; ") + "." : "");
+              await load(); await open(inst, id);
+            }
+            catch (err) { say.textContent = "Not started: " + err.message; go.disabled = false; }
+          });
+          out.push(h("h4", {text: "Choose the tasks to build"}),
+            h("ul", {class: "ms-pick"}, ts.map((t, i) => h("li", {}, h("label", {}, boxes[i], " " + t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " · up to $" + (caps[t.id] || 0).toFixed(2))))),
+            h("p", {}, "Estimate: ", sum, h("span", {class: "muted", text: " (each task’s budget cap; it stops there). Nothing reaches production until you merge it."})),
+            h("div", {class: "btn-row"}, go, say));
+        }
+        if ((d.progress || []).length) out.push(...progressView(d));
+        if (d.state === "active") {
+          const stop = h("button", {type: "button", class: "btn danger", text: "Stop mission"});
+          stop.addEventListener("click", async () => {
+            stop.disabled = true;
+            try { await api("/api/jarvis/missions/stop", {installation: inst, id}); await load(); await open(inst, id); }
+            catch (err) { say.textContent = "Not stopped: " + err.message; stop.disabled = false; }
+          });
+          out.push(h("div", {class: "btn-row"}, stop, say));
+        }
+        return out;
       }
       function show(d) {
         const p = d.plan || {}; detail.hidden = false;
         const ts = p.tasks || [];
-        detail.replaceChildren(h("header", {}, h("h2", {text: "Plan · " + (p.repository || d.repository || "")})),
+        // replaceChildren would print a null as the text "null": drop the absent parts first.
+        detail.replaceChildren(...[h("header", {}, h("h2", {text: "Plan · " + (p.repository || d.repository || "")})),
           d.text ? h("p", {class: "muted", text: "“" + d.text + "”"}) : null,
           dl([["State", d.state || "unknown"], ["Development branch", p.development_branch || "unknown"], ["Writes allowed by the repository", p.writes_allowed ? "yes" : "no"], ["Merge policy", p.merge_policy || "unknown"]]),
           (p.clarifications || []).length ? h("div", {}, h("h4", {text: "Needs your answer first"}), h("ul", {}, p.clarifications.map((c) => h("li", {text: c})))) : null,
@@ -971,7 +1036,8 @@
           ts.length ? h("ol", {class: "ms-tasks"}, ts.map((t) => h("li", {}, h("b", {text: t.kind.replace(/_/g, " ") + (t.ref ? " #" + t.ref : "") + " "}), h("span", {class: "muted", text: t.phase.replace(/_/g, " ")}),
             h("small", {text: t.reason + (t.depends_on.length ? " · after " + t.depends_on.join(", ") : "")})))) : null,
           (p.governance_gaps || []).length ? h("p", {class: "muted", text: "Governance gaps: " + p.governance_gaps.join("; ")}) : null,
-          h("p", {class: "muted", text: d.execution || (missions && missions.execution) || ""}));
+          ...startControls(d, ts),
+          h("p", {class: "muted", text: d.state === "planned" || d.state === "active" ? (d.execution || "") : (d.execution || (missions && missions.execution) || "")})].filter((x) => x != null));
         detail.scrollIntoView({behavior: reduced() ? "auto" : "smooth", block: "nearest"});
       }
       repo.addEventListener("change", () => { plan.disabled = !(missions && missions.app === "configured" && repo.value); });
@@ -981,7 +1047,7 @@
         const goal = text.value.trim();
         if (!repository || !goal) return;
         plan.disabled = true; status.textContent = "Reading " + repository + " and planning…";
-        try { const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text: goal}); status.textContent = "Planned."; text.value = ""; show(Object.assign({text: goal}, d)); await load(); }
+        try { const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text: goal}); status.textContent = "Planned. Check the estimate, then press Go."; text.value = ""; show(Object.assign({text: goal, state: d.state}, d)); await load(); }
         catch (err) { status.textContent = "Not planned: " + err.message; }
         finally { plan.disabled = false; }
       });
@@ -995,6 +1061,90 @@
       return {update: () => {}};
     },
   };
+
+  // ---- Projects (approved screens, 17 Dec 2026): every connected repository and how the agents work there
+  PAGES.projects = {
+    title: "Projects", sub: "Repositories the agents may work on. Only you add one; each stays isolated.",
+    mount(root) {
+      const list = h("div", {class: "pj-list"}), say = h("p", {class: "muted", role: "status"});
+      const tour = h("button", {type: "button", class: "btn", text: "Replay the tour"});
+      tour.addEventListener("click", () => showTour(true));
+      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "primary", href: "#/missions", text: "Connect a repository"}), tour), say, list,
+        h("p", {class: "muted", text: "Fixed, not settings: production merges are always a person’s; the branch must be protected with required checks; no AI ever makes a payment. AI runs on Ledger’s Lab’s own account for now."}));
+      async function load() {
+        let d;
+        try { d = await api("/api/jarvis/projects", undefined, {soft: true}); }
+        catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
+        const ps = d.projects || [];
+        say.textContent = ps.length ? "" : "No connected repository yet. Connect one from Missions.";
+        list.replaceChildren(...ps.map(card));
+      }
+      function card(p) {
+        const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
+        const branch = h("input", {value: s.base_branch || "", placeholder: "from the repository’s own rules", maxlength: "100"});
+        const budget = h("input", {type: "number", min: "1", max: "1000", step: "1", value: s.weekly_usd == null ? "" : s.weekly_usd, placeholder: "not set"});
+        const testCmd = h("input", {value: s.test_command || "", placeholder: "e.g. npm test (empty: the repository’s CI decides)", maxlength: "300"});
+        const box = (k, label) => { const c = h("input", {type: "checkbox", checked: !!s[k]}); c.dataset.k = k; return [c, h("label", {}, c, " " + label)]; };
+        const [on, onL] = box("enabled", "Agents may work here"), [pause, pauseL] = box("paused", "Paused"), [prop, propL] = box("propose_tasks", "Agents may propose tasks (you approve each)");
+        const save = h("button", {type: "button", class: "primary", text: "Save"});
+        save.addEventListener("click", async () => {
+          save.disabled = true; msg.textContent = "Saving…";
+          const settings = {base_branch: branch.value.trim() || null, test_command: testCmd.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
+          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); msg.textContent = "Saved."; await load(); }
+          catch (err) { msg.textContent = "Not saved: " + err.message; }
+          finally { save.disabled = false; }
+        });
+        const state = p.start_blocked ? h("span", {class: "pill warn", text: "Not ready"}) : p.active ? h("span", {class: "pill good", text: "Running"}) : h("span", {class: "pill", text: "Ready"});
+        const needs = p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null;
+        const act = async (path, label, btn) => {
+          btn.disabled = true; msg.textContent = label + "…";
+          try { const r = await api(path, {installation: p.installation, repository: p.repository}); msg.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed. ${plural(r.missions_stopped || 0, "mission")} stopped.`; await load(); }
+          catch (err) { msg.textContent = err.message; btn.disabled = false; }
+        };
+        const suggest = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
+        suggest.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggest));
+        const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
+        let armed = false;   // two presses, no browser dialog
+        remove.addEventListener("click", () => {
+          if (!armed) { armed = true; remove.textContent = "Press again to remove"; msg.textContent = "This switches the project off and stops its missions."; return; }
+          act("/api/jarvis/projects/remove", "Removing", remove);
+        });
+        return h("section", {class: "glass panel pj"}, h("header", {}, h("h2", {text: p.repository + " "}), state, needs),
+          p.start_blocked ? h("p", {class: "muted", text: p.start_blocked}) : null,
+          h("p", {class: "muted", text: plural(p.missions, "mission") + (p.active ? " · " + p.active + " running" : "") + " · spent this week: " + (p.spent_week_usd == null ? "not reported yet" : "$" + Number(p.spent_week_usd).toFixed(2)) + " · connected through " + p.account}),
+          h("div", {class: "grid-2"}, h("label", {class: "ms-field"}, "Branch agents open pull requests against", branch), h("label", {class: "ms-field"}, "Weekly budget, USD", budget)),
+          h("label", {class: "ms-field"}, "Test command", testCmd),
+          h("div", {class: "btn-row"}, onL, pauseL, propL),
+          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggest : null, remove, msg),
+          h("p", {class: "muted"}, "Removing switches the project off and stops its missions. To take away GitHub access, ", h("a", {href: "https://github.com/settings/installations", target: "_blank", rel: "noopener", text: "uninstall the App on GitHub"}), "."));
+      }
+      load();
+      return {update: () => {}};
+    },
+  };
+
+  // ---- First-visit tour (approved screens, 17 Dec 2026)
+  const TOUR = [
+    ["Connect your first repository", "Open Missions and press Connect a repository. Choose which repositories the agents may work on; they can’t see any others."],
+    ["Set up the project", "On Projects, switch it on and set its weekly budget and branch. Work stops cleanly at the budget."],
+    ["Give a mission", "On Missions, describe the outcome. JARVIS reads the repository and plans tasks with a cost cap for each. Choose the tasks, then press Go."],
+    ["Watch it, stop it", "Each task is built, reviewed by a different AI, red-teamed and tested. Stop mission halts one mission; Emergency stop, at the top, halts every agent."],
+    ["You merge", "Finished work arrives as a pull request. Nothing reaches production until you merge it. No AI ever makes a payment."],
+  ];
+  function showTour(force) {
+    try { if (!force && localStorage.getItem("jarvis.tour.done")) return; } catch (e) { if (!force) return; }
+    let i = 0;
+    const title = h("h2", {}), body = h("p", {}), step = h("p", {class: "muted"});
+    const next = h("button", {type: "button", class: "primary"}), skip = h("button", {type: "button", class: "btn", text: "Skip the tour"});
+    const box = h("div", {class: "tour", role: "dialog", "aria-modal": "true", "aria-label": "Welcome tour"},
+      h("div", {class: "tour-card glass"}, step, title, body, h("div", {class: "btn-row"}, next, skip)));
+    const done = () => { try { localStorage.setItem("jarvis.tour.done", "1"); } catch (e) { /* storage off: fine */ } box.remove(); };
+    const draw = () => { step.textContent = `Welcome to JARVIS · step ${i + 1} of ${TOUR.length}`; title.textContent = TOUR[i][0]; body.textContent = TOUR[i][1]; next.textContent = i === TOUR.length - 1 ? "Finish" : "Next"; next.focus(); };
+    next.addEventListener("click", () => { if (++i >= TOUR.length) done(); else draw(); });
+    skip.addEventListener("click", done);
+    box.addEventListener("keydown", (e) => { if (e.key === "Escape") done(); });
+    document.body.append(box); draw();
+  }
 
   // ---- Map
   let agentFilter = null, showDone = false;
@@ -1722,6 +1872,7 @@
   window.addEventListener("unhandledrejection", (e) => say("jarvis", "Something in this page failed: " + ((e.reason && e.reason.message) || e.reason || "unknown error") + ".", {err: true}));
   orb();
   mount();
+  setTimeout(() => showTour(false), 600);
   setInterval(renderChrome, 10000);
   (async () => {
     await refresh();

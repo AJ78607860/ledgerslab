@@ -468,7 +468,7 @@ def test_mission_planned_only_for_authorised_repository(tmp_path):
         m.plan(7, "acme/other", "clear the backlog", "op")      # not authorised by the customer
     out = m.plan(None, "acme/app", "clear the backlog", "op")
     assert out["installation"] == 7 and out["plan"]["tasks"][0]["ref"] == 12
-    assert "does not yet run missions" in out["execution"]
+    assert "a person always merges" in out["execution"]
     assert m.app.tokens == ["acme/app"]
     s = m.status()
     assert s["tenants"][0]["repositories"] == ["acme/app"] and s["missions"][0]["id"] == out["mission"]

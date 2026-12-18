@@ -83,6 +83,17 @@ def verify_github_gates(gh, project, per_run_approval: bool = True) -> None:
     """The human merge gate is always required. Per-run environment approval is
     required for the manual pilot only: autonomous runs replace it with the
     single switch, the provider's spending cap and the stop controls."""
+    verify_branch_rules(gh, project)
+    if per_run_approval:
+        verify_environment_approval(gh, PILOT_ENVIRONMENT)
+    else:
+        verify_unattended_environment(gh, PILOT_ENVIRONMENT, project.base_branch)
+
+
+def verify_branch_rules(gh, project) -> None:
+    """The base branch requires a person's approval of the latest push, stale
+    approvals dismissed, and the project's checks from GitHub Actions, with no
+    bypass. Used for Ledger's Lab and for every mission repository."""
     branch = quote(project.base_branch, safe="")
     rules = gh.get(f"{gh.base}/rules/branches/{branch}")
     review_rules = [rule for rule in rules if rule["type"] == "pull_request"]
@@ -109,8 +120,3 @@ def verify_github_gates(gh, project, per_run_approval: bool = True) -> None:
         # Maintainers verify the full list when provisioning branch protection.
         if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
             raise AppAuthError("required ruleset declares bypass actors")
-
-    if per_run_approval:
-        verify_environment_approval(gh, PILOT_ENVIRONMENT)
-    else:
-        verify_unattended_environment(gh, PILOT_ENVIRONMENT, project.base_branch)

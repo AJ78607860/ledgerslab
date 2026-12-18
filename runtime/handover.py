@@ -89,13 +89,19 @@ class Journal:
         marker = f"<!-- ll-pilot-v1 {encoded} {self._mac(payload)} -->"
         self.gh.write("POST", self.path, {"body": marker})
 
-    def read(self) -> list[dict]:
+    def read(self, since: float | None = None, timed: bool = False) -> list:
+        """Verified records, oldest first. ``since`` (a Unix time) keeps only
+        those posted at or after it; ``timed`` returns ``(record, posted_at)``
+        pairs. Both are for spend over a window, never for replay."""
         records = []
         for page in range(1, 11):
             comments = self.gh.get(f"{self.gh.base}{self.path}?per_page=100&page={page}")
             for comment in comments:
                 if (comment.get("user") or {}).get("login") != self.login:
                     continue
+                if since is not None and _posted(comment) < since:
+                    continue
+                at = _posted(comment)
                 body = comment.get("body") or ""
                 match = ENVELOPE.fullmatch(body)
                 if not match:
@@ -111,10 +117,19 @@ class Journal:
                 if (any(data.get(key) != value for key, value in self.context.items())
                         or data.get("lane") != self.lane):
                     continue
-                records.append(data)
+                records.append((data, at) if timed else data)
             if len(comments) < 100:
                 return records
         raise AppAuthError("pilot journal exceeds safe pagination limit")
+
+
+def _posted(comment: dict) -> float:
+    """A comment's creation time; unreadable counts as now (never excluded)."""
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(comment["created_at"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return float("inf")
 
 
 def _usd(event: dict) -> float:
