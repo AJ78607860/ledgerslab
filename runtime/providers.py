@@ -41,6 +41,13 @@ class ProviderError(Exception):
     """A provider call failed. Messages never contain credentials."""
 
 
+# Statuses that mean "nothing was produced, try again shortly": rate limits,
+# gateway errors and overload. A provider does not bill these, so a retry
+# cannot double-charge. Timeouts are NOT retried: the request may have run.
+RETRYABLE = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
+RETRY_DELAYS = (2.0, 8.0)  # seconds before the second and third attempts
+
+
 @dataclass(frozen=True)
 class Completion:
     provider: str
@@ -77,12 +84,15 @@ class Provider:
     key_env = ""
 
     def __init__(self, model: str, budget: Budget, api_key: str | None = None,
-                 transport: Transport = urllib_transport, timeout: float = 120.0):
+                 transport: Transport = urllib_transport, timeout: float = 120.0,
+                 *, sleep: Callable[[float], None] = time.sleep):
         self.model = model
         self.budget = budget
         self._key = api_key if api_key is not None else os.environ.get(self.key_env, "")
         self.transport = transport
         self.timeout = timeout
+        self.sleep = sleep
+        self.retries = 0  # transient failures retried by this provider
 
     def __repr__(self):  # never include the key
         return f"{type(self).__name__}(model={self.model!r})"
@@ -96,8 +106,23 @@ class Provider:
         url = f"https://{self.host}{path}"
         if urlsplit(url).hostname != self.host:
             raise ProviderError("refusing to send credentials to an unexpected host")
-        status, body = self.transport("POST", url, headers, json.dumps(payload).encode(),
-                                      self.timeout)
+        data = json.dumps(payload).encode()
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                status, body = self.transport("POST", url, headers, data, self.timeout)
+            except urllib.error.URLError as exc:
+                # Refused or unreachable before any reply: safe to retry.
+                # A timeout may have run the request, so it is raised as is.
+                if delay is None or isinstance(getattr(exc, "reason", None), TimeoutError):
+                    raise ProviderError(f"{self.name} unreachable") from None
+                status, body = 0, b""
+            if status not in RETRYABLE and status != 0 or delay is None:
+                break
+            self.retries += 1
+            log.warning("%s HTTP %s; retrying in %.0f s", self.name, status or "unreachable", delay)
+            self.sleep(delay)
+        if status == 0:
+            raise ProviderError(f"{self.name} unreachable")
         if status >= 400:
             kind = "error"
             try:
@@ -202,12 +227,28 @@ class OpenRouterProvider(OpenAIProvider):
         # "google/gemini-..." is a Google model even though routed via OpenRouter.
         return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
 
+    def fallback_models(self) -> list[str]:
+        """Same-vendor fallbacks from LEDGERSLAB_OPENROUTER_FALLBACK_MODELS.
+        Another vendor's model is dropped: a fallback must never change who
+        did the work, or the independence of the reviews would be lost."""
+        raw = os.environ.get("LEDGERSLAB_OPENROUTER_FALLBACK_MODELS", "")
+        out = []
+        for m in (x.strip() for x in raw.split(",")):
+            if (m and m != self.model and m not in out and "/" in m
+                    and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,200}", m)
+                    and m.split("/", 1)[0] == self.vendor):
+                out.append(m)
+        return out[:2]  # OpenRouter accepts at most three models in all
+
     def _request(self, system, messages, max_tokens):
+        payload = {"model": self.model, "max_tokens": max_tokens,
+                   "messages": [{"role": "system", "content": system}, *messages]}
+        fallbacks = self.fallback_models()
+        if fallbacks:
+            payload["models"] = [self.model, *fallbacks]
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
-                           "Content-Type": "application/json"},
-                          {"model": self.model, "max_tokens": max_tokens,
-                           "messages": [{"role": "system", "content": system}, *messages]})
+                           "Content-Type": "application/json"}, payload)
 
 
 class AnthropicProvider(Provider):
