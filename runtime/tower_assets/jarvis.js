@@ -77,7 +77,25 @@
   let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
   let project = sessionStorage.getItem("jarvis.project") || "";
   const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
-  const savePrefs = () => localStorage.setItem("jarvis.prefs", JSON.stringify(prefs));
+  const savePrefs = () => { try { localStorage.setItem("jarvis.prefs", JSON.stringify(prefs)); } catch (_) { /* private mode */ } };
+  // Laptop windows: keep the approved layout whole (menu with labels, page,
+  // JARVIS panel) and scale it to fit, as the approved prototype does,
+  // instead of folding the menu and hiding the panel. Phones keep their own layout.
+  // The window's own width (outerWidth) decides, so a reader who zooms the
+  // browser in keeps that zoom; the scale never goes below 0.75 so text and
+  // targets stay readable, and narrower windows use the compact columns.
+  function fitZoom() {
+    const w = Math.min(window.outerWidth || window.innerWidth, window.innerWidth * (window.devicePixelRatio || 1));
+    const z = w >= 1360 || window.innerWidth <= 760 ? 1 : Math.max(0.75, w / 1360);
+    document.documentElement.style.zoom = z === 1 ? "" : String(z);
+    // Unscaled but narrow (the reader zoomed the browser in): fold the panel away.
+    document.body && document.body.classList.toggle("folded", z === 1 && window.innerWidth > 760 && window.innerWidth < 1100);
+    document.body && document.body.classList.toggle("compact", window.innerWidth / z < 1300);
+  }
+  const pageZoom = () => parseFloat(document.documentElement.style.zoom) || 1;
+  fitZoom(); window.addEventListener("resize", fitZoom);
+  function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
+  applyTheme();
   const events = []; let lastSeq = 0;
 
   const inProject = (x) => !project || x.project === project || (x.projects || []).includes(project);
@@ -139,6 +157,12 @@
   const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
   const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
   const peerOf = (id) => (id || "").replace(/^agent:/, "");
+  // Each AI company has a soft colour and a friendly name across JARVIS.
+  const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"]};
+  const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
+  const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
+  const vendorColour = (v) => (VENDOR[v] || [null, "var(--indigo)"])[1];
+  function vav(v, size) { const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
   const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
     : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
@@ -162,6 +186,13 @@
 
   // ------------------------------------------------------------------ chrome
   function renderChrome() {
+    // Who is signed in, from the state (nothing personal is written in the page).
+    const who = document.querySelector(".nav-who");
+    if (who) {
+      const name = state && state.operator ? (state.operator_name || "Administrator") : null;
+      who.hidden = !name;
+      if (name) { $("who-name").textContent = state.operator_name ? `${state.operator_name} · administrator` : "Administrator"; $("who-av").textContent = name.split(/\s+/).map((x) => x[0]).join("").slice(0, 2).toUpperCase(); }
+    }
     const f = $("freshness");
     f.classList.remove("live", "stale", "down");
     if (!state) { f.textContent = stateError ? "Unavailable · cannot reach JARVIS" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
@@ -201,6 +232,17 @@
   }
   const go = (hash) => { if (location.hash === hash) mount(); else location.hash = hash; };
 
+  // Fewer places in the menu: related pages share one place, with tabs.
+  const WITH_PANEL = new Set(["dashboard", "needs-you", "missions"]);
+  const TAB_GROUPS = [
+    [["needs-you", "Needs you"], ["command", "Conversation"]],
+    [["deploy", "Live map"], ["map", "Agent map"]],
+    [["tasks", "Tasks"], ["prs", "Pull requests"], ["runs", "Runs"], ["journal", "Journal"], ["replay", "History and replay"]],
+    [["projects", "Projects"], ["missions", "Missions"]],
+    [["ledger", "Spend"], ["performance", "Performance"]],
+    [["learning", "Learning"], ["memory", "Collective memory"]],
+    [["settings", "Settings"], ["controls", "Controls"]],
+  ];
   let current = null;
   function mount(focus) {
     const r = route();
@@ -213,6 +255,11 @@
     view.scrollTop = 0;
     const root = h("div", {class: "page"});
     view.append(root);
+    // As drawn on the approved boards: the JARVIS panel sits beside Home,
+    // Needs you, the conversation and a running mission; other pages use the full
+    // width, with "Talk to JARVIS" to open the panel over them.
+    document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
+    document.body.classList.toggle("on-conversation", r.name === "command");   // it has its own box to type in
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
       // On narrower windows the menu shows icons only: keep each name as a
       // hover tooltip and a screen-reader label so the icons stay readable.
@@ -223,8 +270,11 @@
       if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
     });
     $("page-title").textContent = typeof page.title === "function" ? page.title(r) : page.title;
-    $("page-sub").textContent = page.sub || "";
+    $("page-sub").textContent = (page.subFor && page.subFor(r)) || page.sub || "";
     document.title = $("page-title").textContent + " · JARVIS";
+    const group = TAB_GROUPS.find((g) => g.some(([n]) => n === r.name));
+    if (group && !r.parts[1]) root.append(h("nav", {class: "chips tabs-row", "aria-label": "Sections"}, group.map(([n, label]) =>
+      h("a", {class: "chip" + (n === r.name ? " on" : ""), href: link(n), "aria-current": n === r.name ? "page" : null, text: label}))));
     current = page.mount(root, r) || {};
     if (current.update) current.update();
     closeNav();
@@ -340,44 +390,206 @@
   const PAGES = {};
 
   // ---- Dashboard
+  // ---- Home: what needs you, what's running (step by step), what just happened
+  const STEP_NAMES = ["Build", "Review", "Red team", "Final check", "Your merge"];
+  const STAGE_STEP = {"ready": 0, "review:1": 1, "redteam": 2, "review:2": 3};
+  function stepIndex(t) {
+    if (t.prs.some((p) => p.state === "merged") || t.status === "merged") return 5;
+    const ph = t.phase || {}; let i = STAGE_STEP[ph.stage];
+    if (i == null) return t.prs.length ? 1 : 0;
+    if (ph.state === "passed" || ph.state === "verified") i += 1;
+    return Math.min(i, 4);
+  }
+  function steps(t) {
+    const cur = stepIndex(t);
+    return h("div", {class: "steps", "aria-label": `Step ${Math.min(cur + 1, 5)} of 5: ${STEP_NAMES[Math.min(cur, 4)]}`},
+      STEP_NAMES.map((n, i) => h("span", {class: i < cur ? "done" : i === cur ? "now" : "", text: (i < cur ? "✓ " : "") + n})));
+  }
+  function needCard(t) {
+    const pr = t.prs.find((p) => p.state === "open");
+    const lvl = t.attention.level === "critical" ? "bad" : t.status === "awaiting approval" ? "good" : "warn";
+    return h("article", {class: "glass need-card"},
+      h("div", {class: "btn-row"}, badge(t.status === "awaiting approval" ? "Ready to merge" : "Your call", lvl), h("span", {class: "muted", text: `${t.project} · #${t.number}`})),
+      h("p", {}, h("b", {text: t.title}), h("br"), h("span", {class: "muted", text: t.attention.reason})),
+      h("div", {class: "btn-row"}, pr && t.status === "awaiting approval" ? h("a", {class: "btn go", href: pr.url, target: "_blank", rel: "noopener noreferrer", text: "Review on GitHub ↗"}) : null,
+        h("a", {class: "btn", href: taskHref(t), text: "Open"})));
+  }
+  function runRow(t) {
+    const v = vendorOf({peer: (t.phase || {}).peer});
+    return h("a", {class: "run-row", href: taskHref(t)},
+      h("div", {}, h("b", {}, h("span", {class: "mono", text: "#" + t.number + " "}), t.title),
+        h("div", {class: "muted", text: `${t.project}${v ? " · " + vendorName(v) + " " + (FN[(t.phase || {}).function] || "working").toLowerCase() : ""}`})),
+      steps(t), h("span", {class: "muted", text: ago((t.phase || {}).since)}));
+  }
+  const VERB = {"stage.started": "STARTED", "stage.passed": "PASSED", "stage.rejected": "REJECTED", "stage.failed": "FAILED", "pr.merged": "MERGED", "job.started": "RUN", "job.completed": "RUN DONE"};
+  function feedRow(e) {
+    const v = vendorOf({peer: peerOf(e.agent)}), target = eventHref(e);
+    const verb = VERB[e.kind] || e.kind.split(".").pop().toUpperCase();
+    const col = e.kind === "pr.merged" || e.kind === "stage.passed" ? "var(--good)" : e.kind === "stage.rejected" || e.kind === "stage.failed" ? "var(--warn)" : "var(--indigo)";
+    const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
+    const inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
+      h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+    return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
+  }
   PAGES.dashboard = {
-    title: "Dashboard", sub: "The workforce at a glance",
+    title() { const hr = new Date().getHours(); const name = state && state.operator_name; return (hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening") + (name ? ", " + name : ""); },
+    sub: "",
     mount(root) {
-      const kpis = h("div", {class: "kpis", "aria-label": "Key figures; each opens its records"});
-      const needs = h("ul", {class: "items"}), live = h("ul", {class: "items"}), sigs = h("ul", {class: "items"});
-      const feed = h("ol", {class: "feed", id: "dash-feed"});
-      const slot = h("div", {class: "map-slot"});
-      const needsPanel = panel("Needs you", {more: ["Open Needs you", link("needs-you")]}, needs);
-      const sigPanel = panel("Signals", {note: "noticed by JARVIS", more: ["All signals", link("needs-you", {tab: "signals"})]}, sigs);
-      const feedPanel = panel("Event stream", {more: ["Replay", link("replay")]}, feed);
-      root.append(kpis, h("div", {class: "grid-dash"},
-        h("div", {class: "stack"}, panel("Live map", {more: ["Open full map", link("map")]}, slot), feedPanel),
-        h("div", {class: "stack"}, needsPanel, panel("Live now", {more: ["All agents", link("agents")]}, live), sigPanel)));
-      slot.append($("map-shell")); setTimeout(() => map.fit(), 400);
+      const needs = h("div", {class: "need-cards"}), run = h("div", {}), feed = h("div", {id: "dash-feed"});
+      const runCount = h("span", {class: "pill c", hidden: true});
+      const runPanel = panel("Running now", {more: ["All work", link("tasks")]}, run);
+      runPanel.querySelector("h2").after(runCount);
+      const feedPanel = panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed);
+      root.append(
+        h("section", {class: "stack", "aria-label": "Needs you"}, h("header", {class: "btn-row"}, h("h2", {text: "Needs you"}), h("span", {class: "muted", text: "Nothing moves until you decide"}), h("span", {class: "spacer"}), h("a", {href: link("needs-you"), text: "Open Needs you"})), needs),
+        runPanel, feedPanel);
       loadControl().then(() => current && current.update && current.update());
       return {
         update() {
-          if (!needState(kpis)) return;
-          renderKpis(kpis);
+          if (!needState(needs)) return;
           const att = tasks().filter(needsYou);
-          needs.replaceChildren(...(att.length ? att.slice(0, 5).map(attentionItem) : [h("li", {class: "empty", text: "Nothing needs you right now."})]));
-          if (att.length > 5) needs.append(h("li", {}, h("a", {href: link("needs-you"), text: `${att.length - 5} more…`})));
-          const busy = agents().filter((a) => a.availability === "working" && a.current);
-          live.replaceChildren(...(busy.length ? busy.map(liveItem) : [h("li", {class: "empty", text: "No agent is mid-stage right now."})]));
-          const signals = (state.signals || []).filter((x) => !project || !x.project || x.project === project);
-          sigs.replaceChildren(...(signals.length ? signals.slice(0, 4).map(signalItem) : [h("li", {class: "empty", text: "No stalls, failed runs or repeated rejections noticed."})]));
-          feedPanel.querySelector("header .muted")?.remove();
-          feedPanel.querySelector("header").insertBefore(h("span", {class: "muted", text: `${lastSeq} recorded`}), feedPanel.querySelector("header a"));
+          needs.replaceChildren(...(att.length ? att.slice(0, 3).map(needCard) : [h("div", {class: "glass need-card"}, h("p", {class: "muted", text: "Nothing needs you right now."}))]));
+          if (att.length > 3) needs.append(h("a", {class: "glass need-card more", href: link("needs-you"), text: `${att.length - 3} more in Needs you`}));
+          const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
+          run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
           if (!feed.children.length) {
-            const shown = events.filter((e) => !project || !e.project || e.project === project).slice(-60).reverse();
-            feed.replaceChildren(...(shown.length ? shown.map((e) => feedItem(e, false)) : [h("li", {}, h("span", {text: "No events recorded yet."}))]));
+            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
+            feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
-          renderMap();
+          const nNeed = att.length, nRun = busy.length;
+          runCount.hidden = !nRun; runCount.textContent = `${nRun} task${nRun === 1 ? "" : "s"}`;
+          const led = control && control.ledger, wk = led && led.status === "connected" ? led.windows.week : null;
+          const lim = led && (led.budgets || []).find((b) => b.window === "week");
+          $("page-title").textContent = PAGES.dashboard.title();
+          $("page-sub").textContent = [nNeed ? `${nNeed} thing${nNeed === 1 ? "" : "s"} need${nNeed === 1 ? "s" : ""} you` : "Nothing needs you",
+            `${nRun} task${nRun === 1 ? "" : "s"} running`,
+            wk ? `${usd(wk.committed_usd)}${lim ? " of " + usd(lim.limit_usd) : ""} spent this week` : "spend unknown"].join(" · ");
         },
-        onEvent(e) { const f = $("dash-feed"); if (f) { f.querySelector("li > span:only-child")?.parentElement?.remove(); f.prepend(feedItem(e, true)); while (f.children.length > 80) f.lastChild.remove(); } },
+        onEvent(e) { const f = $("dash-feed"); if (f && VERB[e.kind]) { f.querySelector("p.muted")?.remove(); f.prepend(feedRow(e)); while (f.children.length > 8) f.lastChild.remove(); } },
       };
     },
   };
+
+  // ---- Deploy: the live map. Agents float beside their work; drag or tap
+  // one onto a task or pull request to send it there (JARVIS asks you to
+  // confirm). A model can't be sent to review its own work.
+  const FIT = (v) => { const a = agents().filter((x) => vendorOf(x) === v); const p = a.reduce((s, x) => s + (x.completed || 0), 0), r = a.reduce((s, x) => s + (x.rejected || 0), 0); return p + r >= 5 ? Math.round(100 * p / (p + r)) : null; };
+  function builtBy(t) { const b = (t.journal || []).find((r) => r.stage === "ready" && r.action === "start"); return b ? vendorOf({peer: b.peer}) : null; }
+  PAGES.deploy = {
+    title: "Deploy", sub: "Your agents and their work, live. Drag or tap an agent onto a task or pull request to send it there.",
+    mount(root) {
+      const box = h("div", {class: "lmap", "aria-label": "Live map of agents and work"});
+      const nodes = h("div"), ags = h("div"), beam = h("div", {class: "lbeam", hidden: true}), bar = h("div", {class: "lbar", role: "region", "aria-label": "JARVIS suggests"});
+      const est = h("div", {class: "lest", role: "tooltip", hidden: true});
+      box.append(h("div", {class: "core", "aria-hidden": "true"}), nodes, ags, beam, bar);
+      root.append(box); document.body.append(est);
+      let picked = null, drag = null, dragged = false, declined = false, layout = {};
+      const W = () => box.clientWidth, H = () => box.clientHeight;
+      // Only real agent work (labelled agent-task): settings issues such as Missions never appear.
+      const work = () => tasks().filter((t) => isOpen(t) && t.agent_task).sort((a, b) => (needsYou(b) - needsYou(a)) || (((b.phase || {}).since || 0) - ((a.phase || {}).since || 0))).slice(0, 8);
+      const ring = [[.62, .16], [.22, .22], [.78, .46], [.14, .52], [.64, .7], [.36, .74], [.86, .2], [.5, .86]];
+      const team = () => Object.keys(VENDOR).map((v) => { const a = agents().filter((x) => vendorOf(x) === v); const busy = a.find((x) => x.availability === "working" && x.current);
+        return {v, busy, at: busy ? (tasks().find((t) => t.number === busy.current.number && t.project === busy.current.project) || null) : null}; }).filter((x) => agents().some((a) => vendorOf(a) === x.v));
+      const blocked = (t, v) => !t || !v ? null
+        : t.project !== "Ledger’s Lab" ? "Agents can be sent to Ledger’s Lab work only, for now"
+        : t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
+      const label = (t) => (t.prs.length ? "PR" : "TASK") + " #" + t.number;
+      function send(v, t) {
+        const why = blocked(t, v);
+        if (why) { say("jarvis", why + ". A different model has to check it."); return; }
+        picked = null; draw();
+        ask(`send ${vendorName(v)} to #${t.number}`);
+      }
+      function suggestion(list, tm) {
+        const free = tm.filter((x) => !x.busy);
+        if (!free.length) return null;
+        const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:")) && x.project === "Ledger’s Lab");
+        if (!t) return null;
+        // Suggest only on evidence: an agent with a measured record.
+        const best = free.filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
+        return best ? {v: best.v, t} : null;
+      }
+      let drawn = "";
+      function refocus(sel) { if (sel) { const el = box.querySelector(sel); if (el) el.focus({preventScroll: true}); } }
+      function draw(force) {
+        const was = document.activeElement && box.contains(document.activeElement) ? (document.activeElement.dataset.v ? `[data-v="${document.activeElement.dataset.v}"]` : document.activeElement.dataset.id ? `[data-id="${CSS.escape(document.activeElement.dataset.id)}"]` : null) : null;
+        drawNow(force); refocus(was);
+      }
+      function drawNow(force) {
+        if (!needState(nodes)) return;
+        const list = work(), tm = team();
+        // Redraw only when something changed, so nothing jumps under your pointer.
+        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.length, t.labels]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
+        if (sig === drawn && force !== true) return;
+        drawn = sig;
+        layout = {};
+        if (!list.length) { nodes.replaceChildren(h("p", {class: "lmap-empty", text: "No agent work is ready. An issue appears here once it is labelled agent-task."})); }
+        else nodes.replaceChildren(...list.map((t, i) => {
+          const [fx, fy] = ring[i % ring.length], x = fx * W(), y = fy * H(); layout[t.id] = [x, y];
+          const why = blocked(t, picked), hot = picked && !why;
+          const b = h("button", {type: "button", class: `lnode ${t.prs.length ? "pr" : ""} ${hot ? "hot" : ""} ${why ? "no" : ""}`, "aria-label": `${label(t)}, ${t.title}`, dataset: {id: t.id}},
+            h("span", {class: "k", text: label(t)}), h("span", {class: "t", text: t.title}), h("span", {class: "p", text: t.project}), h("span", {class: "why", text: why || ""}));
+          b.style.left = x - 98 + "px"; b.style.top = y - 40 + "px"; b.style.animationDelay = -i * 1.1 + "s";
+          b.addEventListener("click", () => { if (dragged) return; if (picked) send(picked, t); else go(taskHref(t)); });
+          b.addEventListener("pointerenter", (e) => showEst(t, e)); b.addEventListener("pointerleave", () => { est.hidden = true; });
+          return b;
+        }));
+        ags.replaceChildren(...tm.map((a, i) => {
+          const free = [[.42, .4], [.58, .58], [.4, .62], [.6, .36]][i % 4];
+          const pos = a.at && layout[a.at.id] ? [layout[a.at.id][0] - 130, layout[a.at.id][1] - 14] : [W() * free[0] - (free[0] < .5 ? 90 : -90), H() * free[1]];
+          const b = h("button", {type: "button", class: "lagent", "aria-pressed": picked === a.v ? "true" : "false", "aria-label": `${vendorName(a.v)}, ${a.busy ? "working on #" + a.busy.current.number : "free"}. Drag or tap to send it to work.`, dataset: {v: a.v}},
+            h("span", {class: "o", text: vendorName(a.v)[0]}), h("span", {class: "n", text: vendorName(a.v)}), h("span", {class: "s", text: a.busy ? `${FN[a.busy.current.function] || "Working"} #${a.busy.current.number}` : "Free"}));
+          b.style.setProperty("--c", vendorColour(a.v)); b.style.left = pos[0] + "px"; b.style.top = pos[1] + "px";
+          b.addEventListener("click", () => { if (dragged) return; picked = picked === a.v ? null : a.v; draw(); });
+          b.addEventListener("pointerdown", (e) => { drag = {el: b, v: a.v, sx: e.clientX, sy: e.clientY, ox: pos[0], oy: pos[1]}; dragged = false; b.setPointerCapture(e.pointerId); });
+          return b;
+        }));
+        const sug = !declined && suggestion(list, tm);
+        if (picked) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), `Tap a task or pull request for ${vendorName(picked)}, or drop it there. Anything it can’t take is greyed out with the reason.`), h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => { picked = null; draw(); }}}));
+        else if (sug) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS SUGGESTS"}), `${vendorName(sug.v)} is free and has the best record for #${sug.t.number} ${sug.t.title}: ${FIT(sug.v)}% of its work passes review first time. Shall I send it?`),
+          h("button", {class: "primary", type: "button", text: `Yes, send ${vendorName(sug.v)}`, on: {click: () => send(sug.v, sug.t)}}), h("button", {class: "btn", type: "button", text: "I’ll choose", on: {click: () => { declined = true; draw(); }}}));
+        else bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), list.length ? "Drag an agent onto any task or pull request to change what it works on. I’ll suggest a move when one comes free." : "There’s no open work right now."));
+      }
+      function showEst(t, e) {
+        // Only measured figures: the stages run and each agent's record.
+        // The ledger does not yet record spend per task, so none is shown,
+        // and no cost or time is guessed.
+        const rated = team().filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
+        est.replaceChildren(h("b", {class: "muted", text: "#" + t.number + " · " + (t.phase && t.phase.stage ? t.phase.stage : "not started")}),
+          h("div", {class: "f"}, h("div", {}, h("span", {text: t.journal ? String(t.journal.filter((r) => r.action === "start").length) : "0"}), "stages run")),
+          rated ? h("div", {}, "Best record: ", h("b", {text: vendorName(rated.v)}), `, ${FIT(rated.v)}% pass review first time`) : h("div", {class: "muted", text: "Not enough history yet to say which agent fits best."}));
+        est.hidden = false; const z = pageZoom(); est.style.left = Math.min(e.clientX / z + 18, innerWidth / z - 246) + "px"; est.style.top = Math.min(e.clientY / z + 18, innerHeight / z - 140) + "px";
+      }
+      const move = (e) => {
+        if (!drag) return;
+        const z = pageZoom(), dx = (e.clientX - drag.sx) / z, dy = (e.clientY - drag.sy) / z;   // pointer is in screen pixels, the map in page pixels
+        if (!dragged && Math.hypot(dx, dy) < 6) return;
+        if (!dragged) { dragged = true; picked = drag.v; draw(); drag.el = ags.querySelector(`[data-v="${drag.v}"]`); if (!drag.el) { cancel(); return; } }
+        drag.el.classList.add("dragging"); drag.el.style.left = drag.ox + dx + "px"; drag.el.style.top = drag.oy + dy + "px";
+        const x1 = drag.ox, y1 = drag.oy + 27, x2 = drag.ox + dx, y2 = drag.oy + dy + 27;
+        beam.hidden = false; beam.style.left = x1 + "px"; beam.style.top = y1 + "px"; beam.style.width = Math.hypot(x2 - x1, y2 - y1) + "px"; beam.style.transform = `rotate(${Math.atan2(y2 - y1, x2 - x1)}rad)`;
+      };
+      const up = (e) => {
+        if (!drag) return; beam.hidden = true;
+        if (dragged) {
+          drag.el.style.visibility = "hidden"; const under = document.elementFromPoint(e.clientX, e.clientY); drag.el.style.visibility = "";
+          const nd = under && under.closest(".lnode"), t = nd && tasks().find((x) => x.id === nd.dataset.id);
+          if (t) send(drag.v, t); else { picked = null; draw(); }
+          setTimeout(() => { dragged = false; }, 0);
+        }
+        drag = null;
+      };
+      // Listen on the window: the dragged element may be redrawn mid-drag.
+      const cancel = () => { if (drag) { drag = null; dragged = false; beam.hidden = true; picked = null; draw(true); } };
+      window.addEventListener("pointermove", move); window.addEventListener("pointerup", up); window.addEventListener("pointercancel", cancel);
+      const onKey = (e) => { if (e.key === "Escape" && picked) { picked = null; draw(); } };
+      window.addEventListener("keydown", onKey);
+      const onResize = () => draw(); window.addEventListener("resize", onResize);
+      return {update: draw, leave() { window.removeEventListener("resize", onResize); window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", cancel); window.removeEventListener("keydown", onKey); est.remove(); }};
+    },
+  };
+
+
   function renderKpis(box) {
     const ts = tasks(), j = journal(), rs = runs();
     const ag = agents();
@@ -406,11 +618,11 @@
 
   // ---- Needs you
   PAGES["needs-you"] = {
-    title: "Needs you", sub: "Decisions that need a human, and alerts for your information",
+    title: "Needs you", sub: "Decisions wait for you; nothing moves until you choose. Alerts are for your information.",
     mount(root, r) {
       const tab = r.q.get("tab") || "decisions";
       const head = h("div", {class: "toolbar"}), body = h("div", {class: "stack"});
-      root.append(h("p", {class: "lede", text: "Decisions need your approval before work continues. Alerts are for information; nothing waits on them. Every action here asks you to confirm and is checked on GitHub."}), head, body);
+      root.append(head, body);
       return {
         update() {
           if (!needState(body)) return;
@@ -497,14 +709,17 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", sub: "Model peers identified by the runtime journal",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
     const f = r.q.get("f") || "all";
     const filters = {all: ["All", () => true], working: ["Working", (a) => a.availability === "working"], idle: ["Not working", (a) => a.availability !== "working"]};
     const head = h("div", {class: "toolbar"}), grid = h("div", {class: "agent-grid"});
-    root.append(h("p", {class: "lede", text: "Functions are allocated per task; nobody holds a permanent role. Open an agent for its assignment, evidence and controls."}), head, grid);
+    const board = h("div"), feed = h("div", {id: "agents-feed"});
+    root.append(head, grid, h("div", {class: "grid-2"},
+      panel("Leaderboard", {note: "all recorded work"}, board),
+      panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed)));
     return {
       update() {
         if (!needState(grid)) return;
@@ -512,18 +727,35 @@
         head.replaceChildren(filterChips("agents", filters, f, counts));
         const list = all.filter((filters[f] || filters.all)[1]);
         grid.replaceChildren(...(list.length ? list.map(agentCard) : [stateBox(f === "working" ? "No agent is mid-stage right now." : "No agents observed yet. Agents appear when the runtime journals their first stage.")]));
+        const ranked = [...all].sort((x, y) => (y.completed - x.completed) || (x.rejected - y.rejected));
+        board.replaceChildren(...(ranked.length ? ranked.map((x, i) => { const v = vendorOf(x), fit = v ? FIT(v) : null;
+          return h("a", {class: "lb-row", href: agentHref(x.peer)}, h("span", {class: "rank", text: String(i + 1)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : x.label}), h("small", {class: "muted", text: x.peer}),
+            h("span", {class: "spacer"}), h("span", {class: "muted", text: `${x.completed} passed`}), h("span", {class: "mono", text: fit == null ? "—" : fit + "%"})); }) : [h("p", {class: "muted", text: "No results yet."})]));
+        const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-6).reverse();
+        feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
       },
     };
   }
+  const COMPANY = {anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google"};
   function agentCard(a) {
+    // As drawn on the approved Agents board, keeping every fact the old card
+    // showed (model, recent results, link to the agent's page).
+    const v = vendorOf(a), fit = v ? FIT(v) : null;
     const bars = h("div", {class: "bars", "aria-hidden": "true"});
     a.history.filter((x) => x.action !== "start").slice(-24).forEach((x) => { const i = h("i", {class: x.action === "rejected" ? "rej" : "", title: `${x.action} ${x.function} #${x.task}`}); i.style.height = x.action === "rejected" ? "100%" : "70%"; bars.append(i); });
-    return h("a", {class: "glass agent-card " + a.availability, href: agentHref(a.peer)},
-      h("header", {}, h("div", {class: "avatar", text: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase()}),
-        h("div", {}, h("h3", {text: a.label}), badge(a.availability, a.availability === "working" ? "live" : ""))),
-      h("p", {text: a.current ? `${FN[a.current.function] || a.current.function} #${a.current.number} · ${a.current.title}` : `Last active ${ago(a.last_active)}`}),
-      h("p", {text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
-      bars, h("p", {text: `${a.completed} passed · ${a.rejected} rejected`}));
+    const stat = (k, val) => h("div", {class: "stat-box"}, h("span", {text: k}), h("b", {class: "mono", text: val}));
+    const card = h("article", {class: "glass agent-card " + a.availability},
+      h("header", {}, v ? vav(v, 48) : null,
+        h("div", {class: "who"}, h("h3", {}, h("a", {href: agentHref(a.peer), text: v ? vendorName(v) : a.label})), h("span", {class: "muted", text: v ? `${COMPANY[v]} · ${a.peer}` : a.peer})),
+        badge(a.availability === "working" ? (FN[(a.current || {}).function] || "Working") : "Ready", a.availability === "working" ? "live" : "")),
+      h("p", {class: "doing", text: a.current ? `#${a.current.number} · ${(FN[a.current.function] || a.current.function).toLowerCase()} · ${a.current.title}` : `Free to deploy · last active ${ago(a.last_active)}`}),
+      h("div", {class: "stat-row"}, stat("Passed", String(a.completed)), stat("Pass rate (vendor)", fit == null ? "—" : fit + "%"), stat("Rejected", String(a.rejected))),
+      bars,
+      h("p", {class: "model", text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
+      h("footer", {}, h("a", {class: "btn", href: agentHref(a.peer), text: "Open"}),
+        h("a", {class: a.availability === "working" ? "btn" : "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+    if (v) card.style.setProperty("--vc", vendorColour(v));
+    return card;
   }
   function agentDetail(root, peer) {
     const body = h("div", {class: "stack"});
@@ -544,8 +776,11 @@
         const retries = Object.values(touched).filter((x) => x.rejected || x.attempts.size > 1).sort((p, q) => q.last - p.last);
         const blocked = Object.values(touched).map((x) => state.tasks.find((t) => t.project === x.project && t.number === x.task)).filter((t) => t && isOpen(t) && t.blockers.length);
         body.replaceChildren(
-          h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
-            h("div", {}, h("h2", {text: a.label}), h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))))),
+          ((v) => { const head = h("div", {class: "glass panel agent-head"}, h("div", {class: "detail-head"}, v ? vav(v, 56) : h("div", {class: "avatar", text: (a.vendor || a.peer)[0].toUpperCase()}),
+            h("div", {class: "who"}, h("h2", {class: "detail-title", text: v ? vendorName(v) : a.label}), h("div", {class: "muted", text: `${v ? COMPANY[v] + " · " : ""}${a.peer}`}),
+              h("div", {class: "badges"}, badge(a.availability, a.availability === "working" ? "live" : ""), badge(a.function ? "function: " + a.function : "no function right now"))),
+            h("a", {class: "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+            if (v) head.style.setProperty("--vc", vendorColour(v)); return head; })(vendorOf(a)),
           h("div", {class: "grid-2"},
             panel("Current assignment", {}, cur ? dl([
               ["Task", h("a", {href: taskHrefN(cur.project, cur.number), text: `#${cur.number} ${cur.title}`})],
@@ -588,7 +823,7 @@
 
   // ---- Tasks
   PAGES.tasks = {
-    title: (r) => r.parts[1] ? "Task" : "Tasks", nav: "tasks", sub: "Every task JARVIS can see, with its stage and evidence",
+    title: (r) => r.parts[1] ? "Task" : "Work", nav: "tasks", sub: "Every task, pull request and run, with where it stands",
     mount(root, r) { return r.parts[1] ? taskDetail(root, Number(r.parts[1]), r.q.get("p")) : taskList(root, r); },
   };
   function taskList(root, r) {
@@ -597,12 +832,15 @@
     const agent = r.q.get("agent") || "";
     const head = h("div", {class: "toolbar"}), tools = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"});
     const tbody = h("tbody"), wrap = h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"},
-      h("thead", {}, h("tr", {}, ["Task", "Status", "Stage", "Agent", "Pull request", "Updated"].map((x) => h("th", {text: x})))), tbody));
+      h("thead", {}, h("tr", {}, ["Task", "Status", "Progress", "Agent", "Pull request", "Updated"].map((x) => h("th", {text: x})))), tbody));
     const agentSel = h("select", {"aria-label": "Agent", on: {change: (e) => go(link("tasks", {f, q, agent: e.target.value}))}}, h("option", {value: "", text: "Any agent"}));
     tools.append(searchBox("Search tasks by number, title, status or blocker…", q, (v) => { q = v; draw(); }), agentSel);
-    root.append(head, tools, count, wrap);
+    // The figures that used to sit on Home (moved here 18 Dec 2026, not removed).
+    const kpis = h("div", {class: "kpis compact", "aria-label": "Key figures; each opens its records"});
+    root.append(kpis, head, tools, count, wrap);
     function draw() {
       if (!needState(tbody)) return;
+      renderKpis(kpis);
       const all = tasks();
       const counts = Object.fromEntries(Object.entries(TASK_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
       head.replaceChildren(filterChips("tasks", TASK_FILTERS, f, counts, {agent}));
@@ -615,8 +853,8 @@
         const tr = h("tr", {},
           h("td", {class: "title-cell"}, h("a", {class: "rec", href: taskHref(t), text: `#${t.number} ${t.title}`}), h("div", {class: "muted", text: t.project + (t.blockers.length && f === "blocked" ? " · " + t.blockers.join("; ") : "")})),
           h("td", {"data-label": "Status"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : t.phase.state === "working" ? "live" : "")),
-          h("td", {"data-label": "Stage", text: t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state}),
-          h("td", {"data-label": "Agent"}, t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "—"),
+          h("td", {"data-label": "Stage", title: t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state}, steps(t)),
+          h("td", {"data-label": "Agent"}, t.phase.state === "working" && t.phase.peer ? ((v) => h("a", {class: "who-link", href: agentHref(t.phase.peer), title: t.phase.peer}, v ? vav(v, 22) : null, v ? vendorName(v) : t.phase.peer))(vendorOf({peer: t.phase.peer})) : "—"),
           h("td", {"data-label": "PR"}, t.prs[0] ? h("span", {}, ext("#" + t.prs[0].number, t.prs[0].url), " ", badge(t.prs[0].state)) : "—"),
           h("td", {"data-label": "Updated", text: t.updated_at ? ago(isoTs(t.updated_at)) : "unknown"}));
         rowLink(tr, taskHref(t));
@@ -654,7 +892,7 @@
         }
         body.replaceChildren(
           h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
-            h("div", {class: "muted", text: t.project}), h("h2", {text: `#${t.number} ${t.title}`}),
+            h("div", {class: "muted", text: `${t.project} · #${t.number}`}), h("h2", {class: "detail-title", text: t.title}), steps(t),
             h("div", {class: "badges"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : "live"),
               badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
               t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null))),
@@ -664,7 +902,7 @@
               ["Current agent", t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "none"],
               ["Since", t.phase.since ? `${stamp(t.phase.since)} (${ago(t.phase.since)})` : "—"],
               ["Correction rounds", t.phase.rounds], ["Rejections", t.phase.rejections],
-              ["Depends on", t.dependencies.length ? h("span", {}, t.dependencies.map((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
+              ["Depends on", t.dependencies.length ? h("span", {}, ...t.dependencies.flatMap((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
               ["Labels", t.labels.join(", ") || "none"],
               ["Run", t.job ? ext(t.job.name, t.job.url) : "no active run observed"],
               ["Created", t.created_at ? stamp(isoTs(t.created_at)) : "unknown"], ["Updated", t.updated_at ? stamp(isoTs(t.updated_at)) : "unknown"],
@@ -688,7 +926,7 @@
 
   // ---- Pull requests
   PAGES.prs = {
-    title: "Pull requests", sub: "Pull requests linked to tasks",
+    title: "Work", nav: "tasks", sub: "Pull requests linked to tasks",
     mount(root, r) {
       const f = PR_FILTERS[r.q.get("f")] ? r.q.get("f") : "open";
       let q = (r.q.get("q") || "").toLowerCase();
@@ -721,7 +959,7 @@
 
   // ---- Runs
   PAGES.runs = {
-    title: "Runs", sub: "GitHub Actions jobs for the autonomous workforce",
+    title: "Work", nav: "tasks", sub: "GitHub Actions jobs for the autonomous workforce",
     mount(root, r) {
       const f = RUN_FILTERS[r.q.get("f")] ? r.q.get("f") : "all";
       const w = r.q.get("w") === "24h" ? "24h" : "all";
@@ -737,7 +975,7 @@
         const unavailable = Object.entries(state.sources.actions || {}).filter(([, v]) => v !== "connected").map(([k]) => k);
         const repos = state.projects.filter((x) => x.repository && x.status !== "not authorised" && (!project || x.name === project));
         notice.replaceChildren(...(unavailable.length ? [h("div", {class: "notice warn", text: `Runs could not be read for ${unavailable.join(", ")}. Those projects are missing below, not empty.`})] : []),
-          h("p", {class: "muted"}, "Full history: ", repos.map((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
+          h("p", {class: "muted"}, "Full history: ", ...repos.flatMap((x, i) => [i ? " · " : "", ext(`${x.name} Actions`, `https://github.com/${x.repository}/actions`)])));
         const all = runs().filter((x) => within(x.completed || x.started, w));
         const counts = Object.fromEntries(Object.entries(RUN_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
         head.replaceChildren(filterChips("runs", RUN_FILTERS, f, counts, {w}));
@@ -766,10 +1004,10 @@
     title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
     mount(root) {
       const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
-      root.append(note,
+      // As drawn: the lessons first; the trends that were here stay below.
+      root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
         panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
         panel("Why builds failed", {}, fails),
-        panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
       const short = (w) => w.slice(5).replace("-", "/");
       function draw() {
@@ -812,7 +1050,7 @@
 
   // ---- Journal
   PAGES.journal = {
-    title: "Journal", sub: "Signed stage records written by the runtime",
+    title: "Work", nav: "tasks", sub: "Signed stage records written by the runtime",
     mount(root, r) {
       const f = JOURNAL_FILTERS[r.q.get("f")] ? r.q.get("f") : "all";
       const w = r.q.get("w") === "24h" ? "24h" : "all";
@@ -853,7 +1091,7 @@
 
   // ---- Ledger
   PAGES.ledger = {
-    title: "Ledger", sub: "Spending and model usage from the runtime ledger",
+    title: "Spend", sub: "What the agents cost, by project and by model",
     mount(root) {
       const body = h("div", {class: "stack"}, stateBox("Loading the ledger…"));
       root.append(body);
@@ -868,18 +1106,28 @@
               h("a", {class: "btn", href: "/admin", text: "Manage budgets in Control Centre"})));
           return;
         }
-        const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big", text: usd(w.committed_usd)}),
+        const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big mono", text: usd(w.committed_usd)}),
           h("small", {text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)} · ${w.calls} calls${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
+        // As drawn on the approved Spend board: totals, then by project and by
+        // model side by side; budgets and every model figure kept below.
+        const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
+        // One scale for every bar (the largest of spend and limits); the limit is shown as text.
+        const maxP = Math.max(1, ...led.projects.map((p) => Math.max(p.committed_usd || 0, (lim(p.project) || {}).limit_usd || 0)));
+        const byProject = led.projects.length ? led.projects.map((p) => { const b = lim(p.project), fill = h("i");
+          fill.style.width = Math.max(1, Math.min(100, Math.round(100 * (p.committed_usd || 0) / maxP))) + "%";
+          return h("div", {class: "sp-row"}, h("b", {text: p.project}), h("span", {class: "sp-bar"}, fill), h("span", {class: "mono muted", text: `${usd(p.committed_usd)}${b ? " / " + usd(b.limit_usd) : ""} · ${p.calls} calls`})); })
+          : [h("p", {class: "muted", text: "No project spend this week."})];
+        const byModel = led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
+            h("tbody", {}, led.models.map((m) => { const v = vendorOf({vendor: String(m.model).split("/")[0]});
+              return h("tr", {}, h("td", {}, h("span", {class: "who-link"}, v ? vav(v, 24) : null, h("span", {class: "mono", text: m.model}))), h("td", {"data-label": "Spend", class: "mono", text: usd(m.committed_usd)}), h("td", {"data-label": "Calls", text: m.calls}),
+              h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"})); }))))
+          : h("p", {class: "muted", text: "No model calls this week."});
         body.replaceChildren(
-          h("div", {class: "card-grid"}, win("This hour", led.windows.hour), win("Today", led.windows.day), win("This week", led.windows.week), win("This month", led.windows.month)),
+          h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month)),
+          h("div", {class: "grid-2"}, panel("By project", {note: "this week"}, ...byProject), panel("By model", {note: "this week"}, byModel)),
           panel("Budgets", {more: ["Change in Control Centre", "/admin"]}, led.budgets.length ? h("ul", {class: "items"}, led.budgets.map((b) => h("li", {}, h("div", {class: "item"},
             h("b", {text: `${b.scope} · ${b.window}`}), h("div", {class: "meter"}, h("i", {style: `width:${Math.min(100, Math.round((b.utilisation || 0) * 100))}%`})),
             h("small", {text: `${usd(b.committed_usd)} of ${usd(b.limit_usd)} · ${usd(b.remaining_usd)} left`}))))) : h("p", {class: "muted", text: "No budgets configured. Provider limits still apply."})),
-          panel("Models this week", {}, led.models.length ? h("div", {class: "table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Model", "Spend", "Calls", "Error rate", "p50"].map((x) => h("th", {text: x})))),
-            h("tbody", {}, led.models.map((m) => h("tr", {}, h("td", {class: "mono", text: m.model}), h("td", {"data-label": "Spend", text: usd(m.committed_usd)}), h("td", {"data-label": "Calls", text: m.calls}),
-              h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"}))))))
-            : h("p", {class: "muted", text: "No model calls this week."})),
-          panel("Projects this week", {}, h("ul", {class: "items"}, led.projects.map((p) => h("li", {}, h("div", {class: "item"}, h("b", {text: p.project}), h("small", {text: `${usd(p.committed_usd)} · ${p.calls} calls`})))))),
         );
       }
       return {update: () => {}};
@@ -888,7 +1136,7 @@
 
   // ---- Controls
   PAGES.controls = {
-    title: "Controls", sub: "Kill switches, pauses and the audit trail",
+    title: "Settings", nav: "settings", sub: "Controls: kill switches, pauses and the audit trail",
     mount(root) {
       const body = h("div", {class: "stack"}, stateBox("Loading controls…"));
       root.append(body);
@@ -920,7 +1168,7 @@
 
   // ---- Missions
   PAGES.missions = {
-    title: "Missions", sub: "Plan work on connected repositories",
+    title: "Projects", nav: "projects", sub: "Missions: plan work on connected repositories",
     mount(root) {
       const app = h("p", {class: "muted"}), tenants = h("ul", {class: "items"}), list = h("ul", {class: "items"}), detail = h("section", {class: "glass panel", hidden: true});
       const install = h("a", {class: "primary", target: "_blank", rel: "noopener", hidden: true, text: "Connect a repository on GitHub ↗"});
@@ -1064,12 +1312,16 @@
 
   // ---- Projects (approved screens, 17 Dec 2026): every connected repository and how the agents work there
   PAGES.projects = {
-    title: "Projects", sub: "Repositories the agents may work on. Only you add one; each stays isolated.",
-    mount(root) {
-      const list = h("div", {class: "pj-list"}), say = h("p", {class: "muted", role: "status"});
+    title: "Projects", sub: "Repositories the agents may work on, and their missions. Only you add one; each stays isolated.",
+    mount(root, r) {
+      // As drawn: the repositories on the left, the chosen one on the right
+      // (its missions and every setting it had before).
+      const rows = h("div", {class: "glass pj-rows"}), detail = h("div", {class: "pj-detail"}), say = h("p", {class: "muted", role: "status"});
       const tour = h("button", {type: "button", class: "btn", text: "Replay the tour"});
       tour.addEventListener("click", () => showTour(true));
-      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "primary", href: "#/missions", text: "Connect a repository"}), tour), say, list,
+      let chosen = r && r.q.get("repo");
+      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "btn", href: "#/missions", text: "+ Connect a repository"}), tour), say,
+        h("div", {class: "pj-split"}, rows, detail),
         h("p", {class: "muted", text: "Fixed, not settings: production merges are always a person’s; the branch must be protected with required checks; no AI ever makes a payment. AI runs on Ledger’s Lab’s own account for now."}));
       async function load() {
         let d;
@@ -1077,7 +1329,23 @@
         catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
         const ps = d.projects || [];
         say.textContent = ps.length ? "" : "No connected repository yet. Connect one from Missions.";
-        list.replaceChildren(...ps.map(card));
+        if (!ps.some((p) => p.repository === chosen)) chosen = ps.length ? ps[0].repository : null;
+        rows.hidden = !ps.length;
+        rows.replaceChildren(...ps.map((p) => {
+          const st = p.start_blocked ? ["Not ready", "warn"] : p.active ? ["Running", "good"] : (p.settings || {}).enabled ? ["Ready", ""] : ["Off", ""];
+          const b = (p.settings || {}).weekly_usd, spent = p.spent_week_usd;
+          const row = h("button", {type: "button", class: "pj-row" + (p.repository === chosen ? " on" : ""), "aria-pressed": String(p.repository === chosen)},
+            h("span", {class: "pj-name"}, h("b", {text: p.repository.split("/").pop()}), h("small", {class: "mono", text: p.repository})),
+            h("span", {class: "mono muted", title: "Branch", "aria-label": "Branch " + ((p.settings || {}).base_branch || "default"), text: (p.settings || {}).base_branch || "default"}),
+            h("span", {class: "pill " + st[1], text: st[0]}),
+            h("span", {class: "mono", title: "Missions running", "aria-label": plural(p.active || 0, "mission") + " running", text: String(p.active || 0)}),
+            h("span", {class: "mono muted", title: "Spent this week / weekly budget", "aria-label": `Spent ${spent == null ? "unknown" : "$" + Math.round(spent)} of ${b == null ? "no budget set" : "$" + b} this week`, text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
+            h("span", {class: "muted", "aria-hidden": "true", text: "›"}));
+          row.addEventListener("click", () => { chosen = p.repository; history.replaceState(null, "", link("projects", {repo: chosen})); load(); });
+          return row;
+        }));
+        const pick = ps.find((p) => p.repository === chosen);
+        detail.replaceChildren(...(pick ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
       }
       function card(p) {
         const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
@@ -1149,7 +1417,7 @@
   // ---- Map
   let agentFilter = null, showDone = false;
   PAGES.map = {
-    title: "Live map", sub: "Agents, tasks and pull requests as a live graph",
+    title: "Deploy", nav: "deploy", sub: "The dependency graph of agents, tasks and pull requests",
     mount(root, r) {
       agentFilter = r.q.get("agent") ? "agent:" + r.q.get("agent") : null;
       const chips = h("div", {class: "chips"});
@@ -1228,7 +1496,7 @@
   // ---- Replay (Time Machine)
   let replay = null;
   PAGES.replay = {
-    title: "Replay", sub: "Time Machine: recorded runtime events, historical not live",
+    title: "Work", nav: "tasks", sub: "Time Machine: recorded runtime events, historical not live",
     mount(root) {
       const range = h("select", {"aria-label": "Window"}, [["6", "last 6 hours"], ["24", "last 24 hours"], ["72", "last 3 days"], ["168", "last 7 days"]].map(([v, t]) => h("option", {value: v, text: t})));
       range.value = "24";
@@ -1237,9 +1505,10 @@
       const scrub = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
       const log = h("ol", {class: "feed replay-log"});
       const slot = h("div", {class: "map-slot"});
-      root.append(h("div", {class: "grid-dash"}, h("div", {class: "stack"}, slot),
-        panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, h("label", {}, "From ", range), play, h("label", {}, "Speed ", speed), scrub,
-          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"})), log)));
+      // As drawn: the Time Machine controls on top; the map and the timeline below.
+      root.append(panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, play, scrub, h("label", {}, "From ", range), h("label", {}, "Speed ", speed),
+          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"}))),
+        h("div", {class: "grid-2 replay-grid"}, h("div", {class: "stack"}, slot), panel("Timeline", {note: "historical, not live"}, log)));
       slot.append($("map-shell"));
       async function load() {
         const hours = Number(range.value), now = Date.now() / 1000;
@@ -1316,7 +1585,7 @@
 
   // ---- Performance
   PAGES.performance = {
-    title: "Performance", sub: "Measured from observed journal outcomes",
+    title: "Spend", nav: "ledger", sub: "Performance, measured from observed journal outcomes",
     mount(root) {
       const box = h("div", {class: "card-grid"});
       root.append(h("p", {class: "lede", text: "Unknown values stay unknown. Single-agent baselines are not yet measured, so no comparison is claimed."}), box);
@@ -1349,7 +1618,7 @@
 
   // ---- Collective memory
   PAGES.memory = {
-    title: "Collective memory", sub: "Lessons validated against real outcomes",
+    title: "Learning", nav: "learning", sub: "Collective memory: lessons validated against real outcomes",
     mount(root, r) {
       const f = ["all", "validated", "unverified"].includes(r.q.get("f")) ? r.q.get("f") : "all";
       let q = (r.q.get("q") || "").toLowerCase();
@@ -1385,22 +1654,29 @@
 
   // ---- Settings
   PAGES.settings = {
-    title: "Settings", sub: "Data sources, capabilities and your preferences",
+    title: "Settings", sub: "Your preferences and where JARVIS gets its data",
     mount(root) {
-      const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), session = h("div");
-      root.append(h("div", {class: "grid-2"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps)),
-        h("div", {class: "grid-2"}, panel("Preferences", {note: "kept in this browser"}, prefsBox), panel("Session", {}, session)));
+      // As drawn: Voice and Appearance on the left, Data sources on the
+      // right; capabilities and the session controls kept below them.
+      const sources = h("ul", {class: "src-list"}), caps = h("div"), prefsBox = h("div"), looks = h("div"), session = h("div");
+      root.append(h("div", {class: "grid-2 settings-grid"},
+        h("div", {class: "stack"}, panel("Voice", {note: "kept in this browser"}, prefsBox), panel("Appearance", {}, looks)),
+        h("div", {class: "stack"}, panel("Data sources", {note: "what each figure is built from"}, sources), panel("Capabilities on this host", {}, caps), panel("Session", {}, session))));
       const saved = h("p", {class: "muted", role: "status"});
-      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
+      const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
       prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: JARVIS only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
         pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
-        h("label", {class: "pref"}, h("input", {type: "checkbox", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
-          h("span", {}, h("b", {text: "Wake word"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Off unless you switch it on; it asks first."}))), saved);
+        h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
+          h("span", {}, h("b", {text: "Wake word “Jarvis”"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Pauses while you’re talking to JARVIS. Off unless you switch it on; it asks first."}))), saved);
+      looks.append(h("div", {class: "btn-row", role: "group", "aria-label": "Appearance"}, [["dark", "Dark"], ["light", "Light"], ["system", "Match my system"]].map(([k, l]) =>
+            h("button", {type: "button", class: "chip" + ((prefs.theme || "system") === k ? " on" : ""), "aria-pressed": (prefs.theme || "system") === k ? "true" : "false", text: l,
+              on: {click: () => { prefs.theme = k; savePrefs(); applyTheme(); saved.textContent = `Saved: appearance ${l.toLowerCase()}.`; mount(); }}}))),
+        h("p", {class: "muted", text: "Motion is kept to a minimum, and switched off when your device asks for reduced motion."}));
       return {
         update() {
           if (!needState(sources)) return;
-          const s = state.sources, row = (name, level, status, help) => h("li", {}, h("b", {}, h("span", {class: "dot " + level}), name), h("span", {text: status}), h("span", {class: "muted", text: help}));
+          const s = state.sources, row = (name, level, status, help) => h("li", {}, h("div", {}, h("b", {text: name}), h("small", {class: "muted", text: help})), h("span", {class: "pill " + (level === "ok" ? "good" : level), text: status}));
           const actions = Object.values(s.actions || {});
           sources.replaceChildren(
             ...s.github.filter((g) => g.status !== "not authorised").map((g) => row("GitHub · " + g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", g.status, `Issues and pull requests, read ${ago(g.fetched_at)} via ${s.github_access}.`)),
@@ -1420,6 +1696,7 @@
           ]));
           session.replaceChildren(h("p", {class: "muted", text: state.operator ? "You can act: every change asks you to confirm and is checked on GitHub." : "You can look but not act."}),
             h("div", {class: "btn-row"}, h("a", {class: "btn", href: "/admin", text: "Control Centre"}), h("a", {class: "btn", href: "/tower", text: "Classic tables"}),
+              h("button", {class: "btn", type: "button", text: "Replay the tour", on: {click: () => showTour(true)}}),
               h("button", {class: "btn", type: "button", text: "Sign out", on: {click: async () => { try { await api("/logout", {}); } catch (_) { /* local mode has no session */ } window.location.assign("/login"); }}})));
         },
       };
@@ -1428,20 +1705,25 @@
 
   // ---- Command workspace
   PAGES.command = {
-    title: "Command", sub: "Talk to JARVIS: questions, instructions and navigation",
+    title: "Conversation", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
     mount(root) {
       const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
+      // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
+      const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
+      const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+      const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
         h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
-        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log)));
+        panel("Conversation", {note: "actions always ask you to confirm; nothing bypasses the Control Centre or GitHub permissions"}, log, composer)));
       renderConvo();
-      setTimeout(() => $("ask-text").focus(), 50);
+      setTimeout(() => input.focus(), 50);
       return {};
     },
   };
 
-  PAGES.notfound = {title: "Not found", mount(root) { root.append(stateBox("There is no page at this address.", "", h("a", {class: "btn", href: link("dashboard"), text: "Go to the dashboard"}))); return {}; }};
+  PAGES.notfound = {title: "Not found", mount(root) { root.append(stateBox("There is no page at this address.", "", h("a", {class: "btn", href: link("dashboard"), text: "Go home"}))); return {}; }};
 
   // ------------------------------------------------------------------ events
   function animate(e) {
@@ -1462,12 +1744,43 @@
     for (const e of list) {
       if (e.seq <= lastSeq) continue;
       lastSeq = e.seq; events.push(e); added++;
-      if (fresh && !replay) animate(e);
+      if (fresh && !replay) { animate(e); pulse(e); }
       if (fresh && current && current.onEvent && (!project || !e.project || e.project === project)) current.onEvent(e);
     }
     if (events.length > 400) events.splice(0, events.length - 400);
     if (fresh && added) setTimeout(refresh, 400);
   }
+  // ---- live pulses: the background shows real work. A build or run starting
+  // is teal, a review or verification violet, a merge green with a ring. Tap
+  // one to see what happened. With nothing for five minutes the grid dims.
+  let lastPulse = Date.now();
+  function pulseKind(e) {
+    if (e.kind === "pr.merged") return ["MERGED", "var(--good)", true];
+    if (e.kind === "stage.passed" || e.kind === "stage.rejected") return [e.kind === "stage.passed" ? "PASSED" : "REJECTED", "var(--indigo)", false];
+    if (e.kind === "stage.started" || e.kind === "job.started") return ["STARTED", "var(--cyan)", false];
+    return null;
+  }
+  function pulse(e) {
+    // Decorative: the backdrop sits under the page, so pulses are not
+    // clickable; the Live activity feed on Home is the record to open.
+    const k = pulseKind(e); if (!k || reduced()) return;
+    const back = document.querySelector(".backdrop"); if (!back) return;
+    lastPulse = Date.now(); document.body.classList.remove("quiet");
+    const [, col, ring] = k, vert = Math.random() < .35, W = innerWidth, H = innerHeight, g = 44;
+    const el = h("span", {class: "pulse" + (vert ? " v" : "")});
+    el.style.background = `linear-gradient(${vert ? "180deg" : "90deg"}, transparent, ${col})`; el.style.boxShadow = `0 0 8px 0 ${col}`;
+    const pos = g * (1 + Math.floor(Math.random() * Math.max(1, (vert ? W : H) / g - 2)));
+    if (vert) { el.style.left = pos + "px"; el.style.top = "-140px"; } else { el.style.top = pos + "px"; el.style.left = "-140px"; }
+    back.append(el);
+    const dist = (vert ? H : W) + 300;
+    el.animate([{transform: "translate(0,0)"}, {transform: vert ? `translateY(${dist}px)` : `translateX(${dist}px)`}], {duration: 16000 + Math.random() * 8000, easing: "linear"}).onfinish = () => el.remove();
+    if (ring) {
+      const r = h("span", {class: "pulse-ring"}, h("b"), h("i"));
+      r.style.color = col; r.style.left = (.12 + .76 * Math.random()) * W + "px"; r.style.top = (.15 + .65 * Math.random()) * H + "px";
+      back.append(r); setTimeout(() => r.remove(), 14000);
+    }
+  }
+  setInterval(() => { if (Date.now() - lastPulse > 300000) document.body.classList.add("quiet"); }, 15000);
   async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
   function connectStream() {
     if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
@@ -1495,7 +1808,6 @@
   }
   function msgNode(m) {
     const node = h("div", {class: `msg ${m.who}${m.err ? " err" : ""}${m.busy ? " busy" : ""}`});
-    if (m.who === "jarvis") node.append(h("b", {text: "JARVIS"}));
     node.append(h("span", {}, m.who === "jarvis" ? linkify(m.text) : m.text));
     if (m.proposal && pending === m.proposal) {
       node.append(h("div", {}, h("span", {class: "needs", text: "NEEDS YOUR APPROVAL"})),
@@ -1505,14 +1817,12 @@
     return node;
   }
   function renderConvo() {
+    // The panel keeps the whole conversation: replies never pop up and vanish.
     const full = $("convo-full");
     if (full) { full.replaceChildren(...messages.map(msgNode)); full.scrollTop = full.scrollHeight; }
     const peek = $("convo-peek");
-    const last = [...messages].reverse().find((m) => m.who === "jarvis");
-    const show = last && !full && (last.proposal === pending && pending || last.busy || Date.now() - last.at < 14000);
-    peek.replaceChildren(...(show ? [msgNode(last)] : []));
-    clearTimeout(peekTimer);
-    if (show && !(pending && last.proposal === pending) && !last.busy) peekTimer = setTimeout(renderConvo, 14500);
+    peek.replaceChildren(...messages.slice(-40).map(msgNode));
+    peek.scrollTop = peek.scrollHeight;
   }
   function say(who, text, extra = {}) {
     const m = {who, text, at: Date.now(), ...extra};
@@ -1609,13 +1919,16 @@
   let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
+    // Talking to JARVIS keeps its panel open on every page until you close
+    // it, so a reply or a confirmation never disappears when JARVIS opens a page.
+    if (text && !opts.inPage && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
     const bare = text.replace(/^jarvis[,\s]*/i, "");
-    if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Ending the conversation. Press the orb to talk again."); return; }
+    if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the orb to ask again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
     const busy = say("jarvis", "Thinking", {busy: true});
@@ -1626,169 +1939,218 @@
       const file = attached; attached = null; renderAttachment();
       const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
       // Two-way conversation: once the answer has been spoken, listen again.
-      if (opts.voice && conversation) { await spoken; if (conversation && !pending) setTimeout(() => { if (conversation) listenNow(); }, 350); }
+      if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
   }
   $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
+  // Enter sends; Shift+Enter starts a new line.
+  $("ask-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("ask").requestSubmit(); } });
+  $("chips").addEventListener("click", (e) => { const b = e.target.closest("[data-ask]"); if (b) ask(b.dataset.ask); });
+  $("dock-collapse").addEventListener("click", () => { document.body.classList.add("panel-closed"); document.body.classList.remove("panel-shown"); try { localStorage.setItem("jarvis.panel", "closed"); } catch (_) { /* private mode */ } });
+  $("panel-open").addEventListener("click", () => { document.body.classList.remove("panel-closed"); document.body.classList.add("panel-shown"); try { localStorage.setItem("jarvis.panel", "open"); } catch (_) { /* private mode */ } });
+  try { if (localStorage.getItem("jarvis.panel") === "closed") document.body.classList.add("panel-closed"); } catch (_) { /* private mode */ }
   $("estop").addEventListener("click", () => ask("emergency stop"));
 
   // ------------------------------------------------------------------ voice
-  let audio = null, recorder = null, recognition = null, audioCtx = null, analyser = null, level = 0, speaking = false;
+  // One controller owns the microphone, the wake word and JARVIS's voice, so
+  // they never fight: tapping the orb or the mic asks one question; the
+  // Hands-free switch keeps listening after each answer; pressing the mic
+  // while JARVIS talks interrupts it and listens at once; JARVIS's own voice
+  // never reaches the microphone (echo cancellation, and the reply's audio is
+  // never routed into the mic analyser); a turn ends when you stop talking,
+  // measured against the room's own noise level.
+  let audio = null, recorder = null, recognition = null, audioCtx = null, micAnalyser = null, outAnalyser = null, level = 0, speaking = false;
+  let speakGen = 0, starting = false;
+  const voiceLabel = (text) => { const v = $("voice-state"); if (v) v.textContent = text; };
   function ensureAudio() {
-    if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); analyser = audioCtx.createAnalyser(); analyser.fftSize = 256; }
-    // Browsers start audio suspended until a click; resume on every gesture.
+    if (!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
     if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     return audioCtx;
   }
   function stopSpeaking() {
-    if (audio) { audio.pause(); audio = null; }
+    if (speaking) speakGen++;       // the reply now playing becomes stale
+    if (audio) { const a = audio; audio = null; a.pause(); }
     if (window.speechSynthesis) window.speechSynthesis.cancel();
-    speaking = false;
+    if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
   }
   // Resolves when the reply has finished playing (or at once when muted).
   // Speech costs ElevenLabs credits, so JARVIS speaks only to answer a
   // spoken request, unless "Read every reply aloud" is switched on.
   async function speak(text, voice = false) {
     if (!text || !(voice || prefs.speakAll)) return;
-    stopSpeaking();
+    stopSpeaking(); pauseWake(true);
+    // Each reply has its own generation: a reply that was cut short must not
+    // touch the state of the next one, and its listeners learn it was
+    // interrupted, so hands-free doesn't start a second recording.
+    const gen = ++speakGen;
     let finished;
-    const ended = new Promise((resolve) => { finished = resolve; });
+    const ended = new Promise((resolve) => { finished = (how) => {
+      if (gen !== speakGen) { resolve({interrupted: true}); return; }
+      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); resolve({interrupted: how === "cut"}); }; });
+    speaking = true; voiceLabel("Answering"); orbWake();
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
-        const url = URL.createObjectURL(await r.blob());
-        audio = new Audio(url); speaking = true;
+        const blob = await r.blob();
+        // Cut short while the audio was still downloading: never play it.
+        if (gen !== speakGen) { finished(); return ended; }
+        const url = URL.createObjectURL(blob);
+        const el = new Audio(url); audio = el;
         try {
           const ctx = ensureAudio();
-          // Only route through the level meter when audio is running; a
-          // suspended context would silence the reply.
-          if (ctx.state === "running") { const n = ctx.createMediaElementSource(audio); n.connect(analyser); analyser.connect(ctx.destination); }
+          if (ctx.state === "running") {
+            // The reply drives the orb through its own analyser, which goes to
+            // the speakers only; the microphone analyser is never connected
+            // to the output, so nothing loops back.
+            outAnalyser = ctx.createAnalyser(); outAnalyser.fftSize = 256;
+            const n = ctx.createMediaElementSource(el); n.connect(outAnalyser); outAnalyser.connect(ctx.destination);
+          }
         } catch (_) { /* level falls back */ }
-        audio.onended = () => { speaking = false; URL.revokeObjectURL(url); finished(); };
-        audio.onpause = () => finished();
-        await audio.play();
+        el.onended = () => { URL.revokeObjectURL(url); finished(); };
+        el.onpause = () => { if (!el.ended) finished("cut"); };   // browsers pause just before ended
+        await el.play();
         return ended;
-      } catch (_) { /* fall back to the browser voice */ }
+      } catch (_) { audio = null; /* fall back to the browser voice */ }
     }
-    if (!window.speechSynthesis) return;
+    if (gen !== speakGen) { finished(); return ended; }
+    if (!window.speechSynthesis) { finished(); return ended; }
     const u = new SpeechSynthesisUtterance(text.replace(/#(\d+)/g, "number $1"));
     u.lang = "en-GB"; u.rate = 1.02;
     const voices = window.speechSynthesis.getVoices();
     const v = voices.find((x) => x.lang === "en-GB" && /male|daniel|arthur|george|google uk english male/i.test(x.name)) || voices.find((x) => x.lang === "en-GB");
     if (v) u.voice = v;
-    u.onstart = () => { speaking = true; }; u.onend = u.onerror = () => { speaking = false; finished(); };
+    u.onend = () => finished(); u.onerror = () => finished("cut");
     window.speechSynthesis.speak(u);
-    // Some browsers never fire onend when speech is blocked; don't wait forever.
-    setTimeout(finished, Math.min(60000, 2500 + text.length * 90));
+    setTimeout(() => { if (gen === speakGen && speaking && !audio) finished(); }, Math.min(60000, 2500 + text.length * 90));
     return ended;
   }
+  function listening() { return !!(recorder || recognition); }
+  function stopListening() { if (recorder && recorder.state !== "inactive") recorder.stop(); else if (recognition) recognition.stop(); }
   async function startListening() {
-    stopSpeaking();
+    if (listening() || starting) return;   // one recording at a time
+    starting = true;
+    try { await startListeningNow(); } finally { starting = false; }
+  }
+  async function startListeningNow() {
+    stopSpeaking(); pauseWake(true);
     if (state && state.voice.provider === "elevenlabs" && state.operator && window.MediaRecorder) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({audio: true});
-        const ctx = ensureAudio(); ctx.createMediaStreamSource(stream).connect(analyser);
-        const chunks = []; recorder = new MediaRecorder(stream);
-        recorder.ondataavailable = (e) => chunks.push(e.data);
-        recorder.onstop = async () => {
-          stream.getTracks().forEach((t) => t.stop()); listenState(false);
-          const blob = new Blob(chunks, {type: recorder.mimeType || "audio/webm"}); recorder = null;
-          try {
-            const res = await api("/api/jarvis/voice/transcribe", blob, {timeout: 40000});
-            if (res.text) ask(res.text, {voice: true});
-            else if (conversation) endConversation("I didn't hear anything, so I've stopped listening. Press the orb to talk again.");
-            else say("jarvis", "I didn't catch any words. Press the microphone and try again, a little closer.");
-          }
-          catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); if (conversation) endConversation(); }
-        };
-        recorder.start(); listenState(true);
-        const metered = ctx.state === "running";
-        const listening = say("jarvis", metered ? "Listening… speak now. I'll stop when you pause, or press the microphone again."
-          : "Listening… speak now, then press the microphone again to send (I'll stop after 15 seconds).", {busy: true});
-        recorder.addEventListener("stop", () => { Object.assign(listening, {busy: false, text: "Got it, transcribing…", at: Date.now()}); renderConvo(); });
-        const data = new Uint8Array(analyser.frequencyBinCount); let quiet = 0, heard = false; const began = performance.now();
-        const watch = () => {
-          if (!recorder) return;
-          analyser.getByteTimeDomainData(data);
-          const amp = Math.max(...data.map((v) => Math.abs(v - 128)));
-          if (amp > 10) { heard = true; quiet = 0; } else quiet += 100;
-          const limit = ctx.state === "running" ? 30000 : 15000;
-          if ((heard && quiet > 1400) || performance.now() - began > limit) { recorder.stop(); return; }
-          setTimeout(watch, 100);
-        };
-        watch();
-        return;
-      } catch (err) {
-        listenState(false);
-        say("jarvis", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true});
-        return;
-      }
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}}); }
+      catch (err) { listenState(false); pauseWake(false); say("jarvis", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true}); endConversation(); return; }
+      const ctx = ensureAudio();
+      const metered = ctx.state === "running";
+      micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 1024;
+      ctx.createMediaStreamSource(stream).connect(micAnalyser);   // analysed only, never played
+      const chunks = []; recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => chunks.push(e.data);
+      // Without a running audio context (no click yet, e.g. after the wake
+      // word in some browsers) levels can't be read: record up to 15 s and
+      // send it, or stop when the mic is pressed again.
+      let heard = !metered;
+      const note = say("jarvis", metered ? "Listening… speak now. I'll send it when you stop talking." : "Listening… speak now, then press the mic to send (I'll stop after 15 seconds).", {busy: true});
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const type = recorder.mimeType || "audio/webm"; recorder = null; micAnalyser = null; listenState(false);
+        if (!heard) { Object.assign(note, {busy: false, text: "I didn't hear anything. Tap the orb or the mic to try again.", at: Date.now()}); renderConvo(); pauseWake(false); endConversation(); return; }
+        Object.assign(note, {busy: false, text: "Got it, transcribing…", at: Date.now()}); renderConvo(); voiceLabel("Working on it");
+        try {
+          const res = await api("/api/jarvis/voice/transcribe", new Blob(chunks, {type}), {timeout: 40000});
+          if (res.text) { note.text = "Heard: “" + res.text + "”"; renderConvo(); ask(res.text, {voice: true}); }
+          else { note.text = "I didn't catch any words. Try again, a little closer."; renderConvo(); voiceLabel("Ready"); endConversation(); }
+        } catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); voiceLabel("Ready"); endConversation(); }
+        pauseWake(false);
+      };
+      recorder.start(); listenState(true);
+      // End of speech, measured against the room: the first 300 ms set the
+      // noise floor; speech is a clear rise above it; 1.2 s back near the
+      // floor after speech ends the turn. 20 s at most; 7 s of nothing stops.
+      const data = new Uint8Array(micAnalyser.fftSize);
+      const began = performance.now(); let floor = null, loud = 0, quiet = 0;
+      if (!metered) { const rec = recorder; setTimeout(() => { if (recorder && recorder === rec) stopListening(); }, 15000); return; }
+      const watch = () => {
+        if (!recorder || !micAnalyser) return;
+        micAnalyser.getByteTimeDomainData(data);
+        let sum = 0; for (const v of data) sum += (v - 128) * (v - 128);
+        const rms = Math.sqrt(sum / data.length); level = Math.min(1, rms / 40);
+        const t = performance.now() - began;
+        // A turn that starts at once (hands-free, the wake word) must not set
+        // the floor at speech level: cap it at a quiet room's level.
+        if (t < 300) floor = Math.min(6, floor == null ? rms : Math.min(floor, rms) * .7 + rms * .3);
+        else {
+          const speech = rms > Math.max(4, (floor || 1) * 2.6);
+          if (speech) { loud += 50; quiet = 0; if (loud >= 150) heard = true; } else { quiet += 50; }
+          if ((heard && quiet > 1200) || t > 20000 || (!heard && t > 7000)) { stopListening(); return; }
+        }
+        setTimeout(watch, 50);
+      };
+      watch();
+      return;
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); return; }
-    if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); return; }
+    if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); pauseWake(false); return; }
+    if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); pauseWake(false); return; }
     recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = true;
     let heardSomething = false, failed = false;
-    const listening = say("jarvis", "Listening… speak now. Press the microphone again to stop.", {busy: true});
-    const done = (text, err) => { Object.assign(listening, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
+    const note = say("jarvis", "Listening… speak now.", {busy: true});
+    const done = (text, err) => { Object.assign(note, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
     recognition.onresult = (e) => {
-      // Show the words live as you speak; act only on the final transcript.
       const result = e.results[e.results.length - 1], words = result[0].transcript;
-      if (!result.isFinal) { Object.assign(listening, {text: "Hearing: “" + words + "…”"}); renderConvo(); return; }
+      if (!result.isFinal) { Object.assign(note, {text: "Hearing: “" + words + "…”"}); renderConvo(); return; }
       heardSomething = true; done("Heard: “" + words + "”"); ask(words, {voice: true});
     };
-    recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); if (conversation) endConversation(); };
+    recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); endConversation(); };
     recognition.onend = () => {
-      listenState(false); recognition = null;
-      if (!heardSomething && !failed) { if (conversation) endConversation("I didn't hear anything, so I've stopped listening. Press the orb to talk again."); else done("I didn't hear anything. Press the microphone and try again, or type instead."); }
+      listenState(false); recognition = null; pauseWake(false);
+      if (!heardSomething && !failed) { done("I didn't hear anything. Tap the orb or the mic to try again."); endConversation(); }
     };
     try { recognition.start(); listenState(true); }
-    catch (err) { recognition = null; done("The microphone couldn't start: " + err.message, true); }
+    catch (err) { recognition = null; pauseWake(false); done("The microphone couldn't start: " + err.message, true); }
   }
   const MIC_ERRORS = {
     "not-allowed": "Microphone access is blocked. Allow the microphone for this site (the icon in the address bar, and your system's privacy settings), then try again.",
     "service-not-allowed": "This browser doesn't allow speech recognition here. Typing still works.",
     "audio-capture": "No microphone was found. Check one is connected and selected.",
     "network": "Your browser's speech service couldn't be reached. Typing still works.",
-    "no-speech": "I didn't hear anything. Press the microphone and try again.",
+    "no-speech": "I didn't hear anything. Tap the orb or the mic and try again.",
     "aborted": "Stopped listening.",
   };
   function listenState(on) {
     $("mic").setAttribute("aria-pressed", on ? "true" : "false");
-    $("orb-btn").setAttribute("aria-pressed", on || conversation ? "true" : "false");
+    $("orb-btn").setAttribute("aria-pressed", on ? "true" : "false");
+    voiceLabel(on ? "Listening" : (speaking ? "Answering" : "Ready"));
+    orbWake();
   }
-  // Conversation mode (the orb): listen, answer aloud, listen again, until
-  // you press the orb, say "stop" or "goodbye", or say nothing.
+  // Hands-free: listen again after each spoken answer, until switched off or "stop".
   let conversation = false;
-  function listenNow() {
-    startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); endConversation(); });
-  }
+  const handsBox = $("hands");
+  function listenNow() { startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); endConversation(); }); }
   function endConversation(message) {
     if (!conversation) return;
-    conversation = false;
-    if (recorder) recorder.stop(); else if (recognition) recognition.stop();
-    listenState(false);
+    conversation = false; if (handsBox) handsBox.checked = false;
+    if (listening()) stopListening();
     if (message) say("jarvis", message);
   }
-  function toggleConversation() {
+  if (handsBox) handsBox.addEventListener("change", () => {
+    try { ensureAudio(); } catch (_) { /* no Web Audio */ }
+    conversation = handsBox.checked;
+    if (conversation) { say("jarvis", "Hands-free on. After each answer I'll listen again. Say “stop” or switch it off to end."); if (!listening()) listenNow(); }
+    else { if (listening()) stopListening(); say("jarvis", "Hands-free off."); }
+  });
+  // One tap, one question. Pressing while JARVIS talks interrupts and listens.
+  function askByVoice() {
     try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
-    if (conversation) { stopSpeaking(); endConversation("Conversation ended."); return; }
+    if (listening()) { stopListening(); return; }
     stopSpeaking();
-    if (recorder || recognition) { if (recorder) recorder.stop(); else recognition.stop(); }
-    conversation = true; listenState(false);
-    say("jarvis", "Conversation on. Talk to me; after each answer I'll listen again. Say “stop” or press the orb to end.");
     listenNow();
   }
-  function toggleMic() {
-    try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
-    if (conversation) { stopSpeaking(); endConversation("Conversation ended."); return; }
-    if (speaking) { stopSpeaking(); return; }
-    if (recorder) recorder.stop(); else if (recognition) recognition.stop();
-    else startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); });
+  $("mic").addEventListener("click", askByVoice);
+  $("orb-btn").addEventListener("click", askByVoice);
+  let wake = null, wakePaused = false;
+  function pauseWake(on) {
+    wakePaused = on;
+    if (!wake) return;
+    try { if (on) wake.stop(); else wake.start(); } catch (_) { /* already in that state */ }
   }
-  $("mic").addEventListener("click", toggleMic);
-  $("orb-btn").addEventListener("click", toggleConversation);
-  let wake = null;
   function setWake(box) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (box.checked) {
@@ -1797,42 +2159,48 @@
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
-        if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else startListening(); }
+        if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
       };
-      wake.onend = () => { if (wake) try { wake.start(); } catch (_) { /* restarting */ } };
+      // Restart after the browser's own timeout, but never while the mic or
+      // JARVIS's voice has the floor: one listener at a time.
+      wake.onend = () => { if (wake && !wakePaused && !listening() && !speaking) try { wake.start(); } catch (_) { /* restarting */ } };
       wake.start(); say("jarvis", "Listening for my name. Switch Wake word off in Settings to stop.");
     } else if (wake) { const w = wake; wake = null; w.stop(); say("jarvis", "Wake word off. I've stopped listening for my name."); }
   }
 
   // ------------------------------------------------------------------ orb
-  function orb() {
+  // Still when idle; it moves only while listening or answering.
+  let orbFrame = null;
+  function orbWake() { if (!orbFrame) orbFrame = requestAnimationFrame(orbDraw); }
+  const orbData = new Uint8Array(128); let orbT = 0;
+  function orbDraw() {
+    orbFrame = null;
     const c = $("orb"), g = c.getContext("2d"), dpr = window.devicePixelRatio || 1;
-    c.width = 120 * dpr; c.height = 120 * dpr; g.scale(dpr, dpr);
-    const data = new Uint8Array(128);
-    let t = 0;
-    const frame = () => {
-      t += reduced() ? 0 : .02;
-      let target = 0;
-      if (analyser && (speaking || recorder)) { analyser.getByteFrequencyData(data); target = data.slice(2, 40).reduce((a, b) => a + b, 0) / (38 * 255); }
-      else if (speaking) target = .25 + .15 * Math.sin(t * 9);
-      level += (target - level) * .2;
-      g.clearRect(0, 0, 120, 120);
-      const r = 30 + level * 16;
-      const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
-      grad.addColorStop(0, "#ffffff"); grad.addColorStop(.35, "#8fb0ff"); grad.addColorStop(.75, "#7b61ff"); grad.addColorStop(1, "rgba(168,85,247,0)");
-      g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
-      g.strokeStyle = "rgba(255,255,255,.85)"; g.lineWidth = 1.5; g.beginPath();
-      for (let i = 0; i <= 64; i++) {
-        const a = i / 64 * Math.PI * 2;
-        const wobble = (recorder || speaking) ? Math.sin(a * 5 + t * 6) * 3 * (0.3 + level * 3) : Math.sin(a * 3 + t) * 1.2;
-        const rr = r - 6 + wobble; const x = 60 + Math.cos(a) * rr, y = 60 + Math.sin(a) * rr;
-        i ? g.lineTo(x, y) : g.moveTo(x, y);
-      }
-      g.stroke();
-      requestAnimationFrame(frame);
-    };
-    frame();
+    if (c.width !== 120 * dpr) { c.width = 120 * dpr; c.height = 120 * dpr; }
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const active = (listening() || speaking) && !reduced();
+    orbT += active ? .02 : 0;
+    let target = 0;
+    if (speaking && outAnalyser) { outAnalyser.getByteFrequencyData(orbData); target = orbData.slice(2, 40).reduce((a, b) => a + b, 0) / (38 * 255); }
+    else if (speaking) target = .25 + .15 * Math.sin(orbT * 9);
+    else if (listening()) target = level;
+    level += (target - level) * .2;
+    g.clearRect(0, 0, 120, 120);
+    const r = 30 + (active ? level * 16 : 0);
+    const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
+    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#9C8CF2"); grad.addColorStop(1, "rgba(91,79,184,0)");
+    g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
+    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5; g.beginPath();
+    for (let i = 0; i <= 64; i++) {
+      const a = i / 64 * Math.PI * 2;
+      const wobble = active ? Math.sin(a * 5 + orbT * 6) * 3 * (0.3 + level * 3) : 0;
+      const rr = r - 6 + wobble; const x = 60 + Math.cos(a) * rr, y = 60 + Math.sin(a) * rr;
+      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.stroke();
+    if (active) orbFrame = requestAnimationFrame(orbDraw);
   }
+  function orb() { orbWake(); }
 
   // ------------------------------------------------------------------ map controls
   function setView(view) {
@@ -1850,7 +2218,7 @@
   }
   $("full").addEventListener("click", enterFullscreen);
   document.addEventListener("keydown", (e) => {
-    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); $("ask-text").focus(); }
+    if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) { e.preventDefault(); document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); $("ask-text").focus(); }
     if (e.key === "Escape") { stopSpeaking(); closeNav(); $("map-shell").classList.remove("fullscreen"); if (conversation) endConversation("Conversation ended."); }
   });
 
@@ -1864,8 +2232,8 @@
       else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); }
     },
     onDropTask: (task, agent) => {
-      say("you", `Assign ${task.label} to ${agent.label}`);
-      say("jarvis", `I won't move ${task.label} onto ${agent.label}: the runtime allocates functions itself and rotates vendors so no model reviews its own work, and pinning a task to one agent isn't supported. I can prioritise it instead.`);
+      const n = (String(task.id).match(/#(\d+)$/) || [])[1];
+      if (n) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
     },
   });
   window.addEventListener("error", (e) => say("jarvis", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));

@@ -26,6 +26,14 @@ PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "L
 FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "verify": "verifying"}
 
 
+AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
+                "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
+AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+# Taking an agent away: a phrase straight after its name ("Claude on hold",
+# "GPT off this", "Grok to stop"), never words later in the sentence.
+NOT_SEND_RE = re.compile(r"^\s*(?:on hold\b|off\b|away\b|to stop\b|to pause\b|from\b)")
+SEND_RE = re.compile(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b")
+
 def _ago(ts, now):
     if not ts:
         return "at an unknown time"
@@ -506,6 +514,57 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                        f"I'll remove `needs-human` from #{subject['number']} so the runtime may continue it. "
                        "If every review round has been used, it will not restart on its own; read the findings first.")
 
+    m = SEND_RE.search(low)
+    # "put Claude on hold", "move GPT off this": those take an agent away,
+    # so they belong to the controls below, never to sending.
+    if m and (NOT_SEND_RE.match(low[m.end(1):]) or re.search(r"\b(?:take|remove)\s+\w+\s+(?:off|away|from)\b", low)):
+        m = None
+    if m:
+        rest = low[m.end(1):]
+        num = re.search(r"#(\d+)", rest)
+        role_word = re.search(r"\b(review|build|fix)", rest)
+        vendor = AGENT_VENDOR[m.group(1)]
+        number = int(num.group(1)) if num else (subject["number"] if kind == "task" else None)
+        same = [t for t in state["tasks"] if t["number"] == number] if number else []
+        task = (next((t for t in same if kind == "task" and t["project"] == subject["project"]), None)
+                or next((t for t in same if t["project"] == "Ledger’s Lab"), None)
+                or (same[0] if same else None))
+        if task is None:
+            out["reply"] = "Which task or pull request? Say its number, or drop the agent on it on the live map."
+            return out
+        if task["status"] in ("merged", "closed"):
+            out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
+            return out
+        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
+            out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
+            return out
+        if not task.get("agent_task"):
+            # Settings issues (such as Missions) and ordinary issues are not agent work.
+            out["reply"] = (f"#{task['number']} isn't agent work (it has no `agent-task` label), so no agent would "
+                            "pick it up. Ask me to create a task, or label the issue agent-task and ready first.")
+            return out
+        word = role_word.group(1) if role_word else None
+        # The builder can be chosen only before the first build: after that
+        # the runtime keeps whoever is fixing it, or hands it on (live_pilot).
+        started = bool(task["prs"] or task.get("attempts") or (task.get("phase") or {}).get("stage"))
+        if word in ("build", "fix") and started:
+            out["reply"] = (f"#{task['number']} has already been built, so its builder can't be chosen now: "
+                            "the runtime keeps whoever is fixing it, or hands it to another agent if they can't. "
+                            f"You can send {AGENT_NAME[vendor]} to review it instead.")
+            return out
+        role = "reviewer" if (word == "review" or (not word and started)) else "agent"
+        label = f"{role}:{vendor}"
+        if label in task["labels"]:
+            out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
+            return out
+        ui("select", id=task["id"])
+        replace = sorted(l for l in task["labels"] if l.startswith(role + ":") and l.split(":", 1)[1] in AGENT_NAME)
+        return propose({"kind": "add_label", "label": label, "replace": replace, "number": task["number"], "project": task["project"]},
+                       f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
+                       f"#{task['number']} by adding the `{label}` label" + (f" in place of `{', '.join(replace)}`" if replace else "") + ". The runtime gives it the next "
+                       f"{'review' if role == 'reviewer' else 'build (the first build only)'} stage, unless {AGENT_NAME[vendor]} already "
+                       "worked on this change: no model reviews its own work, and budgets still apply.")
+
     # -- task controls -----------------------------------------------------------
     control = None
     if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
@@ -546,11 +605,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "and only an administrator can change it: GitHub → Settings → Secrets and variables → "
                         "Actions → Variables. I can't change it from here, and I won't pretend to.")
         return out
-    if re.search(r"\breassign\b|\bassign\b.*\bto (the )?(openai|anthropic|google|xai)", low):
-        out["reply"] = ("The runtime assigns functions itself, rotating vendors so no model reviews its own work; "
-                        "pinning a task to a particular agent isn't supported yet. I can pause it, prioritise it, "
-                        "or open a new task instead.")
-        return out
+
 
     # -- questions ------------------------------------------------------------------
     if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):

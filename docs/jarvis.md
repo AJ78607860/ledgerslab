@@ -56,9 +56,23 @@ and an approved or dismissed suggestion is not offered again. The same works
 by command: `approve proposal <kind> <owner/repo#N>` or `dismiss proposal …`.
 Nothing is created or spent without your confirmation.
 
+## Deploying an agent
+
+The Deploy page shows agents as coloured balls and open agent tasks as cards.
+Drag or tap an agent onto a task, or accept JARVIS’s suggestion.
+JARVIS asks you to confirm before adding an `agent:<vendor>` label for a build
+or a `reviewer:<vendor>` label for a review. The label sets a preference for
+the first build only. No model reviews its own work.
+Only issues with both the `agent-task` and `ready` labels are picked up.
+
 ## Talking to it
 
-- **The orb** starts a spoken conversation. JARVIS listens, answers on screen and aloud, then listens again. Say “stop” or “goodbye”, press the orb or press Escape to end it; saying nothing also ends it.
+- **The orb** (and the microphone button) asks one question by voice: JARVIS listens, answers on screen and aloud, and stops. Press either while JARVIS is talking to cut it short and ask again.
+- **Hands-free** is a switch in the JARVIS panel: with it on, JARVIS listens again after each answer, until you switch it off, say “stop” or “goodbye”, or say nothing.
+- One controller owns the microphone, the wake word and JARVIS's voice, so they never fight; the wake word pauses while you talk. JARVIS's own voice is kept out of the microphone (echo cancellation, and its audio is never routed into the microphone's level meter), and a turn ends when you stop talking, measured against the room's own noise level.
+- The conversation stays in the JARVIS panel on the right; replies never pop up and vanish. Hide the panel with its ⇥ button.
+- **Deploy (the live map):** drag or tap an agent onto a task or pull request to send it there. JARVIS asks you to confirm, then adds an `agent:<vendor>` (build and fix) or `reviewer:<vendor>` (review) label, replacing any earlier choice for that role. The writer may add or remove only these eight labels (`agent:` and `reviewer:` with `anthropic`, `openai`, `google` or `xai`). The runtime treats it as an order preference only, and only for the first build: a fix round, a failover or a recruited builder is never redirected, and a vendor already involved in the change is still excluded, so no model reviews its own work, and the red team is never chosen by hand. Ledger's Lab tasks only, and only when writes are configured.
+- **The background** shows real work: a pulse of light for each run or stage that starts (teal), each review result (violet) and each merge (green, with a ring). The pulses are decoration; Live activity on Home is the record you can open. After five minutes with nothing happening, the grid dims. All motion stops when your device asks for reduced motion.
 - **The microphone** asks one question by voice.
 - **Send** (or Enter) sends what you typed. **Open** shows the whole conversation.
 - Any failure (blocked microphone permission, no microphone, speech service unreachable, nothing heard, the server not answering) is shown in the conversation.

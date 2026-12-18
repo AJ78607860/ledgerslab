@@ -590,3 +590,44 @@ def test_a_safeguard_refusal_says_where_the_agent_may_write(tmp_path):
     ws.pilot_docs_only = False
     with pytest.raises(WorkspaceError, match=r"tests/test_overview\*\.py"):
         ws._path("tests/test_cohorts.py", write=True)
+
+
+# -- a hand-picked agent (JARVIS live map) never overrides failover ----------------------
+
+def test_an_agent_label_picks_the_first_builder_but_never_undoes_a_failover(remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    # The operator asked for anthropic, which then cannot finish: the label must
+    # not hand the build back to it, or the task would stall on a failed builder.
+    api.issues[7]["labels"].append({"name": "agent:anthropic"})
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    give_up = {"action": "abandon", "reason": "cannot"}
+    scripts = {
+        "anthropic": [give_up] * MAX_ATTEMPTS + [tests, passed],
+        "google": [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+                   tests, {"action": "finish", "summary": "Done"}],
+        "openai": [tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    first = advance()
+    assert first["stage_failed"] == "ready" and first.get("preferred_vendor") == "anthropic"
+    for _ in range(MAX_ATTEMPTS - 1):
+        out = advance()
+        assert out["stage_failed"] == "ready" and "preferred_vendor" not in out
+    out = advance()
+    assert out["failovers"] == [{"from": "anthropic", "to": "google"}], out
+    assert out["merged_to_staging"] is True and all(not q for q in scripts.values())
