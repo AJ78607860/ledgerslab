@@ -752,11 +752,21 @@ def cmd_missions(args) -> int:
             except ProviderError:
                 return False
 
+        def still_approved() -> bool:
+            """Re-read the signed records: a stop reaches a running task at its
+            next stage. Unreadable counts as stopped."""
+            try:
+                live = cfg.records(reader).get(rec["mission"])
+            except (RecordError, AppAuthError, OSError, RuntimeError):
+                return False
+            return bool(live) and not live["stopped"] and blocked() is None
+
         report = _advance_autonomously(
             gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                       task["digest"], authors, secret, args.max_steps,
                                       args.ci_timeout, autonomous=True, reserve=reserve,
-                                      lessons=True, mission_cap_usd=task["cap_usd"]),
+                                      lessons=True, mission_cap_usd=task["cap_usd"],
+                                      mission_live=still_approved),
             args.issue)
         report["mission"], report["weekly_cap_usd"] = rec["mission"], cap
         report["week_spent_usd"] = round(week_total(), 4)

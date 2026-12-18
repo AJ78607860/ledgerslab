@@ -21,8 +21,9 @@ Every write is bounded:
 * each issue must still match the digest the operator approved;
 * the week's spend on the repository (from the signed journals, so it carries
   across runs) stays within the lower of the project's budget and Ledger's
-  Lab's own weekly budget, and within the provider key's limit; each task
-  stays within the per-task cap the operator approved;
+  Lab's own weekly budget; that cap is per repository, and the provider key's
+  limit bounds spend across every repository; each task stays within the
+  per-task cap the operator approved;
 * a stop record, ``team:stop`` on the repository, ``LEDGERSLAB_STOP`` or the
   administrator's stop all halt the work. No model ever moves money.
 """
@@ -119,7 +120,10 @@ def discover(cfg: MissionConfig, reader, app_factory=None, stopped: bool = False
             continue           # disconnected or narrowed since approval: nothing to run
         base = client.repo_path(rec["repository"])
         for t in rec["tasks"]:
-            issue = client.get(f"{base}/issues/{t['issue']}") or {}
+            try:
+                issue = client.get(f"{base}/issues/{t['issue']}") or {}
+            except AppAuthError:
+                continue        # deleted, transferred or unreadable: skip only this task
             if (ineligible(issue) is None and (issue.get("user") or {}).get("id") == t["author_id"]
                     and task_digest(rec["repository"], issue) == t["digest"]):
                 out.append({"mission": rec["mission"], "issue": t["issue"],
@@ -141,25 +145,40 @@ def task_status(rec: dict, issue: dict, task: dict) -> str | None:
 def week_spend(gh, records: list[dict], login: str, secret: bytes, since: float) -> float:
     """What mission work on this repository has cost since ``since``, from the
     signed journals on its issues: persistent across runs, unlike a runner's
-    own ledger. Each attempt that started without a signed cost is counted at
-    the fixed estimate, so the total never undercounts."""
+    own ledger. Each journal is read whole, so every attempt is paired with its
+    own result; costs posted since ``since`` count, and an attempt started since
+    then with no signed result is charged as ``Handover.charged_usd`` charges
+    it (the task's average signed stage cost, at least the fixed estimate).
+
+    Scope: the repository's own mission tasks named in readable records. The
+    provider key's limit is the bound across every repository."""
     from .handover import UNSETTLED_STAGE_USD, Journal, _usd
+    settles = ("failed", "rejected", "inconclusive", "passed", "released")
     total, seen = 0.0, set()
     for rec in records:
         for t in rec["tasks"]:
             if (t["issue"], t["digest"]) in seen:
                 continue
             seen.add((t["issue"], t["digest"]))
-            starts = settled = 0
-            for event in Journal(gh, t["issue"], t["digest"], login, secret).read(since=since):
-                if "usd" in event:
-                    total += _usd(event)
+            open_starts, costs = [], []
+            for event, at in Journal(gh, t["issue"], t["digest"], login, secret).read(timed=True):
                 action = event.get("action")
+                key = tuple(event.get(k) for k in ("stage", "attempt", "vendor", "peer", "head"))
                 if action == "start":
-                    starts += 1
-                elif action in ("failed", "rejected", "inconclusive", "passed", "released"):
-                    settled += 1
-            total += max(0, starts - settled) * UNSETTLED_STAGE_USD
+                    open_starts.append((key, at))
+                elif action in settles:
+                    match = next((i for i in range(len(open_starts) - 1, -1, -1)
+                                  if open_starts[i][0] == key), None)
+                    if match is not None:
+                        open_starts.pop(match)
+                if "usd" in event:
+                    usd = _usd(event)
+                    if action in settles and action != "released":
+                        costs.append(usd)
+                    if at >= since:
+                        total += usd
+            average = sum(costs) / len(costs) if costs else 0.0
+            total += sum(1 for _, at in open_starts if at >= since) * max(average, UNSETTLED_STAGE_USD)
     return round(total, 4)
 
 

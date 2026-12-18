@@ -294,7 +294,9 @@ class Missions:
             # Pausing or switching off reaches the runner: every running
             # mission on the project gets a signed stop record.
             for m in self._store(iid).list():
-                if m["repository"] == repository.lower() and m["state"] == ACTIVE:
+                if m["repository"] == repository.lower() and m["state"] in (PLANNED, ACTIVE) \
+                        and any(e.get("kind") in ("approved", "send_failed")
+                                for e in (self._store(iid).get(m["id"]) or {}).get("events", [])):
                     self.stop(iid, m["id"], actor)
         return saved
 
@@ -333,16 +335,29 @@ class Missions:
         settings = settings_for(self.root, installation).get(repo)
         if self.executor is None:
             raise MissionsError(NO_RUNNER, 503)     # stays planned: Go works once it's on
+        if any(e.get("kind") == "send_failed" for e in m.get("events", [])):
+            # The earlier send may have reached GitHub. The runner keeps the
+            # first approval for an id, so a new Go under it could differ.
+            raise MissionsError("An earlier Go for this mission may have reached the runner. Stop "
+                                "it, then plan the mission again to start afresh.", 409)
         # Read, check and fingerprint each task now, so the runner builds
         # exactly what the operator approved; checked again before any write.
         record = self._approval(installation, repo, mission_id, plan, picked["tasks"],
                                 settings, actor)
         try:
             self.executor.publish(record)
-        except Exception as exc:   # nothing reached the runner: still planned
+        except Exception as exc:
+            # It may have reached GitHub (a timeout after the write): withdraw it.
             store.record(mission_id, actor, "send_failed", error=type(exc).__name__)
-            raise MissionsError("Sending the approval to the runner failed, so nothing started. "
-                                "Press Go again.", 502) from None
+            try:
+                self.executor.publish({"kind": "stopped", "mission": mission_id, "actor": actor})
+                store.set_state(mission_id, "stopped", actor)
+                msg = ("Sending the approval failed, so it was withdrawn and nothing will run. "
+                       "Plan the mission again to start afresh.")
+            except Exception:
+                msg = ("Sending the approval failed, and it may have reached the runner. Press "
+                       "Stop on this mission, then plan it again.")
+            raise MissionsError(msg, 502) from None
         store.record(mission_id, actor, "approved", tasks=sorted(chosen), max_usd=est["max_usd"],
                      issues=[t["issue"] for t in record["tasks"]],
                      digests={str(t["issue"]): t["digest"] for t in record["tasks"]},
@@ -428,7 +443,9 @@ class Missions:
         if m is None:
             raise MissionsError("no such mission", 404)
         if m["state"] in (PLANNED, ACTIVE):
-            sent = m["state"] == ACTIVE and self._approved_detail(installation, mission_id, "sent")
+            # Any approval that may have reached the runner gets a signed stop:
+            # sent, or attempted and failed (possibly after GitHub wrote it).
+            sent = any(e.get("kind") in ("approved", "send_failed") for e in m.get("events", []))
             if sent:
                 # The signed stop goes first: the mission shows stopped only
                 # once the runner can see it. On failure it stays active and

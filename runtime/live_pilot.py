@@ -117,6 +117,7 @@ class PilotRunner(TaskRunner):
         approved_issue(self.gh, task.issue, self.digest, self.author_ids)
         if (self.store.stopped() or open_flag(self.gh, "team:stop")
                 or task_held(self.gh, task, not getattr(self, "mission", False))
+                or not getattr(self, "mission_live", lambda: True)()
                 or (job and not self.store.owns_lease(job.key, job.peer_id, job.fence))):
             raise AppAuthError("pilot task stopped, held or lease expired")
 
@@ -632,13 +633,15 @@ def _team(load_providers, runner, task, rotate: int | None):
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
                   autonomous=False, reserve=None, scores=None, lessons=False,
-                  mission_cap_usd=None):
+                  mission_cap_usd=None, mission_live=None):
     """``reserve(usd)`` says whether that much weekly budget is still
     spendable; without it no builder is ever recruited.
 
     ``mission_cap_usd`` marks a JARVIS mission task: its signed record approves
     it (no queue labels needed), and its budget is the lower of the issue's
-    own and the per-task cap the operator approved."""
+    own and the per-task cap the operator approved. ``mission_live()`` says
+    whether its mission is still approved and unstopped; checked before every
+    stage, so a stop reaches a task already running."""
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -660,6 +663,10 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     runner = PilotRunner(gh, [], store, login, url, max_steps, allow_local, project)
     runner.digest, runner.author_ids = digest, authors
     runner.mission = mission
+    if mission_live is not None:
+        runner.mission_live = mission_live
+        if not mission_live():
+            return {"stopped": True}
     if sleep:
         runner.sleep = sleep
     if autonomous:
