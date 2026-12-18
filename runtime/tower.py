@@ -522,6 +522,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     for _font in sorted((ASSETS / "fonts").glob("*.woff2")):
         assets["/fonts/" + _font.name] = ("font/woff2", "fonts/" + _font.name)
         public.add("/fonts/" + _font.name)
+    # Provider marks (supplied by AJ; trademarks of their owners, see logos/README.md).
+    for _logo in sorted((ASSETS / "logos").glob("*.svg")):
+        assets["/logos/" + _logo.name] = ("image/svg+xml", "logos/" + _logo.name)
+        public.add("/logos/" + _logo.name)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ControlTower"

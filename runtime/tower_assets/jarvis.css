@@ -809,3 +809,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .flow-card b { display: block; font-size: 13.5px; }
 .flow-card small { display: block; font-size: 11.5px; }
 .flow-card:hover { border-color: var(--indigo); }
+/* Provider marks: the company's own logo on a white tile, ringed in its colour. */
+.vav.logo { background: #FFFFFF; display: inline-flex; align-items: center; justify-content: center; overflow: hidden; }
+.vav.logo img { width: 68%; height: 68%; max-width: 68%; max-height: 68%; object-fit: contain; display: block; flex: none; }
