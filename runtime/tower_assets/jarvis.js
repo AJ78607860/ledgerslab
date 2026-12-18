@@ -500,7 +500,7 @@
           f.querySelector("p.muted")?.remove();
           // Keep newest-first by when it happened: a late-found merge goes below newer rows.
           const row = feedRow(e); row.dataset.ts = String(e.ts || 0);
-          const after = [...f.querySelectorAll(".feed-row")].find((x) => Number(x.dataset.ts || 0) < (e.ts || 0));
+          const after = [...f.querySelectorAll(".feed-row")].find((x) => Number(x.dataset.ts || 0) <= (e.ts || 0));
           if (after) f.insertBefore(row, after); else f.append(row);
           while (f.children.length > 8) f.lastChild.remove();
         },
