@@ -238,4 +238,21 @@ def test_openrouter_actual_charge_is_used_when_reported():
     assert b.settle(res, 1_000_000, 0, usage={"cost": True}) == pytest.approx(1.0)
     res = b.reserve("openrouter", "google/gemini-x", "prompt", 100, "t")
     assert b.settle(res, 1_000_000, 0, usage={}) == pytest.approx(1.0)
+    res = b.reserve("openrouter", "google/gemini-x", "prompt", 100, "t")
+    # A reported $0 is not trusted: the limits must not undercount (QA on #144).
+    assert b.settle(res, 1_000_000, 0, usage={"cost": 0}) == pytest.approx(1.0)
     assert BudgetPolicy  # imported for the policy-less budget above
+
+
+def test_partial_numbers_are_unknown_not_zero():
+    """QA on #144: a measured record missing a token count, or a record with no
+    cost, makes that total unknown rather than quietly low."""
+    full = {"calls": 1, "input": 100, "cached": 60, "cache_write": 0, "reasoning": 0,
+            "output": 10, "unreadable": 0, "steps": 1, "models": ["m/x"]}
+    rec = lambda econ, usd=1.0, action="passed": {"action": action, "stage": "ready",
+                                                  "vendor": "v", "usd": usd, "econ": econ}
+    r = summarise({1: [rec(full), rec({k: v for k, v in full.items() if k != "cached"})]})
+    assert r["total"]["input"] == 200 and r["total"]["cached"] is None
+    assert r["total"]["cached_share"] is None
+    r = summarise({1: [rec(full), {**rec(full, action="failed"), "usd": None}]})
+    assert r["total"]["unpriced"] == 1 and r["total"]["waste_share"] is None
