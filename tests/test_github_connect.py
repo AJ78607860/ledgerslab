@@ -239,3 +239,47 @@ def test_connect_end_to_end_over_http(live):
     assert status == 409 and "budget" in json.loads(raw)["error"]   # nothing starts without one
     [p] = json.loads(_call(base, "/api/jarvis/projects", headers=cookie)[1])["projects"][:1]
     assert p["settings"]["enabled"] and p["tasks"] == 0
+
+
+def test_reconnecting_a_removed_project_never_unpauses_it(tmp_path):
+    m, _, _ = connected(tmp_path)
+    m.set_project(7, "acme/app", {"enabled": True, "paused": True}, "op")
+    m.connect([{"installation": 7, "repository": "acme/app", "connect": False}], "op")
+    m.connect([{"installation": 7, "repository": "acme/app", "connect": True}], "op")
+    s = m.projects()[0]["settings"]
+    assert s["enabled"] is True and s["paused"] is True       # still paused: a person unpauses
+
+
+def test_connect_keeps_fields_not_sent_and_refuses_duplicates(tmp_path):
+    m, _, _ = connected(tmp_path)
+    m.connect([{"installation": 7, "repository": "acme/app", "connect": True,
+                "base_branch": "develop", "test_command": "make test"}], "op")
+    m.connect([{"installation": 7, "repository": "acme/app", "connect": True}], "op")
+    s = m.projects()[0]["settings"]
+    assert s["base_branch"] == "develop" and s["test_command"] == "make test"
+    with pytest.raises(MissionsError) as e:
+        m.connect([{"installation": 7, "repository": "acme/app", "connect": True},
+                   {"installation": 7, "repository": "ACME/app", "connect": False}], "op")
+    assert e.value.status == 400 and "twice" in str(e.value)
+
+
+def test_a_disconnect_the_runner_cannot_confirm_is_reported(tmp_path):
+    m, _, _ = connected(tmp_path)
+    m.set_project(7, "acme/app", {"enabled": True, "weekly_usd": 10}, "op")
+
+    def stuck(*a, **k):
+        raise MissionsError("Sending the stop to the runner failed.", 502)
+    m.set_project, real = (lambda iid, repo, changes, actor: stuck() if not changes.get("enabled")
+                           else real(iid, repo, changes, actor)), m.set_project
+    out = m.connect([{"installation": 7, "repository": "acme/app", "connect": False}], "op")
+    assert out["removed"] == 0 and out["failed"][0]["repository"] == "acme/app"
+    assert "runner failed" in out["failed"][0]["error"]
+
+
+def test_suggestions_are_read_at_most_once_a_minute(tmp_path):
+    m, _, _ = connected(tmp_path)
+    reads = []
+    m._preview = lambda *a, **k: reads.append(1) or preview(*a, **k)
+    m.suggestions(None, "acme/app")
+    m.suggestions(None, "acme/app")
+    assert len(reads) == 1

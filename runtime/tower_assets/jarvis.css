@@ -431,7 +431,6 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .learn-axis span { flex: 1; text-align: center; min-width: 10px; }
 
 /* ---- projects, start building, tour (approved screens, 17 Dec 2026) ---- */
-.pj-list { display: flex; flex-direction: column; gap: var(--gap); }
 .pj header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
 .pj input:not([type="checkbox"]) { font-weight: 450; color: var(--ink); padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--field); }
 .pj label:not(.ms-field) { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
@@ -657,14 +656,6 @@ body.page-wide.panel-shown .dock { display: flex; z-index: 50; box-shadow: 0 30p
 .lb-row .mono { width: 48px; text-align: right; }
 .agent-card .bars { height: 10px; }
 /* Projects, as drawn: repositories on the left, the chosen one on the right. */
-.pj-split { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; align-items: start; margin-bottom: 12px; }
-.pj-rows { padding: 0; overflow: hidden; border-radius: 16px; }
-.pj-row { display: grid; grid-template-columns: minmax(0, 1.4fr) 90px 92px 28px 110px 12px; gap: 10px; align-items: center; width: 100%; text-align: left; padding: 14px 16px; background: none; border: 0; border-top: 1px solid var(--line); color: var(--ink); font: inherit; cursor: pointer; }
-.pj-row:first-child { border-top: 0; }
-.pj-row:hover, .pj-row.on { background: var(--hover); }
-.pj-row .pj-name { min-width: 0; display: flex; flex-direction: column; }
-.pj-row .pj-name b { font-weight: 600; }
-.pj-row small, .pj-row .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
 .pj-detail { display: flex; flex-direction: column; gap: 12px; }
 .pj-detail .pj-mission { align-self: flex-end; }
 /* Spend, as drawn. */
@@ -772,7 +763,7 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 /* ---- Board parity (18 Dec 2026): the approved boards, value for value. ----
    Panels are see-through glass with no blur, so the background lines run
    behind everything, as drawn. */
-.glass, .side-nav, .dock, .panel, .need-card, .agent-card, .stat, .kpi, .pj-rows, .src-list, .composer {
+.glass, .side-nav, .dock, .panel, .need-card, .agent-card, .stat, .kpi, .src-list, .composer {
   -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 .glass, .side-nav, .dock { background: linear-gradient(180deg, color-mix(in srgb, var(--indigo) 7%, transparent), transparent 38%), var(--glass); border: 1px solid var(--line); box-shadow: var(--shadow); }
 .side-nav { border-radius: 18px; }

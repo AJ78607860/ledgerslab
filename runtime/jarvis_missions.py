@@ -129,6 +129,7 @@ class Missions:
             from .onboarding import preview_mission as preview
         self._preview = preview
         self._details: dict[int, tuple[float, dict]] = {}   # GitHub's repository details, briefly
+        self._suggested: dict[tuple, tuple[float, dict]] = {}  # suggestions, briefly
 
     # -- reads -------------------------------------------------------------
     def _store(self, iid):
@@ -330,54 +331,80 @@ class Missions:
     def connect(self, items, actor: str) -> dict:
         """Connect the chosen repositories to the agents and disconnect the
         ones the operator unticked. Each must be one the customer shared on
-        GitHub. Every change is checked first; nothing is saved unless all are
-        acceptable. Disconnecting stops that project's missions, as Remove does."""
+        GitHub. Every item is checked before anything is saved. Connections are
+        saved first; then each disconnection, which stops that project's
+        missions as Remove does. A disconnection the runner can't confirm is
+        reported per repository, never hidden. Connecting never unpauses."""
         if not isinstance(items, list) or not items or len(items) > 200:
             raise MissionsError("Choose the repositories to connect.", 400)
-        planned = []
+        planned, seen = [], set()
         for it in items:
             if not isinstance(it, dict):
                 raise MissionsError("Choose the repositories to connect.", 400)
             iid, repo = int(it.get("installation")), str(it.get("repository") or "")
+            if (iid, repo.lower()) in seen:
+                raise MissionsError(f"{repo} is listed twice.", 400)
+            seen.add((iid, repo.lower()))
             self.registry.authorise(iid, repo)          # only repositories shared on GitHub
             before = settings_for(self.root, iid).get(repo)
             if it.get("connect") is True:
+                # Only the fields sent are changed: a missing one keeps its value.
+                sent = {k: it.get(k) for k in ("base_branch", "test_command") if k in it}
                 try:
-                    changes = validate({"base_branch": it.get("base_branch"),
-                                        "test_command": it.get("test_command")})
+                    changes = validate(sent)
                 except SettingsError as exc:
                     raise MissionsError(f"{repo}: {exc}", 400) from None
                 changes["enabled"] = True
-                if not before.get("enabled"):
-                    changes["paused"] = False           # a fresh connection starts unpaused
                 planned.append((iid, repo, changes, not before.get("enabled")))
             elif it.get("connect") is False and before.get("enabled"):
                 planned.append((iid, repo, {"enabled": False}, False))
+        planned.sort(key=lambda x: not x[2]["enabled"])  # connections first
         added = removed = 0
+        failed = []
         for iid, repo, changes, new in planned:
-            self.set_project(iid, repo, changes, actor)
-            added += 1 if new else 0
-            removed += 0 if changes["enabled"] else 1
+            if changes["enabled"]:
+                self.set_project(iid, repo, changes, actor)
+                added += 1 if new else 0
+                continue
+            try:
+                self.set_project(iid, repo, changes, actor)
+                removed += 1
+            except MissionsError as exc:
+                # Switched off, but a running mission's stop didn't reach the runner.
+                failed.append({"repository": repo, "error": str(exc)})
         connected = sum(1 for t in self.registry.tenants() if t.active for r in t.repositories
                         if settings_for(self.root, t.installation_id).get(r).get("enabled"))
-        self._log("projects.connected", {"added": added, "removed": removed})
-        return {"added": added, "removed": removed, "connected": connected}
+        self._log("projects.connected", {"added": added, "removed": removed,
+                                         "stop_failed": len(failed)})
+        out = {"added": added, "removed": removed, "connected": connected}
+        if failed:
+            out["failed"] = failed
+        return out
 
     def suggestions(self, installation, repository: str) -> dict:
         """What JARVIS suggests starting with on a connected repository: the
-        plan a mission would make, read from GitHub now and not stored. No
-        model runs and nothing is written; nothing starts until Start."""
+        plan a mission would make, read from GitHub and not stored as a
+        mission. No model runs and nothing is written to GitHub (the
+        repository's profile is cached in the tenant's own directory). One
+        read per repository a minute at most; nothing starts until Start."""
         self._need_app()
         iid = installation or self.registry.installation_for(repository)
         client = self._broker.reader(iid, repository)  # checks the registry first
-        plan = self._preview(client, self.registry, iid, repository, SUGGEST_TEXT,
-                             state_root=self.root, max_tasks=SUGGEST_MAX)
+        cache_key = (int(iid), repository.lower())
+        hit = self._suggested.get(cache_key)
+        if hit and self.clock() - hit[0] <= self.DETAILS_SECONDS:
+            read_at, plan = hit
+        else:
+            read_at = self.clock()
+            plan = self._preview(client, self.registry, iid, repository, SUGGEST_TEXT,
+                                 state_root=self.root, max_tasks=SUGGEST_MAX)
+            self._suggested[cache_key] = (read_at, plan)
         caps = {t["id"]: t["max_usd"] for t in estimate(plan)["per_task"]}
         s = settings_for(self.root, iid).get(repository)
         tasks = [{"kind": t.get("kind"), "ref": t.get("ref"), "title": t.get("title") or "",
                   "reason": t.get("reason") or "", "max_usd": caps.get(t.get("id"))}
                  for t in plan.get("tasks", [])]
-        return {"installation": iid, "repository": repository.lower(), "read_at": self.clock(),
+        return {"installation": iid, "repository": repository.lower(), "read_at": read_at,
                 "tasks": tasks, "writes_allowed": bool(plan.get("writes_allowed")),
                 "governance_gaps": list(plan.get("governance_gaps") or []),
                 "clarifications": list(plan.get("clarifications") or []),
@@ -404,6 +431,7 @@ class Missions:
                 raise MissionsError("Choose one or more of the suggested tasks.", 400)
             ref = p.get("ref")
             want.add((str(p.get("kind") or ""), None if ref is None else int(ref)))
+        self._suggested.pop((int(iid), repository.lower()), None)
         result = self.plan(iid, repository, SUGGEST_TEXT, actor, max_tasks=SUGGEST_MAX)
         ids = [t["id"] for t in result["plan"].get("tasks", [])
                if (t.get("kind"), t.get("ref")) in want]

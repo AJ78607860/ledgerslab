@@ -121,9 +121,11 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
   token, builds its profile and backlog, and stores a bounded plan in that
   customer’s private mission store. The plan shows the tasks, their order,
   questions that block writes, and the merge policy.
-- Planning is all that works today. Running a plan on a connected repository
-  needs write access there, and `CredentialBroker.writer` stays switched off
-  until the reviewed execution path is built. JARVIS says so on every plan.
+- A plan does nothing by itself. *Go* (or *Start* on a suggestion) sends a
+  signed approval to the mission runner, which builds the chosen tasks through
+  the reviewed execution path; JARVIS never writes to a customer repository
+  itself (`CredentialBroker.writer` stays closed). On a host without the
+  runner, Go and Start say so and nothing runs.
 - **Connect GitHub** (Projects → *Connect GitHub* or *Connect more*) lists every
   repository each installation shared with the App on GitHub, with GitHub's own
   language and last push. Tick the ones the agents may work on and set the
