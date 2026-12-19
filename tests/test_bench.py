@@ -20,7 +20,9 @@ SOLUTIONS_DIR = Path(__file__).parent / "bench_solutions"
 def _solution(task_id):
     """A task's reference solution: its files, by path in the task's repo."""
     root = SOLUTIONS_DIR / task_id
-    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+    # Source files only: CI's earlier tests may leave __pycache__ beside them.
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
 SOLUTIONS = {d.name: _solution(d.name) for d in sorted(SOLUTIONS_DIR.iterdir()) if d.is_dir()}
