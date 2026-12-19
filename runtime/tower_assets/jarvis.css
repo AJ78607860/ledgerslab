@@ -19,7 +19,7 @@
   --glass: rgba(255, 255, 255, .055); --glass-strong: #232A52; --field: rgba(10, 14, 36, .35); --hover: rgba(255, 255, 255, .07);
   --blue: #8FA6F5; --indigo: #A8B8FF; --purple: #A8B8FF; --cyan: #8FD8EA;
   --good: #7DD9AE; --warn: #EBC57E; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn-bg: rgba(235, 197, 126, .1); --good-bg: rgba(125, 217, 174, .1);
-  --grad: linear-gradient(135deg, #6F7FF0, #7C91F2 60%, #8B9DF0);
+  --grad: linear-gradient(135deg, #3668F6, #4465FC 55%, #4666F6);
   --grid: rgba(170, 180, 255, .045);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 12px 32px -20px rgba(5, 8, 30, .7);
   --v-anthropic: #E9A985; --v-openai: #86D4AE; --v-xai: #8DCFE2; --v-google: #A3AEF3;
@@ -966,6 +966,17 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 @keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }
 
+/* Dark / light switch, top right (AJ, 19 Dec). Dark shows the sun, light shows the moon. */
+.theme-btn { display: inline-grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 12px; cursor: pointer; color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 7%, transparent); border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent); }
+.theme-btn:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.theme-btn:focus-visible { outline: 2px solid #4465FC; outline-offset: 2px; }
+.theme-btn .i-moon { display: none; }
+:root[data-theme="light"] .theme-btn .i-sun { display: none; }
+:root[data-theme="light"] .theme-btn .i-moon { display: block; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
+.top .theme-btn { margin-left: auto; }
+.top .project-pick + .theme-btn { margin-left: 0; }
 /* GitHub numbers open GitHub (AJ, 19 Dec). */
 a.gh { color: inherit; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 2px; }
 a.gh:hover { color: #4465FC; text-decoration-color: currentColor; }

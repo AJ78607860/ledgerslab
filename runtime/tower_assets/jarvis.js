@@ -96,6 +96,12 @@
   fitZoom(); window.addEventListener("resize", fitZoom);
   function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
   applyTheme();
+  // Dark / light switch, top right of every page.
+  const themeBtn = document.getElementById("theme-btn");
+  const themeNow = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const themeLabel = () => { if (!themeBtn) return; const next = themeNow() === "dark" ? "light" : "dark"; themeBtn.setAttribute("aria-label", `Switch to ${next} mode`); themeBtn.title = `Switch to ${next} mode`; };
+  if (themeBtn) themeBtn.addEventListener("click", () => { prefs.theme = themeNow() === "dark" ? "light" : "dark"; savePrefs(); applyTheme(); themeLabel(); });
+  themeLabel();
   const events = []; let lastSeq = 0;
 
   const inProject = (x) => !project || x.project === project || (x.projects || []).includes(project);
@@ -156,13 +162,14 @@
   const taskHref = (t) => `#/tasks/${t.number}?p=${encodeURIComponent(t.project)}`;
   const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
   // Every GitHub number opens GitHub (AJ, 19 Dec). /issues/N also opens a pull request.
-  const repoOf = (projectName) => { const ps = (state && state.projects) || []; const p = ps.find((x) => x.name === projectName) || (projectName ? null : ps[0]); return p && p.repository || null; };
+  const repoOf = (projectName) => { const ps = (state && state.projects) || []; const p = ps.find((x) => x.name === projectName) || (projectName || ps.length !== 1 ? null : ps[0]); return p && p.repository || null; };
   const ghUrl = (repo, n) => repo && n ? `https://github.com/${repo}/issues/${n}` : null;
   const ghA = (label, repo, n) => { const u = ghUrl(repo, n); return u ? h("a", {class: "gh", href: u, target: "_blank", rel: "noopener noreferrer", title: "Open on GitHub", text: label}) : label; };
   function ghText(text, repo) {
-    if (!repo || !text) return text;
+    if (!repo || text == null || text === "") return text;
+    text = String(text);
     const out = []; let last = 0;
-    for (const m of String(text).matchAll(/(?:PR |pull request |issue )?#(\d{1,7})\b/gi)) {
+    for (const m of text.matchAll(/(?<![\w/&#])(?:(?:PR|pull request|issue) )?#(\d{1,7})\b/gi)) {
       out.push(text.slice(last, m.index), ghA(m[0], repo, m[1])); last = m.index + m[0].length;
     }
     out.push(text.slice(last)); return out;
