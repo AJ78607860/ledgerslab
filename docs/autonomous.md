@@ -62,7 +62,9 @@ Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](
 - **A budget, not a count.** The newest results are kept in full up to 48,000 characters (always at least the newest two); older ones are cut to 300 characters. Many small results stay visible; one huge file no longer pushes everything else out.
 - **Stale reads.** A read of a file the agent changed afterwards is marked stale, so it works from the current file, not an old copy.
 
-Carrying notes between stages and checkpointing inside a stage are next; see the long-running agents design.
+- **Handover between rounds.** When a build passes, its notes are signed into the journal with the result. If a reviewer or the red team rejects the change, the builder of the next round gets those notes with the findings, so it does not start from nothing. Reviewers, the red team and the verifier never see them: they stay independent.
+
+Checkpointing inside a stage is next; see the long-running agents design.
 
 ## Red team
 
