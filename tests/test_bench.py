@@ -1,6 +1,7 @@
 """The benchmark set: tasks are meaningful, the harness measures, the gate gates."""
 import json
 import shutil
+from pathlib import Path
 import subprocess
 import sys
 
@@ -12,49 +13,23 @@ from runtime.providers import Completion
 
 PY = sys.executable
 
-# Reference solutions (kept out of bench/, which only ever holds the task).
-SOLUTIONS = {
-    "fix-paging": {"ledgerbench/paging.py": '''def pages(total: int, size: int) -> int:
-    """How many pages are needed to show ``total`` items, ``size`` per page."""
-    if size < 1 or total < 0:
-        raise ValueError("size must be at least 1 and total at least 0")
-    return -(-total // size)
-'''},
-    "feature-money": {"ledgerbench/money.py": '''"""Money helpers. Amounts are whole pence (int)."""
+# Reference solutions live in tests/bench_solutions (never in bench/).
+SOLUTIONS_DIR = Path(__file__).parent / "bench_solutions"
 
 
-def add(a: int, b: int) -> int:
-    return a + b
+def _solution(task_id):
+    """A task's reference solution: its files, by path in the task's repo."""
+    root = SOLUTIONS_DIR / task_id
+    # Source files only: CI's earlier tests may leave __pycache__ beside them.
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
-def format_gbp(pence: int) -> str:
-    if type(pence) is not int:
-        raise TypeError("pence must be an int")
-    sign = "-" if pence < 0 else ""
-    pounds, rest = divmod(abs(pence), 100)
-    return f"{sign}£{pounds:,}.{rest:02d}"
-'''},
-    "docs-guide": {"docs/guide.md": '''# Tool guide
-
-## Install
-
-Clone the repository and install it with pip.
-
-## Usage
-
-```
-python -m tool --help
-```
-
-## Configuration
-
-`TOOL_HOME` sets where the tool keeps its files. When it is unset the default is `~/.tool`.
-'''},
-}
+SOLUTIONS = {d.name: _solution(d.name) for d in sorted(SOLUTIONS_DIR.iterdir()) if d.is_dir()}
 
 
-def _accept(task, files):
-    """Run a task's hidden tests against its repo with ``files`` applied."""
+def _accept(task, files, hidden=True):
+    """Run a task's hidden (or visible) tests against its repo with ``files`` applied."""
     import tempfile
     from pathlib import Path
     tmp = Path(tempfile.mkdtemp())
@@ -64,8 +39,10 @@ def _accept(task, files):
         for path, content in files.items():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             (repo / path).write_text(content)
-        shutil.copytree(task.root / "accept", repo / "accept")
-        return subprocess.run(task.accept.replace("python", PY, 1), shell=True, cwd=repo,
+        if hidden:
+            shutil.copytree(task.root / "accept", repo / "accept")
+        command = task.accept if hidden else task.test
+        return subprocess.run(command.replace("python", PY, 1), shell=True, cwd=repo,
                               capture_output=True, timeout=120).returncode
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -81,6 +58,8 @@ def test_every_task_is_meaningful(tasks):
     for task_id, task in tasks.items():
         assert _accept(task, {}) != 0, f"{task_id}: the untouched repo already passes"
         assert _accept(task, SOLUTIONS[task_id]) == 0, f"{task_id}: the reference fails"
+        assert _accept(task, SOLUTIONS[task_id], hidden=False) == 0, \
+            f"{task_id}: the reference fails the visible tests"
 
 
 def test_unknown_or_malformed_tasks_are_refused(tmp_path, tasks):
@@ -178,6 +157,53 @@ def test_summary_and_gate():
     ok, why = bench.compare(base, {**_run([True], 0.5)})
     assert not ok and "different tasks" in why[0]
     assert bench.compare(base, {"format": "x"}) == (False, ["not benchmark results"])
+
+
+PLAUSIBLE_BUT_WRONG = {
+    # Decimal, no floats, but rounds once on the invoice total, banker's style.
+    "vat-rounding": {"books/vat.py": '''from decimal import ROUND_HALF_EVEN, Decimal
+
+
+def invoice_vat(lines, rate):
+    r = Decimal(rate)
+    if not 0 <= r <= 1 or any(type(n) is not int for n in lines):
+        raise ValueError("bad input")
+    return int((Decimal(sum(lines)) * r).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+'''},
+    # Validates each line as it posts it, so a bad later line leaves earlier ones posted.
+    "ledger-post": {"books/ledger.py": '''from .errors import BadLine, EmptyJournal, Unbalanced, UnknownAccount
+
+
+class Ledger:
+    def __init__(self, chart):
+        self.chart, self.b = dict(chart), {c: 0 for c in chart}
+
+    def post(self, lines):
+        if len(lines) < 2:
+            raise EmptyJournal()
+        if sum(d for _, d, _ in lines) != sum(c for _, _, c in lines):
+            raise Unbalanced()
+        for code, d, c in lines:
+            if code not in self.chart:
+                raise UnknownAccount(code)
+            if type(d) is not int or type(c) is not int or d < 0 or c < 0 or (d > 0) == (c > 0):
+                raise BadLine(code)
+            self.b[code] += d - c
+
+    def balance(self, code):
+        return self.b.get(code, 0)
+
+    def trial_balance(self):
+        return dict(self.b)
+'''},
+}
+
+
+@pytest.mark.parametrize("task_id", sorted(PLAUSIBLE_BUT_WRONG))
+def test_hidden_tests_catch_plausible_mistakes(tasks, task_id):
+    task = tasks[task_id]
+    assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id], hidden=False) == 0  # visible tests pass
+    assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id]) != 0                # hidden tests do not
 
 
 def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
