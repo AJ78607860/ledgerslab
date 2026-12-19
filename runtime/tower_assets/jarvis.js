@@ -1390,41 +1390,263 @@
   };
 
   // ---- Projects (approved screens, 17 Dec 2026): every connected repository and how the agents work there
+  // ---- Connect GitHub and the connected Projects page (approved boards, 18 Dec 2026)
+  const KIND_LABEL = {build: "Build", fix_trunk: "Fix", improve: "Review", finish_check: "Finish", security_audit: "Audit"};
+  function updatedAgo(iso) {
+    const t = Date.parse(iso || "");
+    if (!t) return null;
+    const d = Math.floor((Date.now() - t) / 86400000);
+    if (d <= 0) return "updated today"; if (d === 1) return "updated yesterday";
+    if (d < 14) return `updated ${d} days ago`; if (d < 60) return `updated ${Math.floor(d / 7)} weeks ago`;
+    return `updated ${Math.floor(d / 30)} months ago`;
+  }
+  const tick = (cls) => h("span", {class: "cg-tick" + (cls ? " " + cls : ""), "aria-hidden": "true"});
+  function cgBox(checked, label) {
+    // A real checkbox, drawn as on the board: gradient with a tick when on.
+    const input = h("input", {type: "checkbox", class: "cg-input", checked: !!checked, "aria-label": label});
+    return [input, h("label", {class: "cg-check"}, input, h("span", {class: "cg-box", "aria-hidden": "true"}, tick()))];
+  }
+  const moneyCap = (v) => v == null ? "no cap known" : "≤ $" + Number(v).toFixed(2);
+
+  PAGES["connect-github"] = {
+    title: "Connect GitHub", nav: "projects", sub: "Pick the repositories the agents may work on",
+    mount(root) {
+      const say = h("p", {class: "muted", role: "status"});
+      const steps = h("div", {class: "cg-steps"}), lists = h("div", {class: "cg-lists"});
+      const can = ["Read the code of the repositories you pick, and nothing else", "Open branches and pull requests, and comment on them", "Run your tests in its own isolated workers"];
+      const cannot = ["Merge into your main branch: that is always you", "Change repository settings, secrets or other members’ access", "Pay, move money or see your card: no AI ever does"];
+      const perms = h("div", {class: "grid-2 cg-perms"},
+        panel("JARVIS can", {}, h("ul", {class: "cg-can"}, can.map((t) => h("li", {}, tick("good"), h("span", {text: t}))))),
+        panel("JARVIS can’t", {}, h("ul", {class: "cg-can"}, cannot.map((t) => h("li", {}, h("span", {class: "cg-x", "aria-hidden": "true", text: "✕"}), h("span", {text: t}))))));
+      const note = h("section", {class: "glass panel"}, h("p", {class: "muted cg-note", text: "Your repositories, runs and records are kept in your own workspace, separate from every other customer. Removing a repository here or uninstalling the app on GitHub stops the agents at once; nothing they made is deleted."}));
+      root.append(steps, say, lists, perms, note);
+      function step(n, title, sub, st, extra) {
+        return h("div", {class: "glass cg-step " + st, "aria-current": st === "now" ? "step" : null},
+          h("span", {class: "cg-num", "aria-hidden": "true"}, st === "done" ? tick("good") : n),
+          h("div", {}, h("b", {text: title}), h("br"), h("span", {class: "muted", text: sub}), extra || null));
+      }
+      let data = null;
+      function draw() {
+        const d = data || {}, insts = d.installations || [];
+        const configured = d.app === "configured";
+        const install = configured && d.install_url ? h("a", {class: "btn go cg-install", href: d.install_url, target: "_blank", rel: "noopener", text: "Install on GitHub ↗"}) : null;
+        steps.replaceChildren(
+          insts.length ? step("1", "Install the JARVIS app on GitHub", "Done on " + insts.map((i) => i.account).join(", ") + " · GitHub’s own page", "done")
+            : step("1", "Install the JARVIS app on GitHub", configured ? "On GitHub’s own page. Come back here afterwards." : "The JARVIS GitHub app isn’t set up on this host yet (LEDGERSLAB_APP_ID and LEDGERSLAB_APP_PRIVATE_KEY).", "now", install),
+          step("2", "Choose repositories", "Only these can be read or changed", insts.length ? "now" : "next"),
+          step("3", "Send your first agents", "From the Deploy map or a mission", "next"));
+        const rows = [];   // every repository row across installations, for the one Connect button
+        // First time here: the customer already chose these on GitHub, so all start ticked.
+        const fresh = !insts.some((i) => i.repositories.some((x) => x.connected));
+        const connectBtn = h("button", {type: "button", class: "primary", text: "Connect"}), msg = h("span", {class: "muted", role: "status"});
+        let busy = false;   // one Connect at a time: ticking a box mid-request doesn't re-enable it
+        const count = () => {
+          if (busy) return;
+          const on = rows.filter((x) => x.box.checked).length, off = rows.filter((x) => !x.box.checked && x.repo.connected).length;
+          connectBtn.textContent = `Connect ${plural(on, "repository", "repositories")}`;
+          connectBtn.disabled = !on && !off;
+          msg.textContent = off ? `${plural(off, "repository", "repositories")} will be disconnected, and ${off === 1 ? "its" : "their"} missions stopped.` : "You can change these any time in Projects.";
+        };
+        lists.replaceChildren(...insts.map((inst, k) => {
+          const items = inst.repositories.map((repo) => {
+            const [box, boxL] = cgBox(repo.connected || fresh, "Connect " + repo.repository);
+            // Empty means the repository's own rules decide; GitHub's default branch is shown as the hint.
+            const branch = h("input", {class: "mono", value: repo.base_branch || "", placeholder: repo.default_branch ? repo.default_branch + " (GitHub’s default)" : "from the repository’s rules", maxlength: "100", "aria-label": "Branch for pull requests, " + repo.repository});
+            const test = h("input", {class: "mono", value: repo.test_command || "", placeholder: "found from your CI", maxlength: "300", "aria-label": "Test command, " + repo.repository});
+            const desc = [repo.language, updatedAgo(repo.pushed_at)].filter(Boolean).join(" · ") || (inst.details === "ok" ? (repo.private ? "Private" : "") : "Details unavailable from GitHub just now");
+            const row = h("div", {class: "cg-row" + (repo.connected || fresh ? "" : " off")}, boxL,
+              h("div", {class: "cg-name"}, h("b", {text: repo.repository}), h("span", {class: "muted", text: desc + (repo.paused ? " · paused" : "")})),
+              h("label", {class: "cg-field"}, h("span", {text: "Branch for pull requests"}), branch),
+              h("label", {class: "cg-field"}, h("span", {text: "Test command (optional)"}), test));
+            box.addEventListener("change", () => { row.classList.toggle("off", !box.checked); count(); });
+            rows.push({inst, repo, box, branch, test});
+            return row;
+          });
+          const last = k === insts.length - 1;
+          const manage = inst.manage_url ? h("a", {class: "btn", href: inst.manage_url, target: "_blank", rel: "noopener", text: "Add or remove repositories on GitHub ↗"}) : null;
+          return h("section", {class: "glass panel cg-list"},
+            h("header", {}, h("h2", {text: "Repositories on " + inst.account}), h("span", {class: "muted cg-right", text: plural(inst.repositories.length, "repository", "repositories") + " shared with JARVIS on GitHub"})),
+            items.length ? items : h("p", {class: "muted", text: "No repository is shared with JARVIS on this account yet. Add one on GitHub."}),
+            h("div", {class: "btn-row cg-actions"}, last ? connectBtn : null, manage, h("span", {class: "cg-grow"}), last ? msg : null));
+        }));
+        count();
+        connectBtn.addEventListener("click", async () => {
+          const repositories = rows.filter((x) => x.box.checked || x.repo.connected).map((x) => ({
+            installation: x.inst.installation, repository: x.repo.repository, connect: x.box.checked,
+            base_branch: x.branch.value.trim() || null, test_command: x.test.value.trim() || null}));
+          if (busy) return;
+          busy = true; connectBtn.disabled = true; msg.textContent = "Connecting…";
+          try {
+            const res = await api("/api/jarvis/projects/connect", {repositories});
+            if ((res.failed || []).length) {
+              busy = false; count();
+              msg.textContent = "Saved, but " + res.failed.map((f) => f.repository + ": " + f.error).join(" ");
+              return;
+            }
+            go(link("projects"));
+          } catch (err) { busy = false; count(); msg.textContent = "Not connected: " + err.message; }
+        });
+        if (d.inactive) say.textContent = `${plural(d.inactive, "other installation")} on GitHub ${d.inactive === 1 ? "is" : "are"} suspended or disconnected, so ${d.inactive === 1 ? "its" : "their"} repositories aren’t shown.`;
+      }
+      async function load(sync) {
+        say.textContent = "Reading your repositories from GitHub…";
+        try {
+          if (sync) { try { await api("/api/jarvis/missions/sync", {}); } catch (_) { /* the read below says what's wrong */ } }
+          data = await api("/api/jarvis/github/repositories", undefined, {soft: true});
+          say.textContent = "";
+          if (data.app === "configured" && !(data.installations || []).length) say.textContent = "No GitHub account has installed the JARVIS app yet.";
+        } catch (err) {
+          data = {};
+          say.textContent = err.status === 401 ? "Sign in as the administrator to connect repositories." : "Couldn’t read GitHub: " + err.message;
+        }
+        draw();
+      }
+      load(true);
+      return {update: () => {}};
+    },
+  };
+
   PAGES.projects = {
-    title: "Projects", sub: "Repositories the agents may work on, and their missions. Only you add one; each stays isolated.",
+    title: "Projects", sub: "Your connected repositories and their missions",
     mount(root, r) {
-      // As drawn: the repositories on the left, the chosen one on the right
-      // (its missions and every setting it had before).
-      const rows = h("div", {class: "glass pj-rows"}), detail = h("div", {class: "pj-detail"}), say = h("p", {class: "muted", role: "status"});
+      // As drawn (Connected board): a banner, the connected repositories, and
+      // what JARVIS suggests starting with. Each repository's full settings
+      // open under the table.
+      const banner = h("section", {class: "glass panel cg-banner"}), say = h("p", {class: "muted", role: "status"});
+      const table = h("div", {class: "cg-table", role: "table", "aria-label": "Connected repositories"});
+      const others = h("p", {class: "muted cg-others"}), sugg = h("section", {class: "glass panel cg-sugg", hidden: true});
+      const detail = h("div", {class: "pj-detail"});
       const tour = h("button", {type: "button", class: "btn", text: "Replay the tour"});
       tour.addEventListener("click", () => showTour(true));
-      let chosen = r && r.q.get("repo");
-      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "btn", href: "#/missions", text: "+ Connect a repository"}), tour), say,
-        h("div", {class: "pj-split"}, rows, detail),
+      let chosen = r && r.q.get("repo"), open = !!(r && r.q.get("settings") === "1"), reading = null, suggested = null;
+      root.append(banner, say, h("section", {class: "glass panel cg-repos"}, h("header", {}, h("h2", {text: "Repositories"})), table, others), sugg, detail,
+        h("div", {class: "btn-row"}, tour),
         h("p", {class: "muted", text: "Fixed, not settings: production merges are always a person’s; the branch must be protected with required checks; no AI ever makes a payment. AI runs on Ledger’s Lab’s own account for now."}));
+      let ps = [];
+      const stateOf = (p) => {
+        const s = p.settings || {};
+        if (reading === p.repository) return ["Reading the code", "v"];
+        if (p.connection !== "active") return ["Disconnected", "warn"];
+        if (s.paused) return ["Paused", "warn"];
+        if (p.active) return ["Running", "good"];
+        if (!s.weekly_usd) return ["Needs a budget", "warn"];
+        return ["Ready", "good"];
+      };
+      function remember() { history.replaceState(null, "", link("projects", {repo: chosen, settings: open ? "1" : null})); }
+      function drawTable() {
+        const on = ps.filter((p) => (p.settings || {}).enabled);
+        const names = on.map((p) => p.repository);
+        const shown = names.length > 3 ? [...names.slice(0, 3), plural(names.length - 3, "more")] : names;
+        const list = shown.length <= 1 ? shown.join("") : shown.slice(0, -1).join(", ") + " and " + shown[shown.length - 1];
+        banner.replaceChildren(...(on.length
+          ? [tick("good big"), h("div", {class: "cg-grow"}, h("b", {text: plural(on.length, "repository", "repositories") + " connected"}), h("br"), h("span", {class: "muted", text: `The agents may work on ${list}, and nothing else. Each one’s state is below.`})), h("a", {class: "btn", href: link("connect-github"), text: "Connect more"})]
+          : [h("div", {class: "cg-grow"}, h("b", {text: "No repository connected yet"}), h("br"), h("span", {class: "muted", text: "Choose the repositories the agents may work on. They can’t see any others."})), h("a", {class: "primary", href: link("connect-github"), text: "Connect GitHub"})]));
+        const head = h("div", {class: "cg-tr cg-th", role: "row"}, ["Repository", "State", "Tasks", "AI work", ""].map((t) => h("span", {role: "columnheader", text: t})));
+        table.hidden = !on.length;
+        table.replaceChildren(...(on.length ? [head] : []), ...on.map((p) => {
+          const [label, tone] = stateOf(p), s = p.settings || {};
+          const pick = h("button", {type: "button", class: "cg-repo", "aria-pressed": String(p.repository === chosen)}, h("b", {text: p.repository}), h("span", {class: "muted", text: "pull requests to " + (s.base_branch || "the default branch")}));
+          pick.addEventListener("click", () => { chosen = p.repository; remember(); drawTable(); drawDetail(); suggest(); });
+          const set = h("button", {type: "button", class: "cg-link", "aria-expanded": String(open && p.repository === chosen), text: "Settings"});
+          set.addEventListener("click", () => { open = !(open && chosen === p.repository); chosen = p.repository; remember(); drawTable(); drawDetail(); suggest(); });
+          return h("div", {class: "cg-tr" + (p.repository === chosen ? " on" : ""), role: "row"},
+            h("span", {role: "cell"}, pick),
+            h("span", {role: "cell", class: "cg-state"}, h("span", {class: "pill " + tone, text: label}), p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null),
+            h("span", {role: "cell", class: "mono", "aria-label": plural(p.tasks || 0, "task") + " running", text: String(p.tasks || 0)}),
+            h("span", {role: "cell", class: "mono muted", title: "AI work this week", text: p.spent_week_usd == null ? "—" : "$" + Number(p.spent_week_usd).toFixed(2)}),
+            h("span", {role: "cell"}, set));
+        }));
+        const rest = ps.length - on.length;
+        others.replaceChildren(...(!on.length ? ["Nothing connected. Connect GitHub to pick repositories."] : []),
+          ...(rest ? [`${plural(rest, "repository", "repositories")} shared on GitHub but not connected. `, h("a", {href: link("connect-github"), text: "Connect " + (rest === 1 ? "it" : "them")})] : []));
+        others.hidden = !rest && !!on.length;
+      }
+      function drawDetail() {
+        const pick = ps.find((p) => p.repository === chosen);
+        detail.replaceChildren(...(pick && open ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
+      }
+      async function suggest() {
+        const p = ps.find((x) => x.repository === chosen && (x.settings || {}).enabled);
+        if (!p) { sugg.hidden = true; return; }
+        if (suggested && suggested.repository === p.repository && suggested.installation === p.installation) { drawSugg(p); return; }
+        sugg.hidden = false; reading = p.repository; drawTable();
+        sugg.replaceChildren(h("header", {}, h("h2", {text: "JARVIS suggests starting with"})), h("p", {class: "muted", role: "status", text: "Reading " + p.repository + "…"}));
+        const want = p.repository;
+        let d;
+        try { d = await api("/api/jarvis/projects/suggestions?installation=" + encodeURIComponent(p.installation) + "&repository=" + encodeURIComponent(p.repository), undefined, {soft: true}); }
+        catch (err) { d = {error: err.message, repository: p.repository, installation: p.installation}; }
+        if (chosen !== want) return;   // the operator picked another repository meanwhile
+        reading = null; drawTable();
+        suggested = d.error ? null : d;   // a failed read is shown, never kept: Retry reads again
+        drawSugg(p, d);
+      }
+      function drawSugg(p, failed) {
+        const d = failed || suggested || {};
+        sugg.hidden = false;
+        const ready = h("span", {class: "pill " + (d.error ? "warn" : "good"), text: d.error ? "Couldn’t read" : "Ready"});
+        const headr = h("header", {}, h("h2", {text: "JARVIS suggests starting with"}), h("span", {class: "cg-grow"}), ready);
+        if (d.error) {
+          const retry = h("button", {type: "button", class: "btn", text: "Try again"});
+          retry.addEventListener("click", () => suggest());
+          sugg.replaceChildren(headr, h("p", {class: "muted", text: "Couldn’t read " + p.repository + ": " + d.error}), h("div", {class: "btn-row cg-actions"}, retry));
+          return;
+        }
+        const tasks = d.tasks || [];
+        const lede = h("p", {class: "muted", text: `Read from ${d.repository} ${ago(d.read_at)}. Nothing starts until you press Start.`});
+        const picks = tasks.map((t, i) => {
+          const title = t.title || (t.ref ? (t.kind === "improve" || t.kind === "finish_check" ? "Pull request #" : "Issue #") + t.ref : "Security review");
+          const [box, boxL] = cgBox(i < 2, "Include " + title);
+          return {t, box, row: h("div", {class: "cg-sug"}, boxL,
+            h("div", {class: "cg-grow"}, h("b", {text: title}), h("br"), h("span", {class: "muted", text: (t.ref ? "#" + t.ref + " · " : "") + t.reason})),
+            h("span", {class: "pill v", text: KIND_LABEL[t.kind] || t.kind}), h("span", {class: "mono muted", text: moneyCap(t.max_usd)}))};
+        });
+        const start = h("button", {type: "button", class: "primary", text: "⚡ Start"}), out = h("span", {class: "muted", role: "status"});
+        const mine = h("a", {class: "btn", href: "#/missions", text: "Describe my own mission"});
+        const blocked = d.start_blocked || (!d.writes_allowed ? "This repository isn’t ready for agents to write to it: " + ((d.governance_gaps || []).join("; ") || "see the plan on Missions") + "."
+          : (d.clarifications || []).length ? "Answer first: " + d.clarifications.join("; ") : !d.runner ? "The mission runner isn’t switched on for this host yet, so nothing can start." : null);
+        let busy = false;   // one Start at a time
+        const sum = () => {
+          if (busy) return;
+          const on = picks.filter((x) => x.box.checked), cap = on.reduce((n, x) => n + (x.t.max_usd || 0), 0);
+          const unknown = on.some((x) => x.t.max_usd == null) ? " plus tasks with no known cap" : "";
+          start.textContent = "⚡ Start " + plural(on.length, "task");
+          start.disabled = !on.length || !!blocked;
+          const budget = Number(d.weekly_usd);
+          out.textContent = blocked || (cap > budget ? `Up to $${cap.toFixed(2)}${unknown}, more than your $${budget.toFixed(0)} this week: work stops at the budget`
+            : `Up to $${cap.toFixed(2)}${unknown} of your $${budget.toFixed(0)} this week`);
+        };
+        picks.forEach((x) => x.box.addEventListener("change", sum));
+        start.addEventListener("click", async () => {
+          const chosenTasks = picks.filter((x) => x.box.checked).map((x) => ({kind: x.t.kind, ref: x.t.ref}));
+          if (busy) return;
+          busy = true; start.disabled = true; out.textContent = "Starting…";
+          try {
+            const res = await api("/api/jarvis/projects/start-suggested", {installation: d.installation, repository: d.repository, tasks: chosenTasks});
+            suggested = null; await load();
+            say.textContent = res.execution || "Started.";
+          } catch (err) { busy = false; sum(); out.textContent = "Not started: " + err.message; }
+        });
+        // A missing budget is the usual first blocker: one press opens the settings at it.
+        const fix = d.start_blocked && !d.weekly_usd ? h("button", {type: "button", class: "btn", text: "Set the weekly budget"}) : null;
+        if (fix) fix.addEventListener("click", () => {
+          open = true; remember(); drawTable(); drawDetail();
+          const input = detail.querySelector("input[type=number]");
+          if (input) { input.scrollIntoView({behavior: reduced() ? "auto" : "smooth", block: "center"}); input.focus({preventScroll: true}); }
+        });
+        sugg.replaceChildren(headr, lede,
+          ...(tasks.length ? picks.map((x) => x.row) : [h("p", {class: "cg-sug muted", text: "Nothing to suggest yet: no open issue or pull request here is marked ready for the agents. Describe your own mission instead."})]),
+          h("div", {class: "btn-row cg-actions"}, tasks.length ? start : null, mine, fix, h("span", {class: "cg-grow"}), out));
+        if (tasks.length) sum();
+      }
       async function load() {
         let d;
         try { d = await api("/api/jarvis/projects", undefined, {soft: true}); }
         catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
-        const ps = d.projects || [];
-        say.textContent = ps.length ? "" : "No connected repository yet. Connect one from Missions.";
-        if (!ps.some((p) => p.repository === chosen)) chosen = ps.length ? ps[0].repository : null;
-        rows.hidden = !ps.length;
-        rows.replaceChildren(...ps.map((p) => {
-          const st = p.start_blocked ? ["Not ready", "warn"] : p.active ? ["Running", "good"] : (p.settings || {}).enabled ? ["Ready", ""] : ["Off", ""];
-          const b = (p.settings || {}).weekly_usd, spent = p.spent_week_usd;
-          const row = h("button", {type: "button", class: "pj-row" + (p.repository === chosen ? " on" : ""), "aria-pressed": String(p.repository === chosen)},
-            h("span", {class: "pj-name"}, h("b", {text: p.repository.split("/").pop()}), h("small", {class: "mono", text: p.repository})),
-            h("span", {class: "mono muted", title: "Branch", "aria-label": "Branch " + ((p.settings || {}).base_branch || "default"), text: (p.settings || {}).base_branch || "default"}),
-            h("span", {class: "pill " + st[1], text: st[0]}),
-            h("span", {class: "mono", title: "Missions running", "aria-label": plural(p.active || 0, "mission") + " running", text: String(p.active || 0)}),
-            h("span", {class: "mono muted", title: "Spent this week / weekly budget", "aria-label": `Spent ${spent == null ? "unknown" : "$" + Math.round(spent)} of ${b == null ? "no budget set" : "$" + b} this week`, text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
-            h("span", {class: "muted", "aria-hidden": "true", text: "›"}));
-          row.addEventListener("click", () => { chosen = p.repository; history.replaceState(null, "", link("projects", {repo: chosen})); load(); });
-          return row;
-        }));
-        const pick = ps.find((p) => p.repository === chosen);
-        detail.replaceChildren(...(pick ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
+        ps = d.projects || [];
+        say.textContent = "";
+        const on = ps.filter((p) => (p.settings || {}).enabled);
+        if (!ps.some((p) => p.repository === chosen)) chosen = on.length ? on[0].repository : null;
+        drawTable(); drawDetail(); suggest();
       }
       function card(p) {
         const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
@@ -1437,7 +1659,7 @@
         save.addEventListener("click", async () => {
           save.disabled = true; msg.textContent = "Saving…";
           const settings = {base_branch: branch.value.trim() || null, test_command: testCmd.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
-          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); msg.textContent = "Saved."; await load(); }
+          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); suggested = null; await load(); say.textContent = "Saved " + p.repository + "."; }
           catch (err) { msg.textContent = "Not saved: " + err.message; }
           finally { save.disabled = false; }
         });
@@ -1445,11 +1667,11 @@
         const needs = p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null;
         const act = async (path, label, btn) => {
           btn.disabled = true; msg.textContent = label + "…";
-          try { const r = await api(path, {installation: p.installation, repository: p.repository}); msg.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed. ${plural(r.missions_stopped || 0, "mission")} stopped.`; await load(); }
+          try { const res = await api(path, {installation: p.installation, repository: p.repository}); suggested = null; await load(); say.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed ${p.repository}. ${plural(res.missions_stopped || 0, "mission")} stopped.`; }
           catch (err) { msg.textContent = err.message; btn.disabled = false; }
         };
-        const suggest = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
-        suggest.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggest));
+        const suggestBtn = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
+        suggestBtn.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggestBtn));
         const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
         let armed = false;   // two presses, no browser dialog
         remove.addEventListener("click", () => {
@@ -1462,7 +1684,7 @@
           h("div", {class: "grid-2"}, h("label", {class: "ms-field"}, "Branch agents open pull requests against", branch), h("label", {class: "ms-field"}, "Weekly budget, USD", budget)),
           h("label", {class: "ms-field"}, "Test command", testCmd),
           h("div", {class: "btn-row"}, onL, pauseL, propL),
-          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggest : null, remove, msg),
+          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggestBtn : null, remove, msg),
           h("p", {class: "muted"}, "Removing switches the project off and stops its missions. To take away GitHub access, ", h("a", {href: "https://github.com/settings/installations", target: "_blank", rel: "noopener", text: "uninstall the App on GitHub"}), "."));
       }
       load();
@@ -1472,7 +1694,7 @@
 
   // ---- First-visit tour (approved screens, 17 Dec 2026)
   const TOUR = [
-    ["Connect your first repository", "Open Missions and press Connect a repository. Choose which repositories the agents may work on; they can’t see any others."],
+    ["Connect your first repository", "Open Projects and press Connect GitHub. Choose which repositories the agents may work on; they can’t see any others."],
     ["Set up the project", "On Projects, switch it on and set its weekly budget and branch. Work stops cleanly at the budget."],
     ["Give a mission", "On Missions, describe the outcome. JARVIS reads the repository and plans tasks with a cost cap for each. Choose the tasks, then press Go."],
     ["Watch it, stop it", "Each task is built, reviewed by a different AI, red-teamed and tested. Stop mission halts one mission; Emergency stop, at the top, halts every agent."],
