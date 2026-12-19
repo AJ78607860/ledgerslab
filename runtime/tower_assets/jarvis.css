@@ -840,13 +840,14 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 }
 .page-composer .page-ask { flex: none; min-height: 26px; }
 /* The Ledger's Lab logo (the website's mark and outlined wordmark, never retyped). */
-.brand small.ll-logo-line { display: flex; align-items: center; margin-top: 3px; color: var(--muted); }
+.brand small.ll-logo-line { display: flex; align-items: center; margin-top: 3px; color: var(--ink); }
 .ll-logo { display: block; flex: none; }
-/* AJ, 19 Dec 2026: the lines must be easy to see, "going through like snakes":
-   twice as many, longer, brighter, with a wider glow, in both themes. */
-.backdrop .fx { opacity: .9; }
-[data-theme=light] .backdrop .fx { opacity: .85; }
-@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .85; } }
+/* AJ, 19 Dec 2026: easy to see, "going through like snakes", then a little softer
+   on every screen, the sign-in page included.
+   10 across and 6 down, 2 px, a soft glow. */
+.backdrop .fx { opacity: .45; }
+[data-theme=light] .backdrop .fx { opacity: .4; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .4; } }
 .fx-h { width: 220px; height: 2px; }
 .fx-v { height: 200px; width: 2px; }
 /* Reduced motion: the lines stay visible, they just do not move. */
