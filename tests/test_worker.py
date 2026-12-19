@@ -136,15 +136,21 @@ def test_stop_and_switch_off_launch_nothing(tmp_path, found, state):
     assert out["launched"] == [] and out["state"] == state
 
 
-def test_drain_stops_running_tasks_and_launches_none(tmp_path):
-    w, clock, procs, _, _ = make(tmp_path, grace=30)
+def test_drain_lets_running_tasks_finish_first_and_launches_none(tmp_path, monkeypatch):
+    swept = []
+    monkeypatch.setattr("runtime.worker.sweep_containers", swept.append)
+    w, clock, procs, _, _ = make(tmp_path, grace=30, drain=600)
     w.tick()
     w.drain()
-    assert procs[7].signals == ["TERM"] and procs[8].signals == ["TERM"]
     assert w.tick()["state"] == "draining" and w.tick()["launched"] == []
+    assert procs[7].signals == [] and procs[8].signals == []   # still finishing
+    procs[8].code = 0                                          # one finishes in time
+    clock.t += 601
+    w.tick(full=False)
+    assert procs[7].signals == ["TERM"]
     clock.t += 31
     w.tick(full=False)
-    assert procs[7].signals == ["TERM", "KILL"]
+    assert procs[7].signals == ["TERM", "KILL"] and swept == [7]   # its container removed
 
 
 def test_config_limits_and_task_command(tmp_path):
@@ -179,7 +185,13 @@ class GH:
     def __init__(self, sha):
         self.sha = sha
 
+    executor = "worker"
+
     def get(self, path):
+        if path == "/repos/o/r/actions/variables/LEDGERSLAB_EXECUTOR":
+            if self.executor is None:
+                raise OSError("GitHub GET returned HTTP 403")
+            return {"name": "LEDGERSLAB_EXECUTOR", "value": self.executor}
         assert path == "/repos/o/r/branches/main"
         return {"commit": {"sha": self.sha}}
 
@@ -209,6 +221,10 @@ def test_worker_context_refuses_local_changes_or_another_commit(tmp_path):
     root, sha = _repo(tmp_path)
     with pytest.raises(WorkerRefused, match="not running main's current head"):
         verify_worker_context(ENV, GH("b" * 40), IMAGE, cwd=root, docker=lambda _: True)
+    (root / "extra.py").write_text("import os\n")              # untracked: refused too
+    with pytest.raises(WorkerRefused, match="local changes"):
+        verify_worker_context(ENV, GH(sha), IMAGE, cwd=root, docker=lambda _: True)
+    (root / "extra.py").unlink()
     (root / "a.py").write_text("x = 2\n")
     with pytest.raises(WorkerRefused, match="local changes"):
         verify_worker_context(ENV, GH(sha), IMAGE, cwd=root, docker=lambda _: True)
@@ -291,3 +307,60 @@ def test_a_worker_task_stops_before_any_paid_call_when_provenance_fails(monkeypa
     main(["--state", ":memory:", "run", "--issue", "7"])
     assert reached == [], reached       # neither the workflow check nor anything after
     assert "not running main's current head" in capsys.readouterr().out
+
+
+def test_one_executor_the_repository_variable_must_say_worker(tmp_path):
+    root, sha = _repo(tmp_path)
+    for value, why in ((None, "can't confirm"), ("", "is not 'worker'"),
+                       ("workflow", "is not 'worker'")):
+        gh = GH(sha)
+        gh.executor = value
+        with pytest.raises(WorkerRefused, match=why):
+            verify_worker_context(ENV, gh, IMAGE, cwd=root, docker=lambda _: True)
+
+
+def test_one_worker_per_state_directory(tmp_path):
+    from runtime.worker import host_lock
+    first = host_lock(tmp_path / "state")
+    with pytest.raises(WorkerRefused, match="already running"):
+        host_lock(tmp_path / "state")
+    first.close()
+    host_lock(tmp_path / "state").close()
+
+
+def test_stopping_signals_the_whole_process_group():
+    import os
+    import signal
+    import time
+    from runtime.worker import _signal
+    proc = subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60"], start_new_session=True)
+    time.sleep(0.2)
+    _signal(proc, signal.SIGTERM)
+    assert proc.wait(timeout=5) != 0
+    alive = True
+    for _ in range(50):                   # the child sleep went with it (once reaped)
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        time.sleep(0.1)
+    assert not alive
+
+
+def test_the_isolated_test_container_carries_the_worker_label(tmp_path, monkeypatch):
+    from runtime.worker import container_label
+    assert container_label(7) == "ledgerslab.worker-issue=7"
+    seen = []
+    monkeypatch.setenv("LEDGERSLAB_CONTAINER_LABEL", container_label(7))
+    monkeypatch.setattr(subprocess, "run", lambda args, **k: seen.append(args) or
+                        subprocess.CompletedProcess(args, 0, "", ""))
+    from runtime.workspace import Workspace
+    ws = Workspace.__new__(Workspace)
+    ws.root, ws.test_image, ws.mask = tmp_path, IMAGE, (lambda t: t)
+    try:
+        ws._run_isolated("true", {}, 10)
+    except Exception:
+        pass
+    runs = [a for a in seen if a[:2] == ["docker", "run"]]
+    assert runs and "--label" in runs[0] and "ledgerslab.worker-issue=7" in runs[0]

@@ -68,7 +68,9 @@ def local_commit(cwd: Path = CODE_ROOT) -> str:
     """The commit the worker is running, if its checkout is clean."""
     if not (cwd / ".git").exists():
         raise WorkerRefused("the worker must run from a git checkout of main")
-    if _git("status", "--porcelain", "--untracked-files=no", cwd=cwd):
+    # Untracked files count too: an extra module beside the keys would run.
+    # Ignored files (caches, the state directory if ignored) do not.
+    if _git("status", "--porcelain", cwd=cwd):
         raise WorkerRefused("the worker's checkout has local changes")
     return _git("rev-parse", "HEAD", cwd=cwd)
 
@@ -96,7 +98,37 @@ def verify_worker_context(env, gh, test_image: str | None, cwd: Path = CODE_ROOT
     commit = local_commit(cwd)
     if commit != main_head(gh):
         raise WorkerRefused("the worker is not running main's current head")
+    executor_variable(gh)
     return commit
+
+
+def executor_variable(gh) -> None:
+    """One executor: the workflow stands down only when the repository
+    variable says ``worker``, so the worker refuses unless it can read that.
+    Reading it needs the App's "Variables: read" permission."""
+    try:
+        found = gh.get(f"{gh.base}/actions/variables/LEDGERSLAB_EXECUTOR") or {}
+    except Exception:
+        raise WorkerRefused("can't confirm the repository variable LEDGERSLAB_EXECUTOR is "
+                            "'worker' (give the App 'Variables: read', then set it), so the "
+                            "workflow might run the same tasks") from None
+    if str(found.get("value") or "").strip() != "worker":
+        raise WorkerRefused("the repository variable LEDGERSLAB_EXECUTOR is not 'worker', so "
+                            "the workflow still runs tasks: set it first")
+
+
+def host_lock(state_dir: Path):
+    """One worker per state directory on this host. Returns the open lock
+    file (keep it open), or raises when another worker holds it."""
+    import fcntl
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = open(state_dir / "worker.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise WorkerRefused("another worker is already running with this state directory")
+    return handle
 
 
 def image_present(image: str) -> bool:
@@ -105,6 +137,33 @@ def image_present(image: str) -> bool:
                               timeout=60).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _signal(proc, sig) -> None:
+    """Signal a task's whole process group (it runs in its own session)."""
+    pid = getattr(proc, "pid", None)
+    try:
+        if isinstance(pid, int) and pid > 0:
+            os.killpg(os.getpgid(pid), sig)
+            return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    (proc.kill if sig == signal.SIGKILL else proc.terminate)()
+
+
+def container_label(issue: int) -> str:
+    return f"ledgerslab.worker-issue={int(issue)}"
+
+
+def sweep_containers(issue: int) -> None:
+    """Remove any isolated test container a killed task left running."""
+    try:
+        ids = subprocess.run(["docker", "ps", "-aq", "--filter", "label=" + container_label(issue)],
+                             capture_output=True, text=True, timeout=30).stdout.split()
+        if ids:
+            subprocess.run(["docker", "rm", "-f", *ids], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 # -- the supervisor ------------------------------------------------------------
@@ -124,6 +183,7 @@ class WorkerConfig:
     poll: float = 300.0            # seconds between discovery passes
     task_timeout: float = 4 * 3600  # hard limit for one task process
     grace: float = 60.0            # SIGTERM to SIGKILL
+    drain: float = 900.0           # on SIGTERM: let running tasks finish this long first
     max_steps: int = 40
     ci_timeout: int = 900
     update: bool = True            # update to main's new head when idle
@@ -131,7 +191,7 @@ class WorkerConfig:
     def __post_init__(self):
         if not (30 <= self.poll <= 3600 and 600 <= self.task_timeout <= 24 * 3600
                 and 1 <= self.max_steps <= 40 and 1 <= self.ci_timeout <= 1200
-                and 5 <= self.grace <= 600):
+                and 5 <= self.grace <= 600 and 0 <= self.drain <= 3600):
             raise ValueError("worker limits out of range")
 
 
@@ -149,6 +209,7 @@ class Worker:
     wall: Callable[[], float] = time.time
     running: dict = field(default_factory=dict)
     stopping: bool = False
+    stopping_since: float | None = None
     stale: bool = False            # main moved: launch nothing new
     finished: list = field(default_factory=list)
 
@@ -208,21 +269,25 @@ class Worker:
 
     def _enforce_timeouts(self, out: dict) -> None:
         now = self.clock()
+        draining_over = (self.stopping_since is not None
+                         and now - self.stopping_since > self.cfg.drain)
         for run in self.running.values():
-            if run.killing_since is None and now - run.started > self.cfg.task_timeout:
-                run.proc.terminate()   # the stage in flight is resumed by the next pass
+            if run.killing_since is None and (now - run.started > self.cfg.task_timeout
+                                              or draining_over):
+                # The whole process group: the task and anything it started.
+                # The stage in flight is resumed from the signed journal.
+                _signal(run.proc, signal.SIGTERM)
                 run.killing_since = now
                 out["killed"].append(run.issue)
             elif run.killing_since is not None and now - run.killing_since > self.cfg.grace:
-                run.proc.kill()
+                _signal(run.proc, signal.SIGKILL)
+                sweep_containers(run.issue)
 
     def drain(self) -> None:
-        """Stop launching; ask running tasks to stop; kill after the grace."""
-        self.stopping = True
-        for run in self.running.values():
-            if run.killing_since is None:
-                run.proc.terminate()
-                run.killing_since = self.clock()
+        """Stop launching. Running tasks get ``cfg.drain`` seconds to finish,
+        then SIGTERM, then SIGKILL after the grace."""
+        if not self.stopping:
+            self.stopping, self.stopping_since = True, self.clock()
 
     @property
     def idle(self) -> bool:
@@ -267,8 +332,10 @@ def launcher(cfg: WorkerConfig, env) -> Callable[[int, Path], object]:
 
     def launch(issue: int, log_path: Path):
         handle = open(log_path, "w")
+        os.chmod(log_path, 0o600)
         try:
-            return subprocess.Popen(task_command(cfg, issue), cwd=CODE_ROOT, env=child_env,
+            env_for = {**child_env, "LEDGERSLAB_CONTAINER_LABEL": container_label(issue)}
+            return subprocess.Popen(task_command(cfg, issue), cwd=CODE_ROOT, env=env_for,
                                     stdout=handle, stderr=subprocess.STDOUT,
                                     start_new_session=True)
         finally:
@@ -315,11 +382,11 @@ def run(cfg: WorkerConfig, env=os.environ, once: bool = False, out=sys.stdout) -
         return gh
 
     try:
+        lock = host_lock(cfg.state_dir)  # noqa: F841  held for the process's life
         commit = verify_worker_context(env, reader(), project.test_image)
     except WorkerRefused as exc:
         print(json.dumps({"error": str(exc)}), file=out)
         return 2
-    cfg.state_dir.mkdir(parents=True, exist_ok=True)
 
     def find() -> dict:
         current = settings(env)

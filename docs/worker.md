@@ -24,7 +24,11 @@ Every `--poll` seconds (default 300) it:
 
 Every 5 seconds it collects finished tasks (and their reports) and enforces
 each task's time limit (`--task-timeout`, default 240 minutes, up to 24 hours):
-a task over its limit is asked to stop, then killed after a grace period. It
+a task over its limit is asked to stop, then killed after a grace period.
+Stopping signals the task's whole process group and removes any isolated test
+container it left. On SIGTERM the worker launches nothing new and gives
+running tasks up to 15 minutes to finish before stopping them the same way;
+whatever stage is cut off resumes from the signed journal next time. It
 writes `heartbeat.json` in its state directory on every pass, and one JSON line
 per event to standard output.
 
@@ -69,12 +73,18 @@ WorkingDirectory=/opt/ledgerslab
 EnvironmentFile=/etc/ledgerslab/worker.env
 ExecStart=/usr/bin/python3 -m runtime worker --state-dir /var/lib/ledgerslab-worker
 Restart=always
+RestartSec=60
 KillSignal=SIGTERM
-TimeoutStopSec=120
+# At least the drain (900 s) plus the grace (60 s): systemd must not kill the
+# worker while running tasks finish.
+TimeoutStopSec=1020
 ```
 
 5. Set the repository variable `LEDGERSLAB_EXECUTOR` to `worker` so the
-   workflow stands down. To hand execution back, clear the variable and stop
+   workflow stands down, and give the pilot App **Variables: read**. The worker
+   reads that variable and refuses to start unless it says `worker`, so the
+   workflow and the worker never run the same tasks. One worker per host and
+   state directory (a lock file enforces it); run only one host. To hand execution back, clear the variable and stop
    the worker.
 
 ## Options

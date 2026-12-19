@@ -348,6 +348,15 @@ def cmd_dispatch(args) -> int:
         # proves the same thing, that only main's current head spends money,
         # once it can read main (below, before any paid call).
         on_worker = autonomous and os.environ.get("LEDGERSLAB_EXECUTOR") == "worker"
+        if on_worker:
+            # The worker stops a task with SIGTERM to its process group. Exit
+            # through the normal path so cleanup runs (the isolated test
+            # container is removed in a finally block).
+            import signal
+
+            def _stop(*_):
+                raise SystemExit(143)
+            signal.signal(signal.SIGTERM, _stop)
         if not args.preflight and not on_worker:
             verify_workflow_context(os.environ, project.repository, autonomous)
         policy = BudgetPolicy.from_env()
