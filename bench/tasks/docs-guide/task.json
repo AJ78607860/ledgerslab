@@ -1,0 +1,3 @@
+{"id": "docs-guide", "size": "small", "kind": "documentation",
+ "brief": "Write `docs/guide.md` for the `tool` package, in UK English. It must have a level-one title, then exactly these level-two sections in this order: 'Install', 'Usage', 'Configuration'. Usage must include a fenced code block showing `python -m tool --help`. Configuration must document the `TOOL_HOME` environment variable that `tool/settings.py` reads, including its default. Keep it under 80 lines. Run the tests.",
+ "test": "python -m pytest -q tests", "accept": "python -m pytest -q accept"}

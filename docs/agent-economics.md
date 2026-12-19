@@ -69,6 +69,9 @@ its reason appear in the run's report as `routed`.
 Not yet: routing review stages by measured quality, which needs the benchmark
 set to judge reviews, and benching a vendor for the whole team.
 
+The [benchmark set](benchmarks.md) checks a change to models, prompts or
+policy on fixed tasks before it goes live.
+
 ## Measuring every stage
 
 Every settled stage record in a task's signed journal (passed, failed,
