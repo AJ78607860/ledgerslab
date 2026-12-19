@@ -19,7 +19,7 @@ PROTECTED_PREFIXES = (".git/", ".github/")
 # Ledger's Lab's own safeguards. In this repository autonomous agents may
 # write only what is listed here; every other path, including anything new or
 # unlisted, is a safeguard that only humans change. That covers all code that
-# runs with privileges: the runtime, the JARVIS and Tower servers and every
+# runs with privileges: the runtime, the Quadrahelm and Tower servers and every
 # script or page served to the admin session (HTML can carry inline scripts),
 # test configuration, dependency lists and any Python file outside runtime/
 # and tests/, which could shadow a standard-library module such as hmac.
@@ -30,7 +30,7 @@ AGENT_WRITABLE = (
     # Control Tower dashboard work on issue #8 needs
     # these. They run in the Tower server process (overview.py) or in the
     # signed-in /tower page (tower.js, index.html), so every agent change to them
-    # is reviewed by a human before it reaches main. JARVIS, admin and login
+    # is reviewed by a human before it reaches main. Quadrahelm, admin and login
     # files stay safeguards.
     re.compile(r"runtime/overview\.py"),
     re.compile(r"runtime/tower_assets/(tower\.js|index\.html)"),

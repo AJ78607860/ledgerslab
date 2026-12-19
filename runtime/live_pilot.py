@@ -602,7 +602,7 @@ def resume_if_recoverable(gh, issue: dict, digest: str, login: str, secret: byte
 
 def reply_fields(items: list[dict]) -> dict:
     """Why replies were unreadable or actions refused, summed over agent runs,
-    as fixed codes only (never model text), for the signed journal and JARVIS.
+    as fixed codes only (never model text), for the signed journal and Quadrahelm.
     Accepts agent events (``invalid_reasons``) or outcomes (``invalid``)."""
     from .agent import INVALID_KINDS, REFUSAL_KINDS
     out = {}
@@ -777,7 +777,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     """``reserve(usd)`` says whether that much weekly budget is still
     spendable; without it no builder is ever recruited.
 
-    ``mission_cap_usd`` marks a JARVIS mission task: its signed record approves
+    ``mission_cap_usd`` marks a Quadrahelm mission task: its signed record approves
     it (no queue labels needed), and its budget is the lower of the issue's
     own and the per-task cap the operator approved. ``mission_live()`` says
     whether its mission is still approved and unstopped; checked before every
@@ -1044,7 +1044,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         assigned = attempts[-1]["vendor"] if attempts else handoff.reassigned_to.get(handoff.stage)
         # A recruited builder builds first; the others review, as before.
         team = sorted(zip(runner.peers, providers), key=lambda pair: pair[0].vendor != handoff.builder)
-        # The operator may ask for a particular agent from JARVIS (an
+        # The operator may ask for a particular agent from Quadrahelm (an
         # `agent:<vendor>` or `reviewer:<vendor>` label). It is only an order
         # preference: `used` still excludes every vendor already involved, so
         # no model ever reviews its own work.

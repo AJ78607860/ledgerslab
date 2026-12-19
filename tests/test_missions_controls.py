@@ -1,4 +1,4 @@
-"""Controls on JARVIS missions, from the independent QA review of PR #112.
+"""Controls on Quadrahelm missions, from the independent QA review of PR #112.
 
 Budget across runs, private records, stops that reach the runner, tasks the
 runner will accept, branch rules checked at Go. Synthetic data only.

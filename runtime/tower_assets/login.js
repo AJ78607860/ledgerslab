@@ -1,5 +1,5 @@
 "use strict";
-// Same theme choice as JARVIS (saved in its preferences).
+// Same theme choice as Quadrahelm (saved in its preferences).
 try {
   const theme = (JSON.parse(localStorage.getItem("jarvis.prefs") || "{}") || {}).theme;
   if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
@@ -34,13 +34,13 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
   field.value = ""; field.type = "password"; reveal.textContent = "Show"; reveal.setAttribute("aria-pressed", "false");
   if (response && response.ok) { window.location.assign("/"); return; }
   submit.disabled = false; submit.textContent = "Sign in";
-  error.textContent = !response ? "Couldn't reach JARVIS. Check your connection and try again."
+  error.textContent = !response ? "Couldn't reach Quadrahelm. Check your connection and try again."
     : response.status === 429 ? "Too many attempts. Try again in a few minutes." : "That password wasn't accepted.";
   error.hidden = false;
   field.focus();
 });
 
-// The moving lines behind the page, the same as inside JARVIS: streaks along
+// The moving lines behind the page, the same as inside Quadrahelm: streaks along
 // the 44 px grid and soft rings (decorative; hidden for reduced motion).
 (function ambient() {
   const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
