@@ -8,6 +8,7 @@ checked by running the repository's tests itself.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -320,10 +321,13 @@ class Agent:
             path = action.get("path")
             if not isinstance(path, str):
                 continue
+            path = posixpath.normpath(path.strip()).lstrip("/")   # "./a.py" and "a.py" are one file
             kind = action.get("action")
             if kind == "read" and path in written:
                 stale.add(i)
-            elif kind in ("write", "replace"):
+            elif kind in ("write", "replace") and turns[i][1].startswith(("wrote ", "replaced ")):
+                # Only a successful edit changes the file: a failed or refused one
+                # leaves earlier reads valid, which the agent needs to retry.
                 written.add(path)
         return stale
 

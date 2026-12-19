@@ -1923,11 +1923,11 @@
     const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
     const layer = h("div", {class: "fx"}), G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
     let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
-    for (let i = 0; i < 14; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
-      e.style.top = G * rnd(1, Math.floor(Math.max(900, window.innerHeight) / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
+    for (let i = 0; i < 10; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
+      e.style.top = G * rnd(1, Math.floor(Math.max(900, window.innerHeight) / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
       e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
-    for (let i = 0; i < 8; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
-      e.style.left = G * rnd(1, Math.floor(Math.max(1440, window.innerWidth) / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
+    for (let i = 0; i < 6; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
+      e.style.left = G * rnd(1, Math.floor(Math.max(1440, window.innerWidth) / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
       e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
     [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
       const r = h("span", {class: "fx-ring"}), d = h("span", {class: "fx-dot"});
