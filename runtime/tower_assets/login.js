@@ -49,11 +49,11 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
   const G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
   let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
   const H = Math.max(900, window.innerHeight), W = Math.max(1440, window.innerWidth);
-  for (let i = 0; i < 7; i++) { const e = el("fx-h"), c = cols[i % 3];
-    e.style.top = G * rnd(1, Math.floor(H / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+  for (let i = 0; i < 14; i++) { const e = el("fx-h"), c = cols[i % 3];
+    e.style.top = G * rnd(1, Math.floor(H / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
     e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
-  for (let i = 0; i < 4; i++) { const e = el("fx-v"), c = cols[(i + 1) % 3];
-    e.style.left = G * rnd(1, Math.floor(W / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
+  for (let i = 0; i < 8; i++) { const e = el("fx-v"), c = cols[(i + 1) % 3];
+    e.style.left = G * rnd(1, Math.floor(W / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
     e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
   [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
     const r = el("fx-ring"), d = el("fx-dot");
