@@ -54,6 +54,12 @@ the work without anyone dispatching that task.
 
 A failed stage is retried, up to three attempts, with the same model.
 
+## When a provider fails
+
+Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry only refusals that come before any generation: rate limits (HTTP 429), service unavailable (503), overload (529), and a connection that never opened (refused, or the name did not resolve). Up to three attempts, about 2 and 8 seconds apart with a little jitter. One budget reservation and one charge per call. Errors that may follow generation (500, 502, 504, 408, timeouts, resets, TLS failures) are not retried, so a call is never billed twice under one reservation; the stage-level retry handles those as before. Client errors fail at once.
+
+There is no model fallback: a second model would be priced at the first one's rate and could change who did the work. A second key or route when OpenRouter itself is down needs administrator secrets and is not part of this.
+
 ## How an agent keeps its context
 
 Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](../runtime/agent.py)). To stop agents losing the thread on longer work:
