@@ -8,7 +8,7 @@ BLOCKING = {"needs-human", "hold"}
 
 
 def _num(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 USAGE_FIELDS = (("input_tokens", "input"), ("output_tokens", "output"), ("cost_usd", "cost"))
@@ -132,10 +132,16 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
             issue = None
         _add_proposal(stalled_proposals, "stalled", issue, "Investigate stalled",
                       {"agent": entry["agent"], "last_heartbeat_at": entry["last_heartbeat_at"]})
-    activity = [v for w in workers_seen for v in (_num(w.get("heartbeat_at")), _num(w.get("finished_at"))) if v is not None]
+    activity = (
+        value
+        for worker in workers_seen
+        for field in ("heartbeat_at", "finished_at")
+        for value in (_num(worker.get(field)),)
+        if value is not None and (not isinstance(value, float) or math.isfinite(value))
+    )
     queue = {"queued": counts["queued"], "in_progress": counts["in_progress"],
              "idle": counts["queued"] == 0 and counts["in_progress"] == 0,
-             "last_agent_activity_at": max(activity) if activity else None}
+             "last_agent_activity_at": max(activity, default=None)}
     week_usd = round(sum(week), 8) if week else None
     per_task = round(week_usd / completed, 8) if week_usd is not None and completed else None
     return {"active_agents": agents, "tasks": counts, "queue": queue, "blockers": blockers,

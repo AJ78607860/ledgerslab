@@ -191,7 +191,9 @@ def test_queue_distinguishes_unknown_activity_from_zero():
 def test_queue_ignores_nan_and_inf():
     nan = float("nan")
     inf = float("inf")
-    for order in ([nan, 5.0], [5.0, nan], [inf, 5.0], [-inf, 5.0]):
-        out = build_overview({"projects": [{"workers": [{"heartbeat_at": v} for v in order]}]})
-        assert out["queue"]["last_agent_activity_at"] == 5.0
+    for field in ("heartbeat_at", "finished_at"):
+        for timestamps in ([nan, 5.0], [5.0, nan], [inf, 5.0], [-inf, 5.0]):
+            workers = [{field: value} for value in timestamps]
+            out = build_overview({"projects": [{"workers": workers}]})
+            assert out["queue"]["last_agent_activity_at"] == 5.0
     assert build_overview({"projects": [{"workers": [{"heartbeat_at": nan, "finished_at": inf}]}]})["queue"]["last_agent_activity_at"] is None
