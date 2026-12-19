@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 
 BLOCKING = {"needs-human", "hold"}
 
 
 def _num(value):
-    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
 
 
 USAGE_FIELDS = (("input_tokens", "input"), ("output_tokens", "output"), ("cost_usd", "cost"))
