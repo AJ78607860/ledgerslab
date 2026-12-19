@@ -83,7 +83,8 @@ def main_head(gh) -> str:
 
 
 def verify_worker_context(env, gh, test_image: str | None, cwd: Path = CODE_ROOT,
-                          docker: Callable[[str], bool] | None = None) -> str:
+                          docker: Callable[[str], bool] | None = None,
+                          check_executor: bool = True) -> str:
     """The worker's equivalent of the approved-workflow check: paid work only
     from a clean checkout of main's current head, with tests isolated."""
     if env.get("LEDGERSLAB_EXECUTOR") != "worker":
@@ -98,7 +99,10 @@ def verify_worker_context(env, gh, test_image: str | None, cwd: Path = CODE_ROOT
     commit = local_commit(cwd)
     if commit != main_head(gh):
         raise WorkerRefused("the worker is not running main's current head")
-    executor_variable(gh)
+    if check_executor:
+        # The worker process checks it with its read client before launching
+        # anything; a task process (write token, no variables scope) skips it.
+        executor_variable(gh)
     return commit
 
 

@@ -27,13 +27,20 @@ def verify_workflow_context(env, repository: str, autonomous: bool = False) -> N
                            + ("autonomous" if autonomous else "manual") + " workflow on main")
 
 
+# Read-only extras the App may hold. "Variables: read" lets the durable worker
+# confirm LEDGERSLAB_EXECUTOR=worker (one executor); it is never requested in
+# a write token and grants no write.
+OPTIONAL_READ = {"actions_variables": "read"}
+
+
 def verify_pilot_installation(app, installation: dict, repository: str) -> None:
     """Inspect the whole selected installation using a downscoped read token."""
     if installation.get("repository_selection") != "selected":
         raise AppAuthError("pilot App must be installed on selected repositories")
     permissions = installation.get("permissions") or {}
     if (any(permissions.get(scope) != level for scope, level in PILOT_PERMISSIONS.items())
-            or any(WRITE_SCOPES.get(scope) != level for scope, level in permissions.items())):
+            or any((WRITE_SCOPES.get(scope) or OPTIONAL_READ.get(scope)) != level
+                   for scope, level in permissions.items())):
         raise AppAuthError("pilot App permissions exceed or do not meet the pilot scope")
     repositories = app.readonly_token(installation).get("/installation/repositories?per_page=100")
     names = [repo.get("full_name", "").lower() for repo in repositories.get("repositories", [])]

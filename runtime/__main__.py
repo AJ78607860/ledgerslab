@@ -382,7 +382,8 @@ def cmd_dispatch(args) -> int:
         if on_worker and not args.preflight:
             from .worker import WorkerRefused, verify_worker_context
             try:
-                verify_worker_context(os.environ, gh, project.test_image)
+                verify_worker_context(os.environ, gh, project.test_image,
+                                      check_executor=False)   # the worker checked it
             except WorkerRefused as exc:
                 raise AppAuthError(str(exc)) from None
         # Production (main) must keep its human merge gate in every mode.

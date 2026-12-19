@@ -364,3 +364,16 @@ def test_the_isolated_test_container_carries_the_worker_label(tmp_path, monkeypa
         pass
     runs = [a for a in seen if a[:2] == ["docker", "run"]]
     assert runs and "--label" in runs[0] and "ledgerslab.worker-issue=7" in runs[0]
+
+
+def test_a_task_process_does_not_need_the_variables_scope(tmp_path):
+    """The task's write token has no variables scope (#138 QA): only the
+    worker process reads LEDGERSLAB_EXECUTOR."""
+    root, sha = _repo(tmp_path)
+    gh = GH(sha)
+    gh.executor = None                     # unreadable with this token
+    assert verify_worker_context(ENV, gh, IMAGE, cwd=root, docker=lambda _: True,
+                                 check_executor=False) == sha
+    import inspect
+    from runtime import __main__ as cli
+    assert "check_executor=False" in inspect.getsource(cli)

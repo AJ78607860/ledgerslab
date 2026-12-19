@@ -296,6 +296,13 @@ def test_pilot_app_can_access_only_ledger_and_has_no_extra_permissions():
     with pytest.raises(AppAuthError, match="permissions exceed"):
         verify_pilot_installation(App(), {**install, "permissions": {
             **PILOT_PERMISSIONS, "administration": "write"}}, REPO)
+    # "Variables: read" is allowed (the durable worker's one-executor check);
+    # write on variables is not.
+    verify_pilot_installation(App(), {**install, "permissions": {
+        **PILOT_PERMISSIONS, "actions_variables": "read"}}, REPO)
+    with pytest.raises(AppAuthError, match="permissions exceed"):
+        verify_pilot_installation(App(), {**install, "permissions": {
+            **PILOT_PERMISSIONS, "actions_variables": "write"}}, REPO)
     data["total_count"] = 2
     with pytest.raises(AppAuthError, match="only the approved repository"):
         verify_pilot_installation(App(), install, REPO)
