@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       max_usd:
-        description: "Spending cap for this run, in US dollars (at most 500)"
+        description: "Spending cap for this run, in US dollars (you choose; the OpenRouter key limit still applies)"
         required: true
         default: "10"
       suite:
