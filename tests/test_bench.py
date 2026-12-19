@@ -20,7 +20,9 @@ SOLUTIONS_DIR = Path(__file__).parent / "bench_solutions"
 def _solution(task_id):
     """A task's reference solution: its files, by path in the task's repo."""
     root = SOLUTIONS_DIR / task_id
-    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+    # Source files only: CI's earlier tests may leave __pycache__ beside them.
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
 SOLUTIONS = {d.name: _solution(d.name) for d in sorted(SOLUTIONS_DIR.iterdir()) if d.is_dir()}
@@ -283,3 +285,21 @@ def test_review_summary_and_gate():
     ok, why = bench.compare(base, worse)
     assert not ok and any("review accuracy fell" in w for w in why)
     assert any("defects caught fell" in w for w in why)
+
+
+def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
+    """QA on #147: the operator sets --max-usd; only non-positive or non-finite
+    amounts are refused. (The OpenRouter key's own limit still applies.)"""
+    import json as _json
+    from runtime.__main__ import main
+    for bad in ("0", "-1", "nan", "inf"):
+        assert main(["bench", "run", "--paid", "--max-usd", bad]) == 2
+        assert "positive" in _json.loads(capsys.readouterr().out)["error"]
+    import runtime.pilot_spend as ps
+    from runtime.providers import ProviderError
+
+    def stop(*_a, **_k):
+        raise ProviderError("stopped before any call")
+    monkeypatch.setattr(ps, "pilot_providers", stop)
+    assert main(["bench", "run", "--paid", "--max-usd", "750"]) == 2
+    assert "stopped before any call" in capsys.readouterr().out   # 750 passed the check

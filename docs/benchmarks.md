@@ -98,8 +98,10 @@ Per model it reports the pass rate, spend, cost per pass, waste share and
 cached share.
 
 - Paid runs need `--paid`, `LEDGERSLAB_PAID_CALLS=enabled`, the OpenRouter
-  key and label, and `--max-usd` (at most 500). The run stops when the cap is
-  reached.
+  key and label, and `--max-usd` (any positive amount you choose; the
+  OpenRouter key's own limit still applies). The run stops when the cap is
+  reached. It is recorded in the `--state` store, so it also counts towards
+  that store's weekly spend.
 - Hidden tests run through the production workspace: isolated in Docker when
   `LEDGERSLAB_TEST_IMAGE` is set, otherwise as a subprocess without
   credential-looking environment variables.
