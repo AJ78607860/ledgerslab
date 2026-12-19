@@ -8,3 +8,9 @@ Used only to show which company's model an agent runs on. Supplied by AJ on 18 D
 
 These are trademarks of their owners. Ledger's Lab's Apache 2.0 licence does not cover them.
 No xAI mark yet: Grok keeps its letter badge.
+
+## Ledger's Lab's own logo
+
+- ledgerslab.svg: the website's mark and outlined wordmark (ledgerslab-web `src/components/Logo.tsx`), dark ink, for light grounds.
+- ledgerslab-light.svg: the same in light ink, for dark grounds.
+Inside JARVIS the logo is inlined in the HTML and takes the text colour.

@@ -60,6 +60,16 @@ Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry only refus
 
 There is no model fallback: a second model would be priced at the first one's rate and could change who did the work. A second key or route when OpenRouter itself is down needs administrator secrets and is not part of this.
 
+## How an agent keeps its context
+
+Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](../runtime/agent.py)). To stop agents losing the thread on longer work:
+
+- **Working notes.** Any action may carry a `note` (up to 400 characters): a plan, a fact found, what is left. The newest 12 notes are shown in full after every result, so they survive when older results are shortened. Notes cost no extra turn and are treated as untrusted model text; they are not published.
+- **A budget, not a count.** The newest results are kept in full up to 48,000 characters (always at least the newest two); older ones are cut to 300 characters. Many small results stay visible; one huge file no longer pushes everything else out.
+- **Stale reads.** A read of a file the agent changed afterwards is marked stale, so it works from the current file, not an old copy.
+
+Carrying notes between stages and checkpointing inside a stage are next; see the long-running agents design.
+
 ## Red team
 
 Before final verification, every change faces a red team that tries to break

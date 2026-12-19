@@ -521,6 +521,18 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
         ws.remove()
     assert "LESSONS FROM EARLIER TASKS" in text and "X must be 2, not 1" in text
     assert runner.lessons_used == ["#7"]  # signed into the build's journal record
+    # Retrieval that runs but finds nothing records an empty list; without memory
+    # it never runs and the record does not say (#127: no biased comparison).
+    quiet = PilotRunner(gh, [], store, LOGIN, str(remote), 8, True, PROJECT)
+    quiet.memory = memory
+    plain = PilotRunner(gh, [], store, LOGIN, str(remote), 8, True, PROJECT)
+    ws = Workspace.clone(str(remote), "ledger/core", None, [], allow_local=True)
+    try:
+        quiet._brief(TaskRef(10, "Rename the logo", "Nothing to do with notes", "b", None), ws, "build")
+        plain._brief(TaskRef(11, "Set X in docs notes", "Change notes value", "b", None), ws, "build")
+    finally:
+        ws.remove()
+    assert quiet.lessons_used == [] and getattr(plain, "lessons_used", None) is None
 
 
 def test_rounds_are_bounded_and_never_skip_a_failed_review():
@@ -1195,3 +1207,102 @@ def test_the_runtime_may_only_clear_the_needs_human_label(remote):  # noqa: F811
     for rel in ("/issues/7/labels/ready", "/issues/7/labels/agent-task", "/issues/7/labels"):
         with pytest.raises(AppAuthError, match="not allowed"):
             gh.write("DELETE", rel, {})
+
+
+def test_the_scout_pauses_a_task_that_needs_protected_files_before_any_spend(
+        remote, monkeypatch):  # noqa: F811
+    api = FakeRepoAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py` to add a command."
+    store, roles = Store(), []
+    providers = team(Budget(store, None, enabled=True, env={}))
+    for provider in providers:
+        provider.transport = Model(provider.vendor, True, roles)
+    with pytest.raises(AppAuthError, match="scout: .*runtime/jarvis_commands.py"):
+        advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+                      task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                      allow_local=True, clone_url=str(remote), autonomous=True,
+                      sleep=lambda _: None)
+    assert roles == []                                          # no model called: nothing spent
+    scout_notes = [c["body"] for c in api.comments.get(7, []) if "ll-scout" in c["body"]]
+    assert len(scout_notes) == 1 and "paused before any spend" in scout_notes[0]
+
+
+def test_the_scout_lets_ordinary_tasks_through_and_can_be_skipped():
+    from runtime.scout import scout
+    ok = scout("Update `docs/notes.md`. Do not change `runtime/jarvis.py`.")
+    assert ok["ok"] and ok["files"] == ["docs/notes.md"] and ok["size"] == "small"
+    blocked = scout("Edit `runtime/jarvis.py` and `tests/test_jarvis.py`.")
+    assert blocked["blocked_by"] == ["runtime/jarvis.py", "tests/test_jarvis.py"]
+    assert scout("Edit `runtime/jarvis.py`.", ["scout:skip"])["ok"]
+    assert scout("Edit `tower.js` only.")["ok"]                     # bare names are not judged
+    assert scout("Update `AGENTS.md` with the rule.")["blocked_by"] == ["AGENTS.md"]   # except governance files
+    big = "\n".join(f"- check {i} in `docs/f{i}.md`" for i in range(12))
+    assert scout(big)["size"] == "large"
+
+
+
+def test_the_scout_ignores_files_that_are_only_read_or_excluded():
+    from runtime.scout import scout
+    # QA probes on #126: a path that is read, checked or excluded is not "to change".
+    assert scout("Read `runtime/jarvis.py` for the pattern, then add a page in `docs/a.md`.")["ok"]
+    assert scout("- `tests/test_jarvis.py` still passes")["ok"]
+    assert scout("Edit `docs/x.md` (not `runtime/jarvis.py`).")["ok"]
+    assert scout("Edit `./runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    # QA re-review on #126: lists of paths and bare root files are judged too.
+    assert scout("Change `docs/a.md`, `runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    assert scout("Edit `Dockerfile`.")["blocked_by"] == ["Dockerfile"]
+    assert scout("Edit `README.md`.")["ok"]                          # writable root file
+
+
+def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
+        remote, monkeypatch):  # noqa: F811
+    from runtime.__main__ import pause_advice, pause_class
+    api = FakeRepoAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py`."
+    # Someone else quoting the marker does not stop the scout from answering.
+    from runtime.scout import marker
+    api.comments.setdefault(7, []).append({"id": 1, "body": marker(api.issues[7]["body"]),
+                                           "user": {"login": "someone"}, "created_at": "2026-12-10T00:00:00Z"})
+    store, roles = Store(), []
+    providers = team(Budget(store, None, enabled=True, env={}))
+    for provider in providers:
+        provider.transport = Model(provider.vendor, True, roles)
+    def run():
+        with pytest.raises(AppAuthError, match="scout:") as err:
+            advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+                          task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                          allow_local=True, clone_url=str(remote), autonomous=True,
+                          sleep=lambda _: None)
+        return err.value
+    first = run(); run()                                        # resumed without rewording
+    mine = [c for c in api.comments[7] if "ll-scout" in c["body"] and c["user"]["login"] == LOGIN]
+    assert len(mine) == 1 and roles == []
+    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py` and its docs."
+    run()                                                       # reworded: a fresh verdict
+    mine = [c for c in api.comments[7] if "ll-scout" in c["body"] and c["user"]["login"] == LOGIN]
+    assert len(mine) == 2 and roles == []
+    report = {"error": str(first)}
+    assert pause_class(report) == "scout" and "scout:skip" in pause_advice(report)
+
+
+@pytest.mark.parametrize("text,blocked", [
+    ("Read `runtime/jarvis.py`, add a page in `docs/a.md`.", []),
+    ("Add a page in `docs/a.md`, following the layout of `runtime/tower.py`.", []),
+    ("Add a page in `docs/a.md`, keeping `runtime/jarvis.py` as it is.", []),
+    ("Add docs in `docs/a.md`, but leave `runtime/jarvis.py` alone.", []),
+    ("Add docs, see `runtime/jarvis.py`.", []),
+    ("Check `runtime/jarvis.py` for where the timeout is set.", []),
+    ("Reuse the set of fixtures in `tests/conftest.py`.", []),
+    ("Edit `deploy/Dockerfile`.", ["deploy/Dockerfile"]),
+    ("Files to change: `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+    ("Update the following: `runtime/jarvis.py`, `docs/a.md`.", ["runtime/jarvis.py"]),
+    ("Change `docs/a.md`, `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+    ("Change `docs/a.md` and `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+])
+def test_the_scout_judges_only_what_a_clause_asks_to_change(text, blocked):
+    # QA probes on #126 (second follow-up): read, see, keep and leave are not
+    # edits; a bare list continues the clause before it.
+    from runtime.scout import scout
+    assert scout(text)["blocked_by"] == blocked

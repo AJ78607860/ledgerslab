@@ -479,8 +479,12 @@
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
           if (!feed.querySelector(".feed-row")) {
-            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
-            feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
+            // Newest first by when it happened: events are stored in the order JARVIS noticed
+            // them, and a merge found on a later poll can be older than what came before it.
+            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
+              .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
+            // (rows carry their time so live events can be slotted in order; see onEvent)
+            feed.replaceChildren(...(shown.length ? shown.map((e) => { const r = feedRow(e); r.dataset.ts = String(e.ts || 0); return r; }) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
           const nNeed = att.length, nRun = busy.length;
           runCount.hidden = !nRun; runCount.textContent = `${nRun} task${nRun === 1 ? "" : "s"}`;
@@ -491,7 +495,15 @@
             `${nRun} task${nRun === 1 ? "" : "s"} running`,
             wk ? `${usd(wk.committed_usd)}${lim ? " of " + usd(lim.limit_usd) : ""} spent this week` : "spend unknown"].join(" · ");
         },
-        onEvent(e) { const f = $("dash-feed"); if (f && VERB[e.kind]) { f.querySelector("p.muted")?.remove(); f.prepend(feedRow(e)); while (f.children.length > 8) f.lastChild.remove(); } },
+        onEvent(e) {
+          const f = $("dash-feed"); if (!f || !VERB[e.kind]) return;
+          f.querySelector("p.muted")?.remove();
+          // Keep newest-first by when it happened: a late-found merge goes below newer rows.
+          const row = feedRow(e); row.dataset.ts = String(e.ts || 0);
+          const after = [...f.querySelectorAll(".feed-row")].find((x) => Number(x.dataset.ts || 0) <= (e.ts || 0));
+          if (after) f.insertBefore(row, after); else f.append(row);
+          while (f.children.length > 8) f.lastChild.remove();
+        },
       };
     },
   };
@@ -1029,18 +1041,27 @@
   PAGES.learning = {
     title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
     mount(root) {
-      const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
+      const charts = h("div"), fails = h("div"), effect = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
       // As drawn: the lessons first; the trends that were here stay below.
       root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
-        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds the builder finished with tests passing, per week (independent review comes after). A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Do lessons help?", {note: "tasks whose builder got confirmed lessons, against tasks whose builder got none"}, effect),
         panel("Why builds failed", {}, fails),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
       const short = (w) => w.slice(5).replace("-", "/");
       function draw() {
         if (!needState(charts)) return;
         const L = state.learning;
-        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); return; }
+        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet.")); return; }
         note.textContent = L.note;
+        const E = L.lessons_effect;
+        if (E) {
+          const side = (label, x) => h("article", {class: "glass stat"}, h("h3", {text: label}),
+            h("div", {class: "big mono", text: x.pass_rate == null ? "unknown" : Math.round(x.pass_rate * 100) + "%"}),
+            h("small", {text: x.ended ? `${x.passed} of ${x.ended} first builds finished` + (x.pass_rate == null ? `; a rate needs 5` : "") : "no builds yet"}));
+          effect.replaceChildren(h("div", {class: "card-grid"}, side("With lessons", E.with), side("Without lessons", E.without)),
+            h("p", {class: "muted", text: "Each task's first build over the weeks shown: did the builder finish (tests passing) before review? Lessons are only those a person confirmed, chosen by how closely they match the task, so this shows a pattern, not proof that lessons caused it. Unknown until each side has 5 tasks."}));
+        } else effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet."));
         charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
           const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
           const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
@@ -1902,10 +1923,10 @@
     const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
     const layer = h("div", {class: "fx"}), G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
     let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
-    for (let i = 0; i < 7; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
+    for (let i = 0; i < 10; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
       e.style.top = G * rnd(1, Math.floor(Math.max(900, window.innerHeight) / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
       e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
-    for (let i = 0; i < 4; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
+    for (let i = 0; i < 6; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
       e.style.left = G * rnd(1, Math.floor(Math.max(1440, window.innerWidth) / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 12px 1px ${c}`;
       e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
     [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
