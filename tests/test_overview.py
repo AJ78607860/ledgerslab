@@ -173,8 +173,16 @@ def test_queue_last_agent_activity_across_projects_and_ignores_non_numeric():
                      {"heartbeat_at": None, "finished_at": NOW - 200}]},
     ]})
     assert out["queue"]["last_agent_activity_at"] == NOW - 50
-    only_finished = build_overview({"projects": [
-        {"workers": [{"heartbeat_at": NOW - 300}]},
-        {"workers": [{"finished_at": NOW - 25}]},
+    latest_finished = build_overview({"projects": [
+        {"workers": [{"heartbeat_at": NOW - 50}]},
+        {"workers": [{"heartbeat_at": NOW - 300, "finished_at": NOW - 25}]},
     ]})
-    assert only_finished["queue"]["last_agent_activity_at"] == NOW - 25
+    assert latest_finished["queue"]["last_agent_activity_at"] == NOW - 25
+
+
+def test_queue_distinguishes_unknown_activity_from_zero():
+    workers = [{"heartbeat_at": True, "finished_at": "1734550000.0"}]
+    snapshot = {"projects": [{"workers": workers}]}
+    assert build_overview(snapshot)["queue"]["last_agent_activity_at"] is None
+    workers.append({"finished_at": 0.0})
+    assert build_overview(snapshot)["queue"]["last_agent_activity_at"] == 0.0
