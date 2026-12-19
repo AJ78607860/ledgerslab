@@ -178,3 +178,21 @@ def test_summary_and_gate():
     ok, why = bench.compare(base, {**_run([True], 0.5)})
     assert not ok and "different tasks" in why[0]
     assert bench.compare(base, {"format": "x"}) == (False, ["not benchmark results"])
+
+
+def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
+    """QA on #147: the operator sets --max-usd; only non-positive or non-finite
+    amounts are refused. (The OpenRouter key's own limit still applies.)"""
+    import json as _json
+    from runtime.__main__ import main
+    for bad in ("0", "-1", "nan", "inf"):
+        assert main(["bench", "run", "--paid", "--max-usd", bad]) == 2
+        assert "positive" in _json.loads(capsys.readouterr().out)["error"]
+    import runtime.pilot_spend as ps
+    from runtime.providers import ProviderError
+
+    def stop(*_a, **_k):
+        raise ProviderError("stopped before any call")
+    monkeypatch.setattr(ps, "pilot_providers", stop)
+    assert main(["bench", "run", "--paid", "--max-usd", "750"]) == 2
+    assert "stopped before any call" in capsys.readouterr().out   # 750 passed the check

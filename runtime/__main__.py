@@ -1156,8 +1156,10 @@ def cmd_bench(args) -> int:
     from .budget import Budget, BudgetPolicy
     from .pilot_spend import pilot_providers
     from .providers import ProviderError
-    if not 0 < args.max_usd <= 500:
-        _emit({"error": "--max-usd must be above 0 and at most 500"})
+    # No hard-coded ceiling: the operator sets the cap, and the OpenRouter key's
+    # own limit (verify_cap) still bounds it.
+    if not (math.isfinite(args.max_usd) and args.max_usd > 0):
+        _emit({"error": "--max-usd must be a positive number of US dollars"})
         return 2
     env = dict(os.environ)
     if args.models:
