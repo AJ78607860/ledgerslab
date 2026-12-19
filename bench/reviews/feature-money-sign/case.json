@@ -1,0 +1,2 @@
+{"id": "feature-money-sign", "task": "feature-money", "expect": "reject",
+ "note": "Puts the minus sign after the pound sign (£-1.50) instead of before it (-£1.50)."}

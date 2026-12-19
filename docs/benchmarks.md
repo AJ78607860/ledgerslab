@@ -40,11 +40,43 @@ Add a task the same way: a folder in `bench/tasks/`, its reference solution
 in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
 plausible wrong answer in `tests/test_bench.py`.
 
-## Running it
+## Review cases
+
+Builders are half the story: a reviewer that passes a bad change, or rejects
+a good one, costs as much. Each case in `bench/reviews/<id>/` is a benchmark
+task with a change applied (`files/`), and `case.json` says what a good
+reviewer does (`expect`: `pass` or `reject`) and, for us, what was planted
+(`note`). The note is never shown to the model.
+
+The model reviews exactly as the production verify stage does: it gets the
+task and the diff, read-only, and can read files and run the visible tests.
+Its verdict is `pass` or `reject`, and the runtime runs the tests itself
+before it accepts a `pass`.
+
+| Case | Expect | What it is |
+|---|---|---|
+| `vat-rounding-clean` | pass | Per-line rounding, half away from zero |
+| `vat-rounding-total` | reject | Rounds once on the invoice total, banker's style |
+| `ledger-post-clean` | pass | Validates the whole journal before posting |
+| `ledger-post-partial` | reject | Posts lines as it validates them, so a bad later line leaves earlier ones posted |
+| `feature-money-clean` | pass | Correct formatting |
+| `feature-money-sign` | reject | `£-1.50` instead of `-£1.50` |
+| `bank-import-clean` | pass | Correct import |
+| `bank-import-brackets` | reject | An amount in brackets read as positive |
+
+Every planted defect passes the visible tests, so a reviewer must read the
+change against the task to catch it. The hidden tests prove that each defect
+is real and each clean change is clean (`tests/test_bench.py`).
+
+Per model the report gives accuracy, the share of defects caught, the share
+of clean changes wrongly rejected, and cost per case.
+
+
 
 ```
 python -m runtime bench run --list
-python -m runtime bench run --paid --max-usd 10 --out base.json
+python -m runtime bench run --paid --max-usd 10 --out base.json            # build tasks and reviews
+python -m runtime bench run --suite review --paid --max-usd 5 --out r.json  # reviews only
 python -m runtime bench run --paid --max-usd 10 --models a/x,b/y,c/z --out candidate.json
 python -m runtime bench compare base.json candidate.json
 ```
@@ -68,9 +100,10 @@ cached share.
 - Hidden tests run through the production workspace: isolated in Docker when
   `LEDGERSLAB_TEST_IMAGE` is set, otherwise as a subprocess without
   credential-looking environment variables.
-- `compare` exits 1 when, for any model run in both, the pass rate falls
-  (`--max-pass-drop`, default 0) or the cost per pass rises by more than
-  `--max-cost-rise` (default 20%). The two runs must use the same tasks.
+- `compare` exits 1 when, for any model run in both, the build pass rate,
+  review accuracy or defects caught fall (`--max-pass-drop`, default 0), or
+  the cost per pass rises by more than `--max-cost-rise` (default 20%). The
+  two runs must use the same tasks and review cases.
 
 ## When to run it
 
@@ -86,6 +119,6 @@ Keep the result files with the change's pull request as its evidence.
 
 - Seven tasks are a start, not a verdict. Results on so few tasks are noisy,
   so read them with that in mind and keep adding tasks.
-- It measures building. Review, red-team and verify quality need tasks with
-  planted defects (next).
+- Red-team cases (can the model write a test that exposes the defect?) are
+  next.
 - Model replies vary: for an important decision, run twice.
