@@ -117,3 +117,7 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
   32% { transform: scale(1.1); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* The sign-in face is the brand's blue core: square, glowing, beating (replaces the round orb). */
+.orb { width: 52px; height: 52px; border-radius: 0; margin-bottom: 28px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .5); transform-origin: center; animation: ll-heartbeat 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .orb { animation: none; } }
