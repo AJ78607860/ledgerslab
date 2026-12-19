@@ -1,7 +1,7 @@
 "use strict";
 // Same theme choice as Quadrahelm (saved in its preferences).
 try {
-  const theme = (JSON.parse(localStorage.getItem("quadrahelm.prefs") || "{}") || {}).theme;
+  const theme = (JSON.parse(localStorage.getItem("quadrahelm.prefs") || localStorage.getItem("jarvis.prefs") || "{}") || {}).theme;
   if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
 } catch (_) { /* private mode: follow the system */ }
 

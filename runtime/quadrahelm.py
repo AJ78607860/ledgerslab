@@ -334,8 +334,20 @@ class EventLog:
         self._lock = threading.Lock()
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.row_factory = sqlite3.Row
+        self._adopt_legacy_tables()
         self.db.executescript(self.SCHEMA)
         self.changed = threading.Condition()
+
+    def _adopt_legacy_tables(self):
+        """A history written before the JARVIS -> Quadrahelm rename keeps its
+        events and memory: the old tables are renamed in place, once."""
+        tables = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for old, new in (("jarvis_events", "quadrahelm_events"), ("jarvis_memory", "quadrahelm_memory")):
+            if old in tables and new not in tables:
+                self.db.execute(f"ALTER TABLE {old} RENAME TO {new}")
+        indexes = {r[0] for r in self.db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        if "jarvis_events_ts" in indexes:
+            self.db.execute("DROP INDEX jarvis_events_ts")  # recreated under its new name
 
     def add(self, event_id, ts, kind, data, project=None, task=None, agent=None):
         with self._lock:
@@ -1243,5 +1255,9 @@ def default_event_path(state_path):
     explicit = os.environ.get("LEDGERSLAB_QUADRAHELM_DB")
     if explicit:
         return explicit
+    if str(state_path) == ":memory:":
+        return ":memory:"
     base = Path(state_path)
-    return str(base.with_name(base.stem + "-quadrahelm.db")) if str(state_path) != ":memory:" else ":memory:"
+    path = base.with_name(base.stem + "-quadrahelm.db")
+    legacy = base.with_name(base.stem + "-jarvis.db")  # the name before the rename
+    return str(legacy if legacy.exists() and not path.exists() else path)

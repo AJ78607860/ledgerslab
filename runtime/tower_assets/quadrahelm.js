@@ -77,10 +77,12 @@
   let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
   // Preferences saved before the JARVIS -> Quadrahelm rename carry over once.
   try {
-    for (const key of ["prefs", "tour.done", "panel"]) {
+    for (const key of ["prefs", "tour.done", "panel", "briefedOn"]) {
       const before = localStorage.getItem("jarvis." + key);
       if (before !== null && localStorage.getItem("quadrahelm." + key) === null) localStorage.setItem("quadrahelm." + key, before);
     }
+    const project = sessionStorage.getItem("jarvis.project");
+    if (project !== null && sessionStorage.getItem("quadrahelm.project") === null) sessionStorage.setItem("quadrahelm.project", project);
   } catch (_) { /* storage off: fine */ }
   let project = sessionStorage.getItem("quadrahelm.project") || "";
   const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("quadrahelm.prefs") || "{}"));

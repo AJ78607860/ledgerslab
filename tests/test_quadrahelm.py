@@ -989,3 +989,31 @@ def test_the_old_wake_word_still_works():
     from runtime.quadrahelm_commands import WAKE
     for spoken in ("Quadrahelm, status", "hey quadra helm status", "Jarvis status", "ok jarvis: status"):
         assert WAKE.sub("", spoken).strip(" ,:") == "status", spoken
+
+
+def test_history_from_before_the_rename_is_kept(tmp_path):
+    import sqlite3
+
+    from runtime.quadrahelm import EventLog, default_event_path
+    state = tmp_path / "ledger.db"
+    legacy = tmp_path / "ledger-jarvis.db"
+    db = sqlite3.connect(legacy)
+    db.executescript("""
+    CREATE TABLE jarvis_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
+      ts REAL NOT NULL, observed REAL NOT NULL, kind TEXT NOT NULL, project TEXT, task INTEGER,
+      agent TEXT, data TEXT NOT NULL);
+    CREATE INDEX jarvis_events_ts ON jarvis_events(ts);
+    CREATE TABLE jarvis_memory (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    INSERT INTO jarvis_events(id,ts,observed,kind,data) VALUES ('e1', 1.0, 1.0, 'note', '{}');
+    INSERT INTO jarvis_memory(k,v) VALUES ('m', '"kept"');
+    """)
+    db.commit()
+    db.close()
+    path = default_event_path(str(state))
+    assert path == str(legacy)                              # the old file is used, not a new one
+    log = EventLog(path)
+    assert [e["id"] for e in log.after(0)] == ["e1"]
+    assert log.db.execute("SELECT v FROM quadrahelm_memory WHERE k='m'").fetchone()[0] == '"kept"'
+    log.add("e2", 2.0, "note", {})
+    assert [e["id"] for e in log.after(0)] == ["e1", "e2"]
+    assert default_event_path(str(tmp_path / "fresh.db")).endswith("fresh-quadrahelm.db")
