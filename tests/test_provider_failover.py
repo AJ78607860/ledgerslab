@@ -37,7 +37,7 @@ def provider(cls, transport, model, **kw):
     return p, slept
 
 
-@pytest.mark.parametrize("status", [429, 502, 503, 529])
+@pytest.mark.parametrize("status", [429, 503, 529])
 def test_transient_status_is_retried_then_succeeds(status):
     t = Sequence((status, {"error": {"type": "overloaded"}}), (200, ANTHROPIC_OK))
     p, slept = provider(AnthropicProvider, t, "claude-opus-5-5")
@@ -53,7 +53,7 @@ def test_gives_up_after_three_attempts():
     assert len(t.calls) == 3 and waited(slept, 2)
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 422, 500, 504])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 408, 422, 500, 502, 504])
 def test_client_errors_are_not_retried(status):
     t = Sequence((status, {"error": {"type": "bad"}}))
     p, slept = provider(AnthropicProvider, t, "claude-opus-5-5")

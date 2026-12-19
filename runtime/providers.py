@@ -7,11 +7,11 @@ inject a fake ``Transport`` so no network or paid call is made.
 from __future__ import annotations
 
 import json
-import socket
-import random
 import logging
 import os
+import random
 import re
+import socket
 import ssl
 import time
 import urllib.error
@@ -44,12 +44,12 @@ class ProviderError(Exception):
 
 
 # Statuses that mean "refused before any generation, try again shortly":
-# rate limits (429), a gateway that could not reach the model (502), service
-# unavailable (503) and overload (529). 500, 504 and 408 are NOT retried: the
+# rate limits (429), service unavailable (503) and overload (529). 500, 502,
+# 504 and 408 are NOT retried (OpenRouter can return 502 after a model ran): the
 # model may have generated (and billed) before the error, and one budget
 # reservation must not cover several billed attempts. Timeouts are not retried
 # for the same reason.
-RETRYABLE = frozenset({429, 502, 503, 529})
+RETRYABLE = frozenset({429, 503, 529})
 RETRY_DELAYS = (2.0, 8.0)  # seconds before the second and third attempts, plus a little jitter
 
 
