@@ -1,43 +1,42 @@
 /* JARVIS sign-in: the same glass, gradient and tokens as jarvis.css. */
-/* The approved typefaces, served by JARVIS itself (SIL Open Font Licence). */
-@font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
-@font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
-@font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
-@font-face { font-family: Inter; font-weight: 700; font-display: swap; src: url(/fonts/inter-latin-700-normal.woff2) format("woff2"); }
-@font-face { font-family: "Space Grotesk"; font-weight: 500; font-display: swap; src: url(/fonts/space-grotesk-latin-500-normal.woff2) format("woff2"); }
-@font-face { font-family: "Space Grotesk"; font-weight: 600; font-display: swap; src: url(/fonts/space-grotesk-latin-600-normal.woff2) format("woff2"); }
-@font-face { font-family: "Space Grotesk"; font-weight: 700; font-display: swap; src: url(/fonts/space-grotesk-latin-700-normal.woff2) format("woff2"); }
-@font-face { font-family: "JetBrains Mono"; font-weight: 400; font-display: swap; src: url(/fonts/jetbrains-mono-latin-400-normal.woff2) format("woff2"); }
-@font-face { font-family: "JetBrains Mono"; font-weight: 600; font-display: swap; src: url(/fonts/jetbrains-mono-latin-600-normal.woff2) format("woff2"); }
+/* The Ledgers Lab UI Bible typefaces, served by JARVIS itself (SIL Open Font Licence). */
+@font-face { font-family: "Inter Tight"; font-weight: 400; font-display: swap; src: url(/fonts/inter-tight-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: "Inter Tight"; font-weight: 500; font-display: swap; src: url(/fonts/inter-tight-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: "Inter Tight"; font-weight: 700; font-display: swap; src: url(/fonts/inter-tight-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "Instrument Serif"; font-weight: 400; font-display: swap; src: url(/fonts/instrument-serif-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 500; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 600; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-600-normal.woff2) format("woff2"); }
 :root {
-  font: 15px/1.5 Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font: 15px/1.5 "Inter Tight", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color-scheme: dark;
-  --bg-solid: #191D41; --ink: #F1F2FA; --muted: #B7BCD8; --faint: #9BA1C2;
+  --bg-solid: #08090a; --ink: #f6f6f3; --muted: #a3a5a9; --faint: #85878c;
   --line: rgba(255, 255, 255, .09); --line-strong: rgba(255, 255, 255, .17);
-  --glass: rgba(255, 255, 255, .055); --field: rgba(10, 14, 36, .35);
-  --indigo: #A8B8FF; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
-  --grad: linear-gradient(135deg, #6F7FF0, #7C91F2 60%, #8B9DF0);
-  --grid: rgba(170, 180, 255, .045);
-  --shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 24px 60px -30px rgba(5, 8, 30, .8);
+  --glass: rgba(255, 255, 255, .045); --field: rgba(0, 0, 0, .35);
+  --indigo: #7b93ff; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
+  --grad: linear-gradient(135deg, #2b4df0, #3756f2 60%, #4361f4);
+  --grid: rgba(255, 255, 255, .04);
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, .06), 0 24px 60px -30px rgba(0, 0, 0, .85);
   background: var(--bg-solid);
 }
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg-solid: #F1F3FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
-  --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
-  --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .85);
-  --indigo: #4761D4; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
-  --grid: rgba(60, 70, 160, .05);
-  --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(40, 44, 110, .4);
+  --bg-solid: #f6f6f3; --ink: #08090a; --muted: #4e5056; --faint: #5e6066;
+  --line: rgba(8, 9, 10, .1); --line-strong: rgba(8, 9, 10, .18);
+  --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .9);
+  --indigo: #2b4df0; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
+  --grid: rgba(8, 9, 10, .05);
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(8, 9, 10, .3);
 }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
   color-scheme: light;
-  --bg-solid: #F1F3FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
-  --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
-  --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .85);
-  --indigo: #4761D4; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
-  --grid: rgba(60, 70, 160, .05);
-  --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(40, 44, 110, .4);
+  --bg-solid: #f6f6f3; --ink: #08090a; --muted: #4e5056; --faint: #5e6066;
+  --line: rgba(8, 9, 10, .1); --line-strong: rgba(8, 9, 10, .18);
+  --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .9);
+  --indigo: #2b4df0; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
+  --grid: rgba(8, 9, 10, .05);
+  --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(8, 9, 10, .3);
 } }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -45,19 +44,19 @@ html, body { min-height: 100%; }
 body { margin: 0; color: var(--ink); display: grid; place-items: center; min-height: 100vh; padding: 32px 20px; }
 .backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background:
-    radial-gradient(1100px 420px at 50% 112%, rgba(120, 200, 240, .18), transparent 60%),
-    radial-gradient(820px 520px at 85% -12%, rgba(130, 153, 255, .26), transparent 62%),
-    radial-gradient(600px 420px at 0% 0%, rgba(110, 140, 255, .14), transparent 60%),
+    radial-gradient(1100px 420px at 50% 112%, rgba(123, 147, 255, .08), transparent 60%),
+    radial-gradient(820px 520px at 85% -12%, rgba(123, 147, 255, .12), transparent 62%),
+    radial-gradient(600px 420px at 0% 0%, rgba(123, 147, 255, .07), transparent 60%),
     linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 44px 44px,
     linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 44px 44px,
     var(--bg-solid); }
 .signin { width: min(420px, 100%); text-align: center; display: flex; flex-direction: column; align-items: center; }
 .orb { width: 76px; height: 76px; border-radius: 50%; margin-bottom: 20px;
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #D6E0FF 20%, #8C9FF2 58%, #4F62B8 100%);
-  box-shadow: 0 0 0 1px var(--line-strong), 0 0 0 10px color-mix(in srgb, var(--indigo) 10%, transparent), 0 0 60px -6px rgba(130, 153, 255, .65); animation: breathe 5s ease-in-out infinite; }
+  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #DDE4FF 20%, #7b93ff 58%, #2b4df0 100%);
+  box-shadow: 0 0 0 1px var(--line-strong), 0 0 0 10px color-mix(in srgb, var(--indigo) 10%, transparent), 0 0 60px -6px rgba(123, 147, 255, .65); animation: breathe 5s ease-in-out infinite; }
 @keyframes breathe { 50% { transform: scale(1.04); } }
 .eyebrow { margin: 0; color: var(--indigo); font-weight: 600; font-size: 12px; letter-spacing: .12em; text-transform: uppercase; }
-h1 { margin: 6px 0 8px; font: 600 28px/1.2 "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; }
+h1 { margin: 6px 0 8px; font: 400 38px/1.05 "Instrument Serif", Georgia, serif; letter-spacing: -.01em; }
 .lede { margin: 0 0 24px; color: var(--muted); }
 .card { width: 100%; text-align: left; display: grid; gap: 10px; padding: 22px; border-radius: 20px;
   background: var(--glass); border: 1px solid var(--line-strong); box-shadow: var(--shadow); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
@@ -68,7 +67,7 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .reveal { font: inherit; font-size: 13px; color: var(--muted); background: none; border: 0; padding: 0 14px; min-height: 44px; cursor: pointer; }
 .reveal:hover, .reveal:focus-visible { color: var(--ink); }
 .primary { font: inherit; font-weight: 600; color: #fff; background: var(--grad); border: 0; border-radius: 12px; min-height: 46px; cursor: pointer;
-  box-shadow: 0 10px 24px -12px rgba(111, 127, 240, .8); transition: filter .15s, transform .15s; }
+  box-shadow: 0 10px 24px -12px rgba(123, 147, 255, .8); transition: filter .15s, transform .15s; }
 .primary:hover { filter: brightness(1.07); }
 .primary:active { transform: translateY(1px); }
 .primary:disabled { opacity: .65; cursor: progress; }
@@ -82,8 +81,8 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .ll-logo { display: block; }
 /* The moving lines, as in JARVIS: they run behind the sign-in card. */
 :root { --cyan: #8FD8EA; --good: #7DD9AE; }
-:root[data-theme="light"] { --cyan: #1F7E96; --good: #1D7F5C; }
-@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --cyan: #1F7E96; --good: #1D7F5C; } }
+:root[data-theme="light"] { --cyan: #1e3bc9; --good: #1D7F5C; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --cyan: #1e3bc9; --good: #1D7F5C; } }
 .backdrop .fx { position: absolute; inset: 0; overflow: hidden; opacity: .55; }
 [data-theme=light] .backdrop .fx { opacity: .45; }
 @media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .45; } }
