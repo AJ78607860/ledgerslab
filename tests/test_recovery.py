@@ -702,11 +702,44 @@ def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on():
 
 def test_a_stalled_stage_pauses_with_its_real_reason():
     from runtime.__main__ import pause_advice, pause_class
-    report = {"error": "no vendor could finish the red team stage: `google` the model kept "
-                       "sending empty replies (no other independent vendor is available)"}
+    base = "no vendor could finish the red team stage: `google` the model kept sending empty replies"
+    report = {"error": base + " (no other independent vendor is available)"}
     assert pause_class(report) == "stage-stalled"
     advice = pause_advice(report)
     assert "Nothing was rejected" in advice and "every review round" not in advice.lower()
+    assert "no other vendor is still independent" in advice
+    once = pause_advice({"error": base + " (it was already handed on once)"})
+    assert "already handed on once in this round" in once
+    money = pause_advice({"error": base + " (the task's budget is spent)"})
+    assert "Budget: $N" in money and "handed on" in money and "alone will not" not in money
+    # Without the autonomous runtime, the same stall says the same true thing.
+    head = "1" * 40
+    records = _passed_stage("ready", "a", None)
+    records[1]["result"] = head
+    records += _passed_stage("review:1", "b", head) + _failed_stage("redteam", "c", head)
+    with pytest.raises(AppAuthError, match="no vendor could finish the red team stage: `c` the "
+                                           "model kept sending empty replies"):
+        Handover(records).next_intent("c", "peer-c")
+
+
+def test_only_the_vendor_a_stage_was_handed_to_may_start_it_and_rounds_reset():
+    head = "1" * 40
+    records = _passed_stage("ready", "a", None)
+    records[1]["result"] = head
+    records += _failed_stage("review:1", "b", head)
+    records.append(Handover(records).reassign_intent("c"))
+    moved = Handover(records)
+    with pytest.raises(AppAuthError):
+        moved.next_intent("d", "peer-d")          # a fourth vendor: not the one named
+    with pytest.raises(AppAuthError, match="independence"):
+        Handover(records + [{"action": "start", "stage": "review:1", "head": head,
+                             "attempt": 1, "vendor": "d", "peer": "peer-d"}])
+    # c reviews and rejects: a new round, where the stage may be handed on again.
+    start = {"action": "start", "stage": "review:1", "head": head, "attempt": 1,
+             "vendor": "c", "peer": "peer-c"}
+    records += [start, {**start, "action": "rejected", "findings": "X must be 2"}]
+    later = Handover(records)
+    assert later.round == 1 and later.reassigned_to == {} and later.reassigned["review:1"] == []
 
 
 def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # noqa: F811

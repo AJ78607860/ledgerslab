@@ -327,7 +327,7 @@ task's journal on the issue:
   unreadable replies, the step limit, a crash), the stage goes once per round
   to another vendor that is still independent of the change, with a signed
   `reassign` record and a comment saying why. The vendor that could not finish
-  never takes that stage again on the change. With three vendors this is
+  never takes that stage again in that round. With three vendors this is
   usually possible for the first review only: the red team and the final check
   must be done by a vendor that wrote none of the change, and often only one is
   left. Then the task pauses as `stage-stalled`, naming the vendor and its real

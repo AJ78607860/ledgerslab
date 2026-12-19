@@ -15,7 +15,7 @@ from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
 from . import redteam
-from .handover import (handover_notes, MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
+from .handover import (STAGE_WORDS, handover_notes, MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
                        approved_issue)
 from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW1, REVIEW2
 from .workspace import WorkspaceError
@@ -518,8 +518,6 @@ def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None)
 # The share of the task budget that must still be spendable before a failed
 # builder is replaced: enough for one more build and two reviews.
 RECRUIT_SHARE_OF_FAILOVER = 0.3
-# Plain names for the stages, in comments and pause reasons people read.
-STAGE_WORDS = {REVIEW1: "review", REDTEAM: "red team", REVIEW2: "final check"}
 
 
 def retired_pr(pr: dict, handoff: Handover, app_login: str) -> bool:
@@ -930,7 +928,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     f"`{failed}` could not finish the {STAGE_WORDS.get(stage, stage)} stage in "
                     f"{MAX_ATTEMPTS} attempts ({reasons}), so Ledger's Lab handed it to "
                     f"`{vendor}`, which did not build or review this change. `{failed}` won't "
-                    "take this stage again on this change. Nothing it started was used.")})
+                    "take this stage again in this round. Nothing it started was used.")})
                 out.setdefault("reassigned", []).append({"stage": stage, "from": failed,
                                                          "to": vendor})
                 continue
@@ -1009,7 +1007,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             providers = _team(load_providers, runner, task, number if autonomous else None)
         used = handoff.excluded(handoff.stage)
         attempts = handoff.attempts[handoff.stage]
-        assigned = attempts[-1]["vendor"] if attempts else None
+        assigned = attempts[-1]["vendor"] if attempts else handoff.reassigned_to.get(handoff.stage)
         # A recruited builder builds first; the others review, as before.
         team = sorted(zip(runner.peers, providers), key=lambda pair: pair[0].vendor != handoff.builder)
         # The operator may ask for a particular agent from JARVIS (an
