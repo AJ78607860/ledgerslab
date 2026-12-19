@@ -39,6 +39,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+      - name: Check the inputs
+        env:
+          MAX_USD: ${{ inputs.max_usd }}
+        run: |
+          [[ "$MAX_USD" =~ ^[0-9]+(\.[0-9]{1,2})?$ ]] || { echo "max_usd must be a plain amount, like 10 or 12.50"; exit 2; }
       - name: Prepare reviewed test dependencies
         id: test-image
         run: |
