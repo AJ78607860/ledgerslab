@@ -488,6 +488,8 @@ def pause_class(report: dict) -> str:
         return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
+    if error.startswith("no vendor could finish"):
+        return "stage-stalled"
     if "retry limit" in error:
         return "reviews-exhausted"
     if "PR" in error or "branch" in error:
@@ -523,6 +525,21 @@ def pause_advice(report: dict) -> str:
         return ("Its spend so far is in the signed journal. A maintainer can raise its budget "
                 "with a `Budget: $N` line in the issue, then remove `needs-human`; the stage "
                 "starts again where it stopped.")
+    if kind == "stage-stalled":
+        error = str(report.get("error") or "")
+        if "budget is spent" in error:
+            return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                    "reason is above), and the task's budget was spent before the stage could be "
+                    "handed to another independent vendor. Nothing was rejected. A maintainer can "
+                    "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
+                    "stage is then handed on.")
+        why = ("it was already handed on once in this round" if "handed on once" in error else
+               "no other vendor is still independent of this change")
+        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "
+                "the built change is intact. Removing `needs-human` alone will not restart it. "
+                "A maintainer can close the PR to start afresh (the agents rebuild it, and the "
+                "stages fall to vendors in a new order), or narrow the issue.")
     if kind == "reviews-exhausted":
         return ("Every review round and any recruited builder has been used, so removing "
                 "`needs-human` alone will not restart it. A maintainer can read the "
@@ -542,11 +559,14 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_FAILOVERS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
+    from .handover import (MAX_ATTEMPTS, MAX_FAILOVERS, MAX_REASSIGNS, MAX_RECRUITS,
+                           MAX_ROUNDS, RECRUIT_ROUNDS)
     report: dict = {}
+    rounds = MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS
     try:
-        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS + MAX_FAILOVERS)
-                       + MAX_RECRUITS + MAX_FAILOVERS):
+        # Each review stage handed on in a round adds its own attempts (3 stages).
+        for _ in range(MAX_ATTEMPTS * (rounds + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds)
+                       + MAX_RECRUITS + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds):
             report = advance()
             if not report.get("stage_failed"):
                 break
