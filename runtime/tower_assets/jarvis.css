@@ -32,7 +32,7 @@
   --ink: #1A1D3A; --ink2: #2A2E55; --muted: #4E5478; --faint: #5E6486;
   --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
   --glass: rgba(255, 255, 255, .72); --glass-strong: #FFFFFF; --field: rgba(255, 255, 255, .85); --hover: rgba(79, 104, 214, .07);
-  --blue: #3F5BD8; --indigo: #4F68D6; --purple: #4F68D6; --cyan: #1F7E96;
+  --blue: #3F5BD8; --indigo: #4761D4; --purple: #4761D4; --cyan: #1F7E96;
   --good: #1D7F5C; --warn: #8E6316; --bad: #B03C58; --bad-bg: #FFF0F3; --warn-bg: #FFF6E5; --good-bg: #EAF7F1;
   --grid: rgba(60, 70, 160, .05);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 10px 28px -20px rgba(40, 44, 110, .35);
@@ -43,7 +43,7 @@
   --ink: #1A1D3A; --ink2: #2A2E55; --muted: #4E5478; --faint: #5E6486;
   --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
   --glass: rgba(255, 255, 255, .72); --glass-strong: #FFFFFF; --field: rgba(255, 255, 255, .85); --hover: rgba(79, 104, 214, .07);
-  --blue: #3F5BD8; --indigo: #4F68D6; --purple: #4F68D6; --cyan: #1F7E96;
+  --blue: #3F5BD8; --indigo: #4761D4; --purple: #4761D4; --cyan: #1F7E96;
   --good: #1D7F5C; --warn: #8E6316; --bad: #B03C58; --bad-bg: #FFF0F3; --warn-bg: #FFF6E5; --good-bg: #EAF7F1;
   --grid: rgba(60, 70, 160, .05);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 10px 28px -20px rgba(40, 44, 110, .35);
@@ -455,7 +455,7 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .ms-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
 .ms-steps li { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--line-strong); color: var(--muted); }
 .ms-steps li.done { color: var(--good); border-color: rgba(15, 143, 107, .3); background: rgba(15, 143, 107, .08); }
-.ms-steps li.now { color: #fff; border-color: transparent; background: linear-gradient(135deg, #3b6cf6, #5d7afc); }
+.ms-steps li.now { color: #fff; border-color: transparent; background: linear-gradient(135deg, #3668F6, #4465FC); }
 .ms-lessons { margin: 0 0 6px; padding-left: 18px; font-size: 13px; line-height: 1.5; }
 
 
