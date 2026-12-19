@@ -928,6 +928,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
 
 /* Quadrahelm wordmark, "Living core" (approved 19 Dec 2026): the name with the brand's blue core as its full stop, beating. */
-.brand strong.qh-word { display: inline-flex; align-items: baseline; gap: .2em; font: 600 20px Inter, ui-sans-serif, sans-serif; letter-spacing: -.035em; background: none; color: var(--ink); }
+.brand strong.qh-word { display: inline-flex; align-items: baseline; gap: .2em; font: 600 20px "Inter Tight", ui-sans-serif, sans-serif; letter-spacing: -.035em; background: none; color: var(--ink); }
 .qh-core { display: inline-block; flex: none; width: .3em; height: .3em; background: #7B93FF; box-shadow: 0 0 .12em .04em #7B93FF, 0 0 .4em .08em rgba(123, 147, 255, .5); transform-origin: center; animation: ll-heartbeat 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .qh-core { animation: none; } }
