@@ -977,3 +977,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
 .top .theme-btn { margin-left: auto; }
 .top .project-pick + .theme-btn { margin-left: 0; }
+/* GitHub numbers open GitHub (AJ, 19 Dec). */
+a.gh { color: inherit; text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 2px; }
+a.gh:hover { color: #4465FC; text-decoration-color: currentColor; }
