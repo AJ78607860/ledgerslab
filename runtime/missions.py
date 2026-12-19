@@ -1,7 +1,7 @@
 """Natural-language missions turned into bounded, verifiable task plans.
 
 A mission ("Continue building Caliber. Clear the eligible pull request backlog
-first, then continue with eligible development tasks.") arrives from JARVIS,
+first, then continue with eligible development tasks.") arrives from Quadrahelm,
 Slack or the API. It is untrusted text: it selects *which* of a fixed set of
 intents to run and in what order, and can never widen permissions, skip a
 review, merge into a production branch or override the repository's rules.
@@ -145,7 +145,7 @@ class MissionStore:
     def submit(self, repository: str, text: str, actor: str, plan: dict) -> str:
         now = self.clock()
         mid = hashlib.sha256(f"{repository}\n{text}\n{now}".encode()).hexdigest()[:16]
-        # A plan never starts by itself: the operator approves it in JARVIS (Missions.start).
+        # A plan never starts by itself: the operator approves it in Quadrahelm (Missions.start).
         state = IDLE if plan.get("idle") else PLANNED
         with self._lock:
             self.db.execute("INSERT INTO missions VALUES (?,?,?,?,?,?,?,?)",

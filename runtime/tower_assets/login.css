@@ -1,5 +1,5 @@
-/* JARVIS sign-in: the same glass, gradient and tokens as jarvis.css. */
-/* The approved typefaces, served by JARVIS itself (SIL Open Font Licence). */
+/* Quadrahelm sign-in: the same glass, gradient and tokens as jarvis.css. */
+/* The approved typefaces, served by Quadrahelm itself (SIL Open Font Licence). */
 @font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
@@ -80,7 +80,7 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 /* The Ledger's Lab logo, as on the website. */
 .eyebrow { display: flex; justify-content: center; color: var(--ink); margin-bottom: 4px; }
 .ll-logo { display: block; }
-/* The moving lines, as in JARVIS: they run behind the sign-in card. */
+/* The moving lines, as in Quadrahelm: they run behind the sign-in card. */
 :root { --cyan: #8FD8EA; --good: #7DD9AE; }
 :root[data-theme="light"] { --cyan: #1F7E96; --good: #1D7F5C; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --cyan: #1F7E96; --good: #1D7F5C; } }

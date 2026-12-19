@@ -1,4 +1,4 @@
-"""Connect GitHub and "JARVIS suggests starting with" (boards approved 18 Dec 2026:
+"""Connect GitHub and "Quadrahelm suggests starting with" (boards approved 18 Dec 2026:
 ConnectGitHub and Connected). Synthetic accounts and repositories only.
 
 Touches no rule book rule (RULEBOOK.md covers Caliber's ledger actions); the
@@ -180,7 +180,7 @@ def test_connect_routes_are_operator_only(server):
 
 @pytest.fixture
 def live(tmp_path):
-    """The real Tower and JARVIS over HTTP with missions attached (fake GitHub App)."""
+    """The real Tower and Quadrahelm over HTTP with missions attached (fake GitHub App)."""
     import hashlib
     import threading
     from http.server import ThreadingHTTPServer

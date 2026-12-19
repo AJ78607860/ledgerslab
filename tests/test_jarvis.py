@@ -1,4 +1,4 @@
-"""JARVIS: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
+"""Quadrahelm: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
 import base64
 import hashlib
 import hmac
@@ -200,7 +200,7 @@ def test_create_task_and_unverified_writes_are_not_reported_done(tmp_path):
     writer = Writer()
     j, _ = make_jarvis(tmp_path, writer=writer)
     j.poll()
-    r = respond(j, "Jarvis, create a task: document the JARVIS voice commands", can_write=True)
+    r = respond(j, "Jarvis, create a task: document the Quadrahelm voice commands", can_write=True)
     done = j.execute(r["proposal"]["token"])
     assert writer.calls[0][0] == "create" and writer.calls[0][2] == ("agent-task", "ready")
     assert done["number"] == 50
@@ -305,7 +305,7 @@ def test_http_requires_session_and_origin(server):
     assert _call(base, "/api/jarvis/state")[0] == 401
     status, raw = _call(base, "/api/jarvis/state", headers=cookie)
     assert status == 200 and json.loads(raw)["operator"] is True
-    assert b"JARVIS" in _call(base, "/", headers=cookie)[1]
+    assert b"Quadrahelm" in _call(base, "/", headers=cookie)[1]
     body = json.dumps({"text": "pause #34"}).encode()
     json_h = {"Content-Type": "application/json"}
     assert _call(base, "/api/jarvis/command", "POST", body, {**cookie, **json_h})[0] == 403
@@ -952,3 +952,9 @@ def test_journal_keeps_only_lesson_references_and_none_when_unsaid():
     assert _lesson_refs(["#55", "", 0, None, "drop table", "#12345678", {"x": 1}, "#7"]) == ["#55", "#7"]
     assert _lesson_refs([]) == [] and _lesson_refs(None) is None and _lesson_refs("#5") is None
     assert len(_lesson_refs([f"#{i}" for i in range(50)])) == 20
+
+
+def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
+    from runtime.jarvis_commands import WAKE
+    for said in ("Quadrahelm, brief me", "hey quadra helm brief me", "Jarvis: brief me"):
+        assert WAKE.sub("", said).strip() == "brief me"

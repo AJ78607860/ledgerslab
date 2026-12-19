@@ -1,4 +1,4 @@
-"""What JARVIS understands, and how it answers.
+"""What Quadrahelm understands, and how it answers.
 
 Text (typed or transcribed) is matched against a fixed set of intents. Every
 answer is composed from the live world model; every action becomes a proposal
@@ -18,7 +18,7 @@ from .budget import BudgetRefused
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
-WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?jarvis[\s,.:!-]*", re.I)
+WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?(?:quadrahelm|quadra\s*helm|jarvis)[\s,.:!-]*", re.I)
 NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b", re.I)
 THIS = re.compile(r"\b(this|that|it|selected|current one)\b", re.I)
 PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "Ledger’s Lab",
@@ -268,7 +268,7 @@ HELP = ("I can tell you what the workforce is doing, explain a task or agent, sh
         "brief you, compare agents, and show the dependency, collaboration or execution views. "
         "I can create a task, pause or resume a task, change its priority, and engage the emergency stop, "
         "each after you confirm. On a connected repository I can plan a mission (read-only). Try: “What's happening with Caliber?”, “Why is #34 blocked?”, "
-        "“Create a task: document the JARVIS voice commands”, “Plan a mission on owner/repo: clear the "
+        "“Create a task: document the Quadrahelm voice commands”, “Plan a mission on owner/repo: clear the "
         "pull request backlog”.")
 
 
@@ -285,7 +285,7 @@ def _mission(jarvis, out, ui, repository, goal, can_write):
                         "request backlog, then build the next feature.")
         return out
     try:
-        result = jarvis.missions.plan(None, repository, goal, "administrator via JARVIS")
+        result = jarvis.missions.plan(None, repository, goal, "administrator via Quadrahelm")
     except (MissionsError, TenantError) as exc:
         out["reply"] = f"I couldn't plan that: {exc}"
         return out
@@ -334,7 +334,7 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
             "- If the original task is too large, split it into smaller issues instead of building it.\n"
             "- Tests pass.\n\n"
             f"Budget: ${PROPOSAL_BUDGET_USD}\n\n"
-            "_Approved through JARVIS by the administrator._")
+            "_Approved through Quadrahelm by the administrator._")
     labels = ["agent-task", "ready"]
     summary = (f"I'll open “{title}” on {repo}, labelled agent-task and ready with a "
                f"${PROPOSAL_BUDGET_USD} budget, so the agents pick it up.")
@@ -471,7 +471,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                    "competing explanations and a recommendation.\n- Unverified claims are marked as such.\n"
                    if investigation else
                    "- The change is limited to what is described above.\n- Tests pass.\n")
-                + "\n_Created through JARVIS by the administrator._")
+                + "\n_Created through Quadrahelm by the administrator._")
         labels = ["agent-task", "ready"] + (["documentation"] if investigation else [])
         note = (" Two agents" if re.search(r"\b(two|2)\b", low) else "")
         summary = (f"I'll open an issue on {repo} titled “{title}”, labelled {', '.join(labels)}, so the "
@@ -492,7 +492,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = ("I can reply on Ledger's Lab tasks only, and only when writes are configured."
                             if task is not None or jarvis.writer is None else f"I can't find #{m.group(1)} on Ledger's Lab.")
             return out
-        body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through JARVIS._"
+        body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through Quadrahelm._"
         ui("select", id=task["id"])
         return propose({"kind": "comment", "number": task["number"], "project": task["project"], "body": body},
                        f"I'll post your reply on #{task['number']} as a comment: “{m.group(2).strip()[:160]}”.")
@@ -763,7 +763,7 @@ class Assistant:
                                                 "completed", "rejected")} for a in state["agents"]],
             "selected": context.get("selected"),
         }
-        system = ("You are JARVIS, the British-voiced command centre for Ledger's Lab's AI engineering workforce. "
+        system = ("You are Quadrahelm, the British-voiced command centre for Ledger's Lab's AI engineering workforce. "
                   "Answer in at most three short spoken sentences, using only the JSON state provided. "
                   "If the state doesn't contain the answer, say you don't know. Never claim you performed an "
                   "action. Never invent numbers.")
