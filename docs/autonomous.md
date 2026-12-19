@@ -56,9 +56,9 @@ A failed stage is retried, up to three attempts, with the same model.
 
 ## When a provider fails
 
-Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry rate limits, gateway errors and overload (HTTP 408, 425, 429, 500, 502, 503, 504, 529) and refused connections, up to three attempts with 2 and 8 seconds between them. Providers do not bill these, so a retry cannot double-charge. A timeout is not retried, because the request may have run. Client errors (400 to 422) fail at once.
+Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry only refusals that come before any generation: rate limits (HTTP 429), a gateway that could not reach the model (502), service unavailable (503), overload (529), and a connection that never opened (refused, or the name did not resolve). Up to three attempts, about 2 and 8 seconds apart with a little jitter. One budget reservation and one charge per call. Errors that may follow generation (500, 504, 408, timeouts, resets, TLS failures) are not retried, so a call is never billed twice under one reservation; the stage-level retry handles those as before. Client errors fail at once.
 
-For OpenRouter, the administrator may set the repository variable `LEDGERSLAB_OPENROUTER_FALLBACK_MODELS` (comma-separated, at most two used), which OpenRouter tries when the primary model is unavailable. Only models from the **same vendor** as the primary are sent: a fallback must never change who did the work, or review independence would be lost. The exact model that answered is recorded, as before.
+There is no model fallback: a second model would be priced at the first one's rate and could change who did the work. A second key or route when OpenRouter itself is down needs administrator secrets and is not part of this.
 
 ## Red team
 

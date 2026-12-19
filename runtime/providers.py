@@ -7,6 +7,8 @@ inject a fake ``Transport`` so no network or paid call is made.
 from __future__ import annotations
 
 import json
+import socket
+import random
 import logging
 import os
 import re
@@ -41,11 +43,14 @@ class ProviderError(Exception):
     """A provider call failed. Messages never contain credentials."""
 
 
-# Statuses that mean "nothing was produced, try again shortly": rate limits,
-# gateway errors and overload. A provider does not bill these, so a retry
-# cannot double-charge. Timeouts are NOT retried: the request may have run.
-RETRYABLE = frozenset({408, 425, 429, 500, 502, 503, 504, 529})
-RETRY_DELAYS = (2.0, 8.0)  # seconds before the second and third attempts
+# Statuses that mean "refused before any generation, try again shortly":
+# rate limits (429), a gateway that could not reach the model (502), service
+# unavailable (503) and overload (529). 500, 504 and 408 are NOT retried: the
+# model may have generated (and billed) before the error, and one budget
+# reservation must not cover several billed attempts. Timeouts are not retried
+# for the same reason.
+RETRYABLE = frozenset({429, 502, 503, 529})
+RETRY_DELAYS = (2.0, 8.0)  # seconds before the second and third attempts, plus a little jitter
 
 
 @dataclass(frozen=True)
@@ -111,16 +116,18 @@ class Provider:
             try:
                 status, body = self.transport("POST", url, headers, data, self.timeout)
             except urllib.error.URLError as exc:
-                # Refused or unreachable before any reply: safe to retry.
-                # A timeout may have run the request, so it is raised as is.
-                if delay is None or isinstance(getattr(exc, "reason", None), TimeoutError):
+                # Only a connection that never opened (refused, or the name did
+                # not resolve) is safe to retry: nothing was sent. A reset, a TLS
+                # failure or a timeout may come after the request ran.
+                reason = getattr(exc, "reason", None)
+                if delay is None or not isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
                     raise ProviderError(f"{self.name} unreachable") from None
                 status, body = 0, b""
             if status not in RETRYABLE and status != 0 or delay is None:
                 break
             self.retries += 1
             log.warning("%s HTTP %s; retrying in %.0f s", self.name, status or "unreachable", delay)
-            self.sleep(delay)
+            self.sleep(delay + random.uniform(0, delay / 4))   # jitter: do not retry in step
         if status == 0:
             raise ProviderError(f"{self.name} unreachable")
         if status >= 400:
@@ -227,25 +234,9 @@ class OpenRouterProvider(OpenAIProvider):
         # "google/gemini-..." is a Google model even though routed via OpenRouter.
         return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
 
-    def fallback_models(self) -> list[str]:
-        """Same-vendor fallbacks from LEDGERSLAB_OPENROUTER_FALLBACK_MODELS.
-        Another vendor's model is dropped: a fallback must never change who
-        did the work, or the independence of the reviews would be lost."""
-        raw = os.environ.get("LEDGERSLAB_OPENROUTER_FALLBACK_MODELS", "")
-        out = []
-        for m in (x.strip() for x in raw.split(",")):
-            if (m and m != self.model and m not in out and "/" in m
-                    and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,200}", m)
-                    and m.split("/", 1)[0] == self.vendor):
-                out.append(m)
-        return out[:2]  # OpenRouter accepts at most three models in all
-
     def _request(self, system, messages, max_tokens):
         payload = {"model": self.model, "max_tokens": max_tokens,
                    "messages": [{"role": "system", "content": system}, *messages]}
-        fallbacks = self.fallback_models()
-        if fallbacks:
-            payload["models"] = [self.model, *fallbacks]
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"}, payload)
