@@ -49,6 +49,17 @@ def model_text(text: str) -> str:
     return re.sub(r"<\s*/\s*findings\s*>", "</ findings>", text, flags=re.I)
 
 
+def checkpoint_branch(issue: int) -> str:
+    return f"checkpoint/issue-{int(issue)}"
+
+
+def checkpoint_for(handoff, vendor: str) -> dict | None:
+    """The saved work this attempt may resume: only at the build stage and only
+    by the vendor that saved it, never across vendors (independence)."""
+    cp = handoff.checkpoint
+    return cp if handoff.stage == READY and cp and cp.get("vendor") == vendor else None
+
+
 class PilotRunner(TaskRunner):
     # The one-task pilot wrote Markdown under docs/ only. Autonomous runs may
     # change anything outside .git/ and .github/; the human merge stays the gate.
@@ -117,9 +128,13 @@ class PilotRunner(TaskRunner):
         it. The commit passes the same protected-path checks as any other."""
         try:
             base = ws.head()
-            sha = ws.commit_and_push(f"{task.branch}-checkpoint",
+            # Outside agent/issue-*: a checkpoint is not a task branch, so it starts no
+            # pilot run, and CI ignores checkpoint/** (it is unverified, failing work).
+            sha = ws.commit_and_push(checkpoint_branch(task.issue),
                                      f"Unverified checkpoint of a failed build for #{task.issue}",
                                      force=True, before_push=lambda: self.check_live(task, job))
+            # ControlBlocked from check_live (kill switch, pause) is deliberately not
+            # caught: a stop must stop the stage, not just skip the checkpoint.
             self.saved = {"checkpoint": sha, "checkpoint_base": base}
             self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "saved"})
         except WorkspaceError:
@@ -1006,9 +1021,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             raise AppAuthError("pilot lease unavailable")
         # Resume a failed attempt's saved work only for the same vendor, in the
         # same round, at the build stage: never across vendors (independence).
-        cp = handoff.checkpoint
-        runner.checkpoint = (cp if handoff.stage == READY and cp and cp["vendor"] == peer.vendor
-                             else None)
+        runner.checkpoint = checkpoint_for(handoff, peer.vendor)
         runner.resumed = runner.saved = None
         runner.saved_notes = []
         runner.journal.write(runner.intent)

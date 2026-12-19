@@ -3,6 +3,7 @@ three-vendor cycle run without a per-task dispatch. Synthetic data only."""
 import json
 import re
 import sys
+from pathlib import Path
 from dataclasses import replace
 
 import pytest
@@ -1391,7 +1392,7 @@ def test_a_failed_build_attempt_is_resumed_by_the_same_builder(remote, monkeypat
     briefs = [body for vendor, body in seen if vendor == "anthropic" and "RESUMING" in body]
     assert len(briefs) == 2 and all(note in b and "docs/notes.md" in b for b in briefs)  # attempt 2's two calls
     # The unfinished work was saved on a separate branch, never the task branch...
-    assert git("show", "agent/issue-7-checkpoint:docs/notes.md", cwd=api.bare) == "X = 1"
+    assert git("show", "checkpoint/issue-7:docs/notes.md", cwd=api.bare) == "X = 1"
     # ...and the finished change went through the usual reviews to staging.
     assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 1"
     # Reviewers stay independent: they never see the builder's notes.
@@ -1417,3 +1418,90 @@ def test_handoff_keeps_a_checkpoint_only_until_another_outcome():
     # A pass at the build stage sets it aside.
     ok = {**again, "action": "passed", "result": "c" * 40, "tests_passed": True, "usd": 0}
     assert Handover([start, failed, again, ok]).checkpoint is None
+
+
+def test_a_checkpoint_is_resumed_only_by_its_own_vendor_at_the_build_stage():
+    # QA on #137: never across vendors, never at a review stage.
+    from types import SimpleNamespace
+    from runtime.live_pilot import checkpoint_for
+    cp = {"sha": "a" * 40, "base": "b" * 40, "vendor": "anthropic", "notes": []}
+    assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=cp), "anthropic") == cp
+    for vendor in ("openai", "google", ""):
+        assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=cp), vendor) is None
+    for stage in ("review:1", "review:2", "redteam"):
+        assert checkpoint_for(SimpleNamespace(stage=stage, checkpoint=cp), "anthropic") is None
+    assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=None), "anthropic") is None
+
+
+def test_checkpoint_branches_are_per_issue_and_outside_task_branches():
+    from runtime.live_pilot import checkpoint_branch
+    assert checkpoint_branch(7) == "checkpoint/issue-7" != checkpoint_branch(8)
+    assert not checkpoint_branch(7).startswith("agent/issue-")   # starts no pilot run
+    ci = Path(".github/workflows/ci.yml").read_text()
+    assert '"!checkpoint/**"' in ci                              # and no CI run
+
+
+class _CheckpointWS:
+    """Just enough workspace for _resume and _save_checkpoint."""
+
+    def __init__(self, head="b" * 40, fetch_error=None, parent="b" * 40, push_error=None):
+        self._head, self.fetch_error, self.parent, self.push_error = head, fetch_error, parent, push_error
+        self.calls = []
+
+    def head(self):
+        return self._head
+
+    def _git(self, *args, check=True, auth=False):
+        self.calls.append(args)
+        if args[0] == "fetch" and self.fetch_error:
+            raise self.fetch_error
+        if args[:2] == ("rev-parse", "FETCH_HEAD"):
+            return "a" * 40
+        if args[:2] == ("rev-parse", "FETCH_HEAD^"):
+            return self.parent
+        return ""
+
+    def commit_and_push(self, *a, **kw):
+        if self.push_error:
+            raise self.push_error
+        return "c" * 40
+
+
+def _runner_with(cp):
+    r = PilotRunner.__new__(PilotRunner)
+    r.checkpoint, r.events, r.resumed, r.saved = cp, [], None, None
+    return r
+
+
+def test_resume_refuses_stale_unusable_or_reparented_checkpoints():
+    from runtime.workspace import WorkspaceError
+    cp = {"sha": "a" * 40, "base": "b" * 40, "vendor": "anthropic", "notes": []}
+    r = _runner_with(cp); r._resume(_CheckpointWS(head="d" * 40))          # base moved on
+    assert r.events[-1]["checkpoint"] == "stale" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS(fetch_error=WorkspaceError("gone")))
+    assert r.events[-1]["checkpoint"] == "unusable" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS(parent="e" * 40))       # not one commit on its base
+    assert r.events[-1]["checkpoint"] == "unusable" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS())
+    assert r.events[-1]["checkpoint"] == "resumed" and r.resumed == "a" * 40
+
+
+def test_a_checkpoint_touching_a_protected_path_is_refused():
+    from types import SimpleNamespace
+    from runtime.workspace import WorkspaceError
+    r = _runner_with(None)
+    r.check_live = lambda *a: None
+    task = SimpleNamespace(issue=7, branch="agent/issue-7")
+    r._save_checkpoint(task, None, _CheckpointWS(push_error=WorkspaceError("protected path")), None)
+    assert r.events[-1]["checkpoint"] == "refused" and r.saved is None
+
+
+def test_any_other_journal_action_sets_a_checkpoint_aside():
+    from runtime.handover import Handover
+    start = {"action": "start", "stage": "ready", "head": None, "attempt": 1, "vendor": "anthropic", "peer": "p1"}
+    failed = {**start, "action": "failed", "reason": "step limit", "usd": 0.1,
+              "checkpoint": "a" * 40, "checkpoint_base": "b" * 40}
+    assert Handover([start, failed, {**start, "action": "released"}]).checkpoint is not None
+    # An unknown action is refused outright (fails closed), never carried past.
+    with pytest.raises(AppAuthError, match="unexpected event"):
+        Handover([start, failed, {**start, "action": "something-new"}])
