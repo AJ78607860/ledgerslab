@@ -2323,7 +2323,7 @@
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
-    const bare = text.replace(/^\s*(hey |ok )?(quadra ?helm|jarvis)[,\s]*/i, "");
+    const bare = text.replace(/^\s*(hey |ok )?(quadra ?helm|q\.? ?h\b\.?|jarvis)[,\s]*/i, "");
     if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the blue square to ask again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
@@ -2555,7 +2555,7 @@
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
-        if (/^\s*(hey |ok )?(quadra ?helm|jarvis)\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?(quadra ?helm|jarvis)[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
+        if (/^\s*(hey |ok )?(quadra ?helm|q\.? ?h\b\.?|jarvis)\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?(quadra ?helm|q\.? ?h\b\.?|jarvis)[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
       };
       // Restart after the browser's own timeout, but never while the mic or
       // JARVIS's voice has the floor: one listener at a time.

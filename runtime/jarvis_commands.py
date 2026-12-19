@@ -18,7 +18,7 @@ from .budget import BudgetRefused
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
-WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?(?:quadra\s*helm|jarvis)[\s,.:!-]*", re.I)
+WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?(?:quadra\s*helm|q\.?\s*h\b\.?|jarvis)[\s,.:!-]*", re.I)
 NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b", re.I)
 THIS = re.compile(r"\b(this|that|it|selected|current one)\b", re.I)
 PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "Ledger’s Lab",
