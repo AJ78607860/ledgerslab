@@ -4,12 +4,12 @@
 
 The design system for everything Ledger's Lab builds: ledgerslab.ai, Quadrahelm (the command centre, formerly JARVIS), decks, videos and every product to come. Its values come from the live website's code (December 2026). Use it as the default for any new Ledger's Lab interface, and hold every new screen to the principles below.
 
-**Where it is implemented (19 December 2026).** The ledgerslab.ai website uses it in full. Quadrahelm uses its **colours and fonts** since #157 (`runtime/tower_assets/*.css`): `void`, `paper` and `signal` in dark, the Paper light theme, Inter Tight, Instrument Serif and IBM Plex Mono, self-hosted in `runtime/tower_assets/fonts/`. Quadrahelm has **not** adopted the rest:
-- it keeps glass panels with soft shadows and a 16px radius, where this system says "borders, never shadows" and "square by default";
-- it keeps its status colours (`--good`, `--warn`, `--bad`);
-- it does not use Source Serif 4.
+**Where it is implemented (19 December 2026).** The ledgerslab.ai website uses it in full. Quadrahelm does **not** use it yet. Quadrahelm took on this system's colours and fonts in #157, and AJ had them taken out again in #160. It keeps its own look:
+- a navy glass palette (`--bg-solid` `#191D41` in dark, `#F1F3FD` in light);
+- Inter, Space Grotesk and JetBrains Mono, self-hosted in `runtime/tower_assets/fonts/`;
+- glass panels with soft shadows, and its own status colours (`--good`, `--warn`, `--bad`).
 
-Treat those parts as proposed for Quadrahelm, not implemented. If #157's colours are ever reverted, update this paragraph.
+Everything here is therefore proposed for Quadrahelm, not implemented. Only the glowing Ledgers Lab logo (#150) is shared. Update this paragraph if Quadrahelm adopts the system.
 
 ## The idea in one line
 
@@ -42,7 +42,7 @@ Treat those parts as proposed for Quadrahelm, not implemented. If #157's colours
 | `signal` | #7b93ff | The one accent (6.9:1 on void) |
 | `signal-strong` | #2b4df0 | Filled action behind paper text (5.6:1); never as text on void |
 
-The light theme (Paper) is derived for product surfaces and is what Quadrahelm's light mode uses (since #157); the public website is dark only. Status colours (good, warning, bad) are not yet part of the system: Quadrahelm has its own (`--good`, `--warn`, `--bad`). Until the system defines them, keep them muted and always pair them with a word or icon.
+The light theme (Paper) is derived for product surfaces and is proposed, not yet used: Quadrahelm's light mode keeps its own palette (see above). The public website is dark only. Status colours (good, warning, bad) are not yet part of the system: Quadrahelm has its own (`--good`, `--warn`, `--bad`). Until the system defines them, keep them muted and always pair them with a word or icon.
 
 Headlines on the website use a silver fill: `linear-gradient(180deg, #ffffff 0%, #8e9094 110%)` clipped to the text. Use it only for display type on the void.
 
@@ -54,11 +54,11 @@ Headlines on the website use a silver fill: `linear-gradient(180deg, #ffffff 0%,
 - **Interface:** Inter Tight 400/500/600, 15px body, 500 for actions.
 - **Label:** IBM Plex Mono 500, 12px, uppercase, tracking 0.08em, in `ash`; a leading `>` or a number in `signal` marks the agent's voice ("> Ask the lab", "01 — Technology").
 
-All fonts are self-hosted, with no third-party font requests. The website serves them from the ledgerslab-web repository (`src/fonts/`); Quadrahelm serves its own copies from `runtime/tower_assets/fonts/`, with their SIL Open Font Licence files.
+All fonts are self-hosted, with no third-party font requests. The website serves them from the ledgerslab-web repository (`src/fonts/`); Quadrahelm does not use these fonts today (see above).
 
 ## Logo
 
-The Quadrant: four white blocks around a blue core on a 36-unit grid, beside the outlined wordmark "Ledgers Lab" (never retype it). The files are in `logos/` (see `logos/README.md`); Quadrahelm's own copies are in `runtime/tower_assets/logos/`.
+The Quadrant: four white blocks around a blue core on a 36-unit grid, beside the outlined wordmark "Ledgers Lab" (never retype it). The files are in `logos/` (see `logos/README.md`); Quadrahelm uses its own logo files in `runtime/tower_assets/logos/`, which are not identical to these.
 
 - **Glowing core (the brand glow).** Only the core glows; the blocks and wordmark stay crisp `paper`. Two layers, sized from the logo's rendered height h: an inner rim (spread 0.051h, blur 0.103h, full strength) and an outer glow (spread 0.089h, blur 0.31h, 86%).
 - **Heartbeat.** The core beats on a 2.4s cycle: up to 118% at 12%, back at 24%, up to 110% at 32%, back at 40%, then rest. It stops under reduced motion.
