@@ -32,8 +32,8 @@
         const g = svg("linearGradient", {id, x1: 0, y1: 0, x2: 1, y2: 1}, defs);
         svg("stop", {offset: 0, "stop-color": a}, g); svg("stop", {offset: 1, "stop-color": b}, g);
       };
-      grad("agentGrad", "#3b6cf6", "#a855f7");
-      grad("projGrad", "#5b5bd6", "#8b5cf6");
+      grad("agentGrad", "#3b6cf6", "#5572f7");
+      grad("projGrad", "#5b71d6", "#5c78f6");
       const marker = svg("marker", {id: "arrow", viewBox: "0 0 10 10", refX: 22, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse"}, defs);
       svg("path", {d: "M0,0 L10,5 L0,10 z", fill: "rgba(213,138,18,.7)"}, marker);
       this.viewport = svg("g", {}, this.root);
