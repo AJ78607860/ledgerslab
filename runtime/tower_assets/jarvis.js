@@ -532,7 +532,9 @@
         : t.project !== "Ledger’s Lab" ? "Agents can be sent to Ledger’s Lab work only, for now"
         : t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
       // The task's own number, and its pull request's when it has one (they differ).
-      const label = (t) => { const pr = t.prs.find((p) => p.state === "open") || t.prs[0];
+      // The open pull request, else the newest one: the list order is GitHub's, not by age.
+      const label = (t) => { const byNew = t.prs.slice().sort((a, b) => b.number - a.number);
+        const pr = byNew.find((p) => p.state === "open") || byNew[0];
         return "TASK #" + t.number + (pr ? " · PR #" + pr.number : ""); };
       function send(v, t) {
         const why = blocked(t, v);
@@ -563,7 +565,7 @@
         if (!needState(nodes)) return;
         const list = work(), tm = team();
         // Redraw only when something changed, so nothing jumps under your pointer.
-        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.length, t.labels]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
+        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.map((p) => [p.number, p.state]), t.labels, (t.phase || {}).state, needsYou(t)]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
         if (sig === drawn && force !== true) return;
         drawn = sig;
         layout = {};
