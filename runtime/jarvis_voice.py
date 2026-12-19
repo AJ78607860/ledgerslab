@@ -175,5 +175,5 @@ class Voice:
         try:
             text = str(json.loads(raw).get("text") or "")
         except (ValueError, AttributeError):
-            raise VoiceError(502, "ElevenLabs sent something JARVIS couldn't read.") from None
+            raise VoiceError(502, "ElevenLabs sent something Quadrahelm couldn't read.") from None
         return re.sub(r"\s+", " ", re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)).strip()

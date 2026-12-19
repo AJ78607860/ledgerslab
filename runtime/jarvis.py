@@ -165,12 +165,12 @@ class IssueWriter:
             (method == "GET" and re.fullmatch(r"/issues/\d+", rel)),
         )
         if not any(allowed):
-            raise PermissionError(f"JARVIS may not {method} {rel.split('/')[1]}")
+            raise PermissionError(f"Quadrahelm may not {method} {rel.split('/')[1]}")
         if method in ("POST", "DELETE") and "/labels" in rel:
             names = body["labels"] if body else [rel.rsplit("/", 1)[1]]
             allowed_labels = WRITE_LABELS | (REMOVE_ONLY_LABELS if method == "DELETE" else set())
             if not set(names) <= allowed_labels:
-                raise PermissionError("JARVIS may only change workflow labels")
+                raise PermissionError("Quadrahelm may only change workflow labels")
         headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
         data = None
@@ -1117,8 +1117,8 @@ class Jarvis:
             if self.centre is None:
                 raise PermissionError("The control centre is not configured on this host")
             view = self.centre.view()
-            result = self.centre.change({"master_stop": True}, reason or "JARVIS emergency stop",
-                                        view["control"]["version"], actor="administrator via JARVIS")
+            result = self.centre.change({"master_stop": True}, reason or "Quadrahelm emergency stop",
+                                        view["control"]["version"], actor="administrator via Quadrahelm")
             after = self.centre.view()["control"]["state"]
             if not after or not after.get("master_stop"):
                 raise RuntimeError("The kill switch did not read back as on")
@@ -1128,7 +1128,7 @@ class Jarvis:
             missions = ""
             if self.missions is not None:
                 try:
-                    n = self.missions.stop_all("administrator via JARVIS")
+                    n = self.missions.stop_all("administrator via Quadrahelm")
                     missions = f" {n} planned mission{'s' if n != 1 else ''} stopped."
                 except Exception as exc:
                     missions = f" Stopping missions failed ({type(exc).__name__}); check them."
