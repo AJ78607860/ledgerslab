@@ -46,6 +46,18 @@ python -m runtime --state /tmp/ledger.db tower --hosted
 | Host | `LEDGERSLAB_CONTROL_PUBLISH_TOKEN` | secret | fine-grained token, Issues read and write on this repository only |
 | GitHub | `LEDGERSLAB_TOWER_INGEST_URL` | variable | `https://<host>/api/ingest` |
 | GitHub | `LEDGERSLAB_TOWER_INGEST_SECRET` | secret | same value as on the host |
+| Host | `LEDGERSLAB_TEAM_SIGNIN` | setting | `on` switches on invite-only GitHub sign-in (#166); off by default |
+| Host | `LEDGERSLAB_GITHUB_CLIENT_ID` | setting | the Ledger's Lab GitHub App's client ID |
+| Host | `LEDGERSLAB_GITHUB_CLIENT_SECRET` | secret | a client secret generated in the App's settings; entered by AJ in Render only |
+
+### Team sign-in with GitHub (invite only, #166)
+
+People invited by an administrator sign in with their GitHub account. It uses the existing Ledger's Lab GitHub App's user sign-in (OAuth with a one-time `state` bound to the browser, and PKCE).
+
+- **Invites.** Administrators invite and remove people by GitHub username (`/api/team/people`; the People screen follows once AJ approves the design). An invite is tied to the person's GitHub id at their first sign-in, so a renamed login can't pass it on. Removing someone ends their session at their next request. Every invite and removal is kept in an append-only history.
+- **Roles.** An invited `admin` has the same access as the administrator password. A `member` reaches only `/`, `/team.js`, `/api/team/me` and sign-out. Every other route stays administrator-only (`MEMBER_PATHS` in `runtime/team.py`, guarded by a test).
+- **Tokens.** The person's GitHub token stays in the Tower process's memory. It is never sent to the browser, logged, or stored in a database or ledger. A restart signs everyone out.
+- **Setup (AJ).** In the GitHub App's settings, add the callback URLs `https://app.ledgerslab.ai/auth/github/callback` and `https://<staging host>/auth/github/callback`, and generate a client secret. In Render, set the three variables above. Then invite people.
 
 ## Limitations
 

@@ -2,7 +2,7 @@
 
 Strategic context: [Founding Bible](AGENTIC_PLATFORM_VISION.md), human governance and tenant isolation ([FB-G](AGENTIC_PLATFORM_VISION.md#10-human-governance)).
 
-Status: implemented and tested: onboarding, mission planning, and running approved tasks on a connected repository as pull requests that a person merges (#107, PR #112). Not yet: sign-up for other people, a practice project, and reviews of existing pull requests through missions.
+Status: implemented and tested: onboarding, mission planning, and running approved tasks on a connected repository as pull requests that a person merges (#107, PR #112). Invite-only GitHub sign-in for the team is built and off by default (#166, [hosting](hosting.md#team-sign-in-with-github-invite-only-166)); members' own repository screens are next. Not yet: public sign-up, a practice project, and reviews of existing pull requests through missions.
 
 ## Customer flow
 

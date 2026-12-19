@@ -894,9 +894,13 @@ def cmd_tower(args) -> int:
                 serve_setup(int(os.environ.get("PORT", args.port)), missing, _public_hosts())
                 return 2
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
+            from .providers import urllib_transport as _transport
+            from .team import team_from_env
             hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
-                       "ingest_secret": secret}
+                       "ingest_secret": secret,
+                       # Invite-only GitHub sign-in (#166): off unless switched on.
+                       "team": team_from_env(args.state, _transport)}
             host, port = "0.0.0.0", int(os.environ.get("PORT", args.port))
             public_host = _public_hosts()
             if not public_host:

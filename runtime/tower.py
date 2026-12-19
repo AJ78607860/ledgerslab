@@ -14,7 +14,7 @@ import re
 import sqlite3
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from .control import ControlError
 from .hosting import MAX_INGEST_BYTES, SESSION_COOKIE, verify_body
@@ -497,11 +497,25 @@ class Tower:
             blockers.append("No independent current-head GitHub approval observed")
 
 
+def _cookie_value(header, name):
+    for part in (header or "").split(";"):
+        key, _, value = part.strip().partition("=")
+        if key == name:
+            return value
+    return None
+
+
 def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, voice=None):
     """``hosting`` (hosted mode): {"session": SessionAuth, "auth": AdminAuth,
-    "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool}.
-    Every page then requires a signed-in administrator."""
-    public = {"/login", "/login.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz"}
+    "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool,
+    "team": team_from_env(...) | None}.
+    Every page then requires a signed-in administrator. With team sign-in on
+    (#166), invited people may also sign in with GitHub: an invited
+    administrator counts as one, and a member reaches only ``MEMBER_PATHS``."""
+    from .team import MEMBER_PATHS, STATE_COOKIE, TEAM_COOKIE, TeamError
+    team = (hosting or {}).get("team")
+    public = {"/login", "/login.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz",
+              "/auth/github/status"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
         "/login.js": ("text/javascript; charset=utf-8", "login.js"),
@@ -517,6 +531,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
         "/admin": ("text/html; charset=utf-8", "admin.html"),
         "/admin.css": ("text/css; charset=utf-8", "admin.css"),
         "/admin.js": ("text/javascript; charset=utf-8", "admin.js"),
+        "/team.js": ("text/javascript; charset=utf-8", "team.js"),
     }
     # The approved typefaces, served from here (SIL Open Font Licence; licences in fonts/).
     for _font in sorted((ASSETS / "fonts").glob("*.woff2")):
@@ -557,13 +572,46 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             return host in allowed_hosts and self.headers.get("Sec-Fetch-Site") not in (
                 "cross-site", "same-site")
 
+        def _person(self):
+            """The person signed in with GitHub (team sign-in), with their
+            current role, or None. The invite is checked on every request, so
+            removing it ends the session at once."""
+            if team is None:
+                return None
+            who = team["sessions"].read(self.headers.get("Cookie"))
+            if not who or not isinstance(who.get("id"), int):
+                return None
+            role = team["invites"].role_of(who["id"])
+            return {**who, "role": role} if role else None
+
         def _signed_in(self):
-            return hosting is not None and hosting["session"].valid(self.headers.get("Cookie"))
+            """An administrator: the administrator password session, or an
+            invited administrator signed in with GitHub."""
+            if hosting is None:
+                return False
+            if hosting["session"].valid(self.headers.get("Cookie")):
+                return True
+            person = self._person()
+            return bool(person) and person["role"] == "admin"
+
+        def _member(self):
+            """A signed-in member who is not an administrator."""
+            person = self._person()
+            return person if person and person["role"] == "member" else None
 
         def _gate(self, path):
-            """Hosted mode: everything but the login page needs a session."""
+            """Hosted mode: everything but the login page needs a session.
+            Members reach only MEMBER_PATHS (deny by default)."""
             if hosting is None or path in public or self._signed_in():
                 return True
+            if self._member():
+                if path in MEMBER_PATHS:
+                    return True
+                if path.startswith("/api/"):
+                    self._json(403, {"error": "administrators only"})
+                else:
+                    self._redirect("/")
+                return False
             if path.startswith("/api/"):
                 self._json(401, {"error": "sign in required"})
             else:
@@ -573,6 +621,109 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
             return False
+
+        def _redirect(self, location, cookies=()):
+            self.send_response(303)
+            self.send_header("Location", location)
+            for cookie in cookies:
+                self.send_header("Set-Cookie", cookie)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+        def _flags(self, same_site="Strict", path="/"):
+            return f"; HttpOnly; SameSite={same_site}; Path={path}" + (
+                "; Secure" if hosting["secure"] else "")
+
+        def _callback_uri(self):
+            host = self.headers.get("Host", "").partition(":")[0].lower()
+            scheme = "https" if hosting["secure"] else "http"
+            port = self.headers.get("Host", "").partition(":")[2]
+            return f"{scheme}://{host}{':' + port if port and not hosting['secure'] else ''}/auth/github/callback"
+
+        def _hop(self, location, cookies=()):
+            """A tiny same-origin page that moves on to ``location``: after
+            GitHub's cross-site redirect, a SameSite=Strict session cookie is
+            only sent on a navigation that starts on this site."""
+            body = (f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={location}">'
+                    f'<title>Signing in</title><a href="{location}">Continue</a>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+            for cookie in cookies:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _github_signin(self, parsed):
+            """/auth/github/status (is it on), /auth/github (start) and
+            /auth/github/callback (finish)."""
+            host = self.headers.get("Host", "").partition(":")[0].lower()
+            if host not in allowed_hosts:
+                return self._json(403, {"error": "untrusted request origin"})
+            if parsed.path == "/auth/github/status":
+                return self._json(200, {"on": team is not None})
+            if team is None:
+                return self._json(404, {"error": "team sign-in is off"})
+            if parsed.path == "/auth/github":
+                try:
+                    url, binding = team["github"].start(self._callback_uri())
+                except TeamError as exc:
+                    return self._json(503, {"error": str(exc)})
+                return self._redirect(url, [f"{STATE_COOKIE}={binding}; Max-Age=600"
+                                            + self._flags("Lax", "/auth/github")])
+            if parsed.path != "/auth/github/callback":
+                return self._json(404, {"error": "not found"})
+            query = parse_qs(parsed.query, max_num_fields=8)
+            clear_state = f"{STATE_COOKIE}=; Max-Age=0" + self._flags("Lax", "/auth/github")
+            try:
+                user, token = team["github"].finish(
+                    (query.get("code") or [""])[0], (query.get("state") or [""])[0],
+                    _cookie_value(self.headers.get("Cookie"), STATE_COOKIE), self._callback_uri())
+            except TeamError:
+                return self._hop("/login?team=failed", [clear_state])
+            if team["invites"].admit(user["id"], user["login"]) is None:
+                return self._hop("/login?team=not-invited&as=" + quote(user["login"]), [clear_state])
+            session = team["sessions"].issue(user["id"], user["login"], token)
+            return self._hop("/", [clear_state, f"{TEAM_COOKIE}={session}; Max-Age=43200" + self._flags()])
+
+        def _team_api(self, method, path):
+            if team is None:
+                return self._json(404, {"error": "team sign-in is off"})
+            if path == "/api/team/me":
+                person = self._person()
+                if person is None and self._signed_in():
+                    return self._json(200, {"login": None, "role": "admin", "via": "password"})
+                if person is None:
+                    return self._json(401, {"error": "sign in required"})
+                return self._json(200, {"login": person["login"], "role": person["role"], "via": "github"})
+            if path != "/api/team/people" or not self._signed_in():
+                return self._json(403, {"error": "administrators only"})
+            if method == "GET":
+                return self._json(200, {"people": team["invites"].people()})
+            if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
+                return self._json(403, {"error": "untrusted request origin"})
+            if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                return self._json(415, {"error": "JSON required"})
+            try:
+                body = json.loads(self._body(4096))
+                if not isinstance(body, dict):
+                    raise ValueError
+                actor = (self._person() or {}).get("login") or "administrator"
+                if body.get("action") == "invite":
+                    result = team["invites"].invite(body.get("login"), str(body.get("role") or "member"), actor)
+                elif body.get("action") == "remove":
+                    result = {"removed": team["invites"].remove(body.get("login"), actor)}
+                else:
+                    raise TeamError("action must be invite or remove")
+            except TeamError as exc:
+                return self._json(400, {"error": str(exc)})
+            except (ValueError, TypeError, RecursionError):
+                return self._json(400, {"error": "malformed request"})
+            return self._json(200, result)
 
         def _body(self, limit):
             length = int(self.headers.get("Content-Length", "0"))
@@ -598,13 +749,21 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             return True
 
         def do_GET(self):
+            parsed = urlsplit(self.path)
+            if hosting is not None and parsed.path.startswith("/auth/github"):
+                # GitHub sends the person back cross-site: checked by host, a
+                # one-time state bound to this browser, and PKCE instead.
+                return self._github_signin(parsed)
             if not self._trusted():
                 return self._json(403, {"error": "untrusted request origin"})
-            parsed = urlsplit(self.path)
             if parsed.path == "/healthz":
                 return self._json(200, {"ok": True})
             if not self._gate(parsed.path):
                 return None
+            if parsed.path == "/" and hosting is not None and self._member():
+                return self._reply(200, "text/html; charset=utf-8", (ASSETS / "team.html").read_bytes())
+            if parsed.path.startswith("/api/team/"):
+                return self._team_api("GET", parsed.path)
             if parsed.path == "/api/control":
                 if self._admin():
                     self._json(200, centre.view())
@@ -642,6 +801,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 return self._ingest()
             if hosting is not None and path in ("/login", "/logout"):
                 return self._login(path)
+            if hosting is not None and path.startswith("/api/team/"):
+                return self._team_api("POST", path)
+            if hosting is not None and not self._signed_in() and self._member():
+                return self._json(403, {"error": "administrators only"})
             if path.startswith("/api/jarvis/"):
                 return self._jarvis_post(path)
             if path != "/api/control/change" or centre is None:
@@ -928,8 +1091,13 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if not self._trusted() or self.headers.get("X-Requested-With") != "ledgerslab-admin":
                 return self._json(403, {"error": "untrusted request origin"})
             flags = "; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if hosting["secure"] else "")
+            extra = []
             if path == "/logout":
                 cookie = f"{SESSION_COOKIE}=; Max-Age=0" + flags
+                if team is not None:
+                    who = team["sessions"].read(self.headers.get("Cookie"))
+                    team["sessions"].end((who or {}).get("sid"))
+                    extra.append(f"{TEAM_COOKIE}=; Max-Age=0" + flags)
             else:
                 try:
                     token = json.loads(self._body(4096)).get("token")
@@ -946,6 +1114,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Set-Cookie", cookie)
+            for more in extra:
+                self.send_header("Set-Cookie", more)
             self.end_headers()
             self.wfile.write(body)
             return None

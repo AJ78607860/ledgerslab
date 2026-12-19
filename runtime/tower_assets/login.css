@@ -170,3 +170,8 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 :root[data-theme="light"] .theme-btn .i-moon { display: block; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
 .signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
+
+/* Team sign-in with GitHub (#166): shown only when switched on. */
+.team { margin-bottom: 14px; }
+a.github { display: inline-flex; align-items: center; justify-content: center; gap: 10px; text-decoration: none; }
+.note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
