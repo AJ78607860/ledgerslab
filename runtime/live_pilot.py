@@ -96,6 +96,9 @@ class PilotRunner(TaskRunner):
             try:
                 from .memory import brief as lessons_brief
                 used = self.memory.relevant(f"{task.title}\n{task.body}")
+                # Retrieval ran: from here the build records which lessons it got
+                # (an empty list means none applied), so with/without is comparable.
+                self.lessons_used = sorted(getattr(self, "lessons_used", None) or [])
                 if used:
                     brief += "\n\n" + model_text(lessons_brief(used))
                     self.lessons_used = sorted({*getattr(self, "lessons_used", []),
@@ -252,8 +255,10 @@ class PilotRunner(TaskRunner):
             raise AppAuthError("published branch differs from the signed task history")
         record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
                   "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
-        if job.stage == READY and getattr(self, "lessons_used", None):
-            record["lessons"] = list(self.lessons_used)  # auditable: what the builder was told
+        if job.stage == READY and getattr(self, "lessons_used", None) is not None:
+            # Auditable: what the builder was told. Only when lesson retrieval ran
+            # (an empty list means none applied); absent when it did not run.
+            record["lessons"] = list(self.lessons_used)
         self.journal.write(record)
         if task.pr and job.stage != READY:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
@@ -965,6 +970,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       "usd": round(max(spent, sum(float(e.get("estimated_usd") or 0)
                                                                   for e in mine)), 6),
                                       **({"budget": True} if refused else {}),
+                                      # What the builder was told, so the effect of lessons
+                                      # can be measured on failures as well as passes.
+                                      **({"lessons": list(runner.lessons_used)}
+                                         if handoff.stage == READY
+                                         and getattr(runner, "lessons_used", None) is not None else {}),
                                       **reply_fields(mine)})
             if refused and autonomous:
                 raise AppAuthError(f"{refused} at the {MODE.get(handoff.stage, handoff.stage)} stage")
