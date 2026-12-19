@@ -124,6 +124,19 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
 - Planning is all that works today. Running a plan on a connected repository
   needs write access there, and `CredentialBroker.writer` stays switched off
   until the reviewed execution path is built. JARVIS says so on every plan.
+- **Connect GitHub** (Projects → *Connect GitHub* or *Connect more*) lists every
+  repository each installation shared with the App on GitHub, with GitHub's own
+  language and last push. Tick the ones the agents may work on and set the
+  branch for pull requests (never `staging`) and an optional test command;
+  *Connect* switches those projects on. Unticking a connected one switches it
+  off and stops its missions, as *Remove from agents* does. Repositories are
+  added to or removed from the App on GitHub's own page, never in JARVIS.
+- **Projects** shows the connected repositories (state, tasks, AI work this
+  week, settings) and **JARVIS suggests starting with**: the plan a mission
+  would make, read from GitHub when you open it and not stored. No model runs
+  for a suggestion. *Start* plans it again, checks it still holds the tasks you
+  ticked, and approves them like *Go*; it needs a weekly budget and the mission
+  runner, and says which is missing.
 - The emergency stop also stops every planned or active mission.
 - Repository names and plans are shown only to the signed-in administrator;
   the shared event stream records counts only.

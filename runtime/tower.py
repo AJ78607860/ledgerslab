@@ -728,6 +728,27 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 if jarvis.missions is None:
                     return self._json(404, {"error": "missions are switched off on this host"})
                 return self._json(200, {"projects": jarvis.missions.projects()})
+            if parsed.path in ("/api/jarvis/github/repositories", "/api/jarvis/projects/suggestions"):
+                # Connect GitHub and "JARVIS suggests": GitHub reads only, operator only.
+                if not self._operator():
+                    return self._json(401, {"error": "administrator sign-in required"})
+                if jarvis.missions is None:
+                    return self._json(404, {"error": "missions are switched off on this host"})
+                from .jarvis_missions import MissionsError, TenantError
+                try:
+                    if parsed.path.endswith("repositories"):
+                        return self._json(200, jarvis.missions.repositories())
+                    inst = (query.get("installation") or [""])[0]
+                    return self._json(200, jarvis.missions.suggestions(
+                        int(inst) if inst else None, (query.get("repository") or [""])[0]))
+                except MissionsError as exc:
+                    return self._json(exc.status, {"error": str(exc)})
+                except TenantError as exc:
+                    return self._json(403, {"error": str(exc)})
+                except ValueError:
+                    return self._json(400, {"error": "installation and repository required"})
+                except Exception as exc:
+                    return self._json(502, {"error": "GitHub read failed: " + type(exc).__name__})
             if parsed.path in ("/api/jarvis/missions", "/api/jarvis/mission"):
                 if not self._operator():
                     return self._json(401, {"error": "administrator sign-in required"})
@@ -797,6 +818,12 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 if path.endswith("sync"):
                     return self._json(200, missions.sync(actor))
                 inst = body.get("installation")
+                if path.endswith("projects/connect"):
+                    return self._json(200, missions.connect(body.get("repositories"), actor))
+                if path.endswith("projects/start-suggested"):
+                    return self._json(200, missions.start_suggested(
+                        int(inst) if inst else None, str(body.get("repository") or ""),
+                        body.get("tasks"), actor))
                 if path.endswith("projects/suggest"):
                     return self._json(200, missions.suggest(int(inst) if inst else None,
                                                             str(body.get("repository") or ""), actor))
@@ -869,7 +896,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if path in ("/api/jarvis/missions/plan", "/api/jarvis/missions/sync",
                         "/api/jarvis/missions/start", "/api/jarvis/missions/stop",
                         "/api/jarvis/projects/settings", "/api/jarvis/projects/suggest",
-                        "/api/jarvis/projects/remove"):
+                        "/api/jarvis/projects/remove", "/api/jarvis/projects/connect",
+                        "/api/jarvis/projects/start-suggested"):
                 return self._missions_post(path, body)
             if path == "/api/jarvis/command":
                 from .jarvis_commands import respond

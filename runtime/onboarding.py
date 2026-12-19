@@ -47,7 +47,11 @@ def read_backlog(client, profile: RepoProfile, me: str = PEER) -> dict:
         if stages & {lbl.get("name") for lbl in pr.get("labels") or []}:
             touched[pr["number"]] = peers_on(
                 pages(f"{base}/issues/{pr['number']}/comments"))
-    return plan_backlog(profile, pulls, issues, me, touched)
+    out = plan_backlog(profile, pulls, issues, me, touched)
+    # Titles for the people reading a suggestion; the plan itself never uses them.
+    out["titles"] = {int(x["number"]): str(x.get("title") or "")[:200]
+                     for x in [*pulls, *issues] if x.get("number") is not None}
+    return out
 
 
 def onboard(client, registry: TenantRegistry, installation_id: int, repository: str,
@@ -69,3 +73,16 @@ def submit_mission(client, registry: TenantRegistry, installation_id: int, repos
     mission = store.submit(repository, text, actor, plan)
     return {"mission": mission, "plan": plan, "backlog": found["backlog"],
             "profile": found["profile"].as_dict()}
+
+
+def preview_mission(client, registry: TenantRegistry, installation_id: int, repository: str,
+                    text: str, state_root: str, max_tasks: int = 10, me: str = PEER) -> dict:
+    """The plan ``submit_mission`` would store, without storing it: what JARVIS
+    suggests on the Projects page. GitHub reads only; no model is called and
+    nothing is written. Each task carries its issue or pull request title."""
+    found = onboard(client, registry, installation_id, repository, state_root, me)
+    plan = plan_mission(text, found["profile"], found["backlog"], max_tasks)
+    titles = found["backlog"].get("titles") or {}
+    for t in plan.get("tasks", []):
+        t["title"] = titles.get(t.get("ref"), "") if t.get("ref") is not None else ""
+    return plan
