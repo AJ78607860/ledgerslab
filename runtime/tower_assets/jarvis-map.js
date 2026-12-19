@@ -98,7 +98,12 @@
         if (n.kind === "agent") {
           svg("circle", {class: "halo", r: r + 6}, g);
           svg("circle", {class: "body", r}, g);
-          const t = svg("text", {class: "initial", "text-anchor": "middle", dy: 4}, g); t.textContent = n.initial || "A";
+          if (n.logo) {   // the company's own logo on a white disc
+            svg("circle", {class: "logo-disc", r: r - 2, fill: "#FFFFFF"}, g);
+            svg("image", {href: n.logo, x: -(r * .6), y: -(r * .6), width: r * 1.2, height: r * 1.2}, g);
+          } else {
+            const t = svg("text", {class: "initial", "text-anchor": "middle", dy: 4}, g); t.textContent = n.initial || "A";
+          }
         } else if (n.kind === "pr") {
           svg("rect", {x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 3}, g);
         } else {

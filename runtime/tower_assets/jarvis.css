@@ -852,3 +852,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .fx-v { height: 200px; width: 2px; }
 /* Reduced motion: the lines stay visible, they just do not move. */
 @media (prefers-reduced-motion: reduce) { .backdrop .fx { display: block; } .fx-h, .fx-v, .fx-ring { animation: none; } .fx-h { transform: translateX(30vw); } .fx-v { transform: translateY(30vh); } }
+/* Live map: the company's own logo in the agent's orb (white disc, ringed in its colour). */
+.lagent .o.logo { background: #FFFFFF; }
+.lagent .o.logo img { width: 58%; height: 58%; object-fit: contain; display: block; }

@@ -531,7 +531,11 @@
       const blocked = (t, v) => !t || !v ? null
         : t.project !== "Ledger’s Lab" ? "Agents can be sent to Ledger’s Lab work only, for now"
         : t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
-      const label = (t) => (t.prs.length ? "PR" : "TASK") + " #" + t.number;
+      // The task's own number, and its pull request's when it has one (they differ).
+      // The open pull request, else the newest one: the list order is GitHub's, not by age.
+      const label = (t) => { const byNew = t.prs.slice().sort((a, b) => b.number - a.number);
+        const pr = byNew.find((p) => p.state === "open") || byNew[0];
+        return "TASK #" + t.number + (pr ? " · PR #" + pr.number : ""); };
       function send(v, t) {
         const why = blocked(t, v);
         if (why) { say("jarvis", why + ". A different model has to check it."); return; }
@@ -541,7 +545,11 @@
       function suggestion(list, tm) {
         const free = tm.filter((x) => !x.busy);
         if (!free.length) return null;
-        const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:")) && x.project === "Ledger’s Lab");
+        // Only work nobody has started: a task with an open pull request, one being worked
+        // on, or one waiting for a person is already in hand, so sending an agent restarts it.
+        const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:"))
+          && x.project === "Ledger’s Lab" && !x.prs.some((p) => p.state === "open")
+          && (x.phase || {}).state !== "working" && !needsYou(x));
         if (!t) return null;
         // Suggest only on evidence: an agent with a measured record.
         const best = free.filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
@@ -557,7 +565,7 @@
         if (!needState(nodes)) return;
         const list = work(), tm = team();
         // Redraw only when something changed, so nothing jumps under your pointer.
-        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.length, t.labels]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
+        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.map((p) => [p.number, p.state]), t.labels, (t.phase || {}).state, needsYou(t)]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
         if (sig === drawn && force !== true) return;
         drawn = sig;
         layout = {};
@@ -576,7 +584,8 @@
           const free = [[.42, .4], [.58, .58], [.4, .62], [.6, .36]][i % 4];
           const pos = a.at && layout[a.at.id] ? [layout[a.at.id][0] - 130, layout[a.at.id][1] - 14] : [W() * free[0] - (free[0] < .5 ? 90 : -90), H() * free[1]];
           const b = h("button", {type: "button", class: "lagent", "aria-pressed": picked === a.v ? "true" : "false", "aria-label": `${vendorName(a.v)}, ${a.busy ? "working on #" + a.busy.current.number : "free"}. Drag or tap to send it to work.`, dataset: {v: a.v}},
-            h("span", {class: "o", text: vendorName(a.v)[0]}), h("span", {class: "n", text: vendorName(a.v)}), h("span", {class: "s", text: a.busy ? `${FN[a.busy.current.function] || "Working"} #${a.busy.current.number}` : "Free"}));
+            LOGO[a.v] ? h("span", {class: "o logo"}, h("img", {src: LOGO[a.v], alt: ""})) : h("span", {class: "o", text: vendorName(a.v)[0]}),
+            h("span", {class: "n", text: vendorName(a.v)}), h("span", {class: "s", text: a.busy ? `${FN[a.busy.current.function] || "Working"} #${a.busy.current.number}` : "Free"}));
           b.style.setProperty("--c", vendorColour(a.v)); b.style.left = pos[0] + "px"; b.style.top = pos[1] + "px";
           b.addEventListener("click", () => { if (dragged) return; picked = picked === a.v ? null : a.v; draw(); });
           b.addEventListener("pointerdown", (e) => { drag = {el: b, v: a.v, sx: e.clientX, sy: e.clientY, ox: pos[0], oy: pos[1]}; dragged = false; b.setPointerCapture(e.pointerId); });
@@ -1587,7 +1596,7 @@
     if (view !== "dependencies") {
       for (const a of agents()) {
         nodes.push({id: a.id, kind: "agent", label: a.label, sub: a.current ? (FN[a.current.function] || "") + " #" + a.current.number : a.availability,
-                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(),
+                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(), logo: LOGO[vendorOf(a)] || null,
                     title: `${a.label}\n${a.models.join(", ") || a.configured_model || "model not reported"}\nClick to open`, classes: a.availability, aria: `Agent ${a.label}, ${a.availability}`});
       }
     }
@@ -1665,7 +1674,8 @@
           agentsAt.set(e.agent, {working: e.kind === "stage.started" ? id : null});
         }
         const nodes = [], edges = [];
-        for (const [id, a] of agentsAt) nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(), classes: a.working ? "working" : "idle"});
+        for (const [id, a] of agentsAt) nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(),
+          logo: LOGO[vendorOf({peer: peerOf(id)})] || null, classes: a.working ? "working" : "idle"});
         for (const x of tasksAt.values()) {
           const live = state && state.tasks.find((y) => y.id === x.id);
           nodes.push({id: x.id, kind: "task", project: x.project, label: "#" + x.number, sub: live ? live.title.slice(0, 26) : "", check: x.state === "verified",
