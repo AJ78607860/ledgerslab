@@ -2582,19 +2582,17 @@
     else if (listening()) target = level;
     level += (target - level) * .2;
     g.clearRect(0, 0, 120, 120);
-    if (!active) return;   // at rest the button's own sphere shows, as drawn
-    const r = 30 + (active ? level * 16 : 0);
-    const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
-    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#8C9FF2"); grad.addColorStop(1, "rgba(79,98,184,0)");
-    g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5; g.beginPath();
-    for (let i = 0; i <= 64; i++) {
-      const a = i / 64 * Math.PI * 2;
-      const wobble = active ? Math.sin(a * 5 + orbT * 6) * 3 * (0.3 + level * 3) : 0;
-      const rr = r - 6 + wobble; const x = 60 + Math.cos(a) * rr, y = 60 + Math.sin(a) * rr;
-      i ? g.lineTo(x, y) : g.moveTo(x, y);
+    if (!active) return;   // at rest the button's own square core shows, as drawn
+    // Listening or answering: the core brightens with the sound, and square pulses run out from it.
+    const ring = listening() ? "143,216,234" : "123,147,255";
+    g.save(); g.translate(60, 60);
+    for (let k = 0; k < 2; k++) {
+      const p = (orbT * .9 + k / 2) % 1, s = 64 + p * (36 + level * 70);
+      g.strokeStyle = `rgba(${ring},${((1 - p) * (.45 + level)).toFixed(3)})`; g.lineWidth = 3; g.strokeRect(-s / 2, -s / 2, s, s);
     }
-    g.stroke();
+    g.shadowColor = "rgba(123,147,255,.9)"; g.shadowBlur = 10 + level * 26;
+    const c0 = 64 * (1 + level * .25); g.fillStyle = "#7B93FF"; g.fillRect(-c0 / 2, -c0 / 2, c0, c0);
+    g.restore();
     if (active) orbFrame = requestAnimationFrame(orbDraw);
   }
   function orb() { orbWake(); }
