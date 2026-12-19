@@ -54,6 +54,12 @@ the work without anyone dispatching that task.
 
 A failed stage is retried, up to three attempts, with the same model.
 
+## When a provider fails
+
+Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry only refusals that come before any generation: rate limits (HTTP 429), service unavailable (503), overload (529), and a connection that never opened (refused, or the name did not resolve). Up to three attempts, about 2 and 8 seconds apart with a little jitter. One budget reservation and one charge per call. Errors that may follow generation (500, 502, 504, 408, timeouts, resets, TLS failures) are not retried, so a call is never billed twice under one reservation; the stage-level retry handles those as before. Client errors fail at once.
+
+There is no model fallback: a second model would be priced at the first one's rate and could change who did the work. A second key or route when OpenRouter itself is down needs administrator secrets and is not part of this.
+
 ## How an agent keeps its context
 
 Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](../runtime/agent.py)). To stop agents losing the thread on longer work:
@@ -62,7 +68,11 @@ Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](
 - **A budget, not a count.** The newest results are kept in full up to 48,000 characters (always at least the newest two); older ones are cut to 300 characters. Many small results stay visible; one huge file no longer pushes everything else out.
 - **Stale reads.** A read of a file the agent changed afterwards is marked stale, so it works from the current file, not an old copy.
 
-Carrying notes between stages and checkpointing inside a stage are next; see the long-running agents design.
+- **Handover between rounds.** When a build passes, its notes are signed into the journal with the result. If a reviewer or the red team rejects the change, the builder of the next round gets those notes with the findings, so it does not start from nothing. Reviewers, the red team and the verifier never see them: they stay independent.
+
+- **Checkpoints within a stage.** If a build attempt runs out of steps, or finishes with failing tests, the runtime saves its unfinished work on a separate branch, `checkpoint/issue-N` (never the task branch), and signs that commit, its base and the builder's notes into the journal. The same vendor's next attempt, in the same round and on the same base, starts with that work back in its working tree, uncommitted, and is told so. The work is unverified: it is committed, tested, red-teamed and reviewed like any other. A checkpoint is never handed to another vendor, a pass, rejection, failover or recruit sets it aside, and a checkpoint that touches a protected or safeguard path is refused like any other commit.
+
+Durable workers that survive the 55-minute job limit are next; see the long-running agents design.
 
 ## Running beyond GitHub Actions
 
@@ -314,8 +324,18 @@ task's journal on the issue:
   new PR once it has a change. A PR that a person closed still stops the task.
 - **Classified pauses.** When no bounded path is left, the task is labelled
   `needs-human` with the exact reason and a fixed class in a hidden marker
-  (`builders-exhausted`, `reviews-exhausted`, `pr-mismatch`, `budget`,
-  `runtime-error`), so people and the Control Tower see why.
+  (`builders-exhausted`, `stage-stalled`, `reviews-exhausted`, `pr-mismatch`,
+  `budget`, `runtime-error`), so people and the Control Tower see why.
+- **A stalled review stage is handed on once.** When a reviewer, the red team
+  or the final verifier uses every attempt without a signed result (empty or
+  unreadable replies, the step limit, a crash), the stage goes once per round
+  to another vendor that is still independent of the change, with a signed
+  `reassign` record and a comment saying why. The vendor that could not finish
+  never takes that stage again in that round. With three vendors this is
+  usually possible for the first review only: the red team and the final check
+  must be done by a vendor that wrote none of the change, and often only one is
+  left. Then the task pauses as `stage-stalled`, naming the vendor and its real
+  reasons, instead of claiming that every review round was used.
 - **Earlier pauses.** A task the runtime paused before this recovery existed
   is checked once against its signed journal. If a bounded path exists
   (failover, or a recruit's fresh start), the runtime removes its own

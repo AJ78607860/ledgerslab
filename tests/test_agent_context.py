@@ -122,6 +122,15 @@ def test_system_prompt_explains_notes():
     assert '"note"' in Agent(Script([]), FakeWS(), "pytest").system("build")
 
 
+def test_signed_handover_notes_are_revalidated():
+    from runtime.handover import MAX_HANDOVER_NOTE, MAX_HANDOVER_NOTES, handover_notes
+    assert handover_notes(None) == [] and handover_notes("a note") == []
+    assert handover_notes(["ok", 3, None, "  ", {"x": 1}]) == ["ok"]
+    many = [f"n{i}" for i in range(MAX_HANDOVER_NOTES + 5)] + ["x" * 900]
+    out = handover_notes(many)
+    assert len(out) == MAX_HANDOVER_NOTES and len(out[-1]) == MAX_HANDOVER_NOTE
+
+
 def test_a_failed_or_refused_edit_leaves_earlier_reads_valid():
     # QA on #132: the agent needs the file view to retry a failed replace.
     read = (json.dumps({"action": "read", "path": "a.py"}), "old a")

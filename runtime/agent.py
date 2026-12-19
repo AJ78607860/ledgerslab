@@ -103,6 +103,28 @@ class AgentOutcome:
     free_retries: int = 0  # empty or cut-off replies retried without using a step
     blocked_by: list = field(default_factory=list)  # protected test files that kept failing
     notes: list = field(default_factory=list)  # the model's working notes (untrusted text)
+    usage: dict = field(default_factory=dict)  # numbers only: calls, tokens, models (see usage_add)
+
+
+def usage_add(total: dict, c) -> None:
+    """Add one call's numbers to a run's totals: calls, tokens (input, cached,
+    reasoning, output) and the exact models that answered. No text."""
+    total["calls"] = total.get("calls", 0) + 1
+    u = getattr(c, "usage", None) or {}
+    pd = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    cd = (u.get("completion_tokens_details")
+          if isinstance(u.get("completion_tokens_details"), dict) else {})
+    for key, value in (("input", c.input_tokens), ("output", c.output_tokens),
+                       ("cached", u.get("cache_read_input_tokens") or pd.get("cached_tokens")),
+                       ("cache_write", u.get("cache_creation_input_tokens")),
+                       ("reasoning", u.get("reasoning_tokens") or cd.get("reasoning_tokens"))):
+        if isinstance(value, (int, float)) and value >= 0:
+            total[key] = total.get(key, 0) + int(value)
+    model = getattr(c, "model", None)
+    if isinstance(model, str) and model:
+        models = total.setdefault("models", [])
+        if model not in models and len(models) < 4:
+            models.append(model[:120])
 
 
 def add_note(notes: list, note) -> None:
@@ -213,11 +235,11 @@ def _parse(text: str) -> tuple[dict | None, str, str]:
 # Unreadable replies (empty, cut off or malformed) retried per agent run
 # without using a step. After that, each one uses a step as before.
 MAX_FREE_RETRIES = 6
-# A model that sends this many empty replies in a row is not working this task:
-# stop the attempt so the runtime can fail over, instead of spending the task's
-# budget on blank turns.
-MAX_SILENT_REPLIES = 4
-SILENT_FAILURE = "the model kept sending empty replies"
+# A model that is not working this task is stopped so the runtime can fail
+# over, instead of spending the task's budget on unreadable turns. The limits
+# live in runtime/policy.py with every other cost and reliability rule.
+from .policy import (MAX_EMPTY_IN_A_ROW as MAX_SILENT_REPLIES, MAX_EMPTY_REPLIES,  # noqa: E402
+                     MAX_UNREADABLE_REPLIES, SILENT_FAILURE, UNREADABLE_FAILURE)
 # Tests failing in files the builder may not edit, finish after finish: the
 # task cannot be completed as written (see docs/lessons/), so stop the attempt
 # instead of spending the rest of the budget.
@@ -347,15 +369,23 @@ class Agent:
             c = self.provider.chat(system, self._render(brief, turns, out.notes),
                                    self.max_tokens, self.task_key)
             out.cost_usd += c.cost_usd or 0.0
+            usage_add(out.usage, c)
             action, problem, kind_code = _parse(c.text)
             reply = c.text if c.text.strip() else "{}"
             code = "truncated" if c.truncated else kind_code
             silent = silent + 1 if action is None and code == "empty" else 0
-            if silent >= MAX_SILENT_REPLIES:
-                out.invalid[code] = out.invalid.get(code, 0) + 1
-                out.log.append("invalid")
-                out.failure = SILENT_FAILURE
-                return out
+            if action is None:
+                empty = out.invalid.get("empty", 0) + (code == "empty")
+                unreadable = sum(out.invalid.values()) + 1
+                if (silent >= MAX_SILENT_REPLIES or empty >= MAX_EMPTY_REPLIES
+                        or unreadable >= MAX_UNREADABLE_REPLIES):
+                    # Billed replies the task cannot use: stop, so the runtime
+                    # can hand the work to another model (runtime/policy.py).
+                    out.invalid[code] = out.invalid.get(code, 0) + 1
+                    out.log.append("invalid")
+                    out.failure = (SILENT_FAILURE if silent >= MAX_SILENT_REPLIES
+                                   or empty >= MAX_EMPTY_REPLIES else UNREADABLE_FAILURE)
+                    return out
             if action is None and out.free_retries < MAX_FREE_RETRIES:
                 # Empty, cut-off or malformed: retried without using a step, a
                 # bounded number of times. Its cost is already counted above.

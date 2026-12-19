@@ -2,7 +2,8 @@ name: ci
 
 on:
   push:
-    branches: ["**"]
+    # Checkpoints are unverified, failing work saved for a retry: not tested here.
+    branches: ["**", "!checkpoint/**"]
   pull_request:
 
 permissions:

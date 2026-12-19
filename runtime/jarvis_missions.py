@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 from .missions import ACTIVE, PLANNED, MissionStore
-from .project_settings import SettingsError, ready_to_start, settings_for
+from .project_settings import SettingsError, ready_to_start, settings_for, validate
 from .tenancy import CredentialBroker, TenantError, tenant_dir, tenant_paths
 from .workforce import TASK_BUDGETS
 
@@ -95,6 +95,12 @@ def estimate(plan: dict) -> dict:
             "per_task": [{"id": t.get("id"), "max_usd": c}
                          for t, c in zip(plan.get("tasks", []), caps)]}
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+# The Projects page suggests a few tasks right after connecting; the same
+# number is planned again when the operator presses Start, so they match.
+SUGGEST_MAX = 5
+CHANGED = ("The repository changed since JARVIS read it, so these suggestions are out of date. "
+           "Look at them again, then press Start.")
 
 
 class MissionsError(Exception):
@@ -105,7 +111,7 @@ class MissionsError(Exception):
 
 class Missions:
     def __init__(self, registry, state_root: str, app=None, events=None, app_slug=None,
-                 clock=time.time, submit=None, executor=None):
+                 clock=time.time, submit=None, executor=None, preview=None):
         self.registry, self.root, self.app = registry, state_root, app
         self.executor = executor          # MissionPublisher, or None: Go only queues
         self.ledger = None                # the Tower's ledger (runs pushed by the runner), read-only
@@ -119,6 +125,11 @@ class Missions:
         if submit is None:
             from .onboarding import submit_mission as submit
         self._submit = submit
+        if preview is None:
+            from .onboarding import preview_mission as preview
+        self._preview = preview
+        self._details: dict[int, tuple[float, dict]] = {}   # GitHub's repository details, briefly
+        self._suggested: dict[tuple, tuple[float, dict]] = {}  # suggestions, briefly
 
     # -- reads -------------------------------------------------------------
     def _store(self, iid):
@@ -257,6 +268,188 @@ class Missions:
         return {"mission": result["mission"], "installation": iid, "state": stored.get("state"),
                 "plan": plan, "estimate": estimate(plan), "execution": EXECUTION_NOTE}
 
+
+    # -- connect GitHub ------------------------------------------------------
+    DETAILS_SECONDS = 60.0
+
+    def _repo_details(self, iid: int) -> dict | None:
+        """GitHub's own details (language, last push, default branch) for the
+        repositories one installation shared, cached for a minute. None when
+        GitHub can't be read: the page then shows names only, never a guess."""
+        now = self.clock()
+        hit = self._details.get(iid)
+        if hit and now - hit[0] <= self.DETAILS_SECONDS:
+            return hit[1]
+        try:
+            repos = self.app.installation_repositories(self._broker._installation(iid))
+        except Exception:
+            return None
+        found = {}
+        for r in repos or []:
+            name = str(r.get("full_name") or "").lower()
+            if name:
+                found[name] = {"language": r.get("language") or None,
+                               "pushed_at": r.get("pushed_at") or None,
+                               "default_branch": r.get("default_branch") or None,
+                               "private": bool(r.get("private"))}
+        self._details[iid] = (now, found)
+        return found
+
+    def repositories(self) -> dict:
+        """The Connect GitHub page: each active installation, the repositories
+        its owner shared with the App on GitHub, and whether each one is
+        connected to the agents (its project switched on). GitHub reads only."""
+        out = []
+        for t in self.registry.tenants():
+            if not t.active:
+                continue
+            details = self._repo_details(t.installation_id) if self._broker is not None else None
+            settings = settings_for(self.root, t.installation_id)
+            login = t.account_login if LOGIN.fullmatch(t.account_login or "") else None
+            manage = None
+            if login:
+                manage = (f"https://github.com/organizations/{login}/settings/installations/"
+                          f"{t.installation_id}" if t.account_type == "Organization"
+                          else f"https://github.com/settings/installations/{t.installation_id}")
+            rows = []
+            for repo in t.repositories:
+                s = settings.get(repo)
+                d = (details or {}).get(repo.lower(), {})
+                rows.append({"repository": repo, "connected": bool(s.get("enabled")),
+                             "paused": bool(s.get("paused")), "base_branch": s.get("base_branch"),
+                             "test_command": s.get("test_command"), **{
+                                 k: d.get(k) for k in ("language", "pushed_at", "default_branch",
+                                                       "private")}})
+            out.append({"installation": t.installation_id, "account": t.account_login,
+                        "account_type": t.account_type, "manage_url": manage,
+                        "details": "ok" if details is not None else "unavailable",
+                        "repositories": rows})
+        inactive = sum(1 for t in self.registry.tenants() if not t.active)
+        return {"app": "configured" if self.app is not None else "not configured",
+                "install_url": self.install_url, "installations": out, "inactive": inactive}
+
+    def connect(self, items, actor: str) -> dict:
+        """Connect the chosen repositories to the agents and disconnect the
+        ones the operator unticked. Each must be one the customer shared on
+        GitHub. Every item is checked before anything is saved. Connections are
+        saved first; then each disconnection, which stops that project's
+        missions as Remove does. A disconnection the runner can't confirm is
+        reported per repository, never hidden. Connecting never unpauses."""
+        if not isinstance(items, list) or not items or len(items) > 200:
+            raise MissionsError("Choose the repositories to connect.", 400)
+        planned, seen = [], set()
+        for it in items:
+            if not isinstance(it, dict):
+                raise MissionsError("Choose the repositories to connect.", 400)
+            iid, repo = int(it.get("installation")), str(it.get("repository") or "")
+            if (iid, repo.lower()) in seen:
+                raise MissionsError(f"{repo} is listed twice.", 400)
+            seen.add((iid, repo.lower()))
+            self.registry.authorise(iid, repo)          # only repositories shared on GitHub
+            before = settings_for(self.root, iid).get(repo)
+            if it.get("connect") is True:
+                # Only the fields sent are changed: a missing one keeps its value.
+                sent = {k: it.get(k) for k in ("base_branch", "test_command") if k in it}
+                try:
+                    changes = validate(sent)
+                except SettingsError as exc:
+                    raise MissionsError(f"{repo}: {exc}", 400) from None
+                changes["enabled"] = True
+                planned.append((iid, repo, changes, not before.get("enabled")))
+            elif it.get("connect") is False and before.get("enabled"):
+                planned.append((iid, repo, {"enabled": False}, False))
+        planned.sort(key=lambda x: not x[2]["enabled"])  # connections first
+        added = removed = 0
+        failed = []
+        for iid, repo, changes, new in planned:
+            if changes["enabled"]:
+                self.set_project(iid, repo, changes, actor)
+                added += 1 if new else 0
+                continue
+            try:
+                self.set_project(iid, repo, changes, actor)
+                removed += 1
+            except MissionsError as exc:
+                # Switched off, but a running mission's stop didn't reach the runner.
+                failed.append({"repository": repo, "error": str(exc)})
+        connected = sum(1 for t in self.registry.tenants() if t.active for r in t.repositories
+                        if settings_for(self.root, t.installation_id).get(r).get("enabled"))
+        self._log("projects.connected", {"added": added, "removed": removed,
+                                         "stop_failed": len(failed)})
+        out = {"added": added, "removed": removed, "connected": connected}
+        if failed:
+            out["failed"] = failed
+        return out
+
+    def suggestions(self, installation, repository: str) -> dict:
+        """What JARVIS suggests starting with on a connected repository: the
+        plan a mission would make, read from GitHub and not stored as a
+        mission. No model runs and nothing is written to GitHub (the
+        repository's profile is cached in the tenant's own directory). One
+        read per repository a minute at most; nothing starts until Start."""
+        self._need_app()
+        iid = installation or self.registry.installation_for(repository)
+        client = self._broker.reader(iid, repository)  # checks the registry first
+        cache_key = (int(iid), repository.lower())
+        hit = self._suggested.get(cache_key)
+        if hit and self.clock() - hit[0] <= self.DETAILS_SECONDS:
+            read_at, plan = hit
+        else:
+            read_at = self.clock()
+            plan = self._preview(client, self.registry, iid, repository, SUGGEST_TEXT,
+                                 state_root=self.root, max_tasks=SUGGEST_MAX)
+            self._suggested[cache_key] = (read_at, plan)
+        caps = {t["id"]: t["max_usd"] for t in estimate(plan)["per_task"]}
+        s = settings_for(self.root, iid).get(repository)
+        tasks = [{"kind": t.get("kind"), "ref": t.get("ref"), "title": t.get("title") or "",
+                  "reason": t.get("reason") or "", "max_usd": caps.get(t.get("id"))}
+                 for t in plan.get("tasks", [])]
+        return {"installation": iid, "repository": repository.lower(), "read_at": read_at,
+                "tasks": tasks, "writes_allowed": bool(plan.get("writes_allowed")),
+                "governance_gaps": list(plan.get("governance_gaps") or []),
+                "clarifications": list(plan.get("clarifications") or []),
+                "weekly_usd": s.get("weekly_usd"), "start_blocked": ready_to_start(s),
+                "runner": self.executor is not None}
+
+    def start_suggested(self, installation, repository: str, picks, actor: str) -> dict:
+        """Start the suggestions the operator ticked: plan the same mission
+        again (so it reflects GitHub now), check it still holds exactly those
+        tasks, then approve them like Go on a mission."""
+        if not isinstance(picks, list) or not picks or len(picks) > SUGGEST_MAX:
+            raise MissionsError("Choose one or more of the suggested tasks.", 400)
+        iid = installation or self.registry.installation_for(repository)
+        self.registry.authorise(iid, repository)
+        why = ready_to_start(settings_for(self.root, iid).get(repository))
+        if why:
+            raise MissionsError(why, 409)
+        if self.executor is None:
+            raise MissionsError(NO_RUNNER.replace(" The mission stays planned; press Go once it is.",
+                                                  ""), 503)
+        want = set()
+        for p in picks:
+            if not isinstance(p, dict):
+                raise MissionsError("Choose one or more of the suggested tasks.", 400)
+            ref = p.get("ref")
+            want.add((str(p.get("kind") or ""), None if ref is None else int(ref)))
+        self._suggested.pop((int(iid), repository.lower()), None)
+        result = self.plan(iid, repository, SUGGEST_TEXT, actor, max_tasks=SUGGEST_MAX)
+        ids = [t["id"] for t in result["plan"].get("tasks", [])
+               if (t.get("kind"), t.get("ref")) in want]
+        if len(ids) != len(want):
+            # Leave nothing half-made: the fresh plan is stopped, not kept waiting.
+            self._store(result["installation"]).set_state(result["mission"], "stopped", actor)
+            raise MissionsError(CHANGED, 409)
+        try:
+            return self.start(result["installation"], result["mission"], ids, actor)
+        except MissionsError:
+            # Refused before anything was sent (open questions, a repository
+            # not ready for writes): don't leave a stray planned mission behind.
+            m = self._store(result["installation"]).get(result["mission"]) or {}
+            if m.get("state") == PLANNED and not any(
+                    e.get("kind") in ("approved", "send_failed") for e in m.get("events", [])):
+                self._store(result["installation"]).set_state(result["mission"], "stopped", actor)
+            raise
+
     # -- projects ------------------------------------------------------------
     def projects(self) -> list[dict]:
         """Every repository a connected installation authorised, with its settings
@@ -273,7 +466,8 @@ class Missions:
                 led = self._ledger(keys, repo)
                 waiting = sum(1 for v in led["tasks"].values()
                               if v.get("needs_human") or v.get("stage") == "merge:ready")
-                out.append({"spent_week_usd": led["week_usd"], "needs_you": waiting,"installation": t.installation_id, "account": t.account_login,
+                out.append({"spent_week_usd": led["week_usd"], "needs_you": waiting, "tasks": len(keys),
+                            "installation": t.installation_id, "account": t.account_login,
                             "connection": t.status, "repository": repo, "settings": s,
                             "blocked": None if t.active else "The GitHub connection is not active.",
                             "start_blocked": ready_to_start(s) if t.active else

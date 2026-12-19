@@ -121,9 +121,24 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
   token, builds its profile and backlog, and stores a bounded plan in that
   customer’s private mission store. The plan shows the tasks, their order,
   questions that block writes, and the merge policy.
-- Planning is all that works today. Running a plan on a connected repository
-  needs write access there, and `CredentialBroker.writer` stays switched off
-  until the reviewed execution path is built. JARVIS says so on every plan.
+- A plan does nothing by itself. *Go* (or *Start* on a suggestion) sends a
+  signed approval to the mission runner, which builds the chosen tasks through
+  the reviewed execution path; JARVIS never writes to a customer repository
+  itself (`CredentialBroker.writer` stays closed). On a host without the
+  runner, Go and Start say so and nothing runs.
+- **Connect GitHub** (Projects → *Connect GitHub* or *Connect more*) lists every
+  repository each installation shared with the App on GitHub, with GitHub's own
+  language and last push. Tick the ones the agents may work on and set the
+  branch for pull requests (never `staging`) and an optional test command;
+  *Connect* switches those projects on. Unticking a connected one switches it
+  off and stops its missions, as *Remove from agents* does. Repositories are
+  added to or removed from the App on GitHub's own page, never in JARVIS.
+- **Projects** shows the connected repositories (state, tasks, AI work this
+  week, settings) and **JARVIS suggests starting with**: the plan a mission
+  would make, read from GitHub when you open it and not stored. No model runs
+  for a suggestion. *Start* plans it again, checks it still holds the tasks you
+  ticked, and approves them like *Go*; it needs a weekly budget and the mission
+  runner, and says which is missing.
 - The emergency stop also stops every planned or active mission.
 - Repository names and plans are shown only to the signed-in administrator;
   the shared event stream records counts only.

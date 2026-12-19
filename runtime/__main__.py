@@ -508,6 +508,8 @@ def pause_class(report: dict) -> str:
         return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
+    if error.startswith("no vendor could finish"):
+        return "stage-stalled"
     if "retry limit" in error:
         return "reviews-exhausted"
     if "PR" in error or "branch" in error:
@@ -543,6 +545,21 @@ def pause_advice(report: dict) -> str:
         return ("Its spend so far is in the signed journal. A maintainer can raise its budget "
                 "with a `Budget: $N` line in the issue, then remove `needs-human`; the stage "
                 "starts again where it stopped.")
+    if kind == "stage-stalled":
+        error = str(report.get("error") or "")
+        if "budget is spent" in error:
+            return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                    "reason is above), and the task's budget was spent before the stage could be "
+                    "handed to another independent vendor. Nothing was rejected. A maintainer can "
+                    "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
+                    "stage is then handed on.")
+        why = ("it was already handed on once in this round" if "handed on once" in error else
+               "no other vendor is still independent of this change")
+        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "
+                "the built change is intact. Removing `needs-human` alone will not restart it. "
+                "A maintainer can close the PR to start afresh (the agents rebuild it, and the "
+                "stages fall to vendors in a new order), or narrow the issue.")
     if kind == "reviews-exhausted":
         return ("Every review round and any recruited builder has been used, so removing "
                 "`needs-human` alone will not restart it. A maintainer can read the "
@@ -562,11 +579,14 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_FAILOVERS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
+    from .handover import (MAX_ATTEMPTS, MAX_FAILOVERS, MAX_REASSIGNS, MAX_RECRUITS,
+                           MAX_ROUNDS, RECRUIT_ROUNDS)
     report: dict = {}
+    rounds = MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS
     try:
-        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS + MAX_FAILOVERS)
-                       + MAX_RECRUITS + MAX_FAILOVERS):
+        # Each review stage handed on in a round adds its own attempts (3 stages).
+        for _ in range(MAX_ATTEMPTS * (rounds + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds)
+                       + MAX_RECRUITS + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds):
             report = advance()
             if not report.get("stage_failed"):
                 break
@@ -1066,6 +1086,37 @@ def cmd_worker(args) -> int:
     return worker.run(cfg, once=args.once)
 
 
+def cmd_economics(args) -> int:
+    """Where the money went: spend, tokens and waste from the signed journals."""
+    from .economics import read_records, summarise
+    from .github_app import select_installation
+    from .projects import dispatch_project
+    try:
+        issues = [int(x) for x in args.issues.split(",") if x.strip()] if args.issues else []
+        if not issues and not 1 <= args.recent <= 200:
+            raise ValueError("give --issues N,M or --recent 1-200")
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("the report verifies signed records: set LEDGERSLAB_PILOT_HANDOVER_KEY")
+        project = dispatch_project("ledgerslab")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
+        gh = app.readonly_token(installation, project.repository)
+        gh.repo, gh.base = project.repository, gh.repo_path(project.repository)
+        login = app.app()["slug"] + "[bot]"
+        if not issues:
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={args.recent}")
+            issues = [i["number"] for i in found if "pull_request" not in i]
+        report = summarise({n: read_records(gh, n, login, secret) for n in issues})
+    except (ValueError, AppAuthError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    _emit(report)
+    return 0
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1216,6 +1267,11 @@ def main(argv=None) -> int:
                    help="exit when main moves (for hosts that redeploy) instead of updating")
     s.add_argument("--once", action="store_true", help="one pass, then wait for its tasks")
     s.set_defaults(fn=cmd_worker)
+    s = sub.add_parser("economics", help="spend, tokens and waste by stage, vendor and model, "
+                                         "from the signed journals")
+    s.add_argument("--issues", default="", help="comma-separated issue numbers")
+    s.add_argument("--recent", type=int, default=30, help="the newest N agent tasks (1-200)")
+    s.set_defaults(fn=cmd_economics)
     s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
