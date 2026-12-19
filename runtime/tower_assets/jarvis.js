@@ -96,6 +96,12 @@
   fitZoom(); window.addEventListener("resize", fitZoom);
   function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
   applyTheme();
+  // Dark / light switch, top right of every page.
+  const themeBtn = document.getElementById("theme-btn");
+  const themeNow = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const themeLabel = () => { if (!themeBtn) return; const next = themeNow() === "dark" ? "light" : "dark"; themeBtn.setAttribute("aria-label", `Switch to ${next} mode`); themeBtn.title = `Switch to ${next} mode`; };
+  if (themeBtn) themeBtn.addEventListener("click", () => { prefs.theme = themeNow() === "dark" ? "light" : "dark"; savePrefs(); applyTheme(); themeLabel(); });
+  themeLabel();
   const events = []; let lastSeq = 0;
 
   const inProject = (x) => !project || x.project === project || (x.projects || []).includes(project);
