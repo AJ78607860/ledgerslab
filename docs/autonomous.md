@@ -12,6 +12,8 @@ the work without anyone dispatching that task.
 - Write `depends on #N` in the issue to order work; the task waits until #N is closed as completed.
 - Add `hold` to pause it.
 
+See [Writing agent tasks](writing-agent-tasks.md) for how to write an issue the agents can finish.
+
 ## What happens
 
 1. **Discover.** The `ledgerslab` workflow lists open issues labelled
