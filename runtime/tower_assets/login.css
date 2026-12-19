@@ -16,7 +16,7 @@
   --line: rgba(255, 255, 255, .09); --line-strong: rgba(255, 255, 255, .17);
   --glass: rgba(255, 255, 255, .055); --field: rgba(10, 14, 36, .35);
   --indigo: #A8B8FF; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
-  --grad: linear-gradient(135deg, #6F7FF0, #7C91F2 60%, #8B9DF0);
+  --grad: linear-gradient(135deg, #3668F6, #4465FC 55%, #4666F6);
   --grid: rgba(170, 180, 255, .045);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 24px 60px -30px rgba(5, 8, 30, .8);
   background: var(--bg-solid);
@@ -149,3 +149,24 @@ h1 { margin-bottom: 26px; }
 .signin > h1, .signin > form { animation: ll-fade .5s ease-out 1.2s both; }
 @keyframes ll-fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .intro .bar, .intro .ll-core, .intro .word, .signin > h1, .signin > form { animation: none; } }
+
+/* Crisper sign-in (AJ, 19 Dec): pure white logo and name with a fine blue edge glow, a brighter, bigger full stop. */
+.signin { --crisp: #FFFFFF; --edge: rgba(123, 147, 255, .55); }
+:root[data-theme="light"] .signin { --crisp: #0E1130; --edge: rgba(71, 97, 212, .25); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .signin { --crisp: #0E1130; --edge: rgba(71, 97, 212, .25); } }
+.eyebrow.intro { color: var(--crisp); }
+.eyebrow.intro .ll-logo { filter: drop-shadow(0 0 1px var(--edge)) drop-shadow(0 0 10px var(--edge)); shape-rendering: geometricPrecision; }
+h1 .qh-word { color: var(--crisp); text-shadow: 0 0 1px var(--edge), 0 0 18px var(--edge); -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; }
+h1 .welcome { color: var(--ink); font-size: 17px; }
+h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); }
+
+/* Dark / light switch, top right (AJ, 19 Dec). Dark shows the sun, light shows the moon. */
+.theme-btn { display: inline-grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 12px; cursor: pointer; color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 7%, transparent); border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent); }
+.theme-btn:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.theme-btn:focus-visible { outline: 2px solid #4465FC; outline-offset: 2px; }
+.theme-btn .i-moon { display: none; }
+:root[data-theme="light"] .theme-btn .i-sun { display: none; }
+:root[data-theme="light"] .theme-btn .i-moon { display: block; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
+.signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }

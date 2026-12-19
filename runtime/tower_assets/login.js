@@ -62,3 +62,18 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
     layer.append(r, d); });
   back.append(layer);
 })();
+
+// Dark / light switch, top right. Saved in the same preferences as Quadrahelm.
+(() => {
+  const btn = document.getElementById("theme-btn"); if (!btn) return;
+  const root = document.documentElement;
+  const current = () => root.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const label = () => { const next = current() === "dark" ? "light" : "dark"; btn.setAttribute("aria-label", `Switch to ${next} mode`); btn.title = `Switch to ${next} mode`; };
+  btn.addEventListener("click", () => {
+    const next = current() === "dark" ? "light" : "dark";
+    root.dataset.theme = next;
+    try { const p = JSON.parse(localStorage.getItem("jarvis.prefs") || "{}") || {}; p.theme = next; localStorage.setItem("jarvis.prefs", JSON.stringify(p)); } catch (_) { /* not saved */ }
+    label();
+  });
+  label();
+})();
