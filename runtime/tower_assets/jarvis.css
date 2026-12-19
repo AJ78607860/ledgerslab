@@ -913,3 +913,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
   .cg-sug { flex-wrap: wrap; }
 }
 .pill.v { color: var(--indigo); border-color: color-mix(in srgb, var(--indigo) 40%, transparent); background: color-mix(in srgb, var(--indigo) 10%, transparent); }
+/* Live map: the company's own logo in the agent's orb (white disc, ringed in its colour). */
+.lagent .o.logo { background: #FFFFFF; }
+.lagent .o.logo img { width: 58%; height: 58%; object-fit: contain; display: block; }
