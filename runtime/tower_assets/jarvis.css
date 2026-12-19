@@ -944,7 +944,14 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .orb-btn[aria-pressed="true"] #orb { border-radius: 14px; }
 .po-orb { display: grid; place-items: center; border-radius: 12px; background: color-mix(in srgb, #7B93FF 8%, transparent); box-shadow: 0 0 0 1px var(--line-strong); }
 .po-orb::after { content: ""; width: 16px; height: 16px; background: #7B93FF; box-shadow: 0 0 5px 2px #7B93FF, 0 0 14px 3px rgba(123, 147, 255, .5); animation: ll-heartbeat 2.4s ease-in-out infinite; }
-.lmap .core { border-radius: 0; width: 34px; height: 34px; margin: -17px 0 0 -17px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .5); animation: ll-heartbeat 2.4s ease-in-out infinite; }
+.lmap .core { border-radius: 0; width: 34px; height: 34px; margin: -17px 0 0 -17px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .5); animation: qh-glowbeat 2.4s ease-in-out infinite; }
+/* The map's core beats in its glow, not its size, so the rings around it stay still. */
+@keyframes qh-glowbeat {
+  0%, 40%, 100% { box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); }
+  12% { box-shadow: 0 0 12px 5px #7B93FF, 0 0 40px 14px rgba(123, 147, 255, .7); }
+  24% { box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); }
+  32% { box-shadow: 0 0 10px 4px #7B93FF, 0 0 34px 11px rgba(123, 147, 255, .6); }
+}
 .lmap .core::before { inset: -78px; }
 .lmap .core::after { inset: -168px; }
 @media (prefers-reduced-motion: reduce) { .brand-mark .ll-core, .qh-dot, .qh-core, .po-orb::after, .lmap .core { animation: none; } }
