@@ -34,7 +34,7 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
   field.value = ""; field.type = "password"; reveal.textContent = "Show"; reveal.setAttribute("aria-pressed", "false");
   if (response && response.ok) { window.location.assign("/"); return; }
   submit.disabled = false; submit.textContent = "Sign in";
-  error.textContent = !response ? "Couldn't reach JARVIS. Check your connection and try again."
+  error.textContent = !response ? "Couldn't reach Quadrahelm. Check your connection and try again."
     : response.status === 429 ? "Too many attempts. Try again in a few minutes." : "That password wasn't accepted.";
   error.hidden = false;
   field.focus();

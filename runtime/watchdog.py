@@ -125,10 +125,10 @@ CAUSES = [
      "Fix billing in GitHub → Settings → Billing and plans."),
     (re.compile(r"weekly budget (?:reached|exhausted|is used)|budget refused|over (?:the )?budget", re.I),
      "The weekly AI budget is used up, so the agents stopped before spending more.",
-     "Raise the weekly budget in JARVIS → Settings → Controls, or wait for the new week."),
+     "Raise the weekly budget in Quadrahelm → Settings → Controls, or wait for the new week."),
     (re.compile(r"kill switch (?:is )?(?:on|engaged|active)|paused by the control centre", re.I),
      "The kill switch or a pause in the Control Centre is on.",
-     "Switch it off in JARVIS → Settings → Controls if the pause is no longer needed."),
+     "Switch it off in Quadrahelm → Settings → Controls if the pause is no longer needed."),
     (re.compile(r"openrouter (?:returned|error|refused)|rate[ -]limit(?:ed)?\b|"
                 r"(?:HTTP|status|returned)\s*429\b|provider (?:error|unavailable)", re.I),
      "The AI provider refused or limited the calls.",
