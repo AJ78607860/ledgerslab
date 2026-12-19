@@ -129,3 +129,22 @@ def test_signed_handover_notes_are_revalidated():
     many = [f"n{i}" for i in range(MAX_HANDOVER_NOTES + 5)] + ["x" * 900]
     out = handover_notes(many)
     assert len(out) == MAX_HANDOVER_NOTES and len(out[-1]) == MAX_HANDOVER_NOTE
+
+
+def test_a_failed_or_refused_edit_leaves_earlier_reads_valid():
+    # QA on #132: the agent needs the file view to retry a failed replace.
+    read = (json.dumps({"action": "read", "path": "a.py"}), "old a")
+    for result in ("Error: old text found 0 times; it must occur exactly once",
+                   "Error: refused: AGENTS.md is a protected file",
+                   "Unknown or disallowed action 'write' in verify mode."):
+        edit = (json.dumps({"action": "replace", "path": "a.py", "old": "x", "new": "y"}), result)
+        assert Agent._stale_reads([read, edit]) == set(), result
+    done = (json.dumps({"action": "replace", "path": "a.py", "old": "x", "new": "y"}),
+            "replaced 1 occurrence\n\n[Steps remaining: 9]")
+    assert Agent._stale_reads([read, done]) == {0}
+
+
+def test_path_spellings_of_one_file_are_one_file():
+    turns = [(json.dumps({"action": "read", "path": "./a.py"}), "old a"),
+             (json.dumps({"action": "write", "path": "a.py", "content": "new"}), "wrote 3 characters")]
+    assert Agent._stale_reads(turns) == {0}
