@@ -202,3 +202,21 @@ def test_hidden_tests_catch_plausible_mistakes(tasks, task_id):
     task = tasks[task_id]
     assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id], hidden=False) == 0  # visible tests pass
     assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id]) != 0                # hidden tests do not
+
+
+def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
+    """QA on #147: the operator sets --max-usd; only non-positive or non-finite
+    amounts are refused. (The OpenRouter key's own limit still applies.)"""
+    import json as _json
+    from runtime.__main__ import main
+    for bad in ("0", "-1", "nan", "inf"):
+        assert main(["bench", "run", "--paid", "--max-usd", bad]) == 2
+        assert "positive" in _json.loads(capsys.readouterr().out)["error"]
+    import runtime.pilot_spend as ps
+    from runtime.providers import ProviderError
+
+    def stop(*_a, **_k):
+        raise ProviderError("stopped before any call")
+    monkeypatch.setattr(ps, "pilot_providers", stop)
+    assert main(["bench", "run", "--paid", "--max-usd", "750"]) == 2
+    assert "stopped before any call" in capsys.readouterr().out   # 750 passed the check
