@@ -1,4 +1,4 @@
-"""JARVIS: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
+"""Quadrahelm: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
 import base64
 import hashlib
 import hmac
@@ -13,9 +13,9 @@ import pytest
 from runtime.control import LocalControlStore
 from runtime.control_centre import AdminAuth, ControlCentre
 from runtime.hosting import SessionAuth
-from runtime.jarvis import EventLog, IssueWriter, Jarvis, PublicReader, decode_journal, task_phase
-from runtime.jarvis_commands import respond
-from runtime.jarvis_voice import Voice, speakable
+from runtime.quadrahelm import EventLog, IssueWriter, Quadrahelm, PublicReader, decode_journal, task_phase
+from runtime.quadrahelm_commands import respond
+from runtime.quadrahelm_voice import Voice, speakable
 from runtime.store import Store
 from runtime.tower import Tower, make_handler
 
@@ -24,7 +24,7 @@ PROJECT = "Ledger’s Lab"
 KEY = b"k" * 32
 HEAD = "a" * 40
 PASSWORD = "correct horse battery"
-HOST = "jarvis.example.test"
+HOST = "quadrahelm.example.test"
 NOW = 1_800_000_000.0
 
 
@@ -107,11 +107,11 @@ class Writer:
         return {"id": 9001, "html_url": f"https://github.com/{REPO}/issues/{number}#issuecomment-9001"}
 
 
-def make_jarvis(tmp_path, writer=None, centre=None, key=KEY):
+def make_quadrahelm(tmp_path, writer=None, centre=None, key=KEY):
     reader = Reader()
     tower = Tower(str(tmp_path / "none.db"), {PROJECT: REPO, "Caliber": None}, reader,
                   clock=lambda: NOW)
-    j = Jarvis(tower, EventLog(str(tmp_path / "events.db"), clock=lambda: NOW), reader=reader,
+    j = Quadrahelm(tower, EventLog(str(tmp_path / "events.db"), clock=lambda: NOW), reader=reader,
                writer=writer, centre=centre, handover_key=key, clock=lambda: NOW,
                configured_models=["openai/gpt-x", "anthropic/claude-y", "google/gemini-z"],
                reader_kind="token")
@@ -138,7 +138,7 @@ def test_phase_tracks_rejection_and_return_for_correction():
 
 
 def test_world_model_agents_edges_and_events(tmp_path):
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     state = j.poll()
     agents = {a["peer"]: a for a in state["agents"]}
     assert set(agents) == {"peer-anthropic", "peer-google", "peer-openai"}
@@ -161,7 +161,7 @@ def test_world_model_agents_edges_and_events(tmp_path):
 
 def test_unknown_stays_unknown_without_github(tmp_path):
     tower = Tower(str(tmp_path / "none.db"), {PROJECT: REPO}, None, clock=lambda: NOW)
-    j = Jarvis(tower, EventLog(), reader=None, clock=lambda: NOW)
+    j = Quadrahelm(tower, EventLog(), reader=None, clock=lambda: NOW)
     state = j.state()
     assert state["agents"] == [] and state["stale"] is True
     assert state["projects"][0]["status"] == "unavailable"
@@ -169,9 +169,9 @@ def test_unknown_stays_unknown_without_github(tmp_path):
 
 
 def test_questions_are_grounded(tmp_path):
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     j.poll()
-    r = respond(j, "Jarvis, what's happening?")
+    r = respond(j, "Quadrahelm, what's happening?")
     assert "peer-anthropic is building #34" in r["reply"]
     r = respond(j, "why has this stopped?", {"selected": f"task:{PROJECT}#34"})
     assert "#34" in r["reply"] and r["ui"] == [{"do": "select", "id": f"task:{PROJECT}#34"}]
@@ -184,7 +184,7 @@ def test_questions_are_grounded(tmp_path):
 
 def test_actions_need_operator_and_confirmation(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "pause #34", can_write=False)
     assert r["proposal"] is None and "administrator" in r["reply"] and writer.calls == []
@@ -198,15 +198,15 @@ def test_actions_need_operator_and_confirmation(tmp_path):
 
 def test_create_task_and_unverified_writes_are_not_reported_done(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
-    r = respond(j, "Jarvis, create a task: document the JARVIS voice commands", can_write=True)
+    r = respond(j, "Quadrahelm, create a task: document the Quadrahelm voice commands", can_write=True)
     done = j.execute(r["proposal"]["token"])
     assert writer.calls[0][0] == "create" and writer.calls[0][2] == ("agent-task", "ready")
     assert done["number"] == 50
     liar = Writer(honest=False)
     (tmp_path / "b").mkdir()
-    j2, _ = make_jarvis(tmp_path / "b", writer=liar)
+    j2, _ = make_quadrahelm(tmp_path / "b", writer=liar)
     j2.poll()
     r = respond(j2, "prioritise #34", can_write=True)
     with pytest.raises(RuntimeError):
@@ -216,7 +216,7 @@ def test_create_task_and_unverified_writes_are_not_reported_done(tmp_path):
 def test_kill_switch_through_control_centre(tmp_path):
     centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
                            AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
-    j, _ = make_jarvis(tmp_path, centre=centre)
+    j, _ = make_quadrahelm(tmp_path, centre=centre)
     j.poll()
     r = respond(j, "emergency stop", can_write=True)
     result = j.execute(r["proposal"]["token"], "test stop")
@@ -280,7 +280,7 @@ def server(tmp_path):
     session = SessionAuth()
     hosting = {"session": session, "auth": centre.auth, "secure": False, "importer": None,
                "ingest_secret": b""}
-    j, _ = make_jarvis(tmp_path, writer=Writer(), centre=centre)
+    j, _ = make_quadrahelm(tmp_path, writer=Writer(), centre=centre)
     j.poll()
     handler = make_handler(j.tower, {"127.0.0.1", HOST}, centre, hosting, j,
                            Voice(lambda *a: (500, b""), env={}))
@@ -302,25 +302,25 @@ def _call(base, path, method="GET", body=None, headers=None, timeout=10):
 
 def test_http_requires_session_and_origin(server):
     base, cookie = server
-    assert _call(base, "/api/jarvis/state")[0] == 401
-    status, raw = _call(base, "/api/jarvis/state", headers=cookie)
+    assert _call(base, "/api/quadrahelm/state")[0] == 401
+    status, raw = _call(base, "/api/quadrahelm/state", headers=cookie)
     assert status == 200 and json.loads(raw)["operator"] is True
     assert b"Quadrahelm" in _call(base, "/", headers=cookie)[1]
     body = json.dumps({"text": "pause #34"}).encode()
     json_h = {"Content-Type": "application/json"}
-    assert _call(base, "/api/jarvis/command", "POST", body, {**cookie, **json_h})[0] == 403
+    assert _call(base, "/api/quadrahelm/command", "POST", body, {**cookie, **json_h})[0] == 403
     full = {**cookie, **json_h, "X-Requested-With": "ledgerslab-admin"}
-    assert _call(base, "/api/jarvis/command", "POST", body, {**json_h, "X-Requested-With": "ledgerslab-admin"})[0] == 401
-    status, raw = _call(base, "/api/jarvis/command", "POST", body, full)
+    assert _call(base, "/api/quadrahelm/command", "POST", body, {**json_h, "X-Requested-With": "ledgerslab-admin"})[0] == 401
+    status, raw = _call(base, "/api/quadrahelm/command", "POST", body, full)
     token = json.loads(raw)["proposal"]["token"]
-    status, raw = _call(base, "/api/jarvis/confirm", "POST", json.dumps({"token": token}).encode(), full)
+    status, raw = _call(base, "/api/quadrahelm/confirm", "POST", json.dumps({"token": token}).encode(), full)
     assert status == 200 and json.loads(raw)["ok"] is True
-    assert _call(base, "/api/jarvis/voice/speak", "POST", b'{"text":"hi"}', full)[0] == 409
+    assert _call(base, "/api/quadrahelm/voice/speak", "POST", b'{"text":"hi"}', full)[0] == 409
 
 
 def test_event_stream_resumes(server):
     base, cookie = server
-    req = urllib.request.Request(base + "/api/jarvis/stream", headers={"Host": HOST, "Last-Event-ID": "2", **cookie})
+    req = urllib.request.Request(base + "/api/quadrahelm/stream", headers={"Host": HOST, "Last-Event-ID": "2", **cookie})
     with urllib.request.urlopen(req, timeout=10) as r:
         assert r.headers["Content-Type"].startswith("text/event-stream")
         chunk = r.read1(65536).decode() if hasattr(r, "read1") else r.read(2048).decode()
@@ -338,7 +338,7 @@ def test_journal_bound_to_its_issue_and_bot():
 
 
 def test_finished_run_without_outcome_is_not_shown_working(tmp_path):
-    j, reader = make_jarvis(tmp_path)
+    j, reader = make_quadrahelm(tmp_path)
     original = reader.get
 
     def get(path):
@@ -355,14 +355,14 @@ def test_finished_run_without_outcome_is_not_shown_working(tmp_path):
 def test_polling_does_not_lock_out_the_administrator(server):
     base, _ = server
     for _ in range(12):
-        _call(base, "/api/jarvis/command", "POST", b'{"text":"status"}',
+        _call(base, "/api/quadrahelm/command", "POST", b'{"text":"status"}',
               {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})
     login = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
     assert _call(base, "/login", "POST", json.dumps({"token": PASSWORD}).encode(), login)[0] == 200
 
 
 def test_proactive_signals_cite_evidence(tmp_path):
-    j, reader = make_jarvis(tmp_path)
+    j, reader = make_quadrahelm(tmp_path)
     reader.journal = JOURNAL[:5] + [
         record("rejected", "review:2", "peer-openai", "openai", 5, findings="The diff adds no tests for the change"),
         record("start", "ready", "peer-anthropic", "anthropic", 6),
@@ -383,7 +383,7 @@ def test_proactive_signals_cite_evidence(tmp_path):
 
 
 def test_confirmation_belongs_to_the_session_that_asked(tmp_path):
-    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j, _ = make_quadrahelm(tmp_path, writer=Writer())
     j.poll()
     r = respond(j, "pause #34", can_write=True, owner="session-a")
     with pytest.raises(PermissionError):
@@ -401,7 +401,7 @@ def test_hosted_without_password_serves_setup_page_only():
     threading.Thread(target=serve_setup, args=(port, ["LEDGERSLAB_ADMIN_TOKEN"]), daemon=True).start()
     _time.sleep(0.3)
     base = f"http://127.0.0.1:{port}"
-    status, raw = _call(base, "/api/jarvis/state", headers={"Host": "localhost"})
+    status, raw = _call(base, "/api/quadrahelm/state", headers={"Host": "localhost"})
     assert status == 503 and b"LEDGERSLAB_ADMIN_TOKEN" in raw and b"agent" not in raw
     status, raw = _call(base, "/healthz", headers={"Host": "localhost"})
     assert status == 200 and json.loads(raw)["setup_needed"] == ["LEDGERSLAB_ADMIN_TOKEN"]
@@ -409,7 +409,7 @@ def test_hosted_without_password_serves_setup_page_only():
 
 # ---- missions -----------------------------------------------------------
 
-from runtime.jarvis_missions import Missions, MissionsError  # noqa: E402
+from runtime.quadrahelm_missions import Missions, MissionsError  # noqa: E402
 from runtime.missions import MissionStore  # noqa: E402
 from runtime.tenancy import TenantError, TenantRegistry, tenant_paths  # noqa: E402
 
@@ -487,7 +487,7 @@ def test_emergency_stop_also_stops_missions(tmp_path):
     out = m.plan(None, "acme/app", "clear the backlog", "op")
     centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
                            AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
-    j, _ = make_jarvis(tmp_path, centre=centre)
+    j, _ = make_quadrahelm(tmp_path, centre=centre)
     j.missions = m
     j.poll()
     r = respond(j, "emergency stop", can_write=True)
@@ -499,12 +499,12 @@ def test_emergency_stop_also_stops_missions(tmp_path):
 def test_mission_voice_command(tmp_path):
     m, _, _ = make_missions(tmp_path)
     m.sync("op")
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     j.missions = m
     j.poll()
-    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=False)
+    r = respond(j, "Quadrahelm, plan a mission on acme/app: clear the backlog", can_write=False)
     assert "administrator" in r["reply"] and m.status()["missions"] == []
-    r = respond(j, "Jarvis, plan a mission on acme/app: clear the backlog", can_write=True)
+    r = respond(j, "Quadrahelm, plan a mission on acme/app: clear the backlog", can_write=True)
     assert "1 task" in r["reply"] and r["proposal"] is None
     assert {"do": "section", "section": "missions"} in r["ui"]
     r = respond(j, "plan a mission on acme/nope: clear the backlog", can_write=True)
@@ -513,26 +513,26 @@ def test_mission_voice_command(tmp_path):
 
 def test_missions_http_is_operator_only(server, tmp_path):
     base, cookie = server
-    assert _call(base, "/api/jarvis/missions")[0] == 401
-    status, raw = _call(base, "/api/jarvis/missions", headers=cookie)
+    assert _call(base, "/api/quadrahelm/missions")[0] == 401
+    status, raw = _call(base, "/api/quadrahelm/missions", headers=cookie)
     assert status == 404                                      # not attached in this fixture: says so
     full = {**cookie, "Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
-    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}',
+    assert _call(base, "/api/quadrahelm/missions/plan", "POST", b'{}',
                  {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"})[0] == 401
-    assert _call(base, "/api/jarvis/missions/plan", "POST", b'{}', full)[0] == 404
+    assert _call(base, "/api/quadrahelm/missions/plan", "POST", b'{}', full)[0] == 404
 
 
 # ---- command centre overhaul: runs, human decisions, memory -----------------
 
 def test_state_lists_runs_newest_first(tmp_path):
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     state = j.poll()
     assert state["runs"] and state["runs"][0]["name"] == "work (34)"
     assert state["runs"][0]["issue"] == 34 and state["runs"][0]["project"] == PROJECT
 
 
 def test_record_without_peer_is_not_shown_as_a_known_agent(tmp_path):
-    j, reader = make_jarvis(tmp_path)
+    j, reader = make_quadrahelm(tmp_path)
     reader.journal.append(record("start", "review:1", "", "google", 7))
     state = j.poll()
     names = {a["peer"]: a["name"] for a in state["agents"]}
@@ -551,7 +551,7 @@ def test_writer_may_remove_but_never_add_needs_human():
 
 def test_human_decision_commands_need_confirmation(tmp_path):
     writer = Writer()
-    j, reader = make_jarvis(tmp_path, writer=writer)
+    j, reader = make_quadrahelm(tmp_path, writer=writer)
     reader.issue["labels"].append({"name": "needs-human"})
     j.poll()
     r = respond(j, "let #34 continue", can_write=True)
@@ -568,14 +568,14 @@ def test_human_decision_commands_need_confirmation(tmp_path):
 
 def test_let_continue_refuses_a_task_not_waiting_for_a_human(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "let #34 continue", can_write=True)
     assert r["proposal"] is None and "isn't waiting for a human" in r["reply"]
 
 
 def test_memory_needs_the_signing_key_and_bot(tmp_path):
-    j, _ = make_jarvis(tmp_path, key=None)
+    j, _ = make_quadrahelm(tmp_path, key=None)
     out = j.memory()
     assert out["status"] == "unavailable" and out["lessons"] == []
     assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in out["reason"]
@@ -585,7 +585,7 @@ def test_memory_shows_signed_lessons_only(tmp_path):
     from runtime.handover import canonical
     from runtime.memory import Lesson
     from dataclasses import asdict
-    j, reader = make_jarvis(tmp_path)
+    j, reader = make_quadrahelm(tmp_path)
     j.bot = "lab-pilot[bot]"
     lesson = Lesson(text="Add a test for every new endpoint", kind="review", status="unverified",
                     confidence=.8, applies_to=["runtime/tower.py"], evidence={"issue": 34, "pr": 36}, task="Explain tasks")
@@ -612,7 +612,7 @@ def test_memory_shows_signed_lessons_only(tmp_path):
 
 def test_memory_endpoint_is_served(server):
     base, cookie = server
-    status, raw = _call(base, "/api/jarvis/memory", headers=cookie)
+    status, raw = _call(base, "/api/quadrahelm/memory", headers=cookie)
     assert status == 200 and json.loads(raw)["status"] in ("connected", "unavailable")
 
 
@@ -620,9 +620,9 @@ def test_memory_endpoint_is_served(server):
 
 from runtime.budget import Budget  # noqa: E402
 from runtime.control import ControlGate  # noqa: E402
-from runtime.jarvis_commands import Assistant  # noqa: E402
+from runtime.quadrahelm_commands import Assistant  # noqa: E402
 
-LLM_ENV = {"JARVIS_OPENROUTER_KEY": "sk-or-test-key-123", "JARVIS_MODEL": "google/gemini-3.6-flash"}
+LLM_ENV = {"QUADRAHELM_OPENROUTER_KEY": "sk-or-test-key-123", "QUADRAHELM_MODEL": "google/gemini-3.6-flash"}
 
 
 class LLMTransport:
@@ -636,11 +636,11 @@ class LLMTransport:
                                 "usage": {"prompt_tokens": 900, "completion_tokens": 12}}).encode()
 
 
-def assistant_jarvis(tmp_path, env, control=None):
+def assistant_quadrahelm(tmp_path, env, control=None):
     store = Store(str(tmp_path / "ledger.db"))
     budget = Budget(store, None, env=env, control=control)
     transport = LLMTransport()
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     j.assistant = Assistant.from_env(transport, budget, env=LLM_ENV)
     return j, transport, store
 
@@ -650,7 +650,7 @@ def test_assistant_is_not_built_without_the_shared_controls():
 
 
 def test_assistant_needs_paid_calls_enabled(tmp_path):
-    j, transport, store = assistant_jarvis(tmp_path, env={})
+    j, transport, store = assistant_quadrahelm(tmp_path, env={})
     r = respond(j, "tell me something poetic about the lab")
     assert transport.calls == [] and r.get("assistant_refused")
     assert "spend controls" in r["reply"] and "LEDGERSLAB_PAID_CALLS" in r["reply"]
@@ -658,7 +658,7 @@ def test_assistant_needs_paid_calls_enabled(tmp_path):
 
 
 def test_assistant_obeys_the_stop_switch(tmp_path):
-    j, transport, _ = assistant_jarvis(
+    j, transport, _ = assistant_quadrahelm(
         tmp_path, env={"LEDGERSLAB_PAID_CALLS": "enabled", "LEDGERSLAB_STOP": "1"})
     assert respond(j, "tell me something poetic about the lab").get("assistant_refused")
     assert transport.calls == []
@@ -668,14 +668,14 @@ def test_assistant_obeys_the_control_centre_kill_switch(tmp_path):
     controls = LocalControlStore(str(tmp_path / "control.db"))
     controls.update({"master_stop": True}, "admin", "incident", None)
     gate = ControlGate(controls, {"ledgerslab": REPO})
-    j, transport, _ = assistant_jarvis(tmp_path, {"LEDGERSLAB_PAID_CALLS": "enabled"}, gate)
+    j, transport, _ = assistant_quadrahelm(tmp_path, {"LEDGERSLAB_PAID_CALLS": "enabled"}, gate)
     r = respond(j, "tell me something poetic about the lab")
     assert r.get("assistant_refused") and "kill switch" in r["reply"]
     assert transport.calls == []
 
 
 def test_assistant_spend_is_reserved_and_recorded(tmp_path):
-    j, transport, store = assistant_jarvis(tmp_path, env={"LEDGERSLAB_PAID_CALLS": "enabled"})
+    j, transport, store = assistant_quadrahelm(tmp_path, env={"LEDGERSLAB_PAID_CALLS": "enabled"})
     r = respond(j, "tell me something poetic about the lab")
     assert r["reply"] == "Two tasks are blocked." and r.get("assistant")
     assert transport.calls == ["https://openrouter.ai/api/v1/chat/completions"]
@@ -686,21 +686,21 @@ def test_assistant_spend_is_reserved_and_recorded(tmp_path):
 
 
 def test_build_rate_counts_failed_attempts_and_needs_five_samples():
-    from runtime.jarvis import Jarvis, MIN_RATE_SAMPLES
+    from runtime.quadrahelm import Quadrahelm, MIN_RATE_SAMPLES
 
     def agent(passed, rejected, failed):
         return {"id": "agent:p", "name": "OpenAI peer", "vendor": "openai", "history": [],
                 "completed": passed, "rejected": rejected,
                 "stats": {"build": {"passed": passed, "rejected": rejected, "failed": failed}}}
-    row = Jarvis._performance([agent(2, 1, 3)])["agents"][0]
+    row = Quadrahelm._performance([agent(2, 1, 3)])["agents"][0]
     assert row["samples"] == 6 and row["build_pass_rate"] == 0.333 and row["build_failed"] == 3
-    few = Jarvis._performance([agent(3, 0, 0)])["agents"][0]
+    few = Quadrahelm._performance([agent(3, 0, 0)])["agents"][0]
     assert MIN_RATE_SAMPLES == 5 and few["samples"] == 3 and few["build_pass_rate"] is None
 
 
 def test_agent_view_counts_failed_build_attempts():
-    from runtime.jarvis import Jarvis
-    j = Jarvis.__new__(Jarvis)
+    from runtime.quadrahelm import Quadrahelm
+    j = Quadrahelm.__new__(Quadrahelm)
     j.configured = {}
     a = {"id": "agent:p", "peer": "peer-openai", "vendor": "openai", "projects": set(),
          "current": None, "models": set(), "ledger_runs": [],
@@ -727,7 +727,7 @@ def test_proposals_are_shown_sanitised_and_deduplicated(tmp_path, monkeypatch):
         {"kind": "Bad Kind!", "issue": f"{REPO}#35", "title": "x"},
         {"kind": "stalled", "issue": "not an issue"},
         "junk"])
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     j.poll()
     assert j.state()["proposals"] == [{"key": f"unblock:{REPO}#34", "kind": "unblock",
                                        "issue": f"{REPO}#34", "title": "Review or split #34",
@@ -735,7 +735,7 @@ def test_proposals_are_shown_sanitised_and_deduplicated(tmp_path, monkeypatch):
 
 
 def test_no_proposals_when_the_overview_has_none(tmp_path):
-    j, _ = make_jarvis(tmp_path)
+    j, _ = make_quadrahelm(tmp_path)
     j.poll()
     assert j.state()["proposals"] == []
 
@@ -744,7 +744,7 @@ def test_approving_a_proposal_creates_a_budgeted_task_after_confirmation(tmp_pat
     _with_proposals(monkeypatch, [{"kind": "unblock", "issue": f"{REPO}#34",
                                    "title": "Review or split #34", "reason": "needs-human"}])
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     assert respond(j, f"approve proposal unblock {REPO}#34", can_write=False)["proposal"] is None
     r = respond(j, f"approve proposal unblock {REPO}#34", can_write=True)
@@ -760,13 +760,13 @@ def test_approving_a_proposal_creates_a_budgeted_task_after_confirmation(tmp_pat
 def test_dismissing_a_proposal_hides_it_and_survives_restart(tmp_path, monkeypatch):
     _with_proposals(monkeypatch, [{"kind": "stalled", "issue": f"{REPO}#40", "title": "Investigate", "reason": ""}])
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, f"dismiss proposal stalled {REPO}#40", can_write=True)
     assert j.state()["proposals"]                               # still shown until confirmed
     assert j.execute(r["proposal"]["token"])["ok"]
     assert j.state()["proposals"] == [] and writer.calls == []  # no GitHub write for a dismissal
-    j2, _ = make_jarvis(tmp_path)                               # same event store, new process
+    j2, _ = make_quadrahelm(tmp_path)                               # same event store, new process
     j2.poll()
     assert j2.state()["proposals"] == []
 
@@ -774,7 +774,7 @@ def test_dismissing_a_proposal_hides_it_and_survives_restart(tmp_path, monkeypat
 def test_proposal_for_another_repository_is_refused(tmp_path, monkeypatch):
     _with_proposals(monkeypatch, [{"kind": "unblock", "issue": "other/repo#3", "title": "x", "reason": ""}])
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "approve proposal unblock other/repo#3", can_write=True)
     assert r["proposal"] is None and "only create tasks" in r["reply"] and writer.calls == []
@@ -814,7 +814,7 @@ STATE = {"summary": {}, "projects": [], "tasks": [], "agents": []}
 
 
 def test_the_cheap_model_answers_first_and_escalates_only_when_unsure():
-    from runtime.jarvis_commands import Assistant
+    from runtime.quadrahelm_commands import Assistant
     main, cheap = _Model("big", "Main answer.", 0.01), _Model("small", "Two tasks are blocked.")
     a = Assistant(main, cheap=cheap, clock=lambda: 1_800_000_000)
     assert a.answer("what's blocked?", STATE, {}) == "Two tasks are blocked." and not main.prompts
@@ -824,8 +824,8 @@ def test_the_cheap_model_answers_first_and_escalates_only_when_unsure():
 
 
 def test_a_dropped_file_is_read_by_the_assistant_and_never_acted_on(tmp_path):
-    from runtime.jarvis_commands import Assistant
-    j, _ = make_jarvis(tmp_path, writer=Writer())
+    from runtime.quadrahelm_commands import Assistant
+    j, _ = make_quadrahelm(tmp_path, writer=Writer())
     j.poll()
     model = _Model("m", "The log shows three timeouts.")
     j.assistant = Assistant(model)
@@ -841,7 +841,7 @@ def test_a_dropped_file_is_read_by_the_assistant_and_never_acted_on(tmp_path):
 
 
 def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
-    from runtime.jarvis import Jarvis, failure_kinds
+    from runtime.quadrahelm import Quadrahelm, failure_kinds
     now = 1_800_000_000
     day = 86400
     rec = lambda ts, vendor, action, reason=None: {"function": "build", "action": action, "ts": ts,
@@ -854,7 +854,7 @@ def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
         {"journal": [rec(now - 90 * day, "openai", "passed")]},                 # too old
         {"journal": [{"function": "review", "action": "passed", "ts": now, "vendor": "openai"}]},
     ] + [{"journal": [rec(now - 1 * day, "anthropic", "passed")]} for _ in range(3)]
-    out = Jarvis._learning(tasks, now)
+    out = Quadrahelm._learning(tasks, now)
     assert len(out["weeks"]) == 8
     by = {v["vendor"]: v for v in out["vendors"]}
     assert set(by) == {"anthropic", "google"}                                 # old and review records ignored
@@ -874,21 +874,21 @@ def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
 
 def test_operator_display_name_only_for_the_signed_in_administrator(server, monkeypatch):
     base, cookie = server
-    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
-    state = json.loads(_call(base, "/api/jarvis/state", headers=cookie)[1])
+    monkeypatch.setenv("QUADRAHELM_OPERATOR_NAME", "Operator Example")
+    state = json.loads(_call(base, "/api/quadrahelm/state", headers=cookie)[1])
     assert state["operator"] is True and state["operator_name"] == "Operator Example"
-    assert _call(base, "/api/jarvis/state")[0] == 401          # no session: nothing at all
+    assert _call(base, "/api/quadrahelm/state")[0] == 401          # no session: nothing at all
 
 
 def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, monkeypatch):
-    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
-    j, _ = make_jarvis(tmp_path, writer=Writer())          # local mode, no control centre: read-only
+    monkeypatch.setenv("QUADRAHELM_OPERATOR_NAME", "Operator Example")
+    j, _ = make_quadrahelm(tmp_path, writer=Writer())          # local mode, no control centre: read-only
     j.poll()
     handler = make_handler(j.tower, {"127.0.0.1", HOST}, None, None, j, Voice(lambda *a: (500, b""), env={}))
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
-        status, raw = _call(f"http://127.0.0.1:{httpd.server_address[1]}", "/api/jarvis/state")
+        status, raw = _call(f"http://127.0.0.1:{httpd.server_address[1]}", "/api/quadrahelm/state")
         state = json.loads(raw)
         assert status == 200 and state["operator"] is False and state["operator_name"] is None
     finally:
@@ -899,18 +899,18 @@ def test_settings_says_what_each_degraded_source_needs_by_name_only(tmp_path, mo
     # A degraded host says which setting is missing, by name, never by value,
     # and spending stays unknown, not zero.
     names = ("LEDGERSLAB_PILOT_HANDOVER_KEY", "LEDGERSLAB_TOWER_INGEST_SECRET", "LEDGERSLAB_TOWER_INGEST_URL",
-             "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "LEDGERSLAB_JARVIS_TOKEN",
-             "JARVIS_OPENROUTER_KEY", "LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_DB", "JARVIS_MODEL")
+             "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "LEDGERSLAB_QUADRAHELM_TOKEN",
+             "QUADRAHELM_OPENROUTER_KEY", "LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_DB", "QUADRAHELM_MODEL")
     for i, name in enumerate(names):
         monkeypatch.setenv(name, f"leakcheck-{i}-value-that-must-never-appear")
-    j, _ = make_jarvis(tmp_path, key=None)
+    j, _ = make_quadrahelm(tmp_path, key=None)
     why = j.state()["sources"]["why"]
     assert set(why) >= {"ledger", "journal", "controls", "writes", "assistant"}
     assert "LEDGERSLAB_TOWER_INGEST_URL" in why["ledger"] and "not zero" in why["ledger"]
     assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in why["journal"]
     assert "leakcheck" not in repr(j.state())
     (tmp_path / "k").mkdir()
-    full, _ = make_jarvis(tmp_path / "k", writer=Writer())
+    full, _ = make_quadrahelm(tmp_path / "k", writer=Writer())
     assert "journal" not in full.state()["sources"]["why"] and "writes" not in full.state()["sources"]["why"]
 
 
@@ -921,7 +921,7 @@ def test_settings_explains_each_control_publication_state(tmp_path, status, expe
     centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
                            AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
     centre.publication = {"status": status}
-    j, _ = make_jarvis(tmp_path, centre=centre)
+    j, _ = make_quadrahelm(tmp_path, centre=centre)
     why = j.state()["sources"]["why"]
     if expected is None:
         assert "controls" not in why
@@ -942,13 +942,50 @@ def test_learning_compares_builds_given_lessons_with_builds_without():
     # Counted per task (its first build that says), so one task cannot fill a side.
     tasks = [{"journal": [rec("passed")] + [rec(a, ["#55"]), rec("failed", [])]} for a in ["passed"] * 4 + ["failed"]]
     tasks += [{"journal": [rec(a, [])]} for a in ("failed", "passed")]
-    effect = Jarvis._learning(tasks, now)["lessons_effect"]
+    effect = Quadrahelm._learning(tasks, now)["lessons_effect"]
     assert effect["with"] == {"passed": 4, "ended": 5, "pass_rate": 0.8}
     assert effect["without"] == {"passed": 1, "ended": 2, "pass_rate": None}
 
 
 def test_journal_keeps_only_lesson_references_and_none_when_unsaid():
-    from runtime.jarvis import _lesson_refs
+    from runtime.quadrahelm import _lesson_refs
     assert _lesson_refs(["#55", "", 0, None, "drop table", "#12345678", {"x": 1}, "#7"]) == ["#55", "#7"]
     assert _lesson_refs([]) == [] and _lesson_refs(None) is None and _lesson_refs("#5") is None
     assert len(_lesson_refs([f"#{i}" for i in range(50)])) == 20
+
+
+# ---- the JARVIS -> Quadrahelm rename (19 December 2026) ------------------
+
+def test_old_addresses_still_work(server):
+    """Open tabs, bookmarks and cached pages from before the rename."""
+    base, cookie = server
+    for old, new in (("/jarvis.js", "/quadrahelm.js"), ("/jarvis.css", "/quadrahelm.css"),
+                     ("/jarvis-map.js", "/quadrahelm-map.js"),
+                     ("/jarvis-mark.svg", "/quadrahelm-mark.svg")):
+        before, after = _call(base, old, headers=cookie), _call(base, new, headers=cookie)
+        assert before[0] == after[0] == 200 and before[1] == after[1], old
+    status, raw = _call(base, "/api/jarvis/state", headers=cookie)
+    assert status == 200 and json.loads(raw)["operator"] is True
+    assert _call(base, "/api/jarvis/state")[0] == 401                  # the same gate applies
+    full = {**cookie, "Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+    status, raw = _call(base, "/api/jarvis/command", "POST", b'{"text":"status"}', full)
+    assert status == 200
+    assert _call(base, "/api/jarvis/command", "POST", b'{"text":"status"}', cookie)[0] == 403
+
+
+def test_settings_named_before_the_rename_are_adopted():
+    from runtime.quadrahelm import adopt_legacy_env
+    env = {"JARVIS": "off", "JARVIS_OPERATOR_NAME": "AJ", "LEDGERSLAB_JARVIS_TOKEN": "t1",
+           "QUADRAHELM_MODEL": "new/model", "JARVIS_MODEL": "old/model", "OTHER": "x"}
+    adopted = adopt_legacy_env(env)
+    assert adopted == ["LEDGERSLAB_QUADRAHELM_TOKEN", "QUADRAHELM", "QUADRAHELM_OPERATOR_NAME"]
+    assert env["QUADRAHELM"] == "off" and env["QUADRAHELM_OPERATOR_NAME"] == "AJ"
+    assert env["LEDGERSLAB_QUADRAHELM_TOKEN"] == "t1"
+    assert env["QUADRAHELM_MODEL"] == "new/model"                       # a new name always wins
+    assert env["JARVIS_OPERATOR_NAME"] == "AJ"                          # nothing is removed
+
+
+def test_the_old_wake_word_still_works():
+    from runtime.quadrahelm_commands import WAKE
+    for spoken in ("Quadrahelm, status", "hey quadra helm status", "Jarvis status", "ok jarvis: status"):
+        assert WAKE.sub("", spoken).strip(" ,:") == "status", spoken

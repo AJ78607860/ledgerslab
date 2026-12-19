@@ -1,7 +1,7 @@
 "use strict";
-// Same theme choice as JARVIS (saved in its preferences).
+// Same theme choice as Quadrahelm (saved in its preferences).
 try {
-  const theme = (JSON.parse(localStorage.getItem("jarvis.prefs") || "{}") || {}).theme;
+  const theme = (JSON.parse(localStorage.getItem("quadrahelm.prefs") || "{}") || {}).theme;
   if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
 } catch (_) { /* private mode: follow the system */ }
 
@@ -40,7 +40,7 @@ document.getElementById("login-form").addEventListener("submit", async (event) =
   field.focus();
 });
 
-// The moving lines behind the page, the same as inside JARVIS: streaks along
+// The moving lines behind the page, the same as inside Quadrahelm: streaks along
 // the 44 px grid and soft rings (decorative; hidden for reduced motion).
 (function ambient() {
   const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;

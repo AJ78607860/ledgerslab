@@ -8,11 +8,11 @@ import sqlite3
 
 import pytest
 
-from runtime.jarvis_missions import NO_RUNNER, MissionsError, estimate
+from runtime.quadrahelm_missions import NO_RUNNER, MissionsError, estimate
 from runtime.missions import MissionStore
 from runtime.project_settings import ProjectSettings, ready_to_start, validate, SettingsError
 from runtime.tenancy import TenantError, tenant_paths
-from tests.test_jarvis import FakeApp, make_missions, server  # noqa: F401  (fixture)
+from tests.test_quadrahelm import FakeApp, make_missions, server  # noqa: F401  (fixture)
 
 NOW = 1_800_000_000.0
 
@@ -111,7 +111,7 @@ def test_start_needs_a_ready_project_and_records_the_approval(tmp_path):
 
 
 def test_start_refuses_a_plan_that_cannot_write(tmp_path):
-    from tests.test_jarvis import fake_submit                        # writes_allowed False
+    from tests.test_quadrahelm import fake_submit                        # writes_allowed False
     m, _, _ = missions(tmp_path, submit=fake_submit)
     m.set_project(7, "acme/app", {"enabled": True, "weekly_usd": 50}, "op")
     out = m.plan(None, "acme/app", "clear the backlog", "op")
@@ -133,11 +133,11 @@ def test_start_and_stop_reject_unknown_or_foreign_missions(tmp_path):
 
 
 def test_new_routes_are_operator_only(server):
-    from tests.test_jarvis import _call
+    from tests.test_quadrahelm import _call
     base, cookie = server
-    assert _call(base, "/api/jarvis/projects")[0] == 401
-    assert _call(base, "/api/jarvis/projects", headers=cookie)[0] == 404   # missions off in fixture
+    assert _call(base, "/api/quadrahelm/projects")[0] == 401
+    assert _call(base, "/api/quadrahelm/projects", headers=cookie)[0] == 404   # missions off in fixture
     anon = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
-    for path in ("/api/jarvis/missions/start", "/api/jarvis/missions/stop", "/api/jarvis/projects/settings"):
+    for path in ("/api/quadrahelm/missions/start", "/api/quadrahelm/missions/stop", "/api/quadrahelm/projects/settings"):
         assert _call(base, path, "POST", b'{}', anon)[0] == 401
         assert _call(base, path, "POST", b'{}', {**cookie, **anon})[0] == 404

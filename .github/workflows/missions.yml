@@ -1,14 +1,14 @@
 name: missions
 
-# JARVIS missions on connected repositories (runtime/mission_run.py).
+# Quadrahelm missions on connected repositories (runtime/mission_run.py).
 #
-# The operator presses Go in JARVIS; the Control Tower posts a signed record to
+# The operator presses Go in Quadrahelm; the Control Tower posts a signed record to
 # the locked missions issue (vars.LEDGERSLAB_MISSIONS_ISSUE). This workflow
 # reads only records signed with the administrator control key by trusted ids,
 # then advances each approved task with the same three-vendor cycle, red team
 # and exact-head CI as Ledger's Lab's own work. It never merges: every change
 # waits as a pull request for a person. Nothing runs unless LEDGERSLAB has
-# "on": true. Stop a mission in JARVIS, set LEDGERSLAB_STOP=true, or label an
+# "on": true. Stop a mission in Quadrahelm, set LEDGERSLAB_STOP=true, or label an
 # issue team:stop in the repository. No model ever moves money.
 
 on:

@@ -1,18 +1,18 @@
-"""JARVIS voice on ElevenLabs, ported from Caliber CFO's voice gateway.
+"""Quadrahelm voice on ElevenLabs, ported from Caliber CFO's voice gateway.
 
 Speech in and speech out only: what is said becomes text here, the page sends
-that text to the JARVIS command endpoint exactly as if it were typed, and the
+that text to the Quadrahelm command endpoint exactly as if it were typed, and the
 answer's text is turned back into speech here. ElevenLabs never decides
 anything and never sees credentials or the ledger, only the words said and
 the words answered. The key stays on the server.
 
 Settings (all optional except the key):
   ELEVENLABS_API_KEY        the key; without it the page uses the browser's own speech
-  JARVIS_VOICE=off          switch ElevenLabs off even with a key
-  JARVIS_VOICE_ID           default George (JBFqnCBsd6RMkjVDRZzb), a warm British voice
-  JARVIS_VOICE_TTS_MODEL    default eleven_flash_v2_5 (low latency)
-  JARVIS_VOICE_STT_MODEL    default scribe_v2
-  JARVIS_VOICE_DAILY_LIMIT  requests per day (default 500)
+  QUADRAHELM_VOICE=off          switch ElevenLabs off even with a key
+  QUADRAHELM_VOICE_ID           default George (JBFqnCBsd6RMkjVDRZzb), a warm British voice
+  QUADRAHELM_VOICE_TTS_MODEL    default eleven_flash_v2_5 (low latency)
+  QUADRAHELM_VOICE_STT_MODEL    default scribe_v2
+  QUADRAHELM_VOICE_DAILY_LIMIT  requests per day (default 500)
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ import re
 import secrets
 import time
 
-log = logging.getLogger("ledgerslab.jarvis.voice")
+log = logging.getLogger("ledgerslab.quadrahelm.voice")
 
 API = "https://api.elevenlabs.io/v1"
 DEFAULT_VOICE = "JBFqnCBsd6RMkjVDRZzb"
@@ -76,25 +76,25 @@ class Voice:
         day = self._day()
         return {"calls": self.used.get(day, 0), "chars": self.chars.get(day, 0),
                 "cached": self.cache_hits.get(day, 0),
-                "limit": int(self._env("JARVIS_VOICE_DAILY_LIMIT", "500"))}
+                "limit": int(self._env("QUADRAHELM_VOICE_DAILY_LIMIT", "500"))}
 
     def _env(self, name, default=""):
         return (self.env.get(name) or "").strip() or default
 
     def enabled(self) -> bool:
         return bool(self._env("ELEVENLABS_API_KEY")) and \
-            self._env("JARVIS_VOICE", "on").lower() not in ("off", "0", "false", "no")
+            self._env("QUADRAHELM_VOICE", "on").lower() not in ("off", "0", "false", "no")
 
     def status(self):
         on = self.enabled()
         return {"provider": "elevenlabs" if on else "browser",
-                "speak_model": self._env("JARVIS_VOICE_TTS_MODEL", "eleven_flash_v2_5") if on else None,
-                "listen_model": self._env("JARVIS_VOICE_STT_MODEL", "scribe_v2") if on else None,
+                "speak_model": self._env("QUADRAHELM_VOICE_TTS_MODEL", "eleven_flash_v2_5") if on else None,
+                "listen_model": self._env("QUADRAHELM_VOICE_STT_MODEL", "scribe_v2") if on else None,
                 "language": "en-GB", "max_text": MAX_TEXT}
 
     def _spend(self):
         day = time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
-        if self.used.get(day, 0) >= int(self._env("JARVIS_VOICE_DAILY_LIMIT", "500")):
+        if self.used.get(day, 0) >= int(self._env("QUADRAHELM_VOICE_DAILY_LIMIT", "500")):
             raise VoiceError(429, "Voice has reached today's limit. Typing still works.")
         self.used = {day: self.used.get(day, 0) + 1}
 
@@ -112,10 +112,10 @@ class Voice:
         text = speakable(text)
         if not text:
             raise VoiceError(400, "nothing to say")
-        voice = self._env("JARVIS_VOICE_ID", DEFAULT_VOICE)
+        voice = self._env("QUADRAHELM_VOICE_ID", DEFAULT_VOICE)
         if not re.fullmatch(r"[A-Za-z0-9]{8,40}", voice):
-            raise VoiceError(500, "JARVIS_VOICE_ID is not a voice id")
-        model = self._env("JARVIS_VOICE_TTS_MODEL", "eleven_flash_v2_5")
+            raise VoiceError(500, "QUADRAHELM_VOICE_ID is not a voice id")
+        model = self._env("QUADRAHELM_VOICE_TTS_MODEL", "eleven_flash_v2_5")
         key = (voice, model, text)
         if key in self._cache:
             # A phrase said before (a greeting, "Working on it"): replay it free.
@@ -156,8 +156,8 @@ class Voice:
         self._spend()
         ext = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
                "audio/aac": "aac"}.get(kind, "wav")
-        boundary = "jarvis" + secrets.token_hex(12)
-        fields = {"model_id": self._env("JARVIS_VOICE_STT_MODEL", "scribe_v2"),
+        boundary = "quadrahelm" + secrets.token_hex(12)
+        fields = {"model_id": self._env("QUADRAHELM_VOICE_STT_MODEL", "scribe_v2"),
                   "tag_audio_events": "false", "language_code": "en", "timestamps_granularity": "none"}
         parts = []
         for name, value in fields.items():

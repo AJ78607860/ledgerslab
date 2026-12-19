@@ -1,8 +1,8 @@
-"""What JARVIS understands, and how it answers.
+"""What Quadrahelm understands, and how it answers.
 
 Text (typed or transcribed) is matched against a fixed set of intents. Every
 answer is composed from the live world model; every action becomes a proposal
-the operator confirms, and is executed by ``Jarvis.execute`` through a real
+the operator confirms, and is executed by ``Quadrahelm.execute`` through a real
 API. Unmatched questions go to an optional language model that is given the
 same world model and may only answer, never act.
 """
@@ -16,7 +16,7 @@ import time
 from datetime import datetime, timezone
 from .budget import BudgetRefused
 
-log = logging.getLogger("ledgerslab.jarvis.commands")
+log = logging.getLogger("ledgerslab.quadrahelm.commands")
 
 WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?(?:quadra\s*helm|jarvis)[\s,.:!-]*", re.I)
 NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b", re.I)
@@ -59,12 +59,12 @@ def _project(text, context, state):
     return context.get("project") if context.get("project") in {p["name"] for p in state["projects"]} else None
 
 
-def _subject(jarvis, state, text, context):
+def _subject(quadrahelm, state, text, context):
     """Resolve 'this', '#12', an agent name, or the last thing discussed."""
     m = NUMBER.search(text)
     project = _project(text, context, state)
     if m:
-        task = jarvis.find_task(state, project, int(m[1])) or jarvis.find_task(state, None, int(m[1]))
+        task = quadrahelm.find_task(state, project, int(m[1])) or quadrahelm.find_task(state, None, int(m[1]))
         if task:
             return "task", task
     for agent in state["agents"]:
@@ -75,11 +75,11 @@ def _subject(jarvis, state, text, context):
         if not ref:
             continue
         if ref.startswith("task:"):
-            task = jarvis.find_task(state, node_id=ref)
+            task = quadrahelm.find_task(state, node_id=ref)
             if task:
                 return "task", task
         if ref.startswith("agent:"):
-            agent = jarvis.find_agent(state, ref)
+            agent = quadrahelm.find_agent(state, ref)
             if agent:
                 return "agent", agent
         if ref.startswith("project:"):
@@ -272,9 +272,9 @@ HELP = ("I can tell you what the workforce is doing, explain a task or agent, sh
         "pull request backlog”.")
 
 
-def _mission(jarvis, out, ui, repository, goal, can_write):
-    from .jarvis_missions import MissionsError, TenantError
-    if getattr(jarvis, "missions", None) is None:
+def _mission(quadrahelm, out, ui, repository, goal, can_write):
+    from .quadrahelm_missions import MissionsError, TenantError
+    if getattr(quadrahelm, "missions", None) is None:
         out["reply"] = "Missions are switched off on this host."
         return out
     if not can_write:
@@ -285,7 +285,7 @@ def _mission(jarvis, out, ui, repository, goal, can_write):
                         "request backlog, then build the next feature.")
         return out
     try:
-        result = jarvis.missions.plan(None, repository, goal, "administrator via Quadrahelm")
+        result = quadrahelm.missions.plan(None, repository, goal, "administrator via Quadrahelm")
     except (MissionsError, TenantError) as exc:
         out["reply"] = f"I couldn't plan that: {exc}"
         return out
@@ -308,7 +308,7 @@ def _mission(jarvis, out, ui, repository, goal, can_write):
 PROPOSAL_BUDGET_USD = 10
 
 
-def _proposal(jarvis, state, out, propose, verb, kind, issue):
+def _proposal(quadrahelm, state, out, propose, verb, kind, issue):
     """Approve turns a Control Tower suggestion into an agent task (after the
     usual confirmation); dismiss hides it. Both are audited."""
     found = next((p for p in state.get("proposals") or []
@@ -319,7 +319,7 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
     if verb == "dismiss":
         return propose({"kind": "dismiss_proposal", "key": found["key"]},
                        f"I'll dismiss the suggestion “{found['title']}” so it stops showing.")
-    repo = jarvis.writer.repository if jarvis.writer else None
+    repo = quadrahelm.writer.repository if quadrahelm.writer else None
     if repo is None:
         out["reply"] = "GitHub writes aren't configured on this host, so I can't create tasks yet."
         return out
@@ -342,12 +342,12 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
                     "body": body, "labels": labels, "proposal": found["key"]}, summary)
 
 
-def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None):
+def respond(quadrahelm, text, context=None, can_write=False, name=None, owner=None, attachment=None):
     context = context or {}
     raw = (text or "").strip()[:500]
     text = WAKE.sub("", raw).strip()
     low = text.lower()
-    state = jarvis.state()
+    state = quadrahelm.state()
     now = state["now"]
     out = {"reply": "", "ui": [], "proposal": None, "subject": None, "heard": raw}
 
@@ -355,12 +355,12 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     if attachment:
         # A dropped file is read and discussed, never acted on: it skips the
         # command parser entirely, so its text cannot trigger an action.
-        if jarvis.assistant is None:
+        if quadrahelm.assistant is None:
             out["reply"] = ("Reading files needs my language model, which isn't set up on this "
-                            "host (JARVIS_OPENROUTER_KEY and JARVIS_MODEL).")
+                            "host (QUADRAHELM_OPENROUTER_KEY and QUADRAHELM_MODEL).")
             return out
         try:
-            out["reply"] = jarvis.assistant.answer(text or "Summarise this file.", state, context,
+            out["reply"] = quadrahelm.assistant.answer(text or "Summarise this file.", state, context,
                                                    attachment)
             out["assistant"] = True
         except BudgetRefused as exc:
@@ -379,7 +379,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = "I'm afraid you need to be signed in as the administrator for me to do that."
             return out
         action["summary_text"] = summary
-        out["proposal"] = jarvis.propose(action, summary, owner)
+        out["proposal"] = quadrahelm.propose(action, summary, owner)
         out["reply"] = summary + " Shall I proceed?"
         return out
 
@@ -412,7 +412,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
 
     # -- emergency stop (confirmation required; resume only in the Control Centre)
     if re.search(r"\b(emergency stop|stop all (development|work|agents)|kill switch|halt everything)\b", low):
-        if not jarvis.centre:
+        if not quadrahelm.centre:
             out["reply"] = "The control centre isn't configured on this host, so I can't engage the kill switch."
             return out
         return propose({"kind": "master_stop"}, "This engages the master kill switch: no dispatch and no model "
@@ -422,20 +422,20 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     m = re.fullmatch(r"(approve|dismiss)\s+proposal\s+([a-z][a-z-]{0,39})\s+"
                      r"([A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,6})", text.strip(), re.I)
     if m:
-        return _proposal(jarvis, state, out, propose, m.group(1).lower(), m.group(2).lower(), m.group(3))
+        return _proposal(quadrahelm, state, out, propose, m.group(1).lower(), m.group(2).lower(), m.group(3))
 
     # -- missions on connected repositories (read-only planning) -------------
     if re.search(r"\b(show|open|list)\b.*\b(missions?|connections?|connected repos|repositories)\b", low):
         ui("section", section="missions")
-        out["reply"] = ("Opening missions." if getattr(jarvis, "missions", None) is not None
+        out["reply"] = ("Opening missions." if getattr(quadrahelm, "missions", None) is not None
                         else "Missions are switched off on this host.")
         return out
     m = re.search(r"\b(?:plan|start|new|run|begin)\b.{0,20}\bmission\s+(?:on|for|in)\s+"
                   r"([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})\s*[:,.-]?\s*(.*)", text, re.I)
     if m:
-        return _mission(jarvis, out, ui, m.group(1), m.group(2), can_write)
+        return _mission(quadrahelm, out, ui, m.group(1), m.group(2), can_write)
 
-    kind, subject = _subject(jarvis, state, text, context)
+    kind, subject = _subject(quadrahelm, state, text, context)
     if subject is not None:
         out["subject"] = subject["id"]
 
@@ -455,7 +455,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = "What should the task be? Give me a sentence I can turn into an issue."
             return out
         project = _project(text, context, state) or "Ledger’s Lab"
-        repo = jarvis.writer.repository if jarvis.writer else None
+        repo = quadrahelm.writer.repository if quadrahelm.writer else None
         if repo is None:
             out["reply"] = "GitHub writes aren't configured on this host, so I can't create tasks yet."
             return out
@@ -488,9 +488,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     if m:
         task = next((t for t in state["tasks"] if t["number"] == int(m.group(1))
                      and t["project"] == "Ledger’s Lab"), None)
-        if task is None or jarvis.writer is None:
+        if task is None or quadrahelm.writer is None:
             out["reply"] = ("I can reply on Ledger's Lab tasks only, and only when writes are configured."
-                            if task is not None or jarvis.writer is None else f"I can't find #{m.group(1)} on Ledger's Lab.")
+                            if task is not None or quadrahelm.writer is None else f"I can't find #{m.group(1)} on Ledger's Lab.")
             return out
         body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through Quadrahelm._"
         ui("select", id=task["id"])
@@ -505,7 +505,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = (f"#{subject['number']} isn't waiting for a human (no `needs-human` label)."
                             + (f" It's blocked by: {'; '.join(subject['blockers'][:2])}." if subject["blockers"] else ""))
             return out
-        if jarvis.writer is None or subject["project"] != "Ledger’s Lab":
+        if quadrahelm.writer is None or subject["project"] != "Ledger’s Lab":
             out["reply"] = "I can change task labels on Ledger's Lab only, and only when writes are configured."
             return out
         ui("select", id=subject["id"])
@@ -535,7 +535,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         if task["status"] in ("merged", "closed"):
             out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
             return out
-        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
+        if quadrahelm.writer is None or task["project"] != "Ledger’s Lab":
             out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
             return out
         if not task.get("agent_task"):
@@ -587,7 +587,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         if subject["status"] in ("merged", "closed"):
             out["reply"] = f"#{subject['number']} is {subject['status']}; there is nothing to {verb}."
             return out
-        if jarvis.writer is None or subject["project"] != "Ledger’s Lab":
+        if quadrahelm.writer is None or subject["project"] != "Ledger’s Lab":
             out["reply"] = "I can change task labels on Ledger's Lab only, and only when writes are configured."
             return out
         effect = {"pause": "The queue skips held tasks; a stage already running finishes its current step.",
@@ -668,9 +668,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         out["reply"] = overview(state, project)
         return out
 
-    if jarvis.assistant is not None:
+    if quadrahelm.assistant is not None:
         try:
-            out["reply"] = jarvis.assistant.answer(text, state, context)
+            out["reply"] = quadrahelm.assistant.answer(text, state, context)
             out["assistant"] = True
             return out
         except BudgetRefused as exc:
@@ -708,7 +708,7 @@ class Assistant:
     model registry and budgets, and the optional application limits. A
     refused call never reaches the provider and is reported, not retried."""
 
-    AGENT = "jarvis-assistant"
+    AGENT = "quadrahelm-assistant"
     MAX_TOKENS = 220
 
     def __init__(self, provider, cheap=None, clock=None):
@@ -741,12 +741,12 @@ class Assistant:
     def from_env(cls, transport, budget, env=os.environ):
         """None unless a key and model are configured. ``budget`` is required:
         without the shared controls the assistant is not built at all."""
-        key = (env.get("JARVIS_OPENROUTER_KEY") or "").strip()
-        model = (env.get("JARVIS_MODEL") or "").strip()
+        key = (env.get("QUADRAHELM_OPENROUTER_KEY") or "").strip()
+        model = (env.get("QUADRAHELM_MODEL") or "").strip()
         if not (key and model) or budget is None:
             return None
         from .providers import OpenRouterProvider
-        cheap = (env.get("JARVIS_MODEL_CHEAP") or "").strip()
+        cheap = (env.get("QUADRAHELM_MODEL_CHEAP") or "").strip()
         return cls(OpenRouterProvider(model, budget, api_key=key, transport=transport, timeout=30.0),
                    cheap=OpenRouterProvider(cheap, budget, api_key=key, transport=transport,
                                             timeout=30.0) if cheap and cheap != model else None)

@@ -1,5 +1,5 @@
 "use strict";
-// JARVIS command centre. Everything shown comes from the server: /api/jarvis/*
+// Quadrahelm command centre. Everything shown comes from the server: /api/quadrahelm/*
 // (live world model, events, memory, missions) and /api/control (the Control
 // Centre). Every page has a URL, every count links to the records it counts,
 // and every action goes through the server, which asks for confirmation and
@@ -75,11 +75,18 @@
 
   // ------------------------------------------------------------------ data
   let state = null, stateError = null, control = null, controlError = null, memory = null, missions = null;
-  let project = sessionStorage.getItem("jarvis.project") || "";
-  const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
-  const savePrefs = () => { try { localStorage.setItem("jarvis.prefs", JSON.stringify(prefs)); } catch (_) { /* private mode */ } };
+  // Preferences saved before the JARVIS -> Quadrahelm rename carry over once.
+  try {
+    for (const key of ["prefs", "tour.done", "panel"]) {
+      const before = localStorage.getItem("jarvis." + key);
+      if (before !== null && localStorage.getItem("quadrahelm." + key) === null) localStorage.setItem("quadrahelm." + key, before);
+    }
+  } catch (_) { /* storage off: fine */ }
+  let project = sessionStorage.getItem("quadrahelm.project") || "";
+  const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("quadrahelm.prefs") || "{}"));
+  const savePrefs = () => { try { localStorage.setItem("quadrahelm.prefs", JSON.stringify(prefs)); } catch (_) { /* private mode */ } };
   // Laptop windows: keep the approved layout whole (menu with labels, page,
-  // JARVIS panel) and scale it to fit, as the approved prototype does,
+  // Quadrahelm panel) and scale it to fit, as the approved prototype does,
   // instead of folding the menu and hiding the panel. Phones keep their own layout.
   // The window's own width (outerWidth) decides, so a reader who zooms the
   // browser in keeps that zoom; the scale never goes below 0.75 so text and
@@ -157,7 +164,7 @@
   const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
   const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
   const peerOf = (id) => (id || "").replace(/^agent:/, "");
-  // Each AI company has a soft colour and a friendly name across JARVIS.
+  // Each AI company has a soft colour and a friendly name across Quadrahelm.
   const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"]};
   const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
@@ -173,11 +180,11 @@
     const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
   const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
-    : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
+    : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_QUADRAHELM_TOKEN is not set). Act on GitHub directly." : "";
 
   async function refresh() {
     try {
-      const s = await api("/api/jarvis/state");
+      const s = await api("/api/quadrahelm/state");
       s._received = Date.now() / 1000;
       state = s; stateError = null;
     } catch (err) { stateError = err; }
@@ -219,7 +226,7 @@
     const n = state ? tasks().filter(needsYou).length : 0;
     const c = $("nav-needs"); c.hidden = !n; c.textContent = n;
   }
-  $("project").addEventListener("change", (e) => { project = e.target.value; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); });
+  $("project").addEventListener("change", (e) => { project = e.target.value; sessionStorage.setItem("quadrahelm.project", project); renderChrome(); mount(); });
 
   // ------------------------------------------------------------------ router
   function route() {
@@ -263,9 +270,9 @@
     view.scrollTop = 0;
     const root = h("div", {class: "page"});
     view.append(root);
-    // As drawn on the approved boards: the JARVIS panel sits beside Home,
+    // As drawn on the approved boards: the Quadrahelm panel sits beside Home,
     // Needs you, the conversation and a running mission; other pages use the full
-    // width, with "Talk to JARVIS" to open the panel over them.
+    // width, with "Talk to Quadrahelm" to open the panel over them.
     document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
     document.body.classList.toggle("on-conversation", r.name === "command");   // it has its own box to type in
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
@@ -479,7 +486,7 @@
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
           if (!feed.querySelector(".feed-row")) {
-            // Newest first by when it happened: events are stored in the order JARVIS noticed
+            // Newest first by when it happened: events are stored in the order Quadrahelm noticed
             // them, and a merge found on a later poll can be older than what came before it.
             const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
               .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
@@ -509,7 +516,7 @@
   };
 
   // ---- Deploy: the live map. Agents float beside their work; drag or tap
-  // one onto a task or pull request to send it there (JARVIS asks you to
+  // one onto a task or pull request to send it there (Quadrahelm asks you to
   // confirm). A model can't be sent to review its own work.
   const FIT = (v) => { const a = agents().filter((x) => vendorOf(x) === v); const p = a.reduce((s, x) => s + (x.completed || 0), 0), r = a.reduce((s, x) => s + (x.rejected || 0), 0); return p + r >= 5 ? Math.round(100 * p / (p + r)) : null; };
   function builtBy(t) { const b = (t.journal || []).find((r) => r.stage === "ready" && r.action === "start"); return b ? vendorOf({peer: b.peer}) : null; }
@@ -538,7 +545,7 @@
         return "TASK #" + t.number + (pr ? " · PR #" + pr.number : ""); };
       function send(v, t) {
         const why = blocked(t, v);
-        if (why) { say("jarvis", why + ". A different model has to check it."); return; }
+        if (why) { say("quadrahelm", why + ". A different model has to check it."); return; }
         picked = null; draw();
         ask(`send ${vendorName(v)} to #${t.number}`);
       }
@@ -1089,7 +1096,7 @@
           h("tbody", {}, kinds.map((k) => h("tr", {}, [h("td", {text: k}), ...L.failures.map((w) => h("td", {text: w[k] || ""})),
             h("td", {text: L.failures.reduce((n, w) => n + (w[k] || 0), 0)})]))))) : h("p", {class: "muted", text: "No failed builds in the last 8 weeks."}));
       }
-      api("/api/jarvis/memory").then((m) => {
+      api("/api/quadrahelm/memory").then((m) => {
         if (m.status !== "connected") { lessons.replaceChildren(h("p", {class: "muted", text: m.reason || "Lessons are unavailable on this host."})); return; }
         const count = (pred) => m.lessons.filter(pred).length;
         lessons.replaceChildren(
@@ -1259,7 +1266,7 @@
         h("label", {class: "ms-field"}, "Repository", repo), h("label", {class: "ms-field"}, "Mission", text), h("div", {class: "btn-row"}, plan, status));
       root.append(note, h("div", {class: "grid-2"}, panel("Connections", {}, app, h("div", {class: "btn-row", style: "margin-bottom:10px"}, install, sync), tenants), form), panel("Missions", {}, list), detail);
       async function load() {
-        try { missions = await api("/api/jarvis/missions", undefined, {soft: true}); }
+        try { missions = await api("/api/quadrahelm/missions", undefined, {soft: true}); }
         catch (err) { missions = {error: err.status === 401 ? "Sign in as the administrator to see missions." : err.message}; }
         draw();
       }
@@ -1284,7 +1291,7 @@
           : [h("li", {class: "empty", text: m.error ? "Unavailable." : "No missions yet."})]));
       }
       async function open(installation, id) {
-        try { show(Object.assign({installation}, await api("/api/jarvis/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id)))); }
+        try { show(Object.assign({installation}, await api("/api/quadrahelm/mission?installation=" + encodeURIComponent(installation) + "&id=" + encodeURIComponent(id)))); }
         catch (err) { status.textContent = err.message; }
       }
       const STATUS = {building: ["Building", ""], reviewing: ["Reviewing and testing", ""], waiting_for_merge: ["Waiting for you to merge", "warn"],
@@ -1327,7 +1334,7 @@
             const tasks = boxes.filter((b) => b.checked).map((b) => b.value);
             go.disabled = true; say.textContent = "Starting…";
             try {
-              const r = await api("/api/jarvis/missions/start", {installation: inst, id, tasks});
+              const r = await api("/api/quadrahelm/missions/start", {installation: inst, id, tasks});
               const skipped = (r.skipped || []).map((x) => (x.issue ? "#" + x.issue + " " : "") + x.why);
               say.textContent = r.execution + (skipped.length ? " Left out: " + skipped.join("; ") + "." : "");
               await load(); await open(inst, id);
@@ -1344,7 +1351,7 @@
           const stop = h("button", {type: "button", class: "btn danger", text: "Stop mission"});
           stop.addEventListener("click", async () => {
             stop.disabled = true;
-            try { await api("/api/jarvis/missions/stop", {installation: inst, id}); await load(); await open(inst, id); }
+            try { await api("/api/quadrahelm/missions/stop", {installation: inst, id}); await load(); await open(inst, id); }
             catch (err) { say.textContent = "Not stopped: " + err.message; stop.disabled = false; }
           });
           out.push(h("div", {class: "btn-row"}, stop, say));
@@ -1374,13 +1381,13 @@
         const goal = text.value.trim();
         if (!repository || !goal) return;
         plan.disabled = true; status.textContent = "Reading " + repository + " and planning…";
-        try { const d = await api("/api/jarvis/missions/plan", {installation: Number(installation), repository, text: goal}); status.textContent = "Planned. Check the estimate, then press Go."; text.value = ""; show(Object.assign({text: goal, state: d.state}, d)); await load(); }
+        try { const d = await api("/api/quadrahelm/missions/plan", {installation: Number(installation), repository, text: goal}); status.textContent = "Planned. Check the estimate, then press Go."; text.value = ""; show(Object.assign({text: goal, state: d.state}, d)); await load(); }
         catch (err) { status.textContent = "Not planned: " + err.message; }
         finally { plan.disabled = false; }
       });
       sync.addEventListener("click", async () => {
         status.textContent = "Reading installations from GitHub…";
-        try { const c = await api("/api/jarvis/missions/sync", {}); status.textContent = `${plural(c.installations, "installation")}, ${plural(c.repositories, "repository", "repositories")}.`; await load(); }
+        try { const c = await api("/api/quadrahelm/missions/sync", {}); status.textContent = `${plural(c.installations, "installation")}, ${plural(c.repositories, "repository", "repositories")}.`; await load(); }
         catch (err) { status.textContent = "Refresh failed: " + err.message; }
       });
       load();
@@ -1477,7 +1484,7 @@
           if (busy) return;
           busy = true; connectBtn.disabled = true; msg.textContent = "Connecting…";
           try {
-            const res = await api("/api/jarvis/projects/connect", {repositories});
+            const res = await api("/api/quadrahelm/projects/connect", {repositories});
             if ((res.failed || []).length) {
               busy = false; count();
               msg.textContent = "Saved, but " + res.failed.map((f) => f.repository + ": " + f.error).join(" ");
@@ -1491,8 +1498,8 @@
       async function load(sync) {
         say.textContent = "Reading your repositories from GitHub…";
         try {
-          if (sync) { try { await api("/api/jarvis/missions/sync", {}); } catch (_) { /* the read below says what's wrong */ } }
-          data = await api("/api/jarvis/github/repositories", undefined, {soft: true});
+          if (sync) { try { await api("/api/quadrahelm/missions/sync", {}); } catch (_) { /* the read below says what's wrong */ } }
+          data = await api("/api/quadrahelm/github/repositories", undefined, {soft: true});
           say.textContent = "";
           if (data.app === "configured" && !(data.installations || []).length) say.textContent = "No GitHub account has installed the Quadrahelm app yet.";
         } catch (err) {
@@ -1510,7 +1517,7 @@
     title: "Projects", sub: "Your connected repositories and their missions",
     mount(root, r) {
       // As drawn (Connected board): a banner, the connected repositories, and
-      // what JARVIS suggests starting with. Each repository's full settings
+      // what Quadrahelm suggests starting with. Each repository's full settings
       // open under the table.
       const banner = h("section", {class: "glass panel cg-banner"}), say = h("p", {class: "muted", role: "status"});
       const table = h("div", {class: "cg-table", role: "table", "aria-label": "Connected repositories"});
@@ -1573,7 +1580,7 @@
         sugg.replaceChildren(h("header", {}, h("h2", {text: "Quadrahelm suggests starting with"})), h("p", {class: "muted", role: "status", text: "Reading " + p.repository + "…"}));
         const want = p.repository;
         let d;
-        try { d = await api("/api/jarvis/projects/suggestions?installation=" + encodeURIComponent(p.installation) + "&repository=" + encodeURIComponent(p.repository), undefined, {soft: true}); }
+        try { d = await api("/api/quadrahelm/projects/suggestions?installation=" + encodeURIComponent(p.installation) + "&repository=" + encodeURIComponent(p.repository), undefined, {soft: true}); }
         catch (err) { d = {error: err.message, repository: p.repository, installation: p.installation}; }
         if (chosen !== want) return;   // the operator picked another repository meanwhile
         reading = null; drawTable();
@@ -1621,7 +1628,7 @@
           if (busy) return;
           busy = true; start.disabled = true; out.textContent = "Starting…";
           try {
-            const res = await api("/api/jarvis/projects/start-suggested", {installation: d.installation, repository: d.repository, tasks: chosenTasks});
+            const res = await api("/api/quadrahelm/projects/start-suggested", {installation: d.installation, repository: d.repository, tasks: chosenTasks});
             suggested = null; await load();
             say.textContent = res.execution || "Started.";
           } catch (err) { busy = false; sum(); out.textContent = "Not started: " + err.message; }
@@ -1640,7 +1647,7 @@
       }
       async function load() {
         let d;
-        try { d = await api("/api/jarvis/projects", undefined, {soft: true}); }
+        try { d = await api("/api/quadrahelm/projects", undefined, {soft: true}); }
         catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
         ps = d.projects || [];
         say.textContent = "";
@@ -1659,7 +1666,7 @@
         save.addEventListener("click", async () => {
           save.disabled = true; msg.textContent = "Saving…";
           const settings = {base_branch: branch.value.trim() || null, test_command: testCmd.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
-          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); suggested = null; await load(); say.textContent = "Saved " + p.repository + "."; }
+          try { await api("/api/quadrahelm/projects/settings", {installation: p.installation, repository: p.repository, settings}); suggested = null; await load(); say.textContent = "Saved " + p.repository + "."; }
           catch (err) { msg.textContent = "Not saved: " + err.message; }
           finally { save.disabled = false; }
         });
@@ -1671,12 +1678,12 @@
           catch (err) { msg.textContent = err.message; btn.disabled = false; }
         };
         const suggestBtn = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
-        suggestBtn.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggestBtn));
+        suggestBtn.addEventListener("click", () => act("/api/quadrahelm/projects/suggest", "Planning", suggestBtn));
         const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
         let armed = false;   // two presses, no browser dialog
         remove.addEventListener("click", () => {
           if (!armed) { armed = true; remove.textContent = "Press again to remove"; msg.textContent = "This switches the project off and stops its missions."; return; }
-          act("/api/jarvis/projects/remove", "Removing", remove);
+          act("/api/quadrahelm/projects/remove", "Removing", remove);
         });
         return h("section", {class: "glass panel pj"}, h("header", {}, h("h2", {text: p.repository + " "}), state, needs),
           p.start_blocked ? h("p", {class: "muted", text: p.start_blocked}) : null,
@@ -1701,13 +1708,13 @@
     ["You merge", "Finished work arrives as a pull request. Nothing reaches production until you merge it. No AI ever makes a payment."],
   ];
   function showTour(force) {
-    try { if (!force && localStorage.getItem("jarvis.tour.done")) return; } catch (e) { if (!force) return; }
+    try { if (!force && localStorage.getItem("quadrahelm.tour.done")) return; } catch (e) { if (!force) return; }
     let i = 0;
     const title = h("h2", {}), body = h("p", {}), step = h("p", {class: "muted"});
     const next = h("button", {type: "button", class: "primary"}), skip = h("button", {type: "button", class: "btn", text: "Skip the tour"});
     const box = h("div", {class: "tour", role: "dialog", "aria-modal": "true", "aria-label": "Welcome tour"},
       h("div", {class: "tour-card glass"}, step, title, body, h("div", {class: "btn-row"}, next, skip)));
-    const done = () => { try { localStorage.setItem("jarvis.tour.done", "1"); } catch (e) { /* storage off: fine */ } box.remove(); };
+    const done = () => { try { localStorage.setItem("quadrahelm.tour.done", "1"); } catch (e) { /* storage off: fine */ } box.remove(); };
     const draw = () => { step.textContent = `Welcome to Quadrahelm · step ${i + 1} of ${TOUR.length}`; title.textContent = TOUR[i][0]; body.textContent = TOUR[i][1]; next.textContent = i === TOUR.length - 1 ? "Finish" : "Next"; next.focus(); };
     next.addEventListener("click", () => { if (++i >= TOUR.length) done(); else draw(); });
     skip.addEventListener("click", done);
@@ -1870,7 +1877,7 @@
       slot.append($("map-shell"));
       async function load() {
         const hours = Number(range.value), now = Date.now() / 1000;
-        const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
+        const data = await api(`/api/quadrahelm/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
         if (!data) { log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded."}))); return; }
         const evs = data.events.filter((e) => !project || !e.project || e.project === project);
         const from = evs.length ? Math.max(now - hours * 3600, evs[0].ts - 30) : now - hours * 3600;
@@ -1985,7 +1992,7 @@
       const tools = h("div", {class: "toolbar"}, searchBox("Search lessons…", q, (v) => { q = v; draw(); }));
       root.append(h("p", {class: "lede", text: "The runtime records a candidate lesson only when a reviewer’s finding was corrected and the work then passed review, CI and the staging merge. Agents see a lesson only after a trusted person confirms it with a 👍 on GitHub."}),
         head, tools, body);
-      async function load() { try { memory = await api("/api/jarvis/memory"); } catch (err) { memory = {status: "unavailable", reason: err.message, lessons: []}; } draw(); }
+      async function load() { try { memory = await api("/api/quadrahelm/memory"); } catch (err) { memory = {status: "unavailable", reason: err.message, lessons: []}; } draw(); }
       function draw() {
         if (!memory) return;
         const all = memory.lessons || [];
@@ -2047,11 +2054,11 @@
             row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", why.assistant || "Free-form questions beyond the built-in commands."));
           caps.replaceChildren(dl([
             ["You", state.operator ? "signed in as the administrator" : "read-only (not the administrator)"],
-            ["GitHub writes", state.capabilities.write_repository || "off: set LEDGERSLAB_JARVIS_TOKEN"],
+            ["GitHub writes", state.capabilities.write_repository || "off: set LEDGERSLAB_QUADRAHELM_TOKEN"],
             ["Kill switch", state.capabilities.kill_switch ? "available (Control Centre configured)" : "unavailable"],
             ["Voice", state.voice.provider === "elevenlabs" ? `ElevenLabs (${state.voice.speak_model || "default"} / ${state.voice.listen_model || "default"})` : "browser speech (ELEVENLABS_API_KEY not set)"],
             ["Freshness", state.stale ? "stale" : "live", ],
-            ["Configuration guide", ext("docs/jarvis.md", "https://github.com/AJ78607860/ledgerslab/blob/staging/docs/jarvis.md")],
+            ["Configuration guide", ext("docs/quadrahelm.md", "https://github.com/AJ78607860/ledgerslab/blob/staging/docs/quadrahelm.md")],
           ]));
           session.replaceChildren(h("p", {class: "muted", text: state.operator ? "You can act: every change asks you to confirm and is checked on GitHub." : "You can look but not act."}),
             h("div", {class: "btn-row"}, h("a", {class: "btn", href: "/admin", text: "Control Centre"}), h("a", {class: "btn", href: "/tower", text: "Classic tables"}),
@@ -2172,17 +2179,17 @@
   // newest events (the ones Home shows) are always loaded.
   async function loadEvents() {
     for (let i = 0; i < 20; i++) {
-      const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null);
+      const data = await api("/api/quadrahelm/events?after=" + lastSeq).catch(() => null);
       if (!data) return;
       handleEvents(data.events, false);
       if ((data.events || []).length < 500) return;
     }
   }
   function connectStream() {
-    if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
+    if (!window.EventSource) { setInterval(async () => { const d = await api("/api/quadrahelm/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
     const open = () => {
-      const src = new EventSource("/api/jarvis/stream?after=" + lastSeq);
-      src.addEventListener("jarvis", (m) => { try { handleEvents([JSON.parse(m.data)], true); } catch (_) { /* ignore a malformed event */ } });
+      const src = new EventSource("/api/quadrahelm/stream?after=" + lastSeq);
+      src.addEventListener("quadrahelm", (m) => { try { handleEvents([JSON.parse(m.data)], true); } catch (_) { /* ignore a malformed event */ } });
       src.onerror = () => { src.close(); setTimeout(open, 4000); };
     };
     open();
@@ -2204,7 +2211,7 @@
   }
   function msgNode(m) {
     const node = h("div", {class: `msg ${m.who}${m.err ? " err" : ""}${m.busy ? " busy" : ""}`});
-    node.append(h("span", {}, m.who === "jarvis" ? linkify(m.text) : m.text));
+    node.append(h("span", {}, m.who === "quadrahelm" ? linkify(m.text) : m.text));
     if (m.proposal && pending === m.proposal) {
       node.append(h("div", {}, h("span", {class: "needs", text: "NEEDS YOUR APPROVAL"})),
         h("div", {class: "confirm"}, h("button", {class: "btn go", type: "button", text: "Confirm", on: {click: () => confirmPending(m.proposal)}}),
@@ -2232,18 +2239,18 @@
     let reason = "";
     if (proposal.kind === "master_stop") {
       reason = window.prompt("Reason for the emergency stop (recorded in the audit log):", "Emergency stop via Quadrahelm") || "";
-      if (!reason.trim()) { say("jarvis", "Cancelled: a reason is required for the kill switch."); return; }
+      if (!reason.trim()) { say("quadrahelm", "Cancelled: a reason is required for the kill switch."); return; }
     }
     pending = null;
-    const busy = say("jarvis", "Working on it", {busy: true});
+    const busy = say("quadrahelm", "Working on it", {busy: true});
     try {
-      const res = await api("/api/jarvis/confirm", {token: proposal.token, reason});
+      const res = await api("/api/quadrahelm/confirm", {token: proposal.token, reason});
       Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message, voiceTurn);
       setTimeout(refresh, 1500);
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "That didn't go through, so nothing changed. " + err.message, at: Date.now()}); renderConvo(); }
     if (current && current.update) current.update();
   }
-  function cancelPending() { pending = null; say("jarvis", "Cancelled. Nothing was changed."); if (current && current.update) current.update(); }
+  function cancelPending() { pending = null; say("quadrahelm", "Cancelled. Nothing was changed."); if (current && current.update) current.update(); }
   function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
     Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
@@ -2259,7 +2266,7 @@
     else if (d.do === "select") {
       if (d.id.startsWith("task:")) { const t = state && state.tasks.find((x) => x.id === d.id); if (t) go(taskHref(t)); }
       else if (d.id.startsWith("agent:")) go(agentHref(peerOf(d.id)));
-    } else if (d.do === "filter") { project = d.project; $("project").value = project; sessionStorage.setItem("jarvis.project", project); mount(); }
+    } else if (d.do === "filter") { project = d.project; $("project").value = project; sessionStorage.setItem("quadrahelm.project", project); mount(); }
     else if (d.do === "section") go(link(SECTION_ROUTES[d.section] || d.section));
     else if (d.do === "mission") { go(link("missions")); setTimeout(() => PAGES.missions.open && PAGES.missions.open(d.installation, d.id), 300); }
     else if (d.do === "open") window.open(d.url, "_blank", "noopener");
@@ -2295,12 +2302,12 @@
   }
   async function attachFile(file) {
     if (!file) return;
-    if (!(TEXT_FILE.test(file.name) || (file.type || "").startsWith("text/"))) { say("jarvis", "I can read text files (logs, CSV, Markdown, code). Images and PDFs aren't supported yet.", {err: true}); return; }
-    if (file.size > 512 * 1024) { say("jarvis", "That file is over 512 KB. Attach a smaller extract.", {err: true}); return; }
+    if (!(TEXT_FILE.test(file.name) || (file.type || "").startsWith("text/"))) { say("quadrahelm", "I can read text files (logs, CSV, Markdown, code). Images and PDFs aren't supported yet.", {err: true}); return; }
+    if (file.size > 512 * 1024) { say("quadrahelm", "That file is over 512 KB. Attach a smaller extract.", {err: true}); return; }
     const text = await file.text();
     attached = {name: file.name.slice(0, 100), text: text.slice(0, 8000)};
     renderAttachment(); $("ask-text").focus();
-    say("jarvis", `Attached ${attached.name}` + (text.length > 8000 ? " (I'll read the first 8,000 characters)" : "") + ". Ask a question about it, or press Send for a summary.");
+    say("quadrahelm", `Attached ${attached.name}` + (text.length > 8000 ? " (I'll read the first 8,000 characters)" : "") + ". Ask a question about it, or press Send for a summary.");
   }
   (() => {
     const dock = $("dock"), input = $("attach-file"), chip = $("attach-chip");
@@ -2315,25 +2322,25 @@
   let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
-    // Talking to JARVIS keeps its panel open on every page until you close
-    // it, so a reply or a confirmation never disappears when JARVIS opens a page.
+    // Talking to Quadrahelm keeps its panel open on every page until you close
+    // it, so a reply or a confirmation never disappears when Quadrahelm opens a page.
     if (text && !opts.inPage && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
-    if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
+    if (!text) { $("ask-text").focus(); say("quadrahelm", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
-    const bare = text.replace(/^jarvis[,\s]*/i, "");
+    const bare = text.replace(/^quadrahelm[,\s]*/i, "");
     if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the orb to ask again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
-    const busy = say("jarvis", "Thinking", {busy: true});
+    const busy = say("quadrahelm", "Thinking", {busy: true});
     const r = route();
     const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
       : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
       const file = attached; attached = null; renderAttachment();
-      const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+      const spoken = reply(await api("/api/quadrahelm/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
       // Two-way conversation: once the answer has been spoken, listen again.
       if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
@@ -2342,16 +2349,16 @@
   // Enter sends; Shift+Enter starts a new line.
   $("ask-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("ask").requestSubmit(); } });
   $("chips").addEventListener("click", (e) => { const b = e.target.closest("[data-ask]"); if (b) ask(b.dataset.ask); });
-  $("dock-collapse").addEventListener("click", () => { document.body.classList.add("panel-closed"); document.body.classList.remove("panel-shown"); try { localStorage.setItem("jarvis.panel", "closed"); } catch (_) { /* private mode */ } });
-  $("panel-open").addEventListener("click", () => { document.body.classList.remove("panel-closed"); document.body.classList.add("panel-shown"); try { localStorage.setItem("jarvis.panel", "open"); } catch (_) { /* private mode */ } });
-  try { if (localStorage.getItem("jarvis.panel") === "closed") document.body.classList.add("panel-closed"); } catch (_) { /* private mode */ }
+  $("dock-collapse").addEventListener("click", () => { document.body.classList.add("panel-closed"); document.body.classList.remove("panel-shown"); try { localStorage.setItem("quadrahelm.panel", "closed"); } catch (_) { /* private mode */ } });
+  $("panel-open").addEventListener("click", () => { document.body.classList.remove("panel-closed"); document.body.classList.add("panel-shown"); try { localStorage.setItem("quadrahelm.panel", "open"); } catch (_) { /* private mode */ } });
+  try { if (localStorage.getItem("quadrahelm.panel") === "closed") document.body.classList.add("panel-closed"); } catch (_) { /* private mode */ }
   $("estop").addEventListener("click", () => ask("emergency stop"));
 
   // ------------------------------------------------------------------ voice
-  // One controller owns the microphone, the wake word and JARVIS's voice, so
+  // One controller owns the microphone, the wake word and Quadrahelm's voice, so
   // they never fight: tapping the orb or the mic asks one question; the
   // Hands-free switch keeps listening after each answer; pressing the mic
-  // while JARVIS talks interrupts it and listens at once; JARVIS's own voice
+  // while Quadrahelm talks interrupts it and listens at once; Quadrahelm's own voice
   // never reaches the microphone (echo cancellation, and the reply's audio is
   // never routed into the mic analyser); a turn ends when you stop talking,
   // measured against the room's own noise level.
@@ -2370,7 +2377,7 @@
     if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
   }
   // Resolves when the reply has finished playing (or at once when muted).
-  // Speech costs ElevenLabs credits, so JARVIS speaks only to answer a
+  // Speech costs ElevenLabs credits, so Quadrahelm speaks only to answer a
   // spoken request, unless "Read every reply aloud" is switched on.
   async function speak(text, voice = false) {
     if (!text || !(voice || prefs.speakAll)) return;
@@ -2386,7 +2393,7 @@
     speaking = true; voiceLabel("Answering"); orbWake();
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
-        const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
+        const r = await api("/api/quadrahelm/voice/speak", {text}, {raw: true});
         const blob = await r.blob();
         // Cut short while the audio was still downloading: never play it.
         if (gen !== speakGen) { finished(); return ended; }
@@ -2432,7 +2439,7 @@
     if (state && state.voice.provider === "elevenlabs" && state.operator && window.MediaRecorder) {
       let stream;
       try { stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true}}); }
-      catch (err) { listenState(false); pauseWake(false); say("jarvis", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true}); endConversation(); return; }
+      catch (err) { listenState(false); pauseWake(false); say("quadrahelm", err && err.name === "NotAllowedError" ? MIC_ERRORS["not-allowed"] : "Microphone unavailable: " + ((err && err.message) || err), {err: true}); endConversation(); return; }
       const ctx = ensureAudio();
       const metered = ctx.state === "running";
       micAnalyser = ctx.createAnalyser(); micAnalyser.fftSize = 1024;
@@ -2443,17 +2450,17 @@
       // word in some browsers) levels can't be read: record up to 15 s and
       // send it, or stop when the mic is pressed again.
       let heard = !metered;
-      const note = say("jarvis", metered ? "Listening… speak now. I'll send it when you stop talking." : "Listening… speak now, then press the mic to send (I'll stop after 15 seconds).", {busy: true});
+      const note = say("quadrahelm", metered ? "Listening… speak now. I'll send it when you stop talking." : "Listening… speak now, then press the mic to send (I'll stop after 15 seconds).", {busy: true});
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const type = recorder.mimeType || "audio/webm"; recorder = null; micAnalyser = null; listenState(false);
         if (!heard) { Object.assign(note, {busy: false, text: "I didn't hear anything. Tap the orb or the mic to try again.", at: Date.now()}); renderConvo(); pauseWake(false); endConversation(); return; }
         Object.assign(note, {busy: false, text: "Got it, transcribing…", at: Date.now()}); renderConvo(); voiceLabel("Working on it");
         try {
-          const res = await api("/api/jarvis/voice/transcribe", new Blob(chunks, {type}), {timeout: 40000});
+          const res = await api("/api/quadrahelm/voice/transcribe", new Blob(chunks, {type}), {timeout: 40000});
           if (res.text) { note.text = "Heard: “" + res.text + "”"; renderConvo(); ask(res.text, {voice: true}); }
           else { note.text = "I didn't catch any words. Try again, a little closer."; renderConvo(); voiceLabel("Ready"); endConversation(); }
-        } catch (err) { say("jarvis", "Transcription failed: " + err.message, {err: true}); voiceLabel("Ready"); endConversation(); }
+        } catch (err) { say("quadrahelm", "Transcription failed: " + err.message, {err: true}); voiceLabel("Ready"); endConversation(); }
         pauseWake(false);
       };
       recorder.start(); listenState(true);
@@ -2483,11 +2490,11 @@
       return;
     }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!window.isSecureContext) { say("jarvis", "The microphone needs a secure (https) connection. Typing works.", {err: true}); pauseWake(false); return; }
-    if (!SR) { say("jarvis", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); pauseWake(false); return; }
+    if (!window.isSecureContext) { say("quadrahelm", "The microphone needs a secure (https) connection. Typing works.", {err: true}); pauseWake(false); return; }
+    if (!SR) { say("quadrahelm", "This browser has no built-in speech recognition and ElevenLabs isn't configured on the server, so voice input isn't available here. Try Chrome or Edge, or type instead.", {err: true}); pauseWake(false); return; }
     recognition = new SR(); recognition.lang = "en-GB"; recognition.interimResults = true;
     let heardSomething = false, failed = false;
-    const note = say("jarvis", "Listening… speak now.", {busy: true});
+    const note = say("quadrahelm", "Listening… speak now.", {busy: true});
     const done = (text, err) => { Object.assign(note, {busy: false, text, err: !!err, at: Date.now()}); renderConvo(); };
     recognition.onresult = (e) => {
       const result = e.results[e.results.length - 1], words = result[0].transcript;
@@ -2519,20 +2526,20 @@
   // Hands-free: listen again after each spoken answer, until switched off or "stop".
   let conversation = false;
   const handsBox = $("hands");
-  function listenNow() { startListening().catch((err) => { listenState(false); say("jarvis", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); endConversation(); }); }
+  function listenNow() { startListening().catch((err) => { listenState(false); say("quadrahelm", "The microphone couldn't start: " + ((err && err.message) || err), {err: true}); endConversation(); }); }
   function endConversation(message) {
     if (!conversation) return;
     conversation = false; if (handsBox) handsBox.checked = false;
     if (listening()) stopListening();
-    if (message) say("jarvis", message);
+    if (message) say("quadrahelm", message);
   }
   if (handsBox) handsBox.addEventListener("change", () => {
     try { ensureAudio(); } catch (_) { /* no Web Audio */ }
     conversation = handsBox.checked;
-    if (conversation) { say("jarvis", "Hands-free on. After each answer I'll listen again. Say “stop” or switch it off to end."); if (!listening()) listenNow(); }
-    else { if (listening()) stopListening(); say("jarvis", "Hands-free off."); }
+    if (conversation) { say("quadrahelm", "Hands-free on. After each answer I'll listen again. Say “stop” or switch it off to end."); if (!listening()) listenNow(); }
+    else { if (listening()) stopListening(); say("quadrahelm", "Hands-free off."); }
   });
-  // One tap, one question. Pressing while JARVIS talks interrupts and listens.
+  // One tap, one question. Pressing while Quadrahelm talks interrupts and listens.
   function askByVoice() {
     try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
     if (listening()) { stopListening(); return; }
@@ -2550,18 +2557,18 @@
   function setWake(box) {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (box.checked) {
-      if (!SR) { box.checked = false; say("jarvis", "Wake word needs browser speech recognition, which this browser lacks."); return; }
-      if (!window.confirm("Allow Quadrahelm to listen continuously for the word “Quadrahelm” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; say("jarvis", "Wake word left off."); return; }
+      if (!SR) { box.checked = false; say("quadrahelm", "Wake word needs browser speech recognition, which this browser lacks."); return; }
+      if (!window.confirm("Allow Quadrahelm to listen continuously for the word “Quadrahelm” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; say("quadrahelm", "Wake word left off."); return; }
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
-        if (/^\s*(hey |ok )?(quadra ?helm|jarvis)\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?(quadra ?helm|jarvis)[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
+        if (/^\s*(hey |ok )?(quadra ?helm|quadrahelm)\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?(quadra ?helm|quadrahelm)[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
       };
       // Restart after the browser's own timeout, but never while the mic or
-      // JARVIS's voice has the floor: one listener at a time.
+      // Quadrahelm's voice has the floor: one listener at a time.
       wake.onend = () => { if (wake && !wakePaused && !listening() && !speaking) try { wake.start(); } catch (_) { /* restarting */ } };
-      wake.start(); say("jarvis", "Listening for my name. Switch Wake word off in Settings to stop.");
-    } else if (wake) { const w = wake; wake = null; w.stop(); say("jarvis", "Wake word off. I've stopped listening for my name."); }
+      wake.start(); say("quadrahelm", "Listening for my name. Switch Wake word off in Settings to stop.");
+    } else if (wake) { const w = wake; wake = null; w.stop(); say("quadrahelm", "Wake word off. I've stopped listening for my name."); }
   }
 
   // ------------------------------------------------------------------ orb
@@ -2620,21 +2627,21 @@
   });
 
   // ------------------------------------------------------------------ boot
-  const map = new window.JarvisMap($("map"), {
+  const map = new window.QuadrahelmMap($("map"), {
     onSelect: (n) => {
       if (replay) return;
       if (n.kind === "task") { const t = state.tasks.find((x) => x.id === n.id); if (t) go(taskHref(t)); }
       else if (n.kind === "agent") go(agentHref(peerOf(n.id)));
       else if (n.kind === "pr") go(link("prs", {f: "all", q: "#" + n.id.split("#")[1]}));
-      else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); }
+      else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("quadrahelm.project", project); renderChrome(); mount(); }
     },
     onDropTask: (task, agent) => {
       const n = (String(task.id).match(/#(\d+)$/) || [])[1];
       if (n) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
     },
   });
-  window.addEventListener("error", (e) => say("jarvis", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));
-  window.addEventListener("unhandledrejection", (e) => say("jarvis", "Something in this page failed: " + ((e.reason && e.reason.message) || e.reason || "unknown error") + ".", {err: true}));
+  window.addEventListener("error", (e) => say("quadrahelm", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));
+  window.addEventListener("unhandledrejection", (e) => say("quadrahelm", "Something in this page failed: " + ((e.reason && e.reason.message) || e.reason || "unknown error") + ".", {err: true}));
   orb();
   mount();
   setTimeout(() => showTour(false), 600);
@@ -2647,8 +2654,8 @@
     setInterval(refresh, 30000);
     const n = state ? tasks().filter(needsYou).length : 0;
     const w = state ? agents().filter((a) => a.availability === "working").length : 0;
-    say("jarvis", state ? `Good to see you. ${w ? plural(w, "agent") + (w === 1 ? " is" : " are") + " working" : "No agent is mid-stage"}, and ${n ? plural(n, "item") + (n === 1 ? " needs" : " need") : "nothing needs"} you. Ask me anything, or say “brief me”.` : "I can't reach the workforce data yet; I'll keep trying.");
+    say("quadrahelm", state ? `Good to see you. ${w ? plural(w, "agent") + (w === 1 ? " is" : " are") + " working" : "No agent is mid-stage"}, and ${n ? plural(n, "item") + (n === 1 ? " needs" : " need") : "nothing needs"} you. Ask me anything, or say “brief me”.` : "I can't reach the workforce data yet; I'll keep trying.");
     const today = new Date().toISOString().slice(0, 10);
-    if (prefs.dailyBrief && localStorage.getItem("jarvis.briefedOn") !== today) { localStorage.setItem("jarvis.briefedOn", today); setTimeout(() => ask("brief me"), 1500); }
+    if (prefs.dailyBrief && localStorage.getItem("quadrahelm.briefedOn") !== today) { localStorage.setItem("quadrahelm.briefedOn", today); setTimeout(() => ask("brief me"), 1500); }
   })();
 })();

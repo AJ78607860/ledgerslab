@@ -24,7 +24,7 @@ def test_two_vendors_blocked_by_the_same_test_is_impossible():
     other_stage = [{**f, "stage": "review:1"} for f in two]
     assert impossible(other_stage) is None
     different = one + [{"stage": "ready", "vendor": "openai",
-                        "reason": "blocked by protected test tests/test_jarvis.py"}]
+                        "reason": "blocked by protected test tests/test_quadrahelm.py"}]
     assert impossible(different) is None                             # not the same test
 
 

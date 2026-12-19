@@ -467,9 +467,9 @@ def test_refused_actions_are_recorded_by_fixed_reason(remote):  # noqa: F811
         ws.remove()
 
 
-def test_reply_and_refusal_reasons_are_signed_and_shown_by_jarvis(remote):  # noqa: F811
+def test_reply_and_refusal_reasons_are_signed_and_shown_by_quadrahelm(remote):  # noqa: F811
     from runtime.handover import Journal
-    from runtime.jarvis import decode_journal
+    from runtime.quadrahelm import decode_journal
     from runtime.live_pilot import reply_fields
     events = [{"invalid_reasons": {"empty": 2, "truncated": 1, "made_up": 5},
                "refused_reasons": {"safeguard": 1}, "free_retries": 3},
@@ -491,7 +491,7 @@ def test_reply_and_refusal_reasons_are_signed_and_shown_by_jarvis(remote):  # no
     # The page renders them (labels for every code the runtime can emit).
     from pathlib import Path
     from runtime.agent import INVALID_KINDS, REFUSAL_KINDS
-    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    script = Path("runtime/tower_assets/quadrahelm.js").read_text()
     assert "function replyNote" in script and 'case "stage.failed"' in script
     for code in (*INVALID_KINDS, *REFUSAL_KINDS):
         assert f"{code}:" in script, code
@@ -503,7 +503,7 @@ def test_a_budget_refusal_is_costed_signed_and_paused_and_resumes_at_the_same_st
         remote, monkeypatch):  # noqa: F811
     from runtime.__main__ import pause_advice, pause_class
     from runtime.budget import BudgetRefused
-    from runtime.jarvis import decode_journal
+    from runtime.quadrahelm import decode_journal
     from runtime.live_pilot import failure_summary
     api, gh = _staging(remote)
     store = Store()
@@ -592,7 +592,7 @@ def test_a_safeguard_refusal_says_where_the_agent_may_write(tmp_path):
         ws._path("tests/test_cohorts.py", write=True)
 
 
-# -- a hand-picked agent (JARVIS live map) never overrides failover ----------------------
+# -- a hand-picked agent (Quadrahelm live map) never overrides failover ----------------------
 
 def test_an_agent_label_picks_the_first_builder_but_never_undoes_a_failover(remote, monkeypatch):  # noqa: F811
     api, gh = _staging(remote)

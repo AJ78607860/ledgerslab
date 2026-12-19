@@ -3,7 +3,7 @@
 A project is a repository a customer authorised when installing the Ledger's
 Lab GitHub App (``tenancy``). Its settings say how the agents work there: the
 branch they open pull requests against, a weekly budget, and whether the
-project is enabled or paused. Only the operator changes them, from JARVIS;
+project is enabled or paused. Only the operator changes them, from Quadrahelm;
 the runtime never creates or edits a project by itself.
 
 Settings live in the tenant's own directory, so two customers never share a

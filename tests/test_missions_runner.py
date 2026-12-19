@@ -1,4 +1,4 @@
-"""Running approved JARVIS missions on connected repositories (#107 step 2).
+"""Running approved Quadrahelm missions on connected repositories (#107 step 2).
 
 Synthetic accounts and repositories only. No network: GitHub is a fake.
 """
@@ -11,9 +11,9 @@ from runtime import mission_run as run
 from runtime.budget import BudgetPolicy
 from runtime.github_app import AppAuthError
 from runtime.handover import task_digest
-from runtime.jarvis_missions import SENT_NOTE, MissionsError, report
+from runtime.quadrahelm_missions import SENT_NOTE, MissionsError, report
 from tests.test_projects_and_start import missions as make
-from tests.test_jarvis import server  # noqa: F401  (fixture)
+from tests.test_quadrahelm import server  # noqa: F401  (fixture)
 
 KEY = b"k" * 40
 ADMIN = 42
@@ -324,7 +324,7 @@ def test_stop_sends_a_stop_record(tmp_path):
 
 # ---- spend, steps, lessons, suggest, remove (approved screens, 17 Dec 2026) ----
 
-from runtime.jarvis_missions import steps_for  # noqa: E402
+from runtime.quadrahelm_missions import steps_for  # noqa: E402
 
 
 def test_steps_and_now_line_follow_the_runner_and_the_repository():
@@ -399,8 +399,8 @@ def test_suggest_needs_the_switch_and_remove_stops_missions(tmp_path):
 
 
 def test_new_project_routes_are_operator_only(server):
-    from tests.test_jarvis import _call
+    from tests.test_quadrahelm import _call
     base, cookie = server
     anon = {"Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
-    for path in ("/api/jarvis/projects/suggest", "/api/jarvis/projects/remove"):
+    for path in ("/api/quadrahelm/projects/suggest", "/api/quadrahelm/projects/remove"):
         assert _call(base, path, "POST", b'{}', anon)[0] == 401

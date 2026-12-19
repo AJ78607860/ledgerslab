@@ -696,7 +696,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_missions(args) -> int:
-    """JARVIS missions on connected repositories (``mission_run``).
+    """Quadrahelm missions on connected repositories (``mission_run``).
     ``--discover`` lists approved tasks (free); ``--mission M --issue N``
     advances one of them (paid, writes; never merges)."""
     import fcntl
@@ -869,7 +869,7 @@ def cmd_tower(args) -> int:
     except ValueError as exc:
         _emit({"error": str(exc)})
         return 2
-    from .jarvis import PublicReader
+    from .quadrahelm import PublicReader
     reader_kind = "token" if token else "anonymous (public repositories only, rate-limited)"
     reader = InstallationClient(token, {}, urllib_transport) if token else PublicReader()
     pilot_run = os.environ.get("LEDGERSLAB_PILOT_RUN", "")
@@ -904,8 +904,8 @@ def cmd_tower(args) -> int:
         tower = Tower(args.state, projects, reader, required_checks=checks, focus_issues=focus,
                       budget_policy=policy, historical_usage=history,
                       refresh_seconds=45 if token else 90)
-        jarvis, voice = _jarvis(args.state, tower, reader, reader_kind, centre, bool(token))
-        serve_tower(tower, host, port, centre, hosting, public_host, jarvis, voice)
+        quadrahelm, voice = _quadrahelm(args.state, tower, reader, reader_kind, centre, bool(token))
+        serve_tower(tower, host, port, centre, hosting, public_host, quadrahelm, voice)
     except KeyboardInterrupt:
         pass
     except ValueError as exc:
@@ -929,46 +929,46 @@ def _public_hosts():
     return ",".join(names) or None
 
 
-def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
-    """JARVIS over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
+def _quadrahelm(state_path, tower, reader, reader_kind, centre, has_token):
+    """Quadrahelm over the Tower. Writes need LEDGERSLAB_QUADRAHELM_TOKEN (or the
     control publish token): a fine-grained token with Issues read and write
     on Ledger's Lab only. Voice needs ELEVENLABS_API_KEY. All optional."""
-    if os.environ.get("JARVIS", "on").lower() in ("off", "0", "false"):
+    if os.environ.get("QUADRAHELM", "on").lower() in ("off", "0", "false"):
         return None, None
-    from .jarvis import EventLog, IssueWriter, Jarvis, configured_models, default_event_path
-    from .jarvis_commands import Assistant
-    from .jarvis_voice import Voice
+    from .quadrahelm import EventLog, IssueWriter, Quadrahelm, configured_models, default_event_path
+    from .quadrahelm_commands import Assistant
+    from .quadrahelm_voice import Voice
     from .providers import urllib_transport
     writer = None
-    write_token = (os.environ.get("LEDGERSLAB_JARVIS_TOKEN")
+    write_token = (os.environ.get("LEDGERSLAB_QUADRAHELM_TOKEN")
                    or os.environ.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN") or "")
     repository = tower.projects.get("Ledger’s Lab")
     if write_token and repository:
         writer = IssueWriter(write_token, repository, urllib_transport)
     key = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode() or None
-    jarvis = Jarvis(tower, EventLog(default_event_path(state_path)), reader=reader, writer=writer,
+    quadrahelm = Quadrahelm(tower, EventLog(default_event_path(state_path)), reader=reader, writer=writer,
                     centre=centre, handover_key=key if key and len(key) >= 32 else None,
                     configured_models=configured_models(), reader_kind=reader_kind,
                     poll_seconds=20 if has_token else 75,
                     assistant=Assistant.from_env(urllib_transport, _assistant_budget(state_path)),
                     bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
-    from .jarvis_missions import from_env as missions_from_env
+    from .quadrahelm_missions import from_env as missions_from_env
     try:
-        jarvis.missions = missions_from_env(jarvis.events)
-        if jarvis.missions is not None:
-            jarvis.missions.ledger = state_path      # runs pushed by the mission runner
-    except Exception as exc:  # missions are optional; JARVIS still runs
+        quadrahelm.missions = missions_from_env(quadrahelm.events)
+        if quadrahelm.missions is not None:
+            quadrahelm.missions.ledger = state_path      # runs pushed by the mission runner
+    except Exception as exc:  # missions are optional; Quadrahelm still runs
         _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
-    jarvis.start()
-    return jarvis, Voice(urllib_transport)
+    quadrahelm.start()
+    return quadrahelm, Voice(urllib_transport)
 
 
 def _assistant_budget(state_path):
-    """The shared spend controls for JARVIS's optional language model: the
+    """The shared spend controls for Quadrahelm's optional language model: the
     Tower's ledger plus the configured control gate (kill switches, model
     registry, budgets). None, and so no assistant, if they cannot be opened."""
-    if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
-            and (os.environ.get("JARVIS_MODEL") or "").strip()):
+    if not ((os.environ.get("QUADRAHELM_OPENROUTER_KEY") or "").strip()
+            and (os.environ.get("QUADRAHELM_MODEL") or "").strip()):
         return None
     from .store import Store
     try:
@@ -1269,6 +1269,8 @@ def cmd_mission(args) -> int:
 
 
 def main(argv=None) -> int:
+    from .quadrahelm import adopt_legacy_env
+    adopt_legacy_env(os.environ)  # settings named before the JARVIS -> Quadrahelm rename
     _setup_logging()
     ap = argparse.ArgumentParser(prog="python -m runtime")
     ap.add_argument("--state", default=os.environ.get("LEDGERSLAB_STATE", "ledgerslab.db"))
@@ -1360,7 +1362,7 @@ def main(argv=None) -> int:
     s.add_argument("--issues", default="", help="comma-separated issue numbers")
     s.add_argument("--recent", type=int, default=30, help="the newest N agent tasks (1-200)")
     s.set_defaults(fn=cmd_economics)
-    s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
+    s = sub.add_parser("missions", help="Quadrahelm missions on connected repositories")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
     g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")

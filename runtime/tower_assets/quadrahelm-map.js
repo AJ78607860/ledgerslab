@@ -1,5 +1,5 @@
 "use strict";
-// JARVIS live intelligence map: a small force-directed graph in SVG with
+// Quadrahelm live intelligence map: a small force-directed graph in SVG with
 // zoom, pan, draggable nodes, collapsible project groups and event-driven
 // animations. It draws only what it is given; it never invents activity.
 (() => {
@@ -13,7 +13,7 @@
   }
   const RADIUS = {project: 26, agent: 20, task: 13, pr: 8};
 
-  class JarvisMap {
+  class QuadrahelmMap {
     constructor(container, {onSelect, onDropTask} = {}) {
       this.container = container;
       this.onSelect = onSelect || (() => {});
@@ -342,5 +342,5 @@
       requestAnimationFrame(tick);
     }
   }
-  window.JarvisMap = JarvisMap;
+  window.QuadrahelmMap = QuadrahelmMap;
 })();

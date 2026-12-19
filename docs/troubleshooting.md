@@ -1,6 +1,6 @@
 # Troubleshooting stopped tasks
 
-Start with the signed journal on the issue or the task journal and event feed in JARVIS. The `passed`, `rejected` and `failed` records report counts of unreadable replies (`unreadable`), refused actions (`refused`) and free retries, not the raw replies. A count explains what happened during an attempt; it does not by itself mean the task paused.
+Start with the signed journal on the issue or the task journal and event feed in Quadrahelm. The `passed`, `rejected` and `failed` records report counts of unreadable replies (`unreadable`), refused actions (`refused`) and free retries, not the raw replies. A count explains what happened during an attempt; it does not by itself mean the task paused.
 
 ## Unreadable replies
 

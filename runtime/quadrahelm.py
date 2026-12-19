@@ -1,12 +1,12 @@
-"""JARVIS: the conversational command centre over the Control Tower.
+"""Quadrahelm: the conversational command centre over the Control Tower.
 
-JARVIS adds three things to the existing Control Tower, and reuses everything
+Quadrahelm adds three things to the existing Control Tower, and reuses everything
 else (GitHub snapshot, runtime ledger, administrator controls):
 
 * **Live workforce telemetry.** Every stage the runtime runs is recorded on
   its issue as a signed ``ll-pilot-v1`` journal comment (start, passed,
   rejected, released) naming the peer, vendor, stage, head and test outcome.
-  JARVIS reads those records, the GitHub Actions jobs that execute them and
+  Quadrahelm reads those records, the GitHub Actions jobs that execute them and
   the Tower snapshot, and turns them into a world model (projects, tasks,
   agents, pull requests and the edges between them) plus an append-only event
   history. Nothing is invented: an agent exists because a journal record or a
@@ -42,7 +42,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
-log = logging.getLogger("ledgerslab.jarvis")
+# Quadrahelm was called JARVIS until 19 December 2026. Hosts configured before
+# the rename (production on Render) still have JARVIS-named settings, so each is
+# adopted under its new name unless that is already set. Nothing is removed.
+LEGACY_PREFIXES = (("LEDGERSLAB_JARVIS_", "LEDGERSLAB_QUADRAHELM_"), ("JARVIS_", "QUADRAHELM_"))
+
+
+def adopt_legacy_env(env) -> list[str]:
+    """Copy JARVIS-named settings to their Quadrahelm names; return those adopted."""
+    adopted = []
+    for key in list(env):
+        if key == "JARVIS":
+            new = "QUADRAHELM"
+        else:
+            new = next((n + key[len(o):] for o, n in LEGACY_PREFIXES if key.startswith(o)), None)
+        if new and new not in env:
+            env[new] = env[key]
+            adopted.append(new)
+    return sorted(adopted)
+
+log = logging.getLogger("ledgerslab.quadrahelm")
 
 API = "https://api.github.com"
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
@@ -57,12 +76,12 @@ TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
-# Operator's choice of agent (JARVIS live map): an order preference the
+# Operator's choice of agent (Quadrahelm live map): an order preference the
 # runtime applies only where the independence rules allow (live_pilot).
 AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai")}
 WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
-# Labels JARVIS may only take off: removing needs-human is the administrator
-# letting a paused task continue. JARVIS never applies it.
+# Labels Quadrahelm may only take off: removing needs-human is the administrator
+# letting a paused task continue. Quadrahelm never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
 DISMISSED_KEY = "proposals.dismissed"
 PROPOSAL_KIND = re.compile(r"[a-z][a-z-]{0,39}")
@@ -117,7 +136,7 @@ class PublicReader:
             if (self.remaining is not None and self.remaining <= self.reserve
                     and (self.reset_at or 0) > self.clock() and cached is None):
                 raise LookupError("anonymous GitHub rate limit reserve reached")
-            headers = {"Accept": "application/vnd.github+json", "User-Agent": "ledgerslab-jarvis",
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "ledgerslab-quadrahelm",
                        "X-GitHub-Api-Version": "2022-11-28"}
             if cached:
                 headers["If-None-Match"] = cached[0]
@@ -143,7 +162,7 @@ class PublicReader:
 
 
 class IssueWriter:
-    """The only writes JARVIS can make on GitHub: create a task issue, add or
+    """The only writes Quadrahelm can make on GitHub: create a task issue, add or
     remove one of a few workflow labels, and comment. One repository only.
     Anything else is refused before a request is sent."""
 
@@ -172,7 +191,7 @@ class IssueWriter:
             if not set(names) <= allowed_labels:
                 raise PermissionError("Quadrahelm may only change workflow labels")
         headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
-                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
+                   "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-quadrahelm"}
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -302,12 +321,12 @@ def task_phase(records):
 
 class EventLog:
     SCHEMA = """
-    CREATE TABLE IF NOT EXISTS jarvis_events (
+    CREATE TABLE IF NOT EXISTS quadrahelm_events (
       seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, ts REAL NOT NULL,
       observed REAL NOT NULL, kind TEXT NOT NULL, project TEXT, task INTEGER, agent TEXT,
       data TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS jarvis_events_ts ON jarvis_events(ts);
-    CREATE TABLE IF NOT EXISTS jarvis_memory (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS quadrahelm_events_ts ON quadrahelm_events(ts);
+    CREATE TABLE IF NOT EXISTS quadrahelm_memory (k TEXT PRIMARY KEY, v TEXT NOT NULL);
     """
 
     def __init__(self, path=":memory:", clock=time.time):
@@ -321,7 +340,7 @@ class EventLog:
     def add(self, event_id, ts, kind, data, project=None, task=None, agent=None):
         with self._lock:
             cur = self.db.execute(
-                "INSERT OR IGNORE INTO jarvis_events(id,ts,observed,kind,project,task,agent,data)"
+                "INSERT OR IGNORE INTO quadrahelm_events(id,ts,observed,kind,project,task,agent,data)"
                 " VALUES (?,?,?,?,?,?,?,?)",
                 (event_id, ts or self.clock(), self.clock(), kind, project, task, agent,
                  json.dumps(data, ensure_ascii=False)))
@@ -333,29 +352,29 @@ class EventLog:
 
     def after(self, seq=0, limit=500):
         with self._lock:
-            rows = self.db.execute("SELECT * FROM jarvis_events WHERE seq>? ORDER BY seq LIMIT ?",
+            rows = self.db.execute("SELECT * FROM quadrahelm_events WHERE seq>? ORDER BY seq LIMIT ?",
                                    (int(seq), int(limit))).fetchall()
         return [self._row(r) for r in rows]
 
     def window(self, since=0, until=None, limit=2000):
         with self._lock:
             rows = self.db.execute(
-                "SELECT * FROM jarvis_events WHERE ts>=? AND ts<=? ORDER BY ts, seq LIMIT ?",
+                "SELECT * FROM quadrahelm_events WHERE ts>=? AND ts<=? ORDER BY ts, seq LIMIT ?",
                 (since, until if until is not None else 1e12, int(limit))).fetchall()
         return [self._row(r) for r in rows]
 
     def last_seq(self):
         with self._lock:
-            return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM jarvis_events").fetchone()[0]
+            return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM quadrahelm_events").fetchone()[0]
 
     def get(self, k, default=None):
         with self._lock:
-            row = self.db.execute("SELECT v FROM jarvis_memory WHERE k=?", (k,)).fetchone()
+            row = self.db.execute("SELECT v FROM quadrahelm_memory WHERE k=?", (k,)).fetchone()
         return json.loads(row[0]) if row else default
 
     def put(self, k, v):
         with self._lock:
-            self.db.execute("INSERT OR REPLACE INTO jarvis_memory(k,v) VALUES (?,?)", (k, json.dumps(v)))
+            self.db.execute("INSERT OR REPLACE INTO quadrahelm_memory(k,v) VALUES (?,?)", (k, json.dumps(v)))
 
     @staticmethod
     def _row(r):
@@ -386,7 +405,7 @@ def failure_kinds(reason) -> list:
     return found or ["other"]
 
 
-class Jarvis:
+class Quadrahelm:
     def __init__(self, tower, events: EventLog, *, reader=None, writer: IssueWriter | None = None,
                  centre=None, handover_key: bytes | None = None, configured_models=(),
                  clock=time.time, poll_seconds=20, journal_limit=25, assistant=None,
@@ -397,7 +416,7 @@ class Jarvis:
         self.assistant = assistant
         self.reader_kind = reader_kind
         self.bot = bot_login
-        self.missions = None  # jarvis_missions.Missions, set by the host when available
+        self.missions = None  # quadrahelm_missions.Missions, set by the host when available
         self._pending_lock = threading.Lock()
         self.configured = {}
         for model in configured_models:
@@ -417,7 +436,7 @@ class Jarvis:
     # -- polling -------------------------------------------------------------
     def start(self):
         if self._thread is None:
-            self._thread = threading.Thread(target=self._loop, name="jarvis-poll", daemon=True)
+            self._thread = threading.Thread(target=self._loop, name="quadrahelm-poll", daemon=True)
             self._thread.start()
 
     def _loop(self):
@@ -426,7 +445,7 @@ class Jarvis:
                 self.poll()
             except Exception as exc:  # keep polling; surface the type only
                 self._last_error = type(exc).__name__
-                log.warning("jarvis poll failed: %s", type(exc).__name__)
+                log.warning("quadrahelm poll failed: %s", type(exc).__name__)
             time.sleep(self.poll_seconds)
 
     def _repo_get(self, project, suffix):
@@ -963,11 +982,11 @@ class Jarvis:
                 why["controls"] = ("Not yet confirmed that the hosted runners have the current controls: "
                                    "nothing has been published since this host started.")
         if not self.writer:
-            why["writes"] = ("No GitHub writes on this host: needs LEDGERSLAB_JARVIS_TOKEN (or "
+            why["writes"] = ("No GitHub writes on this host: needs LEDGERSLAB_QUADRAHELM_TOKEN (or "
                              "LEDGERSLAB_CONTROL_PUBLISH_TOKEN) and the Ledger's Lab repository configured.")
         if not self.assistant:
             why["assistant"] = ("Only built-in commands: no language model is set up on this host "
-                                "(JARVIS_OPENROUTER_KEY and JARVIS_MODEL, with spend controls).")
+                                "(QUADRAHELM_OPENROUTER_KEY and QUADRAHELM_MODEL, with spend controls).")
         return why
 
     def capabilities(self):
@@ -1221,8 +1240,8 @@ def configured_models(env=os.environ):
 
 
 def default_event_path(state_path):
-    explicit = os.environ.get("LEDGERSLAB_JARVIS_DB")
+    explicit = os.environ.get("LEDGERSLAB_QUADRAHELM_DB")
     if explicit:
         return explicit
     base = Path(state_path)
-    return str(base.with_name(base.stem + "-jarvis.db")) if str(state_path) != ":memory:" else ":memory:"
+    return str(base.with_name(base.stem + "-quadrahelm.db")) if str(state_path) != ":memory:" else ":memory:"

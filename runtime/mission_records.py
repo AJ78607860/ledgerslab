@@ -1,6 +1,6 @@
-"""Signed mission records: how an approved JARVIS mission reaches the runner.
+"""Signed mission records: how an approved Quadrahelm mission reaches the runner.
 
-The operator presses Go in JARVIS (the Tower). The Tower posts one signed
+The operator presses Go in Quadrahelm (the Tower). The Tower posts one signed
 record to the locked missions issue in the Ledger's Lab repository. The runner
 (``.github/workflows/missions.yml``) reads only comments by trusted numeric
 user ids whose HMAC verifies with the administrator control key, the same

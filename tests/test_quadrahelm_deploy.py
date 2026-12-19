@@ -1,4 +1,4 @@
-"""Sending an agent to work from JARVIS (the live map, approved 18 Dec 2026).
+"""Sending an agent to work from Quadrahelm (the live map, approved 18 Dec 2026).
 
 The operator's choice is a label the runtime reads as an order preference;
 the independence rules still decide, so no model reviews its own work.
@@ -6,9 +6,9 @@ Synthetic data only.
 """
 import pytest
 
-from runtime.jarvis import WRITE_LABELS, IssueWriter
+from runtime.quadrahelm import WRITE_LABELS, IssueWriter
 from runtime.live_pilot import preferred_vendor
-from tests.test_jarvis import REPO, Writer, make_jarvis, respond
+from tests.test_quadrahelm import REPO, Writer, make_quadrahelm, respond
 
 
 def test_preference_labels_are_read_per_stage():
@@ -22,7 +22,7 @@ def test_preference_labels_are_read_per_stage():
 
 def test_send_an_agent_asks_first_and_writes_one_allowed_label(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "send GPT to #34", can_write=True)
     assert r["proposal"] and writer.calls == []                  # nothing happens before confirmation
@@ -37,17 +37,17 @@ def test_send_an_agent_asks_first_and_writes_one_allowed_label(tmp_path):
 
 def test_a_builder_cannot_be_chosen_once_a_task_is_built(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "send Gemini to #34 to build", can_write=True)
     assert r["proposal"] is None and "already been built" in r["reply"] and writer.calls == []
 
 
 def test_send_needs_a_task_and_writes(tmp_path):
-    j, _ = make_jarvis(tmp_path, writer=None)
+    j, _ = make_quadrahelm(tmp_path, writer=None)
     j.poll()
     assert respond(j, "send Claude to #34", can_write=True)["proposal"] is None
-    j2, _ = make_jarvis(tmp_path, writer=Writer())
+    j2, _ = make_quadrahelm(tmp_path, writer=Writer())
     j2.poll()
     assert "Which task" in respond(j2, "send Claude", can_write=True)["reply"]
 
@@ -61,7 +61,7 @@ def test_writer_allows_only_known_agent_labels():
 
 def test_send_reads_the_role_anywhere_and_comes_before_task_controls(tmp_path):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     r = respond(j, "Send Grok to review #34", can_write=True)          # role before the number
     j.execute(r["proposal"]["token"])
@@ -76,7 +76,7 @@ def test_send_reads_the_role_anywhere_and_comes_before_task_controls(tmp_path):
                                   "remove Grok from #34"])
 def test_taking_an_agent_away_is_never_read_as_sending_it(tmp_path, text):
     writer = Writer()
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     j.poll()
     respond(j, "open #34", can_write=True)
     r = respond(j, text, can_write=True)
@@ -86,7 +86,7 @@ def test_taking_an_agent_away_is_never_read_as_sending_it(tmp_path, text):
 def test_execute_removes_only_agent_labels_and_adds_before_removing(tmp_path):
     writer = Writer()
     writer.labels |= {"reviewer:openai", "reviewer:meta"}
-    j, _ = make_jarvis(tmp_path, writer=writer)
+    j, _ = make_quadrahelm(tmp_path, writer=writer)
     # A forged pending action cannot widen what is removed.
     token = j.propose({"kind": "add_label", "label": "reviewer:xai", "number": 34, "project": "Ledger’s Lab",
                        "replace": ["agent-task", "ready", "reviewer:meta", "reviewer:openai"]}, "test")["token"]
@@ -97,7 +97,7 @@ def test_execute_removes_only_agent_labels_and_adds_before_removing(tmp_path):
 
 def test_a_new_choice_replaces_the_earlier_label_for_that_role(tmp_path):
     writer = Writer()
-    j, reader = make_jarvis(tmp_path, writer=writer)
+    j, reader = make_quadrahelm(tmp_path, writer=writer)
     reader.issue["labels"] += [{"name": "reviewer:openai"}, {"name": "reviewer:meta"}]
     writer.labels |= {"reviewer:openai", "reviewer:meta"}
     j.poll()
@@ -113,7 +113,7 @@ def test_a_new_choice_replaces_the_earlier_label_for_that_role(tmp_path):
                                   "deploy grok to #34 to review and remove the dead code",
                                   "send gpt to review #34 and stop worrying"])
 def test_later_words_do_not_cancel_a_send(tmp_path, text):
-    j, _ = make_jarvis(tmp_path, writer=Writer())
+    j, _ = make_quadrahelm(tmp_path, writer=Writer())
     j.poll()
     r = respond(j, text, can_write=True)
     assert r["proposal"] and "reviewer:" in r["reply"], r["reply"]
@@ -121,7 +121,7 @@ def test_later_words_do_not_cancel_a_send(tmp_path, text):
 
 def test_a_builder_can_be_chosen_for_a_task_not_yet_started(tmp_path):
     writer = Writer()
-    j, reader = make_jarvis(tmp_path, writer=writer)
+    j, reader = make_quadrahelm(tmp_path, writer=writer)
     reader.journal = []                      # no stage has run
     real_get = reader.get
     reader.get = lambda path: [] if "/pulls?" in path else real_get(path)
@@ -134,7 +134,7 @@ def test_a_builder_can_be_chosen_for_a_task_not_yet_started(tmp_path):
 
 def test_an_agent_is_never_sent_to_an_issue_that_is_not_agent_work(tmp_path):
     writer = Writer()
-    j, reader = make_jarvis(tmp_path, writer=writer)
+    j, reader = make_quadrahelm(tmp_path, writer=writer)
     reader.issue["labels"] = [x for x in reader.issue["labels"] if x["name"] != "agent-task"]
     j.poll()
     r = respond(j, "send Claude to #34", can_write=True)

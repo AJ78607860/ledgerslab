@@ -1,4 +1,4 @@
-"""Controls on JARVIS missions, from the independent QA review of PR #112.
+"""Controls on Quadrahelm missions, from the independent QA review of PR #112.
 
 Budget across runs, private records, stops that reach the runner, tasks the
 runner will accept, branch rules checked at Go. Synthetic data only.
@@ -12,7 +12,7 @@ from runtime import mission_records as mr
 from runtime import mission_run as run
 from runtime.caliber import issue_queue_blocked
 from runtime.handover import Journal, task_digest
-from runtime.jarvis_missions import MissionsError
+from runtime.quadrahelm_missions import MissionsError
 from tests.test_missions_runner import (KEY, MID, NOW, RULES, RULESET, App, Reader, approved,
                                         as_comment, config, issue, ready_tower, records_reader)
 

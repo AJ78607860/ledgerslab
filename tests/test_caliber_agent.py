@@ -495,8 +495,8 @@ FAILING_PROTECTED = "printf 'FAILED tests/test_hosting.py::test_overview - asser
 def test_protected_failures_names_only_files_agents_may_not_edit():
     from runtime.agent import protected_failures
     out = ("FAILED tests/test_hosting.py::test_a - x\nFAILED tests/test_overview.py::test_b\n"
-           "ERROR tests/test_jarvis.py\nFAILED tests/../etc/x.py::t\n")
-    assert protected_failures(out) == ["tests/test_hosting.py", "tests/test_jarvis.py"]
+           "ERROR tests/test_quadrahelm.py\nFAILED tests/../etc/x.py::t\n")
+    assert protected_failures(out) == ["tests/test_hosting.py", "tests/test_quadrahelm.py"]
     assert protected_failures("") == []
 
 

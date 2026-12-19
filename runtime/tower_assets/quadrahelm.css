@@ -1,5 +1,5 @@
-/* JARVIS command centre: light glass, blue → indigo → purple accents. */
-/* The approved typefaces, served by JARVIS itself (SIL Open Font Licence). */
+/* Quadrahelm command centre: light glass, blue → indigo → purple accents. */
+/* The approved typefaces, served by Quadrahelm itself (SIL Open Font Licence). */
 @font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
@@ -259,8 +259,8 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .convo.full { min-height: 0; flex: 1; padding: 6px 2px; }
 .msg { max-width: min(760px, 92%); padding: 8px 12px; border-radius: 14px; }
 .msg.you { align-self: flex-end; background: var(--grad); color: #fff; }
-.msg.jarvis { align-self: flex-start; background: rgba(92, 120, 246, .08); }
-.msg.jarvis > b { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; margin-right: 6px; letter-spacing: .12em; font-size: 11px; }
+.msg.quadrahelm { align-self: flex-start; background: rgba(92, 120, 246, .08); }
+.msg.quadrahelm > b { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; margin-right: 6px; letter-spacing: .12em; font-size: 11px; }
 .msg.err { background: var(--bad-bg); color: var(--bad); }
 .msg.busy span::after { content: " ●●●"; letter-spacing: 2px; animation: blink 1.2s infinite; color: var(--purple); }
 @keyframes blink { 50% { opacity: .2; } }
@@ -459,11 +459,11 @@ dl.facts dd { margin: 0; overflow-wrap: anywhere; }
 .ms-lessons { margin: 0 0 6px; padding-left: 18px; font-size: 13px; line-height: 1.5; }
 
 
-/* ==== 2026-12 redesign (approved canvas "JARVIS redesign", 18 Dec 2026) ==== */
+/* ==== 2026-12 redesign (approved canvas "Quadrahelm redesign", 18 Dec 2026) ==== */
 h1, h2, .brand strong { font-family: "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; }
 .mono, .num { font-family: "JetBrains Mono", ui-monospace, monospace; }
 .glass { background: linear-gradient(180deg, color-mix(in srgb, var(--indigo) 6%, transparent), transparent 38%), var(--glass); backdrop-filter: blur(14px); }
-/* live pulses: each streak is a real event; a merge leaves a ring (see pulse() in jarvis.js) */
+/* live pulses: each streak is a real event; a merge leaves a ring (see pulse() in quadrahelm.js) */
 .pulse { position: absolute; height: 1.5px; width: 130px; border-radius: 2px; opacity: .5; }
 .pulse.v { width: 1.5px; height: 130px; }
 .pulse-ring { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; opacity: .6; }
@@ -484,7 +484,7 @@ h1, h2, .brand strong { font-family: "Space Grotesk", Inter, sans-serif; letter-
 main { left: var(--nav); right: var(--panel); bottom: 0; padding: 4px var(--gap) var(--gap) 20px; }
 .title h1 { font-size: 22px; }
 
-/* the JARVIS panel: stays open on the right; replies never vanish */
+/* the Quadrahelm panel: stays open on the right; replies never vanish */
 .dock { position: fixed; left: auto; right: 12px; top: 12px; bottom: 12px; width: calc(var(--panel) - 24px); height: auto; flex-direction: column; align-items: stretch; gap: 12px; padding: 16px; border-radius: 18px; background: var(--glass); }
 .dock-head { display: flex; align-items: center; gap: 12px; }
 .dock-head .who { flex: 1; min-width: 0; }
@@ -560,7 +560,7 @@ body.panel-closed .panel-open { display: inline-flex; }
 .lest { position: fixed; z-index: 60; width: 230px; padding: 12px; border-radius: 12px; background: var(--glass-strong); border: 1px solid var(--line-strong); font-size: 12px; pointer-events: none; }
 .lest .f { display: flex; gap: 16px; margin: 6px 0; } .lest .f span { display: block; font: 600 15px "JetBrains Mono", monospace; }
 
-/* Phones: the JARVIS panel opens over the page. */
+/* Phones: the Quadrahelm panel opens over the page. */
 @media (max-width: 760px) { :root { --panel: 0px; } .dock { display: none; } .panel-open { display: inline-flex; } body.panel-shown .dock { display: flex; z-index: 50; width: min(380px, calc(100% - 24px)); } }
 @media (max-width: 760px) { .side-nav { inset: 0 auto 0 0; border-radius: 0; } main, .top { right: 0; } .lnode { width: 160px; } }
 @media (prefers-reduced-motion: reduce) { .lnode, .lagent .o::before, .pulse-ring b { animation: none !important; } .lagent { transition: none; } }
@@ -599,7 +599,7 @@ body.panel-closed .panel-open { display: inline-flex; }
 .panel header { gap: 10px; }
 
 /* Laptops: the approved layout is kept whole and scaled to fit (zoom set in
-   jarvis.js), instead of folding the menu and hiding the JARVIS panel. */
+   quadrahelm.js), instead of folding the menu and hiding the Quadrahelm panel. */
 @media (max-width: 1024px) { :root { --nav: 248px; }
   .brand span, .nav-head, .side-nav a[data-route] span { display: initial; }
   .side-nav { padding: 18px 14px; align-items: stretch; }
@@ -733,7 +733,7 @@ body.on-conversation:not(.panel-shown) .panel-open { display: none; }
 .send-btn:hover { filter: brightness(1.08); }
 .send-btn:disabled { opacity: .45; cursor: default; }
 .ask.composer .attach-chip { align-self: flex-start; }
-/* The JARVIS orb, as drawn: a glowing sphere (the canvas animates on top while it listens or speaks). */
+/* The Quadrahelm orb, as drawn: a glowing sphere (the canvas animates on top while it listens or speaks). */
 .dock-head .orb-btn { width: 52px; height: 52px; border-radius: 50%; position: relative;
   background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #D6E0FF 20%, #8C9FF2 58%, #4F62B8 100%);
   box-shadow: 0 0 0 1px var(--line-strong), 0 0 0 7px color-mix(in srgb, var(--indigo) 10%, transparent), 0 0 18px -2px rgba(130, 153, 255, .55); transition: box-shadow .2s, transform .2s; }
@@ -744,7 +744,7 @@ body.on-conversation:not(.panel-shown) .panel-open { display: none; }
 .ask.composer { flex-wrap: nowrap; box-sizing: border-box; width: 100%; min-width: 0; }
 .composer-row { min-width: 0; width: 100%; }
 .composer-row .hint { min-width: 0; }
-/* Talk to JARVIS: the orb itself, floating, with its name. */
+/* Talk to Quadrahelm: the orb itself, floating, with its name. */
 .panel-open { align-items: center; gap: 10px; padding: 6px 16px 6px 6px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--glass-strong); color: var(--ink); font: 600 14px Inter, sans-serif; box-shadow: 0 16px 36px -18px rgba(40, 44, 110, .55); cursor: pointer; backdrop-filter: blur(14px); }
 .panel-open:hover { transform: translateY(-1px); }
 .po-orb { width: 40px; height: 40px; border-radius: 50%; flex: none; background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #D6E0FF 20%, #8C9FF2 58%, #4F62B8 100%); box-shadow: 0 0 0 5px color-mix(in srgb, var(--indigo) 12%, transparent), 0 0 18px -2px rgba(130, 153, 255, .6); }

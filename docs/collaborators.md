@@ -87,7 +87,7 @@ How it runs:
 - **Watchdog:** `python -m runtime watchdog` sends Slack alerts outside GitHub on failing runs, stuck runs, an idle queue, decisions waiting, plus a daily all-clear. It is built but not yet switched on (needs a webhook, a read-only token and a host).
 
 ### Other parts
-- **Control Tower and JARVIS:** a read-only dashboard and conversational command centre, hosted on Render at `app.ledgerslab.ai`. Main files: `tower.py`, `overview.py`, `jarvis*.py`, `hosting.py`, `server.py`.
+- **Control Tower and Quadrahelm:** a read-only dashboard and conversational command centre, hosted on Render at `app.ledgerslab.ai`. Main files: `tower.py`, `overview.py`, `quadrahelm*.py`, `hosting.py`, `server.py`.
 - **Missions:** natural-language goals on connected repositories (`missions.py`, `mission_run.py`, `onboarding.py`, `tenancy.py`).
 - **Collective memory:** lessons validated by a person, given to builders (`memory.py`). Lessons are recorded in `docs/lessons/`.
 - **Scout and workforce:** a free sizing look at each task, and elastic team counts within the weekly budget (`scout.py`, `workforce.py`).

@@ -1041,14 +1041,14 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      # B1: anything that could shadow the standard library
                      "hmac.py", "json.py", "subprocess/__init__.py", "newpkg/x.py", "x.pth",
                      "docs/tool.py", "setup.cfg", "pyproject.toml", "sitecustomize.py",
-                     # B2: the JARVIS control plane and everything run in the admin session
-                     "runtime/jarvis.py", "runtime/jarvis_commands.py",
-                     "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
-                     "runtime/tower_assets/jarvis.js", "runtime/tower_assets/login.js",
-                     "runtime/tower_assets/admin.html", "runtime/tower_assets/jarvis.html",
+                     # B2: the Quadrahelm control plane and everything run in the admin session
+                     "runtime/quadrahelm.py", "runtime/quadrahelm_commands.py",
+                     "runtime/quadrahelm_missions.py", "runtime/quadrahelm_voice.py",
+                     "runtime/tower_assets/quadrahelm.js", "runtime/tower_assets/login.js",
+                     "runtime/tower_assets/admin.html", "runtime/tower_assets/quadrahelm.html",
                      "runtime/tower_assets/login.html", "runtime/tower_assets/admin.js",
-                     "runtime/tower_assets/jarvis-mark.svg",
-                     "tests/test_jarvis.py", ".env", "docs/.hidden.md",
+                     "runtime/tower_assets/quadrahelm-mark.svg",
+                     "tests/test_quadrahelm.py", ".env", "docs/.hidden.md",
                      "CLAUDE.md", "CONTRIBUTING.md"):
             with pytest.raises(WorkspaceError, match="safeguard"):
                 ws._path(path, write=True)
@@ -1147,7 +1147,7 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
         todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
-    # The Tower and JARVIS servers and everything served to the admin session:
+    # The Tower and Quadrahelm servers and everything served to the admin session:
     # of the runtime, only the overview API, the /tower page and its script, and
     # static styles and images are agent-writable, and the paid runtime never
     # imports the overview API.
@@ -1214,12 +1214,12 @@ def test_the_scout_pauses_a_task_that_needs_protected_files_before_any_spend(
         remote, monkeypatch):  # noqa: F811
     api = FakeRepoAPI(remote, checks=CI_GREEN)
     issue(api)["user"]["login"] = "maintainer"
-    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py` to add a command."
+    api.issues[7]["body"] = "Change the handler in `runtime/quadrahelm_commands.py` to add a command."
     store, roles = Store(), []
     providers = team(Budget(store, None, enabled=True, env={}))
     for provider in providers:
         provider.transport = Model(provider.vendor, True, roles)
-    with pytest.raises(AppAuthError, match="scout: .*runtime/jarvis_commands.py"):
+    with pytest.raises(AppAuthError, match="scout: .*runtime/quadrahelm_commands.py"):
         advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
                       task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                       allow_local=True, clone_url=str(remote), autonomous=True,
@@ -1231,11 +1231,11 @@ def test_the_scout_pauses_a_task_that_needs_protected_files_before_any_spend(
 
 def test_the_scout_lets_ordinary_tasks_through_and_can_be_skipped():
     from runtime.scout import scout
-    ok = scout("Update `docs/notes.md`. Do not change `runtime/jarvis.py`.")
+    ok = scout("Update `docs/notes.md`. Do not change `runtime/quadrahelm.py`.")
     assert ok["ok"] and ok["files"] == ["docs/notes.md"] and ok["size"] == "small"
-    blocked = scout("Edit `runtime/jarvis.py` and `tests/test_jarvis.py`.")
-    assert blocked["blocked_by"] == ["runtime/jarvis.py", "tests/test_jarvis.py"]
-    assert scout("Edit `runtime/jarvis.py`.", ["scout:skip"])["ok"]
+    blocked = scout("Edit `runtime/quadrahelm.py` and `tests/test_quadrahelm.py`.")
+    assert blocked["blocked_by"] == ["runtime/quadrahelm.py", "tests/test_quadrahelm.py"]
+    assert scout("Edit `runtime/quadrahelm.py`.", ["scout:skip"])["ok"]
     assert scout("Edit `tower.js` only.")["ok"]                     # bare names are not judged
     assert scout("Update `AGENTS.md` with the rule.")["blocked_by"] == ["AGENTS.md"]   # except governance files
     big = "\n".join(f"- check {i} in `docs/f{i}.md`" for i in range(12))
@@ -1246,12 +1246,12 @@ def test_the_scout_lets_ordinary_tasks_through_and_can_be_skipped():
 def test_the_scout_ignores_files_that_are_only_read_or_excluded():
     from runtime.scout import scout
     # QA probes on #126: a path that is read, checked or excluded is not "to change".
-    assert scout("Read `runtime/jarvis.py` for the pattern, then add a page in `docs/a.md`.")["ok"]
-    assert scout("- `tests/test_jarvis.py` still passes")["ok"]
-    assert scout("Edit `docs/x.md` (not `runtime/jarvis.py`).")["ok"]
-    assert scout("Edit `./runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    assert scout("Read `runtime/quadrahelm.py` for the pattern, then add a page in `docs/a.md`.")["ok"]
+    assert scout("- `tests/test_quadrahelm.py` still passes")["ok"]
+    assert scout("Edit `docs/x.md` (not `runtime/quadrahelm.py`).")["ok"]
+    assert scout("Edit `./runtime/quadrahelm.py`.")["blocked_by"] == ["runtime/quadrahelm.py"]
     # QA re-review on #126: lists of paths and bare root files are judged too.
-    assert scout("Change `docs/a.md`, `runtime/jarvis.py`.")["blocked_by"] == ["runtime/jarvis.py"]
+    assert scout("Change `docs/a.md`, `runtime/quadrahelm.py`.")["blocked_by"] == ["runtime/quadrahelm.py"]
     assert scout("Edit `Dockerfile`.")["blocked_by"] == ["Dockerfile"]
     assert scout("Edit `README.md`.")["ok"]                          # writable root file
 
@@ -1261,7 +1261,7 @@ def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
     from runtime.__main__ import pause_advice, pause_class
     api = FakeRepoAPI(remote, checks=CI_GREEN)
     issue(api)["user"]["login"] = "maintainer"
-    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py`."
+    api.issues[7]["body"] = "Change the handler in `runtime/quadrahelm_commands.py`."
     # Someone else quoting the marker does not stop the scout from answering.
     from runtime.scout import marker
     api.comments.setdefault(7, []).append({"id": 1, "body": marker(api.issues[7]["body"]),
@@ -1280,7 +1280,7 @@ def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
     first = run(); run()                                        # resumed without rewording
     mine = [c for c in api.comments[7] if "ll-scout" in c["body"] and c["user"]["login"] == LOGIN]
     assert len(mine) == 1 and roles == []
-    api.issues[7]["body"] = "Change the handler in `runtime/jarvis_commands.py` and its docs."
+    api.issues[7]["body"] = "Change the handler in `runtime/quadrahelm_commands.py` and its docs."
     run()                                                       # reworded: a fresh verdict
     mine = [c for c in api.comments[7] if "ll-scout" in c["body"] and c["user"]["login"] == LOGIN]
     assert len(mine) == 2 and roles == []
@@ -1289,18 +1289,18 @@ def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
 
 
 @pytest.mark.parametrize("text,blocked", [
-    ("Read `runtime/jarvis.py`, add a page in `docs/a.md`.", []),
+    ("Read `runtime/quadrahelm.py`, add a page in `docs/a.md`.", []),
     ("Add a page in `docs/a.md`, following the layout of `runtime/tower.py`.", []),
-    ("Add a page in `docs/a.md`, keeping `runtime/jarvis.py` as it is.", []),
-    ("Add docs in `docs/a.md`, but leave `runtime/jarvis.py` alone.", []),
-    ("Add docs, see `runtime/jarvis.py`.", []),
-    ("Check `runtime/jarvis.py` for where the timeout is set.", []),
+    ("Add a page in `docs/a.md`, keeping `runtime/quadrahelm.py` as it is.", []),
+    ("Add docs in `docs/a.md`, but leave `runtime/quadrahelm.py` alone.", []),
+    ("Add docs, see `runtime/quadrahelm.py`.", []),
+    ("Check `runtime/quadrahelm.py` for where the timeout is set.", []),
     ("Reuse the set of fixtures in `tests/conftest.py`.", []),
     ("Edit `deploy/Dockerfile`.", ["deploy/Dockerfile"]),
-    ("Files to change: `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
-    ("Update the following: `runtime/jarvis.py`, `docs/a.md`.", ["runtime/jarvis.py"]),
-    ("Change `docs/a.md`, `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
-    ("Change `docs/a.md` and `runtime/jarvis.py`.", ["runtime/jarvis.py"]),
+    ("Files to change: `runtime/quadrahelm.py`.", ["runtime/quadrahelm.py"]),
+    ("Update the following: `runtime/quadrahelm.py`, `docs/a.md`.", ["runtime/quadrahelm.py"]),
+    ("Change `docs/a.md`, `runtime/quadrahelm.py`.", ["runtime/quadrahelm.py"]),
+    ("Change `docs/a.md` and `runtime/quadrahelm.py`.", ["runtime/quadrahelm.py"]),
 ])
 def test_the_scout_judges_only_what_a_clause_asks_to_change(text, blocked):
     # QA probes on #126 (second follow-up): read, see, keep and leave are not
