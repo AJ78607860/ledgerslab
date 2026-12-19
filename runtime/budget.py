@@ -239,7 +239,9 @@ class Budget:
         usage = usage or {}
         billed = usage.get("cost")
         if (res.provider == "openrouter" and isinstance(billed, (int, float))
-                and not isinstance(billed, bool) and 0 <= billed < 1e6):
+                and not isinstance(billed, bool) and 0 < billed < 1e6):
+            # A reported 0 is not trusted: it would let the spend limits
+            # undercount. The local estimate stands instead.
             # What OpenRouter actually charged, cache discounts included. The
             # local price table charges every input token at full price.
             actual = float(billed)
