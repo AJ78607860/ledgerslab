@@ -76,6 +76,7 @@ jobs:
           LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
           LEDGERSLAB_REPOSITORY: ${{ github.repository }}
           LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_EXECUTOR: ${{ vars.LEDGERSLAB_EXECUTOR }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           code=0
