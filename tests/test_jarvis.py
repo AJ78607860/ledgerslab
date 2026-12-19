@@ -305,7 +305,7 @@ def test_http_requires_session_and_origin(server):
     assert _call(base, "/api/jarvis/state")[0] == 401
     status, raw = _call(base, "/api/jarvis/state", headers=cookie)
     assert status == 200 and json.loads(raw)["operator"] is True
-    assert b"JARVIS" in _call(base, "/", headers=cookie)[1]
+    assert b"Quadrahelm" in _call(base, "/", headers=cookie)[1]
     body = json.dumps({"text": "pause #34"}).encode()
     json_h = {"Content-Type": "application/json"}
     assert _call(base, "/api/jarvis/command", "POST", body, {**cookie, **json_h})[0] == 403

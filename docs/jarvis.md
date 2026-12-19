@@ -1,5 +1,7 @@
 # JARVIS command centre
 
+> **Renamed Quadrahelm (19 Dec 2026).** Everything people see now says Quadrahelm, with the "Living core" wordmark. Code names stay as they were: this file, `runtime/jarvis*.py`, the `/api/jarvis/` routes and the `JARVIS_*` and `LEDGERSLAB_JARVIS_TOKEN` settings. The wake word answers to "Quadrahelm" and, for now, still to "Jarvis".
+
 JARVIS (internal name, pending naming clearance) is the human interface to the
 Ledger’s Lab workforce. It replaces the Control Tower’s front page and keeps the
 existing Tower, ledger and Control Centre underneath it. It serves the human

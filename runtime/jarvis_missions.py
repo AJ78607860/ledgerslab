@@ -99,7 +99,7 @@ LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 # The Projects page suggests a few tasks right after connecting; the same
 # number is planned again when the operator presses Start, so they match.
 SUGGEST_MAX = 5
-CHANGED = ("The repository changed since JARVIS read it, so these suggestions are out of date. "
+CHANGED = ("The repository changed since Quadrahelm read it, so these suggestions are out of date. "
            "Look at them again, then press Start.")
 
 
