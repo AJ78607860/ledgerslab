@@ -1571,3 +1571,29 @@ def test_a_failing_router_never_stops_a_task(remote, monkeypatch):  # noqa: F811
     outs, starts = _routed_cycle(remote, monkeypatch, router, "anthropic")
     assert outs[-1]["merged_to_staging"] is True, outs
     assert starts["ready"] == "anthropic" and "routed" not in outs[0]   # the usual rotation
+
+
+def test_signed_stage_records_carry_their_numbers(remote, monkeypatch):  # noqa: F811
+    """Phase one of the economics strategy: every settled stage record says
+    what it used, so cost can be analysed across tasks afterwards."""
+    from runtime.economics import summarise
+    from runtime.handover import ENVELOPE
+    import base64 as b64
+    builder = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"},
+               {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
+    api, _, _, outs = _checkpoint_cycle(remote, monkeypatch, builder)
+    assert outs[-1]["merged_to_staging"] is True, outs
+    records = []
+    for comment in api.comments[7]:
+        m = ENVELOPE.fullmatch(comment.get("body") or "")
+        if m:
+            records.append(json.loads(b64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4))))
+    settled = [r for r in records if r["action"] == "passed"]
+    assert {r["stage"] for r in settled} == {"ready", "review:1", "redteam", "review:2"}
+    for r in settled:
+        econ = r["econ"]
+        assert econ["calls"] >= 1 and econ["steps"] >= 1 and econ["unreadable"] == 0
+        assert econ["models"] and all(isinstance(m, str) for m in econ["models"])
+    report = summarise({7: records})
+    assert report["total"]["calls"] == sum(r["econ"]["calls"] for r in settled)
+    assert report["total"]["waste_share"] == 0.0

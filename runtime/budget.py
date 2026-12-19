@@ -237,6 +237,12 @@ class Budget:
             actual = cost(prices, input_tokens, output_tokens)
 
         usage = usage or {}
+        billed = usage.get("cost")
+        if (res.provider == "openrouter" and isinstance(billed, (int, float))
+                and not isinstance(billed, bool) and 0 <= billed < 1e6):
+            # What OpenRouter actually charged, cache discounts included. The
+            # local price table charges every input token at full price.
+            actual = float(billed)
         cached = usage.get("prompt_tokens_details", {})
         reasoning = usage.get("completion_tokens_details", {})
         cached = cached.get("cached_tokens") if isinstance(cached, dict) else None
