@@ -74,6 +74,10 @@ Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](
 
 Durable workers that survive the 55-minute job limit are next; see the long-running agents design.
 
+## Running beyond GitHub Actions
+
+To run tasks for hours rather than 55 minutes, and continuously rather than on GitHub's schedule, see the [durable worker](worker.md).
+
 ## Red team
 
 Before final verification, every change faces a red team that tries to break
