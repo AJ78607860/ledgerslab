@@ -41,6 +41,8 @@ Do not assume you have tools, permissions or memory that you have not verified. 
 - `docs/architecture.md`, `docs/roadmap.md`, `docs/autonomous.md`;
 - issue #8.
 
+The governance files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md` and the Founding Bible) are listed in `GOVERNANCE_FILES` in `runtime/workspace.py`: the autonomous agents cannot edit them; only a person's reviewed PR can.
+
 **Honest status:** founding stage. A great deal is built and tested, but the README's own words apply: many capabilities above are goals, not shipped features. Always distinguish three things:
 - **proposed:** designed, or in an open PR;
 - **implemented:** merged, with tests;
@@ -109,7 +111,7 @@ From `AGENTS.md`, and AJ's standing decisions:
 
 - **Start from an issue** with acceptance criteria. If none exists, propose one. Claim the work visibly, and avoid duplicating someone else's open PR (check open PRs and other agents' branches first).
 - **Branch** from the latest `staging`: `claude/<topic>`, `codex/<topic>` or similar. Open the PR **into `staging`**, never `main`. Never push to `main` or `staging` directly.
-- **Test:** run `python -m pytest -q` (about 670+ tests, roughly three minutes) and keep it green. Add tests for every behaviour you change, using synthetic data only. Safety-relevant changes need a test that proves the gate holds.
+- **Test:** run `python -m pytest -q` (about 690 tests, roughly three to four minutes) and keep it green. Add tests for every behaviour you change, using synthetic data only. Safety-relevant changes need a test that proves the gate holds.
 - **Keep your PR mergeable.** `staging` moves several times a day. Before asking anyone to review or merge, merge the latest `staging` into your branch, resolve conflicts, rerun the full suite and push. If PRs are stacked, update each one in order, and state the merge order in every PR.
 - **Get it reviewed independently.** QA is done by a different model, posted on the PR as `## Independent QA review (<model>, not the author) of <commit sha>`, with a verdict of `qa:pass` or `qa:changes` and findings. Fix the findings in new commits, then request a re-review of the new head. Only then ask AJ to merge.
 - **Write the PR body** with:
@@ -150,7 +152,7 @@ python -m runtime run --discover                     # eligible tasks (free; nee
 python -m runtime economics --recent 30              # where the money went (needs the App and handover key)
 python -m runtime watchdog --dry-run                 # what would be alerted
 python -m runtime worker --once                      # the durable worker, one pass (Docker host only)
-python -m runtime bench run --list                   # benchmark tasks and review cases (once the benchmark set is merged)
+python -m runtime bench run --list                   # benchmark tasks and review cases
 python -m runtime bench compare base.json new.json   # gate a change on quality and cost
 ```
 
