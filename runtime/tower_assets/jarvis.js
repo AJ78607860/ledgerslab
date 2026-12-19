@@ -2585,7 +2585,7 @@
     if (!active) return;   // at rest the button's own sphere shows, as drawn
     const r = 30 + (active ? level * 16 : 0);
     const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
-    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#9C8CF2"); grad.addColorStop(1, "rgba(91,79,184,0)");
+    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#8C9FF2"); grad.addColorStop(1, "rgba(79,98,184,0)");
     g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
     g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5; g.beginPath();
     for (let i = 0; i <= 64; i++) {
