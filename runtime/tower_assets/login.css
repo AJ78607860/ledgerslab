@@ -117,3 +117,10 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
   32% { transform: scale(1.1); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* Quadrahelm (approved option C): the sign-in orb is now the square blue core, beating like a heart. */
+.orb { width: 76px; height: 76px; border-radius: 18px; display: grid; place-items: center; background: color-mix(in srgb, #7B93FF 8%, transparent);
+  box-shadow: 0 0 0 1px var(--line-strong); animation: none; }
+.orb::after { content: ""; width: 30px; height: 30px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .55); animation: qh-beat 2.4s ease-in-out infinite; }
+@keyframes qh-beat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .orb::after { animation: none; } }

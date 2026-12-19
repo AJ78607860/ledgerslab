@@ -927,3 +927,24 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
   32% { transform: scale(1.1); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* Quadrahelm (approved option C, AJ 19 Dec 2026): the name with a beating blue
+   core as its full stop, the Ledgers Lab mark beside it, and every round orb
+   button now the square core that beats like a heart (double beat, then rest). */
+.brand-mark { flex: none; color: var(--ink); overflow: visible; }
+.brand-mark .ll-core, .qh-dot, .qh-core { animation: ll-heartbeat 2.4s ease-in-out infinite; }
+.brand-mark .ll-core { transform-box: fill-box; transform-origin: center; filter: drop-shadow(0 0 1.5px #7B93FF) drop-shadow(0 0 4px #7B93FF); }
+.brand strong { display: inline-flex; align-items: baseline; gap: 4px; letter-spacing: -.01em; }
+.qh-dot { display: inline-block; width: 6px; height: 6px; background: #7B93FF; box-shadow: 0 0 3px 1px #7B93FF, 0 0 8px 2px rgba(123, 147, 255, .5); }
+.brand small.qh-by { font: 600 10px "JetBrains Mono", monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--faint); margin-top: 2px; }
+.qh-core { display: block; background: #7B93FF; box-shadow: 0 0 6px 2px #7B93FF, 0 0 18px 4px rgba(123, 147, 255, .55); }
+.dock-head .orb-btn, .dock-head .orb-btn:hover { border-radius: 14px; background: color-mix(in srgb, #7B93FF 8%, transparent); box-shadow: 0 0 0 1px var(--line-strong); }
+.dock-head .orb-btn:hover { transform: scale(1.04); box-shadow: 0 0 0 1px var(--line-strong), 0 0 22px -6px rgba(123, 147, 255, .7); }
+.dock-head .orb-btn .qh-core { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; }
+.orb-btn[aria-pressed="true"] #orb { border-radius: 14px; }
+.po-orb { display: grid; place-items: center; border-radius: 12px; background: color-mix(in srgb, #7B93FF 8%, transparent); box-shadow: 0 0 0 1px var(--line-strong); }
+.po-orb::after { content: ""; width: 16px; height: 16px; background: #7B93FF; box-shadow: 0 0 5px 2px #7B93FF, 0 0 14px 3px rgba(123, 147, 255, .5); animation: ll-heartbeat 2.4s ease-in-out infinite; }
+.lmap .core { border-radius: 0; width: 34px; height: 34px; margin: -17px 0 0 -17px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .5); animation: ll-heartbeat 2.4s ease-in-out infinite; }
+.lmap .core::before { inset: -78px; }
+.lmap .core::after { inset: -168px; }
+@media (prefers-reduced-motion: reduce) { .brand-mark .ll-core, .qh-dot, .qh-core, .po-orb::after, .lmap .core { animation: none; } }

@@ -2582,19 +2582,14 @@
     else if (listening()) target = level;
     level += (target - level) * .2;
     g.clearRect(0, 0, 120, 120);
-    if (!active) return;   // at rest the button's own sphere shows, as drawn
-    const r = 30 + (active ? level * 16 : 0);
-    const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
-    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#8C9FF2"); grad.addColorStop(1, "rgba(79,98,184,0)");
-    g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5; g.beginPath();
-    for (let i = 0; i <= 64; i++) {
-      const a = i / 64 * Math.PI * 2;
-      const wobble = active ? Math.sin(a * 5 + orbT * 6) * 3 * (0.3 + level * 3) : 0;
-      const rr = r - 6 + wobble; const x = 60 + Math.cos(a) * rr, y = 60 + Math.sin(a) * rr;
-      i ? g.lineTo(x, y) : g.moveTo(x, y);
-    }
-    g.stroke();
+    if (!active) return;   // at rest the button's own beating core shows, as drawn
+    // The square core swells with the voice and glows (Quadrahelm, option C).
+    const side = 22 + level * 30;
+    g.save(); g.shadowColor = "#7B93FF"; g.shadowBlur = 14 + level * 26; g.fillStyle = "#7B93FF";
+    g.fillRect(60 - side / 2, 60 - side / 2, side, side); g.restore();
+    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5;
+    const ring = side / 2 + 8 + Math.sin(orbT * 6) * 2 * (0.3 + level * 3);
+    g.strokeRect(60 - ring, 60 - ring, ring * 2, ring * 2);
     if (active) orbFrame = requestAnimationFrame(orbDraw);
   }
   function orb() { orbWake(); }
