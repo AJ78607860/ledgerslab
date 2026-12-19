@@ -42,6 +42,36 @@ state and changes no settings.
 | Hidden reasoning cap | 50% of the reply allowance, for `google` by default | A reasoning model can spend its whole allowance thinking and return nothing, which is still billed. Set `LEDGERSLAB_REASONING_CAP_VENDORS` (comma-separated, or `none`). |
 | Explicit prompt caching | `anthropic` | Anthropic caches only marked prompts. The others cache stable prefixes on their own. |
 
+## The router (phase two, first part)
+
+[`runtime/router.py`](../runtime/router.py) replaces rotation for a task's
+**first build**. It reads the signed records of the 30 most recent agent tasks
+(the `econ` numbers and outcomes above) and works out, for each vendor:
+
+- **Benched:** at least 3 recent build attempts, with half or more ending
+  because its model stopped working. A benched vendor never builds first. It
+  still reviews, because the three-vendor rules need it, but it goes last for
+  the first review.
+- **Preferred:** the lowest expected cost per passed build. That is (its build
+  spend plus one average attempt's cost) divided by (its passed builds plus one
+  average attempt's pass rate). An untried vendor therefore scores the average:
+  better than a poor record, worse than a good one. Ties go to the vendor with
+  more evidence.
+- **Exploring:** every fifth task, and whenever there are fewer than 6 recent
+  build attempts in all, it keeps the old rotation (skipping benched vendors),
+  so every vendor goes on being measured.
+
+It only orders preferences. Independence, attempts, failover, reassignment
+and every gate are unchanged, and an operator's `agent:<vendor>` label still
+wins. If the history cannot be read, the task simply rotates. The choice and
+its reason appear in the run's report as `routed`.
+
+Not yet: routing review stages by measured quality, which needs the benchmark
+set to judge reviews, and benching a vendor for the whole team.
+
+The [benchmark set](benchmarks.md) checks a change to models, prompts or
+policy on fixed tasks before it goes live.
+
 ## Measuring every stage
 
 Every settled stage record in a task's signed journal (passed, failed,

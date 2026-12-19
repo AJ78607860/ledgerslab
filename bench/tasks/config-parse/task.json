@@ -1,0 +1,3 @@
+{"id": "config-parse", "size": "small", "kind": "feature",
+ "brief": "Implement `tool.config.parse(text: str) -> dict[str, str]` for a simple config format. Each non-blank line is `key = value`. Lines whose first non-space character is `#` are comments. Keys are letters, digits and underscores, starting with a letter; whitespace around keys and values is ignored. A value may be wrapped in double quotes to keep inner spaces or a `#`; otherwise a ` #` starts a trailing comment. A repeated key or any malformed line raises `tool.config.ConfigError` whose message starts with `line N:` (1-based). Add tests and run them.",
+ "test": "python -m pytest -q tests", "accept": "python -m pytest -q accept"}

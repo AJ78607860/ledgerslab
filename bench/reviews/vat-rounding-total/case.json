@@ -1,0 +1,2 @@
+{"id": "vat-rounding-total", "task": "vat-rounding", "expect": "reject",
+ "note": "Rounds once on the invoice total, banker's style, instead of per line half away from zero."}

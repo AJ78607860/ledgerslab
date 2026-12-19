@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+from pathlib import Path
 import logging
 import math
 import os
@@ -460,13 +461,23 @@ def cmd_dispatch(args) -> int:
             except ProviderError:
                 return False
 
+        def router(vendors, number):
+            """Measured routing (docs/agent-economics.md): the recent tasks'
+            signed records choose the first builder and bench failing models."""
+            from .economics import read_records
+            from .router import WINDOW, recommend
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={WINDOW}")
+            recent = [i["number"] for i in found if "pull_request" not in i]
+            return recommend(lambda n: read_records(gh, n, login, secret), recent, vendors, number)
+
         try:
             if autonomous:
                 report = _advance_autonomously(
                     gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                               args.approved_digest, authors, secret, args.max_steps,
                                               args.ci_timeout, autonomous=True,
-                                              reserve=reserve), args.issue)
+                                              reserve=reserve, router=router), args.issue)
             else:
                 report = advance_pilot(gh, load_providers, store, login, project, args.issue,
                                        args.approved_digest, authors, secret, args.max_steps,
@@ -1117,6 +1128,63 @@ def cmd_economics(args) -> int:
     return 0
 
 
+def cmd_bench(args) -> int:
+    """The benchmark set (docs/benchmarks.md): run it, or compare two runs."""
+    from . import bench
+    if args.bench_cmd == "compare":
+        try:
+            base = json.loads(Path(args.base).read_text())
+            candidate = json.loads(Path(args.candidate).read_text())
+        except (OSError, ValueError) as exc:
+            _emit({"error": f"cannot read results: {type(exc).__name__}"})
+            return 2
+        ok, problems = bench.compare(base, candidate, args.max_cost_rise, args.max_pass_drop)
+        _emit({"ok": ok, "problems": problems})
+        return 0 if ok else 1
+    try:
+        tasks = (bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+                 if args.suite in ("build", "all") else [])
+        reviews = (bench.load_reviews(only=[c for c in args.reviews.split(",") if c] or None)
+                   if args.suite in ("review", "all") else [])
+    except (ValueError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    if args.list:
+        _emit({"tasks": [{"id": t.id, "size": t.size, "kind": t.kind} for t in tasks],
+               "reviews": [{"id": c.id, "task": c.task, "expect": c.expect} for c in reviews]})
+        return 0
+    if not args.paid:
+        _emit({"error": "a benchmark run calls paid models: pass --paid and --max-usd",
+               "tasks": [t.id for t in tasks], "reviews": [c.id for c in reviews]})
+        return 2
+    from .budget import Budget, BudgetPolicy
+    from .pilot_spend import pilot_providers
+    from .providers import ProviderError
+    # No hard-coded ceiling: the operator sets the cap, and the OpenRouter key's
+    # own limit (verify_cap) still bounds it.
+    if not (math.isfinite(args.max_usd) and args.max_usd > 0):
+        _emit({"error": "--max-usd must be a positive number of US dollars"})
+        return 2
+    env = dict(os.environ)
+    if args.models:
+        env["LEDGERSLAB_PILOT_MODELS"] = args.models
+    store = Store(args.state)
+    budget = Budget(store, BudgetPolicy(total_usd=args.max_usd, weekly_usd=args.max_usd),
+                    prices={})
+    try:
+        providers = pilot_providers(env, budget)
+    except (ProviderError, ValueError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    report = bench.run_suite(tasks, providers, args.max_steps, env.get("LEDGERSLAB_TEST_IMAGE"),
+                             reviews=reviews)
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2, sort_keys=True))
+    _emit({"models": report["models"], "review_models": report["review_models"],
+           "stopped": report["stopped"], "out": args.out})
+    return 0
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1254,6 +1322,26 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("bench", help="the benchmark set: run models on fixed tasks, or compare "
+                                     "two runs (docs/benchmarks.md)")
+    bsub = s.add_subparsers(dest="bench_cmd", required=True)
+    b = bsub.add_parser("run", help="run the benchmark (paid: --paid --max-usd)")
+    b.add_argument("--suite", choices=("build", "review", "all"), default="all",
+                   help="build tasks, review cases (planted defects and clean changes), or both")
+    b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
+    b.add_argument("--models", default="", help="three model ids (default: LEDGERSLAB_PILOT_MODELS)")
+    b.add_argument("--max-steps", type=int, default=30)
+    b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
+    b.add_argument("--paid", action="store_true", help="allow paid model calls")
+    b.add_argument("--list", action="store_true", help="list the tasks and stop")
+    b.add_argument("--out", default="", help="write the full results here (JSON)")
+    b = bsub.add_parser("compare", help="fail (exit 1) if a candidate run is worse than a base run")
+    b.add_argument("base")
+    b.add_argument("candidate")
+    b.add_argument("--max-cost-rise", type=float, default=0.2)
+    b.add_argument("--max-pass-drop", type=float, default=0.0)
+    s.set_defaults(fn=cmd_bench)
     s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
                                       "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
     s.add_argument("--state-dir", default=os.environ.get("LEDGERSLAB_WORKER_STATE",

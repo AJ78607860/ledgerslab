@@ -1507,6 +1507,72 @@ def test_any_other_journal_action_sets_a_checkpoint_aside():
         Handover([start, failed, {**start, "action": "something-new"}])
 
 
+def _routed_cycle(remote, monkeypatch, router, builder):
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    build = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"}, tests,
+             {"action": "finish", "summary": "Done"}]
+    scripts = {v: (build if v == builder else [tests, passed, tests, passed])
+               for v in ("anthropic", "google", "openai")}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    outs = []
+    for _ in range(3):
+        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+                                  replace(PROJECT, base_branch=STAGING), 7,
+                                  task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
+                                  allow_local=True, clone_url=str(remote), autonomous=True,
+                                  sleep=lambda _: None, router=router))
+        if outs[-1].get("merged_to_staging"):
+            break
+    starts = {}
+    import base64 as b64
+    from runtime.handover import ENVELOPE
+    for comment in api.comments[7]:
+        m = ENVELOPE.fullmatch(comment.get("body") or "")
+        if m:
+            r = json.loads(b64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)))
+            if r["action"] == "start":
+                starts.setdefault(r["stage"], r["vendor"])
+    return outs, starts
+
+
+def test_the_router_chooses_the_first_builder_and_benches_for_review(remote, monkeypatch):  # noqa: F811
+    from runtime.router import Route
+    asked = []
+
+    def router(vendors, number):
+        asked.append((sorted(vendors), number))
+        return Route("google", ["openai"], "lowest expected cost per passed build")
+    outs, starts = _routed_cycle(remote, monkeypatch, router, "google")
+    assert outs[-1]["merged_to_staging"] is True, outs
+    assert starts["ready"] == "google"                     # routed, not rotated
+    assert starts["review:1"] == "anthropic"               # the benched vendor goes last
+    assert outs[0]["routed"]["builder"] == "google" and outs[0]["routed"]["benched"] == ["openai"]
+    assert asked and asked[0] == (["anthropic", "google", "openai"], 7)
+    # Independence is untouched: the builder never reviews, attacks or verifies.
+    assert "google" not in (starts["review:1"], starts["redteam"], starts["review:2"])
+
+
+def test_a_failing_router_never_stops_a_task(remote, monkeypatch):  # noqa: F811
+    def router(vendors, number):
+        raise RuntimeError("history unreadable")
+    outs, starts = _routed_cycle(remote, monkeypatch, router, "anthropic")
+    assert outs[-1]["merged_to_staging"] is True, outs
+    assert starts["ready"] == "anthropic" and "routed" not in outs[0]   # the usual rotation
+
+
 def test_signed_stage_records_carry_their_numbers(remote, monkeypatch):  # noqa: F811
     """Phase one of the economics strategy: every settled stage record says
     what it used, so cost can be analysed across tasks afterwards."""
