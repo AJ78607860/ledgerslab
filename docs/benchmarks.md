@@ -81,6 +81,11 @@ python -m runtime bench run --paid --max-usd 10 --models a/x,b/y,c/z --out candi
 python -m runtime bench compare base.json candidate.json
 ```
 
+**From GitHub (recommended):** Actions → `bench` → Run workflow, on `main`,
+with a cap and a suite. It uses the agents' own secrets, paid environment and
+isolated test image, so no key is ever handled by hand, and it keeps the full
+results as the `bench-results` artifact for 90 days. Only `main` can run it.
+
 A run gives every task to every configured model as builder. It uses the
 production agent loop and the [policy](../runtime/policy.py), and for each
 task it records:

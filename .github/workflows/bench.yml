@@ -1,0 +1,86 @@
+name: bench
+
+# The benchmark set (docs/benchmarks.md), run by hand. Paid: every task and
+# review case is given to each configured model, within the cap typed in when
+# the run is started. Results are kept as the "bench-results" artifact, to
+# compare against a later run with `python -m runtime bench compare`.
+on:
+  workflow_dispatch:
+    inputs:
+      max_usd:
+        description: "Spending cap for this run, in US dollars (at most 500)"
+        required: true
+        default: "10"
+      suite:
+        description: "What to run"
+        required: true
+        default: all
+        type: choice
+        options: [all, build, review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ledgerslab-bench
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    # Only code a human merged to main spends money.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: ledgerslab-paid-dispatch
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Prepare reviewed test dependencies
+        id: test-image
+        run: |
+          context="$RUNNER_TEMP/test-image-context"
+          mkdir -p "$context/wheels"
+          python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
+          cp .github/pilot-requirements.txt "$context/requirements.txt"
+          python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'DOCKERFILE'
+          FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+          COPY requirements.txt /tmp/requirements.txt
+          COPY wheels /tmp/wheels/
+          RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
+          DOCKERFILE
+          printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
+      - name: Run the benchmark
+        env:
+          MAX_USD: ${{ inputs.max_usd }}
+          SUITE: ${{ inputs.suite }}
+          LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
+          LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
+          LEDGERSLAB_PILOT_OPENROUTER_KEY: ${{ secrets.LEDGERSLAB_PILOT_OPENROUTER_KEY || secrets.OPENROUTER_API_KEY }}
+          LEDGERSLAB_TEST_IMAGE: ${{ steps.test-image.outputs.id }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          LEDGERSLAB_CONTROL_REQUIRED: ${{ vars.LEDGERSLAB_CONTROL_REQUIRED }}
+          LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_PAID_CALLS: enabled
+        run: |
+          case "$SUITE" in all|build|review) ;; *) echo "unknown suite"; exit 2 ;; esac
+          rc=0
+          python -m runtime --state "$RUNNER_TEMP/bench.db" bench run --paid --max-usd "$MAX_USD" \
+            --suite "$SUITE" --out bench-results.json > summary.json || rc=$?
+          { echo "## Benchmark ($SUITE, cap \$$MAX_USD)"; echo; echo '```json'; cat summary.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: bench-results
+          path: bench-results.json
+          if-no-files-found: ignore
+          retention-days: 90
