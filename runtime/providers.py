@@ -16,7 +16,7 @@ import ssl
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -63,6 +63,29 @@ class Completion:
     output_tokens: int | None
     cost_usd: float | None  # estimate; None when the model has no known price
     truncated: bool = False  # output hit max_tokens
+    usage: dict = field(default_factory=dict)  # numeric provider usage (cached, reasoning...)
+
+
+CACHE = {"type": "ephemeral"}
+
+
+def cached_blocks(text: str) -> list[dict]:
+    """A prompt as one text block marked for the provider's prompt cache."""
+    return [{"type": "text", "text": text, "cache_control": dict(CACHE)}]
+
+
+def mark_newest_turn(messages: list[dict]) -> list[dict]:
+    """A copy of the conversation with the newest user turn marked as a cache
+    breakpoint, so the next call reads everything before it from the cache.
+    The runtime's own messages (and its budget estimate) are left untouched."""
+    out = [dict(m) for m in messages]
+    if len(out) < 2:
+        return out  # the system prompt is cached; a breakpoint pays off from the next turn
+    for m in reversed(out):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            m["content"] = cached_blocks(m["content"])
+            break
+    return out
 
 
 class Redactor(logging.Filter):
@@ -174,7 +197,7 @@ class Provider:
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
                                    duration=time.monotonic() - started, usage=usage)
         return Completion(self.name, self.vendor, exact_model or self.model, text, tin, tout,
-                          spent, truncated)
+                          spent, truncated, usage)
 
     def _truncated(self, data) -> bool:
         return False
@@ -235,8 +258,19 @@ class OpenRouterProvider(OpenAIProvider):
         return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
 
     def _request(self, system, messages, max_tokens):
+        from .policy import explicit_cache, reasoning_cap
+        if explicit_cache(self.vendor):
+            system_msg = {"role": "system", "content": cached_blocks(system)}
+            messages = mark_newest_turn(messages)
+        else:
+            system_msg = {"role": "system", "content": system}
         payload = {"model": self.model, "max_tokens": max_tokens,
-                   "messages": [{"role": "system", "content": system}, *messages]}
+                   "messages": [system_msg, *messages],
+                   "usage": {"include": True}}  # report the actual charge, cache discounts included
+        cap = reasoning_cap(self.vendor, max_tokens)
+        if cap:
+            # Leave room for the visible reply (runtime/policy.py).
+            payload["reasoning"] = {"max_tokens": cap}
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"}, payload)
@@ -251,9 +285,10 @@ class AnthropicProvider(Provider):
         return self._post("/v1/messages",
                           {"x-api-key": self._key, "anthropic-version": self.api_version,
                            "content-type": "application/json"},
-                          {"model": self.model, "max_tokens": max_tokens, "system": system,
+                          {"model": self.model, "max_tokens": max_tokens,
+                           "system": cached_blocks(system),
                            "output_config": {"effort": self.effort},
-                           "messages": list(messages)})
+                           "messages": mark_newest_turn(messages)})
 
     def _truncated(self, data):
         return data.get("stop_reason") == "max_tokens"

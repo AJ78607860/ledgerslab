@@ -8,6 +8,7 @@ import hmac
 import json
 import re
 
+from .policy import BUILD_BROKEN_ATTEMPTS, broken_model
 from .github_app import AppAuthError
 from .redteam import INCONCLUSIVE, valid_attack
 from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
@@ -357,9 +358,22 @@ class Handover:
 
     @property
     def stalled(self) -> bool:
-        """The build stage used every attempt without a signed result."""
-        return (self.stage == READY and not self.rejected
-                and len(self.attempts[READY]) >= MAX_ATTEMPTS)
+        """The build stage used every attempt without a signed result, or its
+        model stopped working (runtime/policy.py): fail over now, rather than
+        pay for the same broken model again."""
+        if self.stage != READY or self.rejected:
+            return False
+        return (len(self.attempts[READY]) >= MAX_ATTEMPTS
+                or self.broken_attempts(READY) >= BUILD_BROKEN_ATTEMPTS)
+
+    def broken_attempts(self, stage: str) -> int:
+        """Of this stage's current attempts, those whose model stopped working."""
+        attempts = self.attempts[stage]
+        if not attempts:
+            return 0
+        vendor = attempts[-1]["vendor"]
+        recent = [f for f in self.failures if f["stage"] == stage][-len(attempts):]
+        return sum(1 for f in recent if f["vendor"] == vendor and broken_model(f["reason"]))
 
     @property
     def failed_vendor(self) -> str | None:

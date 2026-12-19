@@ -70,6 +70,7 @@ class PilotRunner(TaskRunner):
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
     builder_notes: list = []  # the last build's signed working notes, for a revision
+    last_outcome = None  # this attempt's agent run, for the numbers in its signed record
     checkpoint: dict | None = None  # a failed attempt's saved work this attempt resumes
     resumed: str | None = None      # the checkpoint actually applied to this attempt
     saved: dict | None = None       # the checkpoint this attempt saved when it failed
@@ -241,7 +242,7 @@ class PilotRunner(TaskRunner):
         self.check_live(task, job)
         findings = model_text(redteam.findings(summary, output, attack, replay=replay))
         self.journal.write({**self.intent, "action": "rejected", "findings": findings[:MAX_FINDINGS],
-                            "attack": attack, "tests_passed": False, "usd": round(cost or 0.0, 6)})
+                            "attack": attack, "tests_passed": False, "usd": round(cost or 0.0, 6), **stage_numbers(self.last_outcome)})
         self.settled = True
         if task.pr:
             self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
@@ -259,7 +260,7 @@ class PilotRunner(TaskRunner):
         self.check_live(task, job)
         self.journal.write({**self.intent, "action": "inconclusive", "redteam": verdict,
                             "attack": attack, "tests_passed": False,
-                            "usd": round(cost or 0.0, 6)})
+                            "usd": round(cost or 0.0, 6), **stage_numbers(self.last_outcome)})
         self.settled = True
         what = ("failed on only one of two runs" if verdict == "flaky"
                 else "could not be collected or run")
@@ -291,7 +292,7 @@ class PilotRunner(TaskRunner):
         self.check_live(task, job)
         self.journal.write({**self.intent, "action": "passed", "result": job.head_sha,
                             "tests_passed": True, "redteam": "held",
-                            "usd": round(outcome.cost_usd or 0.0, 6)})
+                            "usd": round(outcome.cost_usd or 0.0, 6), **stage_numbers(self.last_outcome)})
         self.settled = True
         if task.pr:
             self.gh.write("POST", f"/pulls/{task.pr['number']}/reviews", {
@@ -318,7 +319,7 @@ class PilotRunner(TaskRunner):
             self.journal.write({**self.intent, "action": "rejected", "findings": findings,
                                 "tests_passed": outcome.tests_passed is True,
                                 "usd": round(outcome.cost_usd or 0.0, 6),
-                                **reply_fields([vars(outcome)])})
+                                **reply_fields([vars(outcome)]), **stage_numbers(outcome)})
             self.settled = True
             if task.pr:
                 self.gh.write("POST", f"/issues/{task.pr['number']}/comments", {"body": (
@@ -339,7 +340,8 @@ class PilotRunner(TaskRunner):
         if not sha or published_head(self.gh, task.branch, sha, self.sleep) != sha:
             raise AppAuthError("published branch differs from the signed task history")
         record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
-                  "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
+                  "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)]),
+                  **stage_numbers(outcome)}
         if job.stage == READY and outcome.notes:
             # Signed handover for this builder's next round (never reviewers).
             record["notes"] = handover_notes([model_text(n) for n in outcome.notes])
@@ -686,16 +688,42 @@ def failure_summary(events: list[dict], vendor: str | None, stage: str = READY) 
     return "; ".join(parts) or "no signed result"
 
 
-def _limit_task(budget, key: str, task_usd: float, signed_usd: float) -> None:
+def stage_numbers(outcome) -> dict:
+    """An agent run's numbers for its signed stage record: calls, tokens
+    (input, cached, cache writes, reasoning, output), the exact models, steps
+    and unreadable replies. Numbers and validated model IDs only; no text."""
+    if outcome is None:
+        return {}
+    u = getattr(outcome, "usage", None) or {}
+    econ = {k: int(u[k]) for k in ("calls", "input", "output", "cached", "cache_write",
+                                    "reasoning") if isinstance(u.get(k), (int, float))}
+    models = [m for m in u.get("models") or []
+              if isinstance(m, str) and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,120}", m)]
+    if models:
+        econ["models"] = models[:4]
+    econ["steps"] = int(getattr(outcome, "steps", 0) or 0)
+    invalid = getattr(outcome, "invalid", None) or {}
+    econ["unreadable"] = int(sum(v for v in invalid.values() if isinstance(v, int)))
+    return {"econ": econ}
+
+
+def _limit_task(budget, key: str, task_usd: float, signed_usd: float,
+                stage: str | None = None) -> None:
     """Charge every call for this task against the task's own budget,
-    including what earlier runs spent (from the signed journal)."""
+    including what earlier runs spent (from the signed journal), less the
+    share the stages after this one keep back (runtime/policy.py), so an
+    expensive build cannot starve the reviews, the red team or the verifier."""
     if budget is None:
         return
+    from .policy import later_reserve
     carried = max(0.0, signed_usd - budget.spent(task=key))
     if task_usd - carried <= 0:
         raise AppAuthError("the task's budget is spent")
-    budget.policy = dataclasses.replace(budget.policy or BudgetPolicy(),
-                                        per_task_usd=task_usd - carried)
+    allowed = task_usd - carried - later_reserve(stage, task_usd)
+    if allowed <= 0:
+        raise AppAuthError("the task's budget leaves nothing for this stage once the "
+                           "later stages' shares are kept back")
+    budget.policy = dataclasses.replace(budget.policy or BudgetPolicy(), per_task_usd=allowed)
 
 
 def _gate(gh, store, key, task, project, handoff) -> dict:
@@ -894,7 +922,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                     gh.write("PATCH", f"/git/refs/heads/{task.branch}", {"sha": base, "force": True})
                     task.pr = None
                 gh.write("POST", f"/issues/{number}/comments", {"body": (
-                    f"`{failed}` could not finish the build in {MAX_ATTEMPTS} attempts "
+                    f"`{failed}` could not finish the build in {len(handoff.attempts[READY])} "
+                    f"attempt{'s' if len(handoff.attempts[READY]) != 1 else ''} "
                     f"({handoff.failure_reasons(failed)}), so Ledger's Lab handed the "
                     f"build to `{vendor}`, with the task's review history. " + (
                         f"It starts afresh from `{project.base_branch}`: the signed commits so "
@@ -1014,7 +1043,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 return out
         if task_usd is not None:
             out["task_spent_usd"] = round(handoff.charged_usd, 4)
-            _limit_task(getattr(provider, "budget", None), key, task_usd, handoff.charged_usd)
+            _limit_task(getattr(provider, "budget", None), key, task_usd, handoff.charged_usd,
+                        handoff.stage)
         runner.intent = handoff.next_intent(peer.vendor, peer.id)
         claim = store.claim(peer.id, peer.vendor, {key: 0})
         if claim is None:
@@ -1022,7 +1052,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         # Resume a failed attempt's saved work only for the same vendor, in the
         # same round, at the build stage: never across vendors (independence).
         runner.checkpoint = checkpoint_for(handoff, peer.vendor)
-        runner.resumed = runner.saved = None
+        runner.resumed = runner.saved = runner.last_outcome = None
         runner.saved_notes = []
         runner.journal.write(runner.intent)
         settled_events, runner.settled = len(runner.events), False
@@ -1064,6 +1094,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       "usd": round(max(spent, sum(float(e.get("estimated_usd") or 0)
                                                                   for e in mine)), 6),
                                       **({"budget": True} if refused else {}),
+                                      **stage_numbers(runner.last_outcome),
                                       # Unverified work saved on a separate branch for
                                       # the same builder's next attempt, with its notes.
                                       **(dict(runner.saved, notes=handover_notes(

@@ -1027,6 +1027,37 @@ def cmd_watchdog(args) -> int:
     return watchdog.run(args.repo, dry_run=args.dry_run)
 
 
+def cmd_economics(args) -> int:
+    """Where the money went: spend, tokens and waste from the signed journals."""
+    from .economics import read_records, summarise
+    from .github_app import select_installation
+    from .projects import dispatch_project
+    try:
+        issues = [int(x) for x in args.issues.split(",") if x.strip()] if args.issues else []
+        if not issues and not 1 <= args.recent <= 200:
+            raise ValueError("give --issues N,M or --recent 1-200")
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("the report verifies signed records: set LEDGERSLAB_PILOT_HANDOVER_KEY")
+        project = dispatch_project("ledgerslab")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
+        gh = app.readonly_token(installation, project.repository)
+        gh.repo, gh.base = project.repository, gh.repo_path(project.repository)
+        login = app.app()["slug"] + "[bot]"
+        if not issues:
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={args.recent}")
+            issues = [i["number"] for i in found if "pull_request" not in i]
+        report = summarise({n: read_records(gh, n, login, secret) for n in issues})
+    except (ValueError, AppAuthError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    _emit(report)
+    return 0
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1164,6 +1195,11 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("economics", help="spend, tokens and waste by stage, vendor and model, "
+                                         "from the signed journals")
+    s.add_argument("--issues", default="", help="comma-separated issue numbers")
+    s.add_argument("--recent", type=int, default=30, help="the newest N agent tasks (1-200)")
+    s.set_defaults(fn=cmd_economics)
     s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
