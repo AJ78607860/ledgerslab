@@ -1,0 +1,198 @@
+"""The benchmark set: tasks are meaningful, the harness measures, the gate gates."""
+import json
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+from runtime import bench
+from runtime.budget import BudgetRefused
+from runtime.providers import Completion
+
+PY = sys.executable
+
+# Reference solutions (kept out of bench/, which only ever holds the task).
+SOLUTIONS = {
+    "fix-paging": {"ledgerbench/paging.py": '''def pages(total: int, size: int) -> int:
+    """How many pages are needed to show ``total`` items, ``size`` per page."""
+    if size < 1 or total < 0:
+        raise ValueError("size must be at least 1 and total at least 0")
+    return -(-total // size)
+'''},
+    "feature-money": {"ledgerbench/money.py": '''"""Money helpers. Amounts are whole pence (int)."""
+
+
+def add(a: int, b: int) -> int:
+    return a + b
+
+
+def format_gbp(pence: int) -> str:
+    if type(pence) is not int:
+        raise TypeError("pence must be an int")
+    sign = "-" if pence < 0 else ""
+    pounds, rest = divmod(abs(pence), 100)
+    return f"{sign}£{pounds:,}.{rest:02d}"
+'''},
+    "docs-guide": {"docs/guide.md": '''# Tool guide
+
+## Install
+
+Clone the repository and install it with pip.
+
+## Usage
+
+```
+python -m tool --help
+```
+
+## Configuration
+
+`TOOL_HOME` sets where the tool keeps its files. When it is unset the default is `~/.tool`.
+'''},
+}
+
+
+def _accept(task, files):
+    """Run a task's hidden tests against its repo with ``files`` applied."""
+    import tempfile
+    from pathlib import Path
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        repo = tmp / "repo"
+        shutil.copytree(task.root / "repo", repo)
+        for path, content in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(content)
+        shutil.copytree(task.root / "accept", repo / "accept")
+        return subprocess.run(task.accept.replace("python", PY, 1), shell=True, cwd=repo,
+                              capture_output=True, timeout=120).returncode
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def tasks():
+    return {t.id: t for t in bench.load_tasks()}
+
+
+def test_every_task_is_meaningful(tasks):
+    assert set(tasks) == set(SOLUTIONS)
+    for task_id, task in tasks.items():
+        assert _accept(task, {}) != 0, f"{task_id}: the untouched repo already passes"
+        assert _accept(task, SOLUTIONS[task_id]) == 0, f"{task_id}: the reference fails"
+
+
+def test_unknown_or_malformed_tasks_are_refused(tmp_path, tasks):
+    with pytest.raises(ValueError, match="unknown"):
+        bench.load_tasks(only=["nope"])
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x" / "task.json").write_text(json.dumps(
+        {"id": "x", "brief": "b", "test": "t", "accept": "a"}))
+    with pytest.raises(ValueError, match="malformed"):
+        bench.load_tasks(tmp_path)
+
+
+class Scripted:
+    """A model that replies with these actions, one per call."""
+
+    def __init__(self, vendor, actions, usd=0.01):
+        self.name, self.vendor, self.model = "fake", vendor, f"{vendor}/model-x"
+        self.actions, self.calls, self.usd = list(actions), 0, usd
+
+    def chat(self, system, messages, max_tokens, task):
+        action = self.actions[min(self.calls, len(self.actions) - 1)]
+        self.calls += 1
+        if isinstance(action, Exception):
+            raise action
+        text = action if isinstance(action, str) else json.dumps(action)
+        return Completion("fake", self.vendor, self.model, text, 1000, 50, self.usd,
+                          usage={"prompt_tokens_details": {"cached_tokens": 600}})
+
+
+def solve(task_id, test=True):
+    acts = [{"action": "write", "path": p, "content": c} for p, c in SOLUTIONS[task_id].items()]
+    return acts + ([{"action": "run_tests"}] if test else []) + [{"action": "finish", "summary": "Done"}]
+
+
+@pytest.fixture
+def python_tests():
+    """The fixture commands say ``python``; use this interpreter."""
+    original = bench.load_tasks
+
+    def load(*a, **k):
+        return [bench.BenchTask(t.id, t.size, t.kind, t.brief, t.test.replace("python", PY, 1),
+                                t.accept.replace("python", PY, 1), t.root) for t in original(*a, **k)]
+    return load
+
+
+def test_a_model_that_solves_the_task_is_accepted(python_tests):
+    task = next(t for t in python_tests() if t.id == "feature-money")
+    r = bench.run_one(task, Scripted("openai", solve("feature-money")), max_steps=10)
+    assert r["accepted"] is True and r["status"] == "finished" and r["tests_passed"] is True
+    assert r["calls"] == 3 and r["cached"] == 1800 and r["usd"] == pytest.approx(0.03)
+    assert r["model"] == "openai/model-x" and r["unreadable"] == 0
+
+
+def test_hidden_tests_catch_a_wrong_solution(python_tests):
+    task = next(t for t in python_tests() if t.id == "feature-money")
+    wrong = [{"action": "write", "path": "ledgerbench/money.py",
+              "content": "def add(a, b):\n    return a + b\n\n\ndef format_gbp(p):\n    return f'£{p/100:.2f}'\n"},
+             {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
+    r = bench.run_one(task, Scripted("google", wrong), max_steps=10)
+    assert r["status"] == "finished" and r["accepted"] is False
+
+
+def test_a_broken_model_is_measured_not_fatal(python_tests):
+    task = next(t for t in python_tests() if t.id == "fix-paging")
+    r = bench.run_one(task, Scripted("google", [""]), max_steps=10)
+    assert r["accepted"] is False and r["failure"].startswith("the model kept sending empty")
+    assert r["unreadable"] >= 4
+
+
+def test_the_spending_cap_stops_the_suite(python_tests):
+    tasks = python_tests()
+    broke = Scripted("anthropic", [BudgetRefused("total budget exhausted")])
+    report = bench.run_suite(tasks, [broke, Scripted("openai", [""])], max_steps=5)
+    assert report["stopped"] and len(report["results"]) == 1
+    assert report["results"][0]["status"] == "error"
+
+
+def _run(pass_rate_tasks, usd):
+    results = [{"task": f"t{i}", "model": "m", "vendor": "v", "accepted": ok, "usd": usd,
+                "calls": 1, "steps": 1} for i, ok in enumerate(pass_rate_tasks)]
+    return {"format": bench.FORMAT, "tasks": [r["task"] for r in results], "results": results,
+            "models": bench.summarise(results), "stopped": None}
+
+
+def test_summary_and_gate():
+    base = _run([True, True, False, True], 0.5)
+    m = base["models"]["m"]
+    assert m["pass_rate"] == 0.75 and m["usd_per_pass"] == pytest.approx(0.6667, abs=1e-3)
+    assert m["waste_share"] == 0.25
+    assert bench.compare(base, _run([True, True, False, True], 0.55)) == (True, [])
+    ok, why = bench.compare(base, _run([True, False, False, True], 0.5))
+    assert not ok and "pass rate fell" in why[0]
+    ok, why = bench.compare(base, _run([True, True, False, True], 0.7))
+    assert not ok and "cost per pass rose" in why[0]
+    ok, why = bench.compare(base, {**_run([True], 0.5)})
+    assert not ok and "different tasks" in why[0]
+    assert bench.compare(base, {"format": "x"}) == (False, ["not benchmark results"])
+
+
+def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
+    """QA on #147: the operator sets --max-usd; only non-positive or non-finite
+    amounts are refused. (The OpenRouter key's own limit still applies.)"""
+    import json as _json
+    from runtime.__main__ import main
+    for bad in ("0", "-1", "nan", "inf"):
+        assert main(["bench", "run", "--paid", "--max-usd", bad]) == 2
+        assert "positive" in _json.loads(capsys.readouterr().out)["error"]
+    import runtime.pilot_spend as ps
+    from runtime.providers import ProviderError
+
+    def stop(*_a, **_k):
+        raise ProviderError("stopped before any call")
+    monkeypatch.setattr(ps, "pilot_providers", stop)
+    assert main(["bench", "run", "--paid", "--max-usd", "750"]) == 2
+    assert "stopped before any call" in capsys.readouterr().out   # 750 passed the check
