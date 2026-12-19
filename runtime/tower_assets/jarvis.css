@@ -843,7 +843,7 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .brand small.ll-logo-line { display: flex; align-items: center; margin-top: 3px; color: var(--ink); }
 .ll-logo { display: block; flex: none; }
 /* AJ, 19 Dec 2026: easy to see, "going through like snakes", then a little softer
-   inside JARVIS (the sign-in page keeps the brighter lines).
+   on every screen, the sign-in page included.
    10 across and 6 down, 2 px, a soft glow. */
 .backdrop .fx { opacity: .45; }
 [data-theme=light] .backdrop .fx { opacity: .4; }
