@@ -17,17 +17,28 @@ Each task lives in `bench/tasks/<id>/`:
 | `repo/` | A small working repository, with visible tests |
 | `accept/` | Hidden acceptance tests. They are copied in only **after** the agent has finished, so it cannot see or game them |
 
-| Task | Kind | What it checks |
-|---|---|---|
-| `fix-paging` | bug fix | Finding and fixing an off-by-one error, and the input checks the brief asks for |
-| `feature-money` | feature | Implementing a specified function exactly, edge cases included |
-| `docs-guide` | documentation | Writing a document to a required structure, reading the code for facts |
+| Task | Size | Kind | What it checks |
+|---|---|---|---|
+| `fix-paging` | small | bug fix | Finding and fixing an off-by-one error, plus the input checks the brief asks for |
+| `feature-money` | small | feature | Implementing a specified function exactly, edge cases included |
+| `docs-guide` | small | documentation | Writing a document to a required structure, reading the code for facts |
+| `vat-rounding` | small | bug fix, accounting | Per-line VAT, rounded half away from zero (credit notes too), with no floats for money |
+| `config-parse` | small | feature | A small format with quoting, comments and errors that name the right line |
+| `ledger-post` | medium | feature, accounting, multi-file | Double-entry posting: a rejected journal changes nothing, and the trial balance always sums to zero |
+| `bank-import` | medium | feature, parsing | Statement CSV: UK dates, bracketed negatives, quoted fields, duplicates and error line numbers |
 
-The tests prove that each task is meaningful: the untouched repository fails
-its hidden tests, and a reference solution (kept in `tests/`, not in
-`bench/`) passes them. Add tasks the same way, with a reference solution and
-that test. Representative tasks from real work, such as Caliber-style
-accounting rules, are the next to add.
+The tests prove that each task is meaningful:
+
+- the untouched repository fails its hidden tests;
+- a reference solution (in `tests/bench_solutions/`, never in `bench/`)
+  passes both the hidden and the visible tests;
+- for the accounting tasks, a plausible but wrong solution (VAT rounded once
+  on the total; a ledger that half-posts a bad journal) passes the visible
+  tests and is caught by the hidden ones.
+
+Add a task the same way: a folder in `bench/tasks/`, its reference solution
+in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
+plausible wrong answer in `tests/test_bench.py`.
 
 ## Running it
 
@@ -71,8 +82,8 @@ Keep the result files with the change's pull request as its evidence.
 
 ## Limits
 
-- Three small tasks are a start, not a verdict. Results on so few tasks are
-  noisy, so read them with that in mind and add tasks.
+- Seven tasks are a start, not a verdict. Results on so few tasks are noisy,
+  so read them with that in mind and keep adding tasks.
 - It measures building. Review, red-team and verify quality need tasks with
   planted defects (next).
 - Model replies vary: for an important decision, run twice.
