@@ -677,7 +677,10 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                                             + self._flags("Lax", "/auth/github")])
             if parsed.path != "/auth/github/callback":
                 return self._json(404, {"error": "not found"})
-            query = parse_qs(parsed.query, max_num_fields=8)
+            try:
+                query = parse_qs(parsed.query, max_num_fields=8)
+            except ValueError:
+                query = {}
             clear_state = f"{STATE_COOKIE}=; Max-Age=0" + self._flags("Lax", "/auth/github")
             try:
                 user, token = team["github"].finish(
@@ -694,6 +697,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
             if team is None:
                 return self._json(404, {"error": "team sign-in is off"})
             if path == "/api/team/me":
+                if method != "GET":
+                    return self._json(405, {"error": "read-only"})
                 person = self._person()
                 if person is None and self._signed_in():
                     return self._json(200, {"login": None, "role": "admin", "via": "password"})
@@ -852,6 +857,11 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 name, _, value = part.strip().partition("=")
                 if name == SESSION_COOKIE:
                     raw = "s:" + value
+            if not raw:
+                person = self._person()
+                if person and person.get("sid"):
+                    # An administrator signed in with GitHub: bound to their own session.
+                    raw = "t:" + str(person["sid"])
             return hashlib.sha256(raw.encode()).hexdigest()[:32] if raw else None
 
         def _jarvis_get(self, parsed):

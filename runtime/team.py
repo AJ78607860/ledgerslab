@@ -40,7 +40,6 @@ TEAM_COOKIE = "ll_team"
 STATE_COOKIE = "ll_oauth"
 SESSION_TTL = 12 * 3600
 STATE_TTL = 10 * 60
-MAX_PENDING = 500
 ROLES = ("member", "admin")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}")
 AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
@@ -48,7 +47,7 @@ TOKEN_URL = "https://github.com/login/oauth/access_token"
 API = "https://api.github.com"
 
 # The only routes a member may reach. Everything else needs an administrator.
-MEMBER_PATHS = frozenset({"/", "/team.js", "/team.css", "/api/team/me", "/logout"})
+MEMBER_PATHS = frozenset({"/", "/team.js", "/api/team/me", "/logout"})
 
 
 class TeamError(ValueError):
@@ -82,6 +81,8 @@ CREATE TABLE IF NOT EXISTS invite_history (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, action TEXT NOT NULL,
   login TEXT NOT NULL, role TEXT, actor TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS invites_one_active_per_person ON invites(github_id)
+  WHERE active=1 AND github_id IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS invite_history_no_update BEFORE UPDATE ON invite_history
 BEGIN SELECT RAISE(ABORT, 'invite history is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS invite_history_no_delete BEFORE DELETE ON invite_history
@@ -125,27 +126,43 @@ class Invites:
         login = clean_login(login)
         now = self.clock()
         with self._lock, self._db() as db:
-            changed = db.execute("UPDATE invites SET active=0, removed_at=? WHERE login_key=? AND active=1",
-                                 (now, login.lower())).rowcount
+            changed = db.execute("UPDATE invites SET active=0, removed_at=? WHERE active=1 AND"
+                                 " (login_key=? OR lower(login)=?)",
+                                 (now, login.lower(), login.lower())).rowcount
             if changed:
                 db.execute("INSERT INTO invite_history(ts,action,login,role,actor) VALUES (?,?,?,NULL,?)",
                            (now, "remove", login, actor[:80]))
         return bool(changed)
 
     def admit(self, github_id: int, login: str) -> str | None:
-        """The role of an invited person signing in, or None. Records their
-        GitHub id on first sign-in, so a later rename cannot pass the invite
-        to whoever takes the old login."""
+        """The role of an invited person signing in, or None.
+
+        The invite for the login they sign in with comes first (so a new
+        invite for a renamed account, with a new role, takes effect); an
+        unclaimed one is tied to their GitHub id, so a later rename cannot
+        pass it to whoever takes the old login. One person keeps one active
+        invite: any older one for the same GitHub id is retired."""
+        github_id, key = int(github_id), str(login).lower()
+        now = self.clock()
         with self._lock, self._db() as db:
-            row = db.execute("SELECT * FROM invites WHERE active=1 AND github_id=?",
-                             (int(github_id),)).fetchone()
+            row = db.execute("SELECT * FROM invites WHERE active=1 AND (login_key=? OR lower(login)=?)"
+                             " AND (github_id IS NULL OR github_id=?) ORDER BY github_id IS NULL LIMIT 1",
+                             (key, key, github_id)).fetchone()
             if row is None:
-                row = db.execute("SELECT * FROM invites WHERE active=1 AND login_key=? AND github_id IS NULL",
-                                 (str(login).lower(),)).fetchone()
+                row = db.execute("SELECT * FROM invites WHERE active=1 AND github_id=?",
+                                 (github_id,)).fetchone()
                 if row is None:
                     return None
-                db.execute("UPDATE invites SET github_id=? WHERE login_key=?", (int(github_id), row["login_key"]))
-            db.execute("UPDATE invites SET last_seen=? WHERE login_key=?", (self.clock(), row["login_key"]))
+            older = db.execute("SELECT login FROM invites WHERE active=1 AND github_id=? AND login_key<>?",
+                               (github_id, row["login_key"])).fetchall()
+            for old in older:
+                db.execute("INSERT INTO invite_history(ts,action,login,role,actor) VALUES (?,?,?,NULL,?)",
+                           (now, "replaced", old["login"], "sign-in"))
+            db.execute("UPDATE invites SET active=0, removed_at=? WHERE active=1 AND github_id=? AND login_key<>?",
+                       (now, github_id, row["login_key"]))
+            # Show the account's current name, so an administrator can remove it by that name.
+            db.execute("UPDATE invites SET github_id=?, login=?, last_seen=? WHERE login_key=?",
+                       (github_id, str(login), now, row["login_key"]))
             return row["role"]
 
     def role_of(self, github_id: int) -> str | None:
@@ -175,7 +192,7 @@ class TeamSessions:
     def __init__(self, clock=time.time, secret: bytes | None = None):
         self.clock = clock
         self._secret = secret or secrets.token_bytes(32)
-        self._tokens: dict[str, tuple[str, float]] = {}
+        self._tokens: dict[str, tuple[str | None, float]] = {}  # sid -> (token, expiry)
         self._lock = threading.Lock()
 
     def _mac(self, payload: str) -> str:
@@ -187,10 +204,10 @@ class TeamSessions:
         body = base64.urlsafe_b64encode(json.dumps(
             {"sid": sid, "id": int(github_id), "login": login, "exp": expiry},
             separators=(",", ":")).encode()).decode().rstrip("=")
-        if token:
-            with self._lock:
-                self._tokens = {k: v for k, v in self._tokens.items() if v[1] > self.clock()}
-                self._tokens[sid] = (token, expiry)
+        with self._lock:
+            # Every session is listed here, so signing out (``end``) revokes it.
+            self._tokens = {k: v for k, v in self._tokens.items() if v[1] > self.clock()}
+            self._tokens[sid] = (token, expiry)
         return f"{body}.{self._mac(body)}"
 
     def read(self, cookie_header: str | None) -> dict | None:
@@ -206,6 +223,10 @@ class TeamSessions:
             return None
         if not isinstance(data, dict) or not isinstance(data.get("exp"), int) or data["exp"] <= self.clock():
             return None
+        with self._lock:
+            live = self._tokens.get(str(data.get("sid")))
+        if live is None or live[1] <= self.clock():
+            return None  # signed out, or issued before a restart
         return {"sid": data.get("sid"), "id": data.get("id"), "login": data.get("login")}
 
     def token(self, sid: str) -> str | None:
@@ -222,47 +243,62 @@ class TeamSessions:
 
 class GitHubSignIn:
     """The OAuth web flow for the GitHub App's user authorisation, with a
-    one-time ``state`` bound to this browser and a PKCE verifier."""
+    ``state`` bound to this browser and a PKCE verifier.
 
-    def __init__(self, client_id: str, client_secret: str, transport, clock=time.time):
+    Nothing is stored before the person comes back: the state, the verifier
+    and the expiry travel in a signed HttpOnly cookie on this browser only,
+    so anonymous visitors cannot fill a server-side table and lock others
+    out. A state is accepted once (``_used``, pruned as entries expire)."""
+
+    def __init__(self, client_id: str, client_secret: str, transport, clock=time.time,
+                 secret: bytes | None = None):
         if not client_id or not client_secret:
             raise TeamError("GitHub sign-in is not configured")
         self.client_id, self._client_secret = client_id, client_secret
         self.transport, self.clock = transport, clock
-        self._pending: dict[str, tuple[str, str, float]] = {}
+        self._secret = secret or secrets.token_bytes(32)
+        self._used: dict[str, float] = {}
         self._lock = threading.Lock()
+
+    def _sign(self, body: str) -> str:
+        return hmac.new(self._secret, b"oauth-state:" + body.encode(), hashlib.sha256).hexdigest()
 
     def start(self, redirect_uri: str) -> tuple[str, str]:
         """(GitHub's authorise URL, value for the browser-binding cookie)."""
-        state, binding = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
-        verifier = secrets.token_urlsafe(48)
+        state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        now = self.clock()
-        with self._lock:
-            self._pending = {k: v for k, v in self._pending.items() if v[2] > now}
-            if len(self._pending) >= MAX_PENDING:
-                raise TeamError("too many sign-ins in progress; try again shortly")
-            self._pending[state] = (binding, verifier, now + STATE_TTL)
+        body = f"{state}.{verifier}.{int(self.clock()) + STATE_TTL}"
         query = urllib.parse.urlencode({
             "client_id": self.client_id, "redirect_uri": redirect_uri, "state": state,
             "code_challenge": challenge, "code_challenge_method": "S256", "allow_signup": "false"})
-        return f"{AUTHORIZE_URL}?{query}", binding
+        return f"{AUTHORIZE_URL}?{query}", f"{body}.{self._sign(body)}"
 
     def finish(self, code: str, state: str, binding: str | None, redirect_uri: str) -> tuple[dict, str]:
-        """Check the state (once only, this browser only, in time), exchange
-        the code with the PKCE verifier, and return (GitHub user, token)."""
+        """Check the state (this browser only, in time, once), exchange the
+        code with the PKCE verifier, and return (GitHub user, token)."""
+        now = self.clock()
+        parts = (binding or "").split(".")
+        refused = TeamError("sign-in expired or was not started here; please start again")
+        if len(parts) != 4 or not parts[2].isdigit():
+            raise refused
+        body = ".".join(parts[:3])
+        if (not hmac.compare_digest(parts[3], self._sign(body)) or int(parts[2]) <= now
+                or not state or not hmac.compare_digest(parts[0], state)):
+            raise refused
         with self._lock:
-            entry = self._pending.pop(state or "", None)
-        if entry is None or entry[2] <= self.clock() or not binding or not hmac.compare_digest(entry[0], binding):
-            raise TeamError("sign-in expired or was not started here; please start again")
+            self._used = {k: v for k, v in self._used.items() if v > now}
+            if state in self._used:
+                raise refused
+            self._used[state] = int(parts[2])
+        verifier = parts[1]
         if not code or len(code) > 200:
             raise TeamError("GitHub did not return a sign-in code")
-        body = urllib.parse.urlencode({
+        form = urllib.parse.urlencode({
             "client_id": self.client_id, "client_secret": self._client_secret, "code": code,
-            "redirect_uri": redirect_uri, "code_verifier": entry[1]}).encode()
+            "redirect_uri": redirect_uri, "code_verifier": verifier}).encode()
         status, raw = self.transport("POST", TOKEN_URL, {
             "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": "ledgerslab-quadrahelm"}, body, 20)
+            "User-Agent": "ledgerslab-quadrahelm"}, form, 20)
         try:
             token = json.loads(raw).get("access_token") if status == 200 else None
         except (ValueError, AttributeError):

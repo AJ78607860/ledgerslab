@@ -235,7 +235,7 @@ def test_every_route_is_closed_to_members_unless_listed():
     assert paths, "no routes found"
     opened = {p for p in paths if p in MEMBER_PATHS}
     assert opened == {"/api/team/me"}
-    assert MEMBER_PATHS == {"/", "/team.js", "/team.css", "/api/team/me", "/logout"}
+    assert MEMBER_PATHS == {"/", "/team.js", "/api/team/me", "/logout"}
 
 
 def test_removing_the_invite_ends_the_session_at_the_next_request(hosted):
@@ -281,6 +281,10 @@ def test_sign_out_ends_the_member_session(hosted):
                                {**member, "X-Requested-With": "ledgerslab-admin"})
     assert status == 200
     assert hosted["team"]["sessions"].token(who["sid"]) is None
+    # The same cookie, replayed after signing out, no longer works.
+    assert _call(base, "/api/team/me", headers=member)[0] == 401
+    status, headers, _ = _call(base, "/", headers=member)
+    assert status == 303 and headers["Location"] == "/login"
 
 
 def test_the_user_token_never_leaves_the_process(hosted):
@@ -295,3 +299,80 @@ def test_the_user_token_never_leaves_the_process(hosted):
         if path.is_file():
             seen += path.read_bytes()
     assert USER_TOKEN.encode() not in seen
+
+
+def test_a_new_invite_for_a_renamed_account_takes_over(tmp_path):
+    """QA #167: Sam was invited as sam-old (member), renamed, and was invited
+    again as sam-new (admin). The new invite's role applies, the old one is
+    retired, and removing sam-new ends access."""
+    invites = Invites(str(tmp_path / "t.db"))
+    invites.invite("sam-old", "member", "aj")
+    assert invites.admit(1, "sam-old") == "member"
+    invites.invite("sam-new", "admin", "aj")
+    assert invites.admit(1, "sam-new") == "admin" and invites.role_of(1) == "admin"
+    assert {p["login"]: p["status"] for p in invites.people()} == {"sam-new": "active", "sam-old": "removed"}
+    assert invites.remove("sam-new", "aj") and invites.role_of(1) is None
+
+
+def test_removing_by_the_accounts_current_name_works(tmp_path):
+    """A person renamed on GitHub after being invited: the list shows their
+    current name, and removing them by it works."""
+    invites = Invites(str(tmp_path / "t.db"))
+    invites.invite("sam-old", "member", "aj")
+    assert invites.admit(1, "sam-old") == "member"
+    assert invites.admit(1, "sam-new") == "member"  # same GitHub id, new name
+    assert [p["login"] for p in invites.people()] == ["sam-new"]
+    assert invites.remove("sam-new", "aj") and invites.role_of(1) is None
+
+
+def test_one_active_invite_per_github_id_is_enforced(tmp_path):
+    path = str(tmp_path / "t.db")
+    invites = Invites(path)
+    invites.invite("a", "member", "aj")
+    invites.invite("b", "member", "aj")
+    invites.admit(7, "a")
+    with pytest.raises(sqlite3.IntegrityError):
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE invites SET github_id=7 WHERE login_key='b'")
+
+
+def test_anonymous_visitors_cannot_lock_out_sign_in():
+    """QA #167: nothing is stored server-side before the person returns, so
+    many anonymous starts can't fill a table and refuse everyone else."""
+    github = FakeGitHub()
+    flow = GitHubSignIn("Iv1.client", "client-secret", github)
+    for _ in range(2000):
+        flow.start("https://app.test/auth/github/callback")
+    url, binding = flow.start("https://app.test/auth/github/callback")
+    state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))["state"]
+    assert flow.finish("code-sam", state, binding, "https://app.test/auth/github/callback")[0]["id"] == 101
+    # The binding cookie is signed: changing its verifier or expiry is refused.
+    url, binding = flow.start("https://app.test/auth/github/callback")
+    state = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))["state"]
+    s, v, exp, mac = binding.split(".")
+    for forged in (f"{s}.{v}x.{exp}.{mac}", f"{s}.{v}.{int(exp) + 9999}.{mac}", f"{s}.{v}.{exp}"):
+        with pytest.raises(TeamError):
+            flow.finish("code-sam", state, forged, "https://app.test/auth/github/callback")
+
+
+def test_members_get_no_administrator_route_by_request(hosted):
+    """Deny by default, by real requests: every route and page the Tower
+    names, GET and POST, refused to a member unless in MEMBER_PATHS."""
+    base = hosted["base"]
+    member = _member_cookie(hosted)
+    source = (Path(__file__).resolve().parents[1] / "runtime" / "tower.py").read_text()
+    paths = set(re.findall(r'"(/(?:api|admin|tower|login|logout)[a-z0-9_/.-]*)"', source))
+    paths |= {"/" + f.name for f in (Path(__file__).resolve().parents[1] / "runtime" / "tower_assets").glob("*.*")}
+    public = {"/login", "/login.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/team.html"}
+    checked = 0
+    for path in sorted(paths - MEMBER_PATHS - public):
+        status = _call(base, path, headers=member)[0]
+        assert status in (303, 403, 404, 405), (path, status)
+        post = {**member, "Content-Type": "application/json", "X-Requested-With": "ledgerslab-admin"}
+        if path not in ("/logout", "/login", "/api/ingest"):
+            status = _call(base, path, "POST", b"{}", post)[0]
+            assert status in (401, 403, 404, 405), ("POST", path, status)
+        checked += 1
+    assert checked >= 15
+    assert _call(base, "/api/team/me", "POST", b"{}", {**member, "Content-Type": "application/json",
+                                                         "X-Requested-With": "ledgerslab-admin"})[0] == 405
