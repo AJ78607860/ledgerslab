@@ -110,7 +110,9 @@ def route(stats: dict[str, VendorStats], vendors: list[str], issue: int) -> Rout
         pseudo_passes = PRIOR_WEIGHT * max(prior_rate, 0.05)
         return (s.usd + PRIOR_WEIGHT * prior_cost) / (s.passed + pseudo_passes)
 
-    pick = min(candidates, key=lambda v: (expected_cost_per_pass(v), vendors.index(v)))
+    # Equal expected cost: the vendor with more evidence, then the team's order.
+    pick = min(candidates, key=lambda v: (round(expected_cost_per_pass(v), 6),
+                                          -team[v].attempts, vendors.index(v)))
     reason = (f"lowest expected cost per passed build: ${expected_cost_per_pass(pick):.2f} "
               f"({team[pick].passed} of {team[pick].attempts} recent builds passed)")
     return Route(pick, avoid, reason, shown)
