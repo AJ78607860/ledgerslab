@@ -34,7 +34,7 @@ input, select { background: #fff; border: 1px solid var(--line); border-radius: 
 .error { color: var(--critical); }
 .bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 24px; padding: 12px 28px; background: rgba(255, 255, 255, .72); backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { display: flex; gap: 10px; align-items: center; }
-.brand small { display: block; color: var(--muted); font: 10px/1.5 ui-monospace, monospace; letter-spacing: .14em; }
+.brand small { display: block; color: var(--muted); font: 10px/1.5 "IBM Plex Mono", ui-monospace, monospace; letter-spacing: .14em; }
 .mark { width: 28px; height: 28px; border-radius: 8px; background: url(/jarvis-mark.svg) center / cover; box-shadow: 0 6px 16px -6px rgba(93, 122, 252, .7); }
 .status { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line); font-weight: 600; }
 .status .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--muted); }
@@ -104,7 +104,7 @@ td { border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: mid
 .log { list-style: none; margin: 0; padding: 0; font-size: 13px; }
 .log li { padding: 7px 0; border-bottom: 1px solid var(--line); }
 .log small { color: var(--muted); display: block; }
-code { font: 12px ui-monospace, monospace; color: #4d5280; }
+code { font: 12px "IBM Plex Mono", ui-monospace, monospace; color: #4e5056; }
 dialog { background: #fff; color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(480px, 92vw); }
 dialog::backdrop { background: rgba(29, 31, 58, .35); backdrop-filter: blur(3px); }
 dialog form { display: grid; gap: 10px; }
