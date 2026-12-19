@@ -839,3 +839,15 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
   .run-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
 }
 .page-composer .page-ask { flex: none; min-height: 26px; }
+/* The Ledger's Lab logo (the website's mark and outlined wordmark, never retyped). */
+.brand small.ll-logo-line { display: flex; align-items: center; margin-top: 3px; color: var(--muted); }
+.ll-logo { display: block; flex: none; }
+/* AJ, 19 Dec 2026: the lines must be easy to see, "going through like snakes":
+   twice as many, longer, brighter, with a wider glow, in both themes. */
+.backdrop .fx { opacity: .9; }
+[data-theme=light] .backdrop .fx { opacity: .85; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .85; } }
+.fx-h { width: 220px; height: 2px; }
+.fx-v { height: 200px; width: 2px; }
+/* Reduced motion: the lines stay visible, they just do not move. */
+@media (prefers-reduced-motion: reduce) { .backdrop .fx { display: block; } .fx-h, .fx-v, .fx-ring { animation: none; } .fx-h { transform: translateX(30vw); } .fx-v { transform: translateY(30vh); } }
