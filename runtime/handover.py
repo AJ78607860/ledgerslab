@@ -177,6 +177,11 @@ class Handover:
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
         self.builder_notes: list[str] = []  # the latest build's signed working notes
+        # Unfinished work of a failed build attempt, saved by the runtime on a
+        # separate branch: {"sha", "base", "vendor", "notes"}. Only the same
+        # vendor's next attempt in the same round may resume it; anything else
+        # (a pass, a rejection, a failover, a recruit) sets it aside.
+        self.checkpoint: dict | None = None
         self.interrupted = False  # the last record is a stage intent with no outcome
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
@@ -201,6 +206,8 @@ class Handover:
 
         for event in records:
             stage = event["stage"]
+            if event.get("action") not in ("start", "failed", "released"):
+                self.checkpoint = None
             if event.get("action") == "recruit":
                 self._recruit(event)
                 continue
@@ -239,6 +246,12 @@ class Handover:
                 self.failures.append({"stage": stage, "vendor": event["vendor"],
                                       "reason": str(event.get("reason") or "")[:200]})
                 self.interrupted = True  # no signed result: any push is unverified
+                saved = event.get("checkpoint")
+                if stage == READY and SHA.fullmatch(saved or "") and event.get("checkpoint_base") \
+                        and SHA.fullmatch(event["checkpoint_base"]):
+                    self.checkpoint = {"sha": saved, "base": event["checkpoint_base"],
+                                       "vendor": event["vendor"],
+                                       "notes": handover_notes(event.get("notes"))}
                 if event.get("budget") is True:
                     # A spending limit stopped it, not the model: its cost is
                     # kept, but the attempt is returned so a raised budget can

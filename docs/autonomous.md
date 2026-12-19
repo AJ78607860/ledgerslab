@@ -64,7 +64,9 @@ Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](
 
 - **Handover between rounds.** When a build passes, its notes are signed into the journal with the result. If a reviewer or the red team rejects the change, the builder of the next round gets those notes with the findings, so it does not start from nothing. Reviewers, the red team and the verifier never see them: they stay independent.
 
-Checkpointing inside a stage is next; see the long-running agents design.
+- **Checkpoints within a stage.** If a build attempt runs out of steps, or finishes with failing tests, the runtime saves its unfinished work on a separate branch, `checkpoint/issue-N` (never the task branch), and signs that commit, its base and the builder's notes into the journal. The same vendor's next attempt, in the same round and on the same base, starts with that work back in its working tree, uncommitted, and is told so. The work is unverified: it is committed, tested, red-teamed and reviewed like any other. A checkpoint is never handed to another vendor, a pass, rejection, failover or recruit sets it aside, and a checkpoint that touches a protected or safeguard path is refused like any other commit.
+
+Durable workers that survive the 55-minute job limit are next; see the long-running agents design.
 
 ## Red team
 

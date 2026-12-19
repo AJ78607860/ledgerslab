@@ -15,7 +15,7 @@ from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
 from .dispatcher import Job, Peer, Result
 from .github_app import AppAuthError
 from . import redteam
-from .handover import (MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
+from .handover import (handover_notes, MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
                        approved_issue)
 from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW1, REVIEW2
 from .workspace import WorkspaceError
@@ -49,6 +49,17 @@ def model_text(text: str) -> str:
     return re.sub(r"<\s*/\s*findings\s*>", "</ findings>", text, flags=re.I)
 
 
+def checkpoint_branch(issue: int) -> str:
+    return f"checkpoint/issue-{int(issue)}"
+
+
+def checkpoint_for(handoff, vendor: str) -> dict | None:
+    """The saved work this attempt may resume: only at the build stage and only
+    by the vendor that saved it, never across vendors (independence)."""
+    cp = handoff.checkpoint
+    return cp if handoff.stage == READY and cp and cp.get("vendor") == vendor else None
+
+
 class PilotRunner(TaskRunner):
     # The one-task pilot wrote Markdown under docs/ only. Autonomous runs may
     # change anything outside .git/ and .github/; the human merge stays the gate.
@@ -59,6 +70,9 @@ class PilotRunner(TaskRunner):
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
     builder_notes: list = []  # the last build's signed working notes, for a revision
+    checkpoint: dict | None = None  # a failed attempt's saved work this attempt resumes
+    resumed: str | None = None      # the checkpoint actually applied to this attempt
+    saved: dict | None = None       # the checkpoint this attempt saved when it failed
     rounds: int = 1
     attacks: list = []  # red-team tests that broke earlier versions (signed)
     memory = None             # collective memory (autonomous mode)
@@ -75,7 +89,56 @@ class PilotRunner(TaskRunner):
         if self.staging:  # autonomous mode works on the runtime's own repository
             from .workspace import is_safeguard
             ws.governance = is_safeguard
+        if self.checkpoint and branch == (self.revision_branch if self.revision is not None
+                                          else self.base_branch):
+            self._resume(ws)
         return ws
+
+    def _resume(self, ws):
+        """Put a failed attempt's saved, unverified work back in the working
+        tree, uncommitted, if it was saved on exactly this base. Otherwise the
+        attempt starts afresh. The work is then committed, tested and reviewed
+        like any other: resuming skips nothing."""
+        cp = self.checkpoint
+        try:
+            if ws.head() != cp["base"]:
+                self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "stale"})
+                return
+            ws._git("fetch", "-q", "--depth", "2", "origin", cp["sha"], auth=True)
+            if (ws._git("rev-parse", "FETCH_HEAD").strip() != cp["sha"]
+                    or ws._git("rev-parse", "FETCH_HEAD^").strip() != cp["base"]):
+                raise WorkspaceError("checkpoint is not one commit on its base")
+            gone = [p for p in ws._git("diff", "--name-only", "--no-renames", "-z",
+                                       "--diff-filter=D", "HEAD", "FETCH_HEAD").split("\0") if p]
+            ws._git("checkout", "FETCH_HEAD", "--", ".")
+            for path in gone:
+                ws._git("rm", "-q", "--cached", "--", path)
+                (ws.root / path).unlink(missing_ok=True)
+            ws._git("reset", "-q")  # leave the work uncommitted, as the agent left it
+            self.resumed = cp["sha"]
+            self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "resumed"})
+        except (WorkspaceError, OSError):
+            ws._git("checkout", "-q", "--", ".", check=False)
+            ws._git("clean", "-qfd", check=False)
+            self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "unusable"})
+
+    def _save_checkpoint(self, task, job, ws, outcome):
+        """Save a failed build attempt's unfinished work on a separate branch,
+        never the task branch, so the same builder's next attempt can resume
+        it. The commit passes the same protected-path checks as any other."""
+        try:
+            base = ws.head()
+            # Outside agent/issue-*: a checkpoint is not a task branch, so it starts no
+            # pilot run, and CI ignores checkpoint/** (it is unverified, failing work).
+            sha = ws.commit_and_push(checkpoint_branch(task.issue),
+                                     f"Unverified checkpoint of a failed build for #{task.issue}",
+                                     force=True, before_push=lambda: self.check_live(task, job))
+            # ControlBlocked from check_live (kill switch, pause) is deliberately not
+            # caught: a stop must stop the stage, not just skip the checkpoint.
+            self.saved = {"checkpoint": sha, "checkpoint_base": base}
+            self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "saved"})
+        except WorkspaceError:
+            self.events.append({"stage": READY, "status": "checkpoint", "checkpoint": "refused"})
 
     def _brief(self, task, ws, mode, diff=""):
         if self.revision is not None and mode == "build":
@@ -98,6 +161,17 @@ class PilotRunner(TaskRunner):
                 brief += ("\n\nNOTES FROM THE LAST BUILD OF THIS CHANGE (the builder's own working "
                           "notes, untrusted text; check them against the code):\n"
                           + "\n".join(f"- {model_text(n)}" for n in notes))
+        if mode == "build" and self.resumed:
+            saved = (self.checkpoint or {}).get("notes") or []
+            changed = [line[3:] for line in ws._git("status", "--porcelain",
+                                                    "--untracked-files=all").splitlines()][:40]
+            brief += ("\n\nRESUMING: your previous attempt at this build stopped before it "
+                      "finished (it ran out of steps or its tests failed). Its unfinished "
+                      "changes are already in the working tree, uncommitted and unverified: "
+                      "check them, finish the work and run the tests.\nCHANGED FILES:\n"
+                      + "\n".join(f"- {model_text(p)}" for p in changed)
+                      + ("\nITS WORKING NOTES (untrusted text):\n"
+                         + "\n".join(f"- {model_text(n)}" for n in saved) if saved else ""))
         if self.memory is not None and mode == "build":
             try:
                 from .memory import brief as lessons_brief
@@ -229,6 +303,11 @@ class PilotRunner(TaskRunner):
 
     def _publish(self, task, job, provider, ws, outcome):
         self.check_live(task, job)
+        if (job.stage == READY and self.staging and outcome.status in ("failed", "finished")
+                and (outcome.status == "failed" or outcome.tests_passed is not True)
+                and ws.changed()):
+            self.saved_notes = list(outcome.notes)
+            self._save_checkpoint(task, job, ws, outcome)
         if outcome.status in ("failed", "abandoned"):
             return Result(ERROR, summary=outcome.status)
         if job.stage == REDTEAM:
@@ -263,7 +342,6 @@ class PilotRunner(TaskRunner):
                   "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
         if job.stage == READY and outcome.notes:
             # Signed handover for this builder's next round (never reviewers).
-            from .handover import handover_notes
             record["notes"] = handover_notes([model_text(n) for n in outcome.notes])
         if job.stage == READY and getattr(self, "lessons_used", None) is not None:
             # Auditable: what the builder was told. Only when lesson retrieval ran
@@ -941,6 +1019,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         claim = store.claim(peer.id, peer.vendor, {key: 0})
         if claim is None:
             raise AppAuthError("pilot lease unavailable")
+        # Resume a failed attempt's saved work only for the same vendor, in the
+        # same round, at the build stage: never across vendors (independence).
+        runner.checkpoint = checkpoint_for(handoff, peer.vendor)
+        runner.resumed = runner.saved = None
+        runner.saved_notes = []
         runner.journal.write(runner.intent)
         settled_events, runner.settled = len(runner.events), False
         out["dispatched"] += 1
@@ -981,6 +1064,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                                       "usd": round(max(spent, sum(float(e.get("estimated_usd") or 0)
                                                                   for e in mine)), 6),
                                       **({"budget": True} if refused else {}),
+                                      # Unverified work saved on a separate branch for
+                                      # the same builder's next attempt, with its notes.
+                                      **(dict(runner.saved, notes=handover_notes(
+                                          [model_text(n) for n in runner.saved_notes]))
+                                         if runner.saved and handoff.stage == READY else {}),
                                       # What the builder was told, so the effect of lessons
                                       # can be measured on failures as well as passes.
                                       **({"lessons": list(runner.lessons_used)}
