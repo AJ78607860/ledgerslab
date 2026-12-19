@@ -935,7 +935,7 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 
 /* The assistant's face is the brand's blue core: square, glowing, beating (replaces the round orb, 19 Dec 2026).
    The sidebar needs no second face: the Quadrahelm wordmark already ends in the core. */
-.brand-orb { display: none; }
+.brand-orb, .side-nav .brand > .brand-orb { display: none !important; }
 .dock-head .orb-btn, .dock-head .orb-btn:hover { background: none; border-radius: 0; box-shadow: none; transform: none; }
 .po-orb { position: relative; background: none; border-radius: 0; box-shadow: none; }
 .dock-head .orb-btn::before, .po-orb::before { content: ""; position: absolute; background: #7B93FF; transform-origin: center; animation: ll-heartbeat 2.4s ease-in-out infinite; }
@@ -945,6 +945,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .dock-head .orb-btn:focus-visible { outline: 2px solid #7B93FF; outline-offset: 3px; }
 @media (prefers-reduced-motion: reduce) { .dock-head .orb-btn::before, .po-orb::before { animation: none; } }
 /* The live map's centre is the brand's square core, beating, not a round orb. */
-.lmap .core { border-radius: 0; width: 44px; height: 44px; margin: -22px 0 0 -22px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); animation: ll-core-glow 2.4s ease-in-out infinite; }
+.lmap .core { border-radius: 0; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); animation: ll-core-glow 2.4s ease-in-out infinite; }
 @keyframes ll-core-glow { 0%, 40%, 100% { box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); } 12% { box-shadow: 0 0 12px 6px #7B93FF, 0 0 40px 14px rgba(123, 147, 255, .6); } 24% { box-shadow: 0 0 8px 3px #7B93FF, 0 0 28px 8px rgba(123, 147, 255, .45); } 32% { box-shadow: 0 0 10px 5px #7B93FF, 0 0 34px 11px rgba(123, 147, 255, .55); } }
 @media (prefers-reduced-motion: reduce) { .lmap .core { animation: none; } }

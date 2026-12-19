@@ -2323,8 +2323,8 @@
     if (!text) { $("ask-text").focus(); say("jarvis", "Type a question or instruction first, or press the microphone and speak."); return; }
     stopSpeaking();
     say("you", text);
-    const bare = text.replace(/^jarvis[,\s]*/i, "");
-    if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the orb to ask again."); return; }
+    const bare = text.replace(/^\s*(hey |ok )?(quadra ?helm|jarvis)[,\s]*/i, "");
+    if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the blue square to ask again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
     const busy = say("jarvis", "Thinking", {busy: true});
@@ -2447,7 +2447,7 @@
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
         const type = recorder.mimeType || "audio/webm"; recorder = null; micAnalyser = null; listenState(false);
-        if (!heard) { Object.assign(note, {busy: false, text: "I didn't hear anything. Tap the orb or the mic to try again.", at: Date.now()}); renderConvo(); pauseWake(false); endConversation(); return; }
+        if (!heard) { Object.assign(note, {busy: false, text: "I didn't hear anything. Tap the blue square or the mic to try again.", at: Date.now()}); renderConvo(); pauseWake(false); endConversation(); return; }
         Object.assign(note, {busy: false, text: "Got it, transcribing…", at: Date.now()}); renderConvo(); voiceLabel("Working on it");
         try {
           const res = await api("/api/jarvis/voice/transcribe", new Blob(chunks, {type}), {timeout: 40000});
@@ -2497,7 +2497,7 @@
     recognition.onerror = (e) => { failed = true; done(MIC_ERRORS[e.error] || ("Speech recognition failed (" + e.error + "). Typing still works."), e.error !== "no-speech" && e.error !== "aborted"); endConversation(); };
     recognition.onend = () => {
       listenState(false); recognition = null; pauseWake(false);
-      if (!heardSomething && !failed) { done("I didn't hear anything. Tap the orb or the mic to try again."); endConversation(); }
+      if (!heardSomething && !failed) { done("I didn't hear anything. Tap the blue square or the mic to try again."); endConversation(); }
     };
     try { recognition.start(); listenState(true); }
     catch (err) { recognition = null; pauseWake(false); done("The microphone couldn't start: " + err.message, true); }
@@ -2507,7 +2507,7 @@
     "service-not-allowed": "This browser doesn't allow speech recognition here. Typing still works.",
     "audio-capture": "No microphone was found. Check one is connected and selected.",
     "network": "Your browser's speech service couldn't be reached. Typing still works.",
-    "no-speech": "I didn't hear anything. Tap the orb or the mic and try again.",
+    "no-speech": "I didn't hear anything. Tap the blue square or the mic and try again.",
     "aborted": "Stopped listening.",
   };
   function listenState(on) {
