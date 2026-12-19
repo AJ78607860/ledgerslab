@@ -15,7 +15,11 @@ from .providers import Provider
 from .workspace import Workspace, WorkspaceError, is_safeguard
 
 MAX_RESULT = 6_000
-KEEP_FULL_RESULTS = 6
+KEEP_FULL_RESULTS = 2        # the newest results are always shown in full
+CONTEXT_BUDGET = 48_000      # characters of full results kept, newest first
+ELIDED = 300                 # characters kept of an older result
+MAX_NOTES = 12               # working notes kept (newest win)
+MAX_NOTE = 400               # characters per note
 
 RULES = """Engineering rules (binding):
 - Make the smallest change that fully resolves the task. No unrelated refactors or formatting.
@@ -34,6 +38,9 @@ PROTOCOL = """Reply with exactly ONE JSON object per turn and nothing else. Acti
 {"action":"run_tests"}
 %s
 The runtime replies with the result. Keep files small per write.
+Any action may also carry "note":"..." (at most 400 characters): a working note to yourself,
+such as your plan, a fact you found or what is left to do. Notes are kept in full and shown
+after every result, while older results are shortened, so record anything you will need later.
 You have at most %d turns in total and every reply uses one. Read only what the task
 needs, write the change early, and finish (or abandon) before the turns run out: work
 that is not written when the turns run out is lost."""
@@ -94,6 +101,22 @@ class AgentOutcome:
     refused: dict = field(default_factory=dict)  # REFUSAL_KINDS code -> count
     free_retries: int = 0  # empty or cut-off replies retried without using a step
     blocked_by: list = field(default_factory=list)  # protected test files that kept failing
+    notes: list = field(default_factory=list)  # the model's working notes (untrusted text)
+
+
+def add_note(notes: list, note) -> None:
+    """Keep a model's working note: trimmed, de-duplicated, newest MAX_NOTES."""
+    if not isinstance(note, str) or not note.strip():
+        return
+    note = " ".join(note.split())[:MAX_NOTE]
+    if note in notes:
+        notes.remove(note)
+    notes.append(note)
+    del notes[:-MAX_NOTES]
+
+
+def notes_block(notes: list) -> str:
+    return "YOUR WORKING NOTES (kept in full):\n" + "\n".join(f"- {n}" for n in notes)
 
 
 def parse_action(text: str) -> dict | None:
@@ -253,15 +276,56 @@ class Agent:
                                 else self.test_command)
         return tests_ok(code), f"exit code {code}\n{out}"
 
-    def _render(self, opening: str, turns: list[tuple[str, str]]) -> list[dict]:
+    def _render(self, opening: str, turns: list[tuple[str, str]],
+                notes: list[str] | None = None) -> list[dict]:
+        """Messages for the next call. The newest results are kept in full
+        within a character budget; older ones are shortened, and a read of a
+        file that was written afterwards is marked stale. Working notes are
+        always shown in full after the newest result."""
+        keep = self._full_results(turns)
+        stale = self._stale_reads(turns)
         msgs = [{"role": "user", "content": opening}]
-        cutoff = len(turns) - KEEP_FULL_RESULTS
         for i, (assistant, result) in enumerate(turns):
             msgs.append({"role": "assistant", "content": assistant})
-            if result is not None:
-                body = result if i >= cutoff else result[:300] + "\n[older result elided]"
-                msgs.append({"role": "user", "content": "RESULT:\n" + body})
+            if result is None:
+                continue
+            if i in stale:
+                body = result[:ELIDED] + "\n[stale: this file was changed later; read it again if needed]"
+            elif i in keep:
+                body = result
+            else:
+                body = result[:ELIDED] + "\n[older result elided]"
+            msgs.append({"role": "user", "content": "RESULT:\n" + body})
+        if notes and msgs[-1]["role"] == "user" and len(msgs) > 1:
+            msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n\n" + notes_block(notes)}
         return msgs
+
+    @staticmethod
+    def _full_results(turns: list[tuple[str, str]]) -> set[int]:
+        keep, used = set(), 0
+        indexed = [i for i, (_, r) in enumerate(turns) if r is not None]
+        for rank, i in enumerate(reversed(indexed)):
+            size = len(turns[i][1])
+            if rank >= KEEP_FULL_RESULTS and used + size > CONTEXT_BUDGET:
+                break
+            keep.add(i)
+            used += size
+        return keep
+
+    @staticmethod
+    def _stale_reads(turns: list[tuple[str, str]]) -> set[int]:
+        stale, written = set(), set()
+        for i in range(len(turns) - 1, -1, -1):
+            action = parse_action(turns[i][0]) or {}
+            path = action.get("path")
+            if not isinstance(path, str):
+                continue
+            kind = action.get("action")
+            if kind == "read" and path in written:
+                stale.add(i)
+            elif kind in ("write", "replace"):
+                written.add(path)
+        return stale
 
     def run(self, mode: str, brief: str) -> AgentOutcome:
         out = AgentOutcome("failed")
@@ -276,8 +340,8 @@ class Agent:
         for _ in range(self.max_steps + MAX_FREE_RETRIES):
             if step >= self.max_steps:
                 break
-            c = self.provider.chat(system, self._render(brief, turns), self.max_tokens,
-                                   self.task_key)
+            c = self.provider.chat(system, self._render(brief, turns, out.notes),
+                                   self.max_tokens, self.task_key)
             out.cost_usd += c.cost_usd or 0.0
             action, problem, kind_code = _parse(c.text)
             reply = c.text if c.text.strip() else "{}"
@@ -319,6 +383,7 @@ class Agent:
                 continue
             kind = str(action.get("action", ""))
             out.log.append(kind)
+            add_note(out.notes, action.get("note"))
             try:
                 if kind == "list":
                     result = self.ws.list(action.get("path", "."))

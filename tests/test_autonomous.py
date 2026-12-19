@@ -1306,3 +1306,114 @@ def test_the_scout_judges_only_what_a_clause_asks_to_change(text, blocked):
     # edits; a bare list continues the clause before it.
     from runtime.scout import scout
     assert scout(text)["blocked_by"] == blocked
+
+
+def test_builder_notes_reach_the_next_round_builder_only(remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    note = "plan: the value lives in docs/notes.md line 1"
+    scripts = {
+        "anthropic": [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n",
+                       "note": note}, tests,
+                      {"action": "finish", "summary": "Done"},
+                      {"action": "write", "path": "docs/notes.md", "content": "X = 2\n"}, tests,
+                      {"action": "finish", "summary": "Fixed the value"}],
+        "google": [tests, passed, tests, passed],
+        "openai": [tests, {"action": "verdict", "verdict": "reject",
+                           "summary": "X must be 2, not 1"}, tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    for _ in range(2):
+        out = advance_pilot(gh, lambda: providers, store, LOGIN,
+                            replace(PROJECT, base_branch=STAGING), 7,
+                            task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                            allow_local=True, clone_url=str(remote), autonomous=True,
+                            sleep=lambda _: None)
+    assert out["merged_to_staging"] is True and out["round"] == 2, out
+    revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
+    assert revision and "NOTES FROM THE LAST BUILD" in revision[0] and note in revision[0]
+    first_round = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" not in body]
+    assert first_round and all("NOTES FROM THE LAST BUILD" not in b for b in first_round)
+    # Reviewers stay independent: they never see the builder's notes.
+    assert all(note not in body for vendor, body in seen if vendor != "anthropic")
+
+
+def _checkpoint_cycle(remote, monkeypatch, builder_script, runs=3):
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    scripts = {"anthropic": builder_script, "google": [tests, passed], "openai": [tests, passed]}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    outs = []
+    for _ in range(runs):
+        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+                                  replace(PROJECT, base_branch=STAGING), 7,
+                                  task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
+                                  allow_local=True, clone_url=str(remote), autonomous=True,
+                                  sleep=lambda _: None))
+        if outs[-1].get("merged_to_staging"):
+            break
+    return api, scripts, seen, outs
+
+
+def test_a_failed_build_attempt_is_resumed_by_the_same_builder(remote, monkeypatch):  # noqa: F811
+    note = "plan: X goes in docs/notes.md; then run tests"
+    look = {"action": "list", "path": "."}
+    builder = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n", "note": note},
+               look, look, look,                       # attempt 1 runs out of its 4 steps
+               {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]  # attempt 2
+    api, scripts, seen, outs = _checkpoint_cycle(remote, monkeypatch, builder)
+    assert outs[0]["stage_failed"] == "ready" and outs[-1]["merged_to_staging"] is True, outs
+    assert all(not queue for queue in scripts.values())
+    briefs = [body for vendor, body in seen if vendor == "anthropic" and "RESUMING" in body]
+    assert len(briefs) == 2 and all(note in b and "docs/notes.md" in b for b in briefs)  # attempt 2's two calls
+    # The unfinished work was saved on a separate branch, never the task branch...
+    assert git("show", "agent/issue-7-checkpoint:docs/notes.md", cwd=api.bare) == "X = 1"
+    # ...and the finished change went through the usual reviews to staging.
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 1"
+    # Reviewers stay independent: they never see the builder's notes.
+    assert all(note not in body for vendor, body in seen if vendor != "anthropic")
+
+
+def test_handoff_keeps_a_checkpoint_only_until_another_outcome():
+    from runtime.handover import Handover
+    sha, base = "a" * 40, "b" * 40
+    start = {"action": "start", "stage": "ready", "head": None, "attempt": 1,
+             "vendor": "anthropic", "peer": "p1"}
+    failed = {**start, "action": "failed", "reason": "step limit", "usd": 0.1,
+              "checkpoint": sha, "checkpoint_base": base, "notes": ["n1", 7]}
+    h = Handover([start, failed])
+    assert h.checkpoint == {"sha": sha, "base": base, "vendor": "anthropic", "notes": ["n1"]}
+    # A later failure without new work keeps the earlier checkpoint.
+    again = {**start, "attempt": 2}
+    h = Handover([start, failed, again, {**again, "action": "failed", "reason": "x", "usd": 0}])
+    assert h.checkpoint["sha"] == sha
+    # Malformed checkpoint fields are ignored, never trusted.
+    for bad in ({"checkpoint": "not-a-sha"}, {"checkpoint_base": None}, {"checkpoint": None}):
+        assert Handover([start, {**failed, **bad}]).checkpoint is None
+    # A pass at the build stage sets it aside.
+    ok = {**again, "action": "passed", "result": "c" * 40, "tests_passed": True, "usd": 0}
+    assert Handover([start, failed, again, ok]).checkpoint is None

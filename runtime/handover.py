@@ -36,6 +36,17 @@ RECRUIT_ROUNDS = 2
 # leaves the two other vendors as independent reviewers. Then a human.
 MAX_FAILOVERS = 2
 MAX_FINDINGS = 2000
+# A builder's working notes, signed into its "passed" record and handed to the
+# builder of the next round only (never to reviewers, who stay independent).
+MAX_HANDOVER_NOTES = 12
+MAX_HANDOVER_NOTE = 400
+
+
+def handover_notes(raw) -> list[str]:
+    """Notes from a signed record, re-validated: strings only, bounded."""
+    if not isinstance(raw, list):
+        return []
+    return [n[:MAX_HANDOVER_NOTE] for n in raw if isinstance(n, str) and n.strip()][-MAX_HANDOVER_NOTES:]
 UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
@@ -165,6 +176,12 @@ class Handover:
         self.round = 0
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
+        self.builder_notes: list[str] = []  # the latest build's signed working notes
+        # Unfinished work of a failed build attempt, saved by the runtime on a
+        # separate branch: {"sha", "base", "vendor", "notes"}. Only the same
+        # vendor's next attempt in the same round may resume it; anything else
+        # (a pass, a rejection, a failover, a recruit) sets it aside.
+        self.checkpoint: dict | None = None
         self.interrupted = False  # the last record is a stage intent with no outcome
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
@@ -189,6 +206,8 @@ class Handover:
 
         for event in records:
             stage = event["stage"]
+            if event.get("action") not in ("start", "failed", "released"):
+                self.checkpoint = None
             if event.get("action") == "recruit":
                 self._recruit(event)
                 continue
@@ -227,6 +246,12 @@ class Handover:
                 self.failures.append({"stage": stage, "vendor": event["vendor"],
                                       "reason": str(event.get("reason") or "")[:200]})
                 self.interrupted = True  # no signed result: any push is unverified
+                saved = event.get("checkpoint")
+                if stage == READY and SHA.fullmatch(saved or "") and event.get("checkpoint_base") \
+                        and SHA.fullmatch(event["checkpoint_base"]):
+                    self.checkpoint = {"sha": saved, "base": event["checkpoint_base"],
+                                       "vendor": event["vendor"],
+                                       "notes": handover_notes(event.get("notes"))}
                 if event.get("budget") is True:
                     # A spending limit stopped it, not the model: its cost is
                     # kept, but the attempt is returned so a raised budget can
@@ -290,6 +315,7 @@ class Handover:
                     self.verified_head = result
                 if stage == READY:
                     self.builders.add(event["vendor"])
+                    self.builder_notes = handover_notes(event.get("notes"))
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
                 if self.stage == REVIEW2 and self.verified_head == self.head:
