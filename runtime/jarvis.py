@@ -250,9 +250,19 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
             "bot": _safe(user.get("login"), 60),
+            # Lessons the builder was given (issue references only), signed with the record.
+            "lessons": _lesson_refs(data.get("lessons")),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _lesson_refs(value) -> list | None:
+    """The lessons a build was given: issue references like "#55" only. None
+    when the record does not say (lesson retrieval did not run)."""
+    if not isinstance(value, list):
+        return None
+    return [x for x in value if isinstance(x, str) and re.fullmatch(r"#\d{1,7}", x)][:20]
 
 
 def _codes(value) -> dict | None:
@@ -839,8 +849,9 @@ class Jarvis:
         builds = defaultdict(lambda: defaultdict(Counter))   # vendor -> week -> outcome
         reasons = defaultdict(Counter)                        # week -> failure kind
         first = defaultdict(lambda: defaultdict(Counter))     # vendor -> week -> first-try outcome
+        told = {True: Counter(), False: Counter()}            # builder given lessons? -> outcome
         for task in tasks:
-            seen_build = False
+            seen_build = counted = False
             for r in sorted(task.get("journal") or [], key=lambda r: r.get("ts") or 0):
                 if r.get("function") != "build" or r.get("action") not in ("passed", "rejected", "failed"):
                     continue
@@ -849,6 +860,11 @@ class Jarvis:
                     continue
                 week = week_of(ts)
                 builds[vendor][week][r["action"]] += 1
+                if r.get("lessons") is not None and not counted:
+                    # Per task, its first build that says which lessons it got
+                    # (older records do not say and are left out, not guessed).
+                    told[bool(r["lessons"])][r["action"]] += 1
+                    counted = True
                 if not seen_build:
                     first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
                     seen_build = True
@@ -867,7 +883,15 @@ class Jarvis:
                                "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None,
                                "first_try": f["passed"], "first_tries": tried})
             vendors.append({"vendor": vendor, "weeks": series})
+        def effect(c):
+            ended = c["passed"] + c["rejected"] + c["failed"]
+            return {"passed": c["passed"], "ended": ended,
+                    "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None}
         return {"weeks": labels, "vendors": vendors,
+                # Do lessons help? Builds whose builder was given confirmed lessons
+                # against builds without, over the same weeks. Only builds whose record says
+                # which lessons it was given (an empty list counts as none).
+                "lessons_effect": {"with": effect(told[True]), "without": effect(told[False])},
                 "failures": [{"week": w, **dict(reasons[w])} for w in labels],
                 "failure_kinds": list(FAILURE_KINDS),
                 "note": f"From the signed journals of the {len(tasks)} most recently active tasks this "
@@ -907,7 +931,44 @@ class Jarvis:
             "writes": "enabled" if self.writer else "not configured",
             "controls": (self.centre.publication.get("status") if self.centre else "not configured"),
             "assistant": "language model" if self.assistant else "built-in commands only",
+            "why": self._source_reasons(snapshot),
         }
+
+    def _source_reasons(self, snapshot):
+        """What each degraded source is missing on this host, by setting name
+        only (never a value), so Settings says what to fix instead of a bare
+        status. Unknown stays unknown: nothing here invents a figure."""
+        why = {}
+        if snapshot.get("ledger", {}).get("status") != "connected":
+            why["ledger"] = ("This host has no readable run ledger, so spending is unknown (not zero). "
+                             "Usually no run has sent its records here: runs send them only to the address in "
+                             "LEDGERSLAB_TOWER_INGEST_URL, signed with LEDGERSLAB_TOWER_INGEST_SECRET "
+                             "(32+ characters), which this host must also hold. Otherwise the ledger file "
+                             "could not be read.")
+        if not self.key:
+            why["journal"] = ("Journal entries are shown but their signatures are not checked: this host "
+                              "has no journal key (LEDGERSLAB_PILOT_HANDOVER_KEY, 32+ characters).")
+        if not self.centre:
+            why["controls"] = "No Control Centre on this host (LEDGERSLAB_CONTROL_DB)."
+        else:
+            status = self.centre.publication.get("status")
+            if status == "not configured":
+                why["controls"] = ("Controls apply on this host only and are not published to the hosted runners "
+                                   "(needs LEDGERSLAB_CONTROL_ISSUE, LEDGERSLAB_CONTROL_KEY and "
+                                   "LEDGERSLAB_CONTROL_PUBLISH_TOKEN).")
+            elif status == "failed":
+                why["controls"] = ("The last control change could not be published to the control issue; "
+                                   "check LEDGERSLAB_CONTROL_PUBLISH_TOKEN can write to it, then save the change again.")
+            elif status != "confirmed":
+                why["controls"] = ("Not yet confirmed that the hosted runners have the current controls: "
+                                   "nothing has been published since this host started.")
+        if not self.writer:
+            why["writes"] = ("No GitHub writes on this host: needs LEDGERSLAB_JARVIS_TOKEN (or "
+                             "LEDGERSLAB_CONTROL_PUBLISH_TOKEN) and the Ledger's Lab repository configured.")
+        if not self.assistant:
+            why["assistant"] = ("Only built-in commands: no language model is set up on this host "
+                                "(JARVIS_OPENROUTER_KEY and JARVIS_MODEL, with spend controls).")
+        return why
 
     def capabilities(self):
         return {

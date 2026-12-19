@@ -893,3 +893,62 @@ def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, 
         assert status == 200 and state["operator"] is False and state["operator_name"] is None
     finally:
         httpd.shutdown(); httpd.server_close()
+
+
+def test_settings_says_what_each_degraded_source_needs_by_name_only(tmp_path, monkeypatch):
+    # A degraded host says which setting is missing, by name, never by value,
+    # and spending stays unknown, not zero.
+    names = ("LEDGERSLAB_PILOT_HANDOVER_KEY", "LEDGERSLAB_TOWER_INGEST_SECRET", "LEDGERSLAB_TOWER_INGEST_URL",
+             "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "LEDGERSLAB_JARVIS_TOKEN",
+             "JARVIS_OPENROUTER_KEY", "LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_DB", "JARVIS_MODEL")
+    for i, name in enumerate(names):
+        monkeypatch.setenv(name, f"leakcheck-{i}-value-that-must-never-appear")
+    j, _ = make_jarvis(tmp_path, key=None)
+    why = j.state()["sources"]["why"]
+    assert set(why) >= {"ledger", "journal", "controls", "writes", "assistant"}
+    assert "LEDGERSLAB_TOWER_INGEST_URL" in why["ledger"] and "not zero" in why["ledger"]
+    assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in why["journal"]
+    assert "leakcheck" not in repr(j.state())
+    (tmp_path / "k").mkdir()
+    full, _ = make_jarvis(tmp_path / "k", writer=Writer())
+    assert "journal" not in full.state()["sources"]["why"] and "writes" not in full.state()["sources"]["why"]
+
+
+@pytest.mark.parametrize("status,expected", [("not configured", "LEDGERSLAB_CONTROL_ISSUE"),
+                                             ("failed", "could not be published"),
+                                             ("unknown", "Not yet confirmed"), ("confirmed", None)])
+def test_settings_explains_each_control_publication_state(tmp_path, status, expected):
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    centre.publication = {"status": status}
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    why = j.state()["sources"]["why"]
+    if expected is None:
+        assert "controls" not in why
+    else:
+        assert expected in why["controls"]
+
+
+def test_learning_compares_builds_given_lessons_with_builds_without():
+    # Do lessons help? Builds that record the lessons they were given are
+    # counted apart from builds that were given none; a rate needs 5 builds.
+    now = NOW
+    def rec(action, lessons=None):
+        return {"function": "build", "action": action, "ts": now - 3600, "vendor": "openai",
+                "lessons": lessons}
+    tasks = [{"journal": [rec("passed", ["#55"]) for _ in range(4)] + [rec("failed", ["#55"])]
+                         + [rec("failed", []), rec("passed", [])]
+                         + [rec("passed"), rec("passed")]}]   # older records: not counted either way
+    # Counted per task (its first build that says), so one task cannot fill a side.
+    tasks = [{"journal": [rec("passed")] + [rec(a, ["#55"]), rec("failed", [])]} for a in ["passed"] * 4 + ["failed"]]
+    tasks += [{"journal": [rec(a, [])]} for a in ("failed", "passed")]
+    effect = Jarvis._learning(tasks, now)["lessons_effect"]
+    assert effect["with"] == {"passed": 4, "ended": 5, "pass_rate": 0.8}
+    assert effect["without"] == {"passed": 1, "ended": 2, "pass_rate": None}
+
+
+def test_journal_keeps_only_lesson_references_and_none_when_unsaid():
+    from runtime.jarvis import _lesson_refs
+    assert _lesson_refs(["#55", "", 0, None, "drop table", "#12345678", {"x": 1}, "#7"]) == ["#55", "#7"]
+    assert _lesson_refs([]) == [] and _lesson_refs(None) is None and _lesson_refs("#5") is None
+    assert len(_lesson_refs([f"#{i}" for i in range(50)])) == 20

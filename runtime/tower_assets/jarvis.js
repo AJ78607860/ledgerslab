@@ -161,8 +161,16 @@
   const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"]};
   const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
+  // The friendly name, plus the peer id when two agents share a vendor.
+  const agentName = (peer) => { const v = vendorOf({peer}); if (!v) return peer;
+    const same = state ? state.agents.filter((a) => vendorOf(a) === v).length : 1; return same > 1 ? `${vendorName(v)} · ${peer}` : vendorName(v); };
   const vendorColour = (v) => (VENDOR[v] || [null, "var(--indigo)"])[1];
-  function vav(v, size) { const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
+  // The company's own mark where we have it (supplied by AJ); a letter otherwise.
+  const LOGO = {anthropic: "/logos/claude.svg", openai: "/logos/openai.svg", google: "/logos/gemini.svg"};
+  function vav(v, size) {
+    if (LOGO[v]) { const e = h("span", {class: "vav logo", "aria-hidden": "true"}, h("img", {src: LOGO[v], alt: ""}));
+      e.style.setProperty("--vc", vendorColour(v)); if (size) e.style.width = e.style.height = size + "px"; return e; }
+    const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
   const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
     : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
@@ -422,13 +430,29 @@
       steps(t), h("span", {class: "muted", text: ago((t.phase || {}).since)}));
   }
   const VERB = {"stage.started": "STARTED", "stage.passed": "PASSED", "stage.rejected": "REJECTED", "stage.failed": "FAILED", "pr.merged": "MERGED", "job.started": "RUN", "job.completed": "RUN DONE"};
+  // Live activity rows as drawn: who, what they did (mono caps), the task, its
+  // project, and the outcome as a tag. Other events keep their sentence.
+  const DID = {build: ["BUILDING", "BUILT"], challenge: ["RED-TEAMING", "RED-TEAMED"], verify: ["REVIEWING", "REVIEWED"]};
   function feedRow(e) {
     const v = vendorOf({peer: peerOf(e.agent)}), target = eventHref(e);
     const verb = VERB[e.kind] || e.kind.split(".").pop().toUpperCase();
-    const col = e.kind === "pr.merged" || e.kind === "stage.passed" ? "var(--good)" : e.kind === "stage.rejected" || e.kind === "stage.failed" ? "var(--warn)" : "var(--indigo)";
-    const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
-    const inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
-      h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+    const good = e.kind === "pr.merged" || e.kind === "stage.passed", warn = e.kind === "stage.rejected" || e.kind === "stage.failed";
+    const col = good ? "var(--good)" : warn ? "var(--warn)" : "var(--indigo)";
+    const did = DID[e.function];
+    let inner;
+    if (did && e.kind.startsWith("stage.") && v) {
+      const word = e.kind === "stage.started" ? did[0] : did[1];
+      const still = e.kind === "stage.started" && state && state.tasks.some((t) => t.number === e.task && (!e.project || t.project === e.project) && t.phase && t.phase.state === "working" && t.phase.peer === peerOf(e.agent) && t.phase.function === e.function);
+      const out = e.kind === "stage.started" ? (still ? "LIVE" : "STARTED") : e.kind === "stage.passed" ? (e.function === "build" ? (e.tests_passed ? "TESTS GREEN" : "BUILT") : "APPROVED")
+        : e.kind === "stage.rejected" ? (e.function === "challenge" ? "BREAK FOUND" : "CHANGES ASKED") : "NOT FINISHED";
+      const tg = h("span", {class: "tag", text: out}); tg.style.color = col;
+      inner = [h("span", {class: "t", text: ago(e.ts)}), vav(v, 26), h("b", {text: vendorName(v)}), h("span", {class: "did", text: word}),
+        e.task ? h("span", {class: "num", text: "#" + e.task}) : null, h("span", {class: "spacer muted", text: e.project || ""}), tg];
+    } else {
+      const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
+      inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
+        h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+    }
     return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
   }
   PAGES.dashboard = {
@@ -452,9 +476,15 @@
           if (att.length > 3) needs.append(h("a", {class: "glass need-card more", href: link("needs-you"), text: `${att.length - 3} more in Needs you`}));
           const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
-          if (!feed.children.length) {
-            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind]).slice(-8).reverse();
-            feed.replaceChildren(...(shown.length ? shown.map(feedRow) : [h("p", {class: "muted", text: "No events recorded yet."})]));
+          // Fill from history until the first real row is there (the stream adds rows after that);
+          // a placeholder shown before history arrived must not block it.
+          if (!feed.querySelector(".feed-row")) {
+            // Newest first by when it happened: events are stored in the order JARVIS noticed
+            // them, and a merge found on a later poll can be older than what came before it.
+            const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
+              .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
+            // (rows carry their time so live events can be slotted in order; see onEvent)
+            feed.replaceChildren(...(shown.length ? shown.map((e) => { const r = feedRow(e); r.dataset.ts = String(e.ts || 0); return r; }) : [h("p", {class: "muted", text: "No events recorded yet."})]));
           }
           const nNeed = att.length, nRun = busy.length;
           runCount.hidden = !nRun; runCount.textContent = `${nRun} task${nRun === 1 ? "" : "s"}`;
@@ -465,7 +495,15 @@
             `${nRun} task${nRun === 1 ? "" : "s"} running`,
             wk ? `${usd(wk.committed_usd)}${lim ? " of " + usd(lim.limit_usd) : ""} spent this week` : "spend unknown"].join(" · ");
         },
-        onEvent(e) { const f = $("dash-feed"); if (f && VERB[e.kind]) { f.querySelector("p.muted")?.remove(); f.prepend(feedRow(e)); while (f.children.length > 8) f.lastChild.remove(); } },
+        onEvent(e) {
+          const f = $("dash-feed"); if (!f || !VERB[e.kind]) return;
+          f.querySelector("p.muted")?.remove();
+          // Keep newest-first by when it happened: a late-found merge goes below newer rows.
+          const row = feedRow(e); row.dataset.ts = String(e.ts || 0);
+          const after = [...f.querySelectorAll(".feed-row")].find((x) => Number(x.dataset.ts || 0) <= (e.ts || 0));
+          if (after) f.insertBefore(row, after); else f.append(row);
+          while (f.children.length > 8) f.lastChild.remove();
+        },
       };
     },
   };
@@ -709,7 +747,7 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose. Roles are given per task; open an agent for its work, evidence and controls.",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
@@ -1003,18 +1041,27 @@
   PAGES.learning = {
     title: "Learning", sub: "Whether the agents are improving: build results, failures and lessons, week by week",
     mount(root) {
-      const charts = h("div"), fails = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
+      const charts = h("div"), fails = h("div"), effect = h("div"), lessons = h("div", {}, stateBox("Loading lessons…")), note = h("p", {class: "muted"});
       // As drawn: the lessons first; the trends that were here stay below.
       root.append(panel("Lessons", {more: ["Open collective memory", "#/memory"]}, lessons), note,
-        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds that passed independent review, per week. A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Build pass rate by vendor", {}, h("p", {class: "muted", text: "Share of ended builds the builder finished with tests passing, per week (independent review comes after). A dashed column means fewer than 5 builds that week, too few for a rate."}), charts),
+        panel("Do lessons help?", {note: "tasks whose builder got confirmed lessons, against tasks whose builder got none"}, effect),
         panel("Why builds failed", {}, fails),
         panel("Cost per finished task", {}, h("p", {class: "muted", text: "Unknown until cost tracking is switched on (the ingest settings in docs/hosting.md). It is not shown as zero."})));
       const short = (w) => w.slice(5).replace("-", "/");
       function draw() {
         if (!needState(charts)) return;
         const L = state.learning;
-        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); return; }
+        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet.")); return; }
         note.textContent = L.note;
+        const E = L.lessons_effect;
+        if (E) {
+          const side = (label, x) => h("article", {class: "glass stat"}, h("h3", {text: label}),
+            h("div", {class: "big mono", text: x.pass_rate == null ? "unknown" : Math.round(x.pass_rate * 100) + "%"}),
+            h("small", {text: x.ended ? `${x.passed} of ${x.ended} first builds finished` + (x.pass_rate == null ? `; a rate needs 5` : "") : "no builds yet"}));
+          effect.replaceChildren(h("div", {class: "card-grid"}, side("With lessons", E.with), side("Without lessons", E.without)),
+            h("p", {class: "muted", text: "Each task's first build over the weeks shown: did the builder finish (tests passing) before review? Lessons are only those a person confirmed, chosen by how closely they match the task, so this shows a pattern, not proof that lessons caused it. Unknown until each side has 5 tasks."}));
+        } else effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet."));
         charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
           const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
           const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
@@ -1076,7 +1123,7 @@
         tbody.replaceChildren(...list.slice(0, 400).map((x) => {
           const tr = h("tr", {},
             h("td", {"data-label": "When", text: stamp(x.ts)}),
-            h("td", {"data-label": "Agent"}, h("a", {href: agentHref(x.peer), text: x.peer})),
+            h("td", {"data-label": "Agent"}, (() => { const v = vendorOf({peer: x.peer}); return h("a", {href: agentHref(x.peer), class: "who-link", title: x.peer}, v ? vav(v, 22) : null, h("span", {text: agentName(x.peer)})); })()),
             h("td", {"data-label": "Record"}, badge(`${x.action} ${x.function}`, x.action === "rejected" ? "bad" : x.action === "passed" ? "good" : ""), x.stage === "review:2" && x.action === "passed" ? " verified" : "", x.findings ? h("div", {class: "muted", text: x.findings.slice(0, 160) + (x.findings.length > 160 ? "…" : "")}) : null),
             h("td", {class: "title-cell"}, h("a", {class: "rec", href: taskHrefN(x.project, x.number), text: `#${x.number} ${x.title}`})),
             h("td", {"data-label": "Tests", text: x.tests_passed === true ? "passed" : x.tests_passed === false ? "failed" : "not reported"}));
@@ -1090,6 +1137,26 @@
   };
 
   // ---- Ledger
+  // The approved Spend board's four headline boxes. Figures this host cannot
+  // know stay "unknown", never zero.
+  function spendTiles(led) {
+    // Scoped to the project picker: the project's own spend, budget and merges,
+    // or everything with the overall budget. Unknown stays unknown.
+    const ok = led && led.status === "connected";
+    const pRow = ok && project ? led.projects.find((p) => p.project === project) : null;
+    const week = !ok ? null : project ? {committed_usd: pRow ? pRow.committed_usd || 0 : 0} : led.windows.week;
+    const capRow = ok ? led.budgets.find((b) => b.window === "week" && b.scope === (project ? "project:" + project : "overall")) : null;
+    const since = nowS() - 7 * 86400;
+    const merged = state ? state.prs.filter(inProject).filter((p) => p.state === "merged" && (isoTs(p.merged) || 0) >= since).length : null;
+    const redone = state ? journal().filter((r) => (r.action === "rejected" || r.action === "failed") && (r.ts || 0) >= since).length : null;
+    const tile = (label, value, note) => h("article", {class: "glass stat"}, h("h3", {text: label}), h("div", {class: "big mono", text: value}), h("small", {text: note}));
+    return h("div", {class: "card-grid"},
+      tile("This week", week ? usd(week.committed_usd) : "unknown", !week ? "this host has not received the ledger" : capRow ? `of ${usd(capRow.limit_usd)} ${project ? "for " + project : "overall"}` : `no weekly budget set${project ? " for " + project : ""}`),
+      tile("Per merged change", week && merged ? usd(week.committed_usd / merged) : "unknown", merged == null ? "work not loaded yet" : merged ? `${plural(merged, "change")} merged in 7 days` : "no change merged in 7 days"),
+      tile("Failed or redone", redone == null ? "unknown" : String(redone), redone == null ? "work not loaded yet" : "rejected or failed attempts in 7 days, counted, never hidden"),
+      tile("Key limit left", "unknown", "set at OpenRouter, unchanged; not read here"));
+  }
+
   PAGES.ledger = {
     title: "Spend", sub: "What the agents cost, by project and by model",
     mount(root) {
@@ -1100,14 +1167,15 @@
         if (!control) { body.replaceChildren(stateBox(controlError || "The ledger is unavailable.", "", h("a", {class: "btn", href: "/admin", text: "Open Control Centre"}))); return; }
         const led = control.ledger;
         if (led.status !== "connected") {
-          body.replaceChildren(h("div", {class: "notice warn"}, "Spending is unknown: this host has not received the runtime ledger, so no figure is shown rather than a zero. ",
+          body.replaceChildren(spendTiles(led), h("div", {class: "notice warn"}, "Spending is unknown: this host has not received the runtime ledger, so no figure is shown rather than a zero. ",
             "The hosted runners send it when telemetry ingest is configured (see docs/hosting.md)."),
             panel("Budgets", {}, h("p", {class: "muted", text: Object.keys((control.control.state || {}).budgets || {}).length ? "Budgets are configured; utilisation needs the ledger." : "No budgets configured. Provider limits still apply."}),
               h("a", {class: "btn", href: "/admin", text: "Manage budgets in Control Centre"})));
           return;
         }
         const win = (name, w) => h("article", {class: "glass stat"}, h("h3", {text: name}), h("div", {class: "big mono", text: usd(w.committed_usd)}),
-          h("small", {text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)} · ${w.calls} calls${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
+          h("small", {text: `${w.calls} calls`}),
+          h("small", {class: "stat-detail", text: `actual ${usd(w.actual_usd)} · estimated ${usd(w.estimated_usd)} · reserved ${usd(w.reserved_usd)}${w.unpriced_calls ? ` · ${w.unpriced_calls} unpriced` : ""}`}));
         // As drawn on the approved Spend board: totals, then by project and by
         // model side by side; budgets and every model figure kept below.
         const lim = (scope) => led.budgets.find((b) => b.window === "week" && (b.scope === scope || b.scope === "project:" + scope));
@@ -1123,11 +1191,13 @@
               h("td", {"data-label": "Error rate", text: m.error_rate == null ? "unknown" : Math.round(m.error_rate * 100) + "%"}), h("td", {"data-label": "p50", text: m.p50_seconds == null ? "unknown" : m.p50_seconds + " s"})); }))))
           : h("p", {class: "muted", text: "No model calls this week."});
         body.replaceChildren(
-          h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month)),
+          spendTiles(led),
           h("div", {class: "grid-2"}, panel("By project", {note: "this week"}, ...byProject), panel("By model", {note: "this week"}, byModel)),
           panel("Budgets", {more: ["Change in Control Centre", "/admin"]}, led.budgets.length ? h("ul", {class: "items"}, led.budgets.map((b) => h("li", {}, h("div", {class: "item"},
             h("b", {text: `${b.scope} · ${b.window}`}), h("div", {class: "meter"}, h("i", {style: `width:${Math.min(100, Math.round((b.utilisation || 0) * 100))}%`})),
             h("small", {text: `${usd(b.committed_usd)} of ${usd(b.limit_usd)} · ${usd(b.remaining_usd)} left`}))))) : h("p", {class: "muted", text: "No budgets configured. Provider limits still apply."})),
+          // Kept from before the redesign: every time window, with its detail.
+          panel("By time window", {}, h("div", {class: "card-grid"}, win("This week", led.windows.week), win("Today", led.windows.day), win("This hour", led.windows.hour), win("This month", led.windows.month))),
         );
       }
       return {update: () => {}};
@@ -1421,20 +1491,77 @@
     mount(root, r) {
       agentFilter = r.q.get("agent") ? "agent:" + r.q.get("agent") : null;
       const chips = h("div", {class: "chips"});
+      // As drawn: agents, their tasks and pull requests as cards joined by
+      // curved lines. The full graph (execution, dependencies, collaboration)
+      // is kept one click away.
+      const graphOn = r.q.get("view") === "graph";
+      const views = h("div", {class: "chips"},
+        h("a", {class: "chip" + (!graphOn ? " on" : ""), href: link("map", r.q.get("agent") ? {agent: r.q.get("agent")} : {}), text: "Cards"}),
+        h("a", {class: "chip" + (graphOn ? " on" : ""), href: link("map", {...(r.q.get("agent") ? {agent: r.q.get("agent")} : {}), view: "graph"}), text: "Full graph"}));
       const slot = h("div", {class: "map-slot tall"});
-      root.append(h("div", {class: "toolbar"}, h("span", {class: "muted", text: "Show work by:"}), chips), slot);
-      slot.append($("map-shell")); renderMap.fitted = false;
+      const board = h("div", {class: "flow-board glass"});
+      root.append(h("div", {class: "toolbar"}, h("span", {class: "muted", text: "Show work by:"}), chips, h("span", {class: "spacer"}), views), graphOn ? slot : board);
+      if (graphOn) { slot.append($("map-shell")); renderMap.fitted = false; }
       return {
         update() {
           if (!state) return;
-          chips.replaceChildren(h("a", {class: "chip" + (!agentFilter ? " on" : ""), href: link("map"), text: "Everyone"}),
-            ...agents().map((a) => h("a", {class: "chip" + (agentFilter === a.id ? " on" : ""), href: link("map", {agent: a.peer}), text: a.label})));
-          renderMap();
+          chips.replaceChildren(h("a", {class: "chip" + (!agentFilter ? " on" : ""), href: link("map", graphOn ? {view: "graph"} : {}), text: "Everyone"}),
+            ...agents().map((a) => { const v = vendorOf(a); return h("a", {class: "chip" + (agentFilter === a.id ? " on" : ""), href: link("map", {agent: a.peer, ...(graphOn ? {view: "graph"} : {})}), text: agentName(a.peer)}); }));
+          if (graphOn) renderMap(); else drawFlow(board);
         },
         leave() { agentFilter = null; },
       };
     },
   };
+  // The approved Agent map: three columns of cards (agents, tasks, pull
+  // requests and dependants) with curved links drawn in SVG behind them.
+  function drawFlow(board) {
+    const ts = state.tasks.filter((t) => inProject(t) && (isOpen(t) || t.phase.state === "working"));
+    const working = agents().filter((a) => a.current && (!agentFilter || agentFilter === a.id));
+    const shown = agentFilter ? ts.filter((t) => working.some((a) => a.current.number === t.number && a.current.project === t.project) || t.journal.some((x) => "agent:" + x.peer === agentFilter)) : ts;
+    if (!shown.length && !working.length) { board.replaceChildren(stateBox("No agent is working on anything right now. Deploy one from the Live map.", "", h("a", {class: "btn", href: link("deploy"), text: "Open the Live map"}))); return; }
+    const key = (t) => t.project + "#" + t.number;
+    const byKey = Object.fromEntries(ts.map((t) => [key(t), t]));
+    const col = (cls) => h("div", {class: "flow-col " + cls});
+    const left = col("agents"), mid = col("tasks"), right = col("outs");
+    const links = [];
+    const placed = new Set();
+    const card = (id, title, sub, href, extra, external) => { placed.add(id); return h(href ? "a" : "div", {class: "flow-card", "data-id": id, ...(href ? {href} : {}), ...(external ? {target: "_blank", rel: "noopener noreferrer"} : {})}, extra || null, h("div", {}, h("b", {text: title}), h("small", {class: "muted", text: sub}))); };
+    for (const a of working) {
+      const v = vendorOf(a), c = a.current;
+      left.append(card("a:" + a.id, v ? vendorName(v) : a.label, `${(FN[c.function] || c.function).toLowerCase()} #${c.number}`, agentHref(a.peer), v ? vav(v, 26) : null));
+      links.push(["a:" + a.id, "t:" + c.project + "#" + c.number]);
+    }
+    const dependants = [];
+    for (const t of shown) {
+      mid.append(card("t:" + key(t), `#${t.number} ${t.title}`, `${t.project}${t.phase.rounds ? " · round " + t.phase.rounds : ""}`, taskHref(t)));
+      for (const pr of t.prs) { if (!placed.has("p:" + pr.id)) right.append(card("p:" + pr.id, `PR #${pr.number}`, `${pr.state}${pr.branch ? " · " + pr.branch : ""}`, pr.url, null, true)); links.push(["t:" + key(t), "p:" + pr.id]); }
+      for (const o of ts) if (o !== t && o.dependencies.includes(t.number) && o.project === t.project && !dependants.includes(o)) { dependants.push(o); links.push(["t:" + key(t), "d:" + key(o)]); }
+    }
+    for (const o of dependants) right.append(card("d:" + key(o), `#${o.number} ${o.title}`, `depends on ${o.dependencies.filter((n) => byKey[o.project + "#" + n]).map((n) => "#" + n).join(", ")}`, taskHref(o)));
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", "flow-lines"); svg.setAttribute("aria-hidden", "true");
+    board.replaceChildren(svg, h("div", {class: "flow-cols"}, left, mid, right));
+    const drawLines = () => {
+      if (!board.isConnected) return;
+      const box = board.getBoundingClientRect(), z = pageZoom();
+      svg.replaceChildren(); svg.setAttribute("viewBox", `0 0 ${box.width / z} ${box.height / z}`);
+      const at = (id) => board.querySelector(`[data-id="${CSS.escape(id)}"]`);
+      for (const [a, b] of links) {
+        const ea = at(a), eb = at(b); if (!ea || !eb) continue;
+        const ra = ea.getBoundingClientRect(), rb = eb.getBoundingClientRect();
+        const x1 = (ra.right - box.left) / z, y1 = (ra.top + ra.height / 2 - box.top) / z, x2 = (rb.left - box.left) / z, y2 = (rb.top + rb.height / 2 - box.top) / z, mx = (x1 + x2) / 2;
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        path.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+        svg.append(path);
+      }
+    };
+    // Redrawn when the board changes size (window, zoom) and once fonts have loaded.
+    if (board._flowObserver) board._flowObserver.disconnect();
+    if (window.ResizeObserver) { board._flowObserver = new ResizeObserver(() => requestAnimationFrame(drawLines)); board._flowObserver.observe(board); }
+    requestAnimationFrame(drawLines);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => requestAnimationFrame(drawLines));
+  }
   function graphModel(snapshot) {
     const nodes = [], edges = [];
     const view = map.view;
@@ -1677,15 +1804,15 @@
         update() {
           if (!needState(sources)) return;
           const s = state.sources, row = (name, level, status, help) => h("li", {}, h("div", {}, h("b", {text: name}), h("small", {class: "muted", text: help})), h("span", {class: "pill " + (level === "ok" ? "good" : level), text: status}));
-          const actions = Object.values(s.actions || {});
+          const actions = Object.values(s.actions || {}), why = s.why || {};
           sources.replaceChildren(
             ...s.github.filter((g) => g.status !== "not authorised").map((g) => row("GitHub · " + g.project, g.status === "connected" ? "ok" : g.status === "stale" ? "warn" : "bad", g.status, `Issues and pull requests, read ${ago(g.fetched_at)} via ${s.github_access}.`)),
-            row("Journal", s.journal.startsWith("signature") ? "ok" : "warn", s.journal.startsWith("signature") ? "verified" : "unverified", s.journal),
+            row("Journal", s.journal.startsWith("signature") ? "ok" : "warn", s.journal.startsWith("signature") ? "verified" : "unverified", why.journal || s.journal),
             row("Runs", actions.length && actions.every((v) => v === "connected") ? "ok" : "warn", actions.length ? (actions.every((v) => v === actions[0]) ? actions[0] : Object.entries(s.actions).map(([k, v]) => `${k}: ${v}`).join(", ")) : "unknown", "GitHub Actions jobs per project."),
-            row("Ledger", s.ledger === "connected" ? "ok" : "warn", s.ledger || "unknown", "Spending and model usage from the runtime."),
-            row("Controls", s.controls === "confirmed" ? "ok" : "warn", s.controls || "unknown", "Whether Control Centre changes reach the hosted runners."),
-            row("Writes", s.writes === "enabled" ? "ok" : "warn", s.writes || "unknown", "Task creation, labels and replies on GitHub."),
-            row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", "Free-form questions beyond the built-in commands."));
+            row("Ledger", s.ledger === "connected" ? "ok" : "warn", s.ledger || "unknown", why.ledger || "Spending and model usage from the runtime."),
+            row("Controls", s.controls === "confirmed" ? "ok" : "warn", s.controls || "unknown", why.controls || "Whether Control Centre changes reach the hosted runners."),
+            row("Writes", s.writes === "enabled" ? "ok" : "warn", s.writes || "unknown", why.writes || "Task creation, labels and replies on GitHub."),
+            row("Assistant", state.capabilities.assistant ? "ok" : "warn", s.assistant || "unknown", why.assistant || "Free-form questions beyond the built-in commands."));
           caps.replaceChildren(dl([
             ["You", state.operator ? "signed in as the administrator" : "read-only (not the administrator)"],
             ["GitHub writes", state.capabilities.write_repository || "off: set LEDGERSLAB_JARVIS_TOKEN"],
@@ -1711,8 +1838,16 @@
       // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
       const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
       const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
-      const composer = h("div", {class: "page-composer"}, input, h("button", {type: "button", class: "primary", text: "Send", on: {click: send}}));
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); input.style.height = "auto"; } });
+      // Same composer as the panel: box on top, a row below with the hint and a round Send arrow.
+      input.rows = 1;
+      const grow = () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 160) + "px"; };
+      input.addEventListener("input", grow);
+      const sendBtn = h("button", {type: "button", class: "send-btn", "aria-label": "Send", on: {click: () => { send(); grow(); }}});
+      const arrow = document.querySelector("#ask .send-btn svg");      // the panel's arrow, same icon
+      if (arrow) sendBtn.append(arrow.cloneNode(true)); else sendBtn.textContent = "↑";
+      const composer = h("div", {class: "ask composer page-composer"}, input,
+        h("div", {class: "composer-row"}, h("span", {class: "hint", text: "Enter to send · Shift+Enter for a new line"}), sendBtn));
       const suggestions = ["Brief me", "What needs me?", "Anything I should know?", "Who is working?", "What was completed overnight?", "Compare the agents", "Show the dependency view", "Help"];
       root.append(h("div", {class: "command-shell"},
         h("div", {class: "suggest"}, suggestions.map((s) => h("button", {class: "chip", type: "button", text: s, on: {click: () => ask(s)}}))),
@@ -1751,9 +1886,8 @@
     if (fresh && added) setTimeout(refresh, 400);
   }
   // ---- live pulses: the background shows real work. A build or run starting
-  // is teal, a review or verification violet, a merge green with a ring. Tap
-  // one to see what happened. With nothing for five minutes the grid dims.
-  let lastPulse = Date.now();
+  // is teal, a review or verification violet, a merge green with a ring.
+  // (decorative; Live activity is the record).
   function pulseKind(e) {
     if (e.kind === "pr.merged") return ["MERGED", "var(--good)", true];
     if (e.kind === "stage.passed" || e.kind === "stage.rejected") return [e.kind === "stage.passed" ? "PASSED" : "REJECTED", "var(--indigo)", false];
@@ -1765,7 +1899,6 @@
     // clickable; the Live activity feed on Home is the record to open.
     const k = pulseKind(e); if (!k || reduced()) return;
     const back = document.querySelector(".backdrop"); if (!back) return;
-    lastPulse = Date.now(); document.body.classList.remove("quiet");
     const [, col, ring] = k, vert = Math.random() < .35, W = innerWidth, H = innerHeight, g = 44;
     const el = h("span", {class: "pulse" + (vert ? " v" : "")});
     el.style.background = `linear-gradient(${vert ? "180deg" : "90deg"}, transparent, ${col})`; el.style.boxShadow = `0 0 8px 0 ${col}`;
@@ -1780,8 +1913,39 @@
       back.append(r); setTimeout(() => r.remove(), 14000);
     }
   }
-  setInterval(() => { if (Date.now() - lastPulse > 300000) document.body.classList.add("quiet"); }, 15000);
-  async function loadEvents() { const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (data) handleEvents(data.events, false); }
+  // The message box grows with what you type (up to its maximum height).
+  (function autoGrow() { const t = $("ask-text"); if (!t) return; const fit = () => { t.style.height = "auto"; t.style.height = Math.min(t.scrollHeight, 160) + "px"; };
+    t.addEventListener("input", fit); $("ask").addEventListener("submit", () => setTimeout(fit, 0)); })();
+  // The background as drawn on the approved boards: streaks running along the
+  // grid and soft rings, always there (decorative); real events add their own
+  // pulses on top. Positions follow the board's grid of 44 px.
+  (function ambient() {
+    const back = document.querySelector(".backdrop"); if (!back || back.querySelector(".fx")) return;
+    const layer = h("div", {class: "fx"}), G = 44, cols = ["var(--cyan)", "var(--indigo)", "var(--good)"];
+    let seed = 11; const rnd = (a, b) => { seed = (seed * 9301 + 49297) % 233280; return a + Math.floor(seed / 233280 * (b - a + 1)); };
+    for (let i = 0; i < 14; i++) { const e = h("span", {class: "fx-h"}), c = cols[i % 3];
+      e.style.top = G * rnd(1, Math.floor(Math.max(900, window.innerHeight) / G) - 1) + "px"; e.style.background = `linear-gradient(90deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
+      e.style.animationDuration = 9 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+    for (let i = 0; i < 8; i++) { const e = h("span", {class: "fx-v"}), c = cols[(i + 1) % 3];
+      e.style.left = G * rnd(1, Math.floor(Math.max(1440, window.innerWidth) / G) - 1) + "px"; e.style.background = `linear-gradient(180deg, transparent, ${c})`; e.style.boxShadow = `0 0 16px 2px ${c}`;
+      e.style.animationDuration = 11 + rnd(0, 8) + "s"; e.style.animationDelay = -rnd(0, 14) + "s"; layer.append(e); }
+    [[9, 6], [24, 15], [30, 4]].forEach(([x, y], i) => { const c = i === 1 ? "var(--cyan)" : "var(--good)";
+      const r = h("span", {class: "fx-ring"}), d = h("span", {class: "fx-dot"});
+      r.style.left = (G * x - 60) + "px"; r.style.top = (G * y - 60) + "px"; r.style.borderColor = c; r.style.boxShadow = `0 0 24px ${c}`; r.style.animationDelay = (-i * 2.3) + "s";
+      d.style.left = (G * x - 3) + "px"; d.style.top = (G * y - 3) + "px"; d.style.background = c; d.style.boxShadow = `0 0 10px 2px ${c}`;
+      layer.append(r, d); });
+    back.append(layer);
+  })();
+  // History arrives 500 at a time, oldest first: read every page so the
+  // newest events (the ones Home shows) are always loaded.
+  async function loadEvents() {
+    for (let i = 0; i < 20; i++) {
+      const data = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null);
+      if (!data) return;
+      handleEvents(data.events, false);
+      if ((data.events || []).length < 500) return;
+    }
+  }
   function connectStream() {
     if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
     const open = () => {
@@ -1942,7 +2106,7 @@
       if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
   }
-  $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; ask(t); });
+  $("ask").addEventListener("submit", (e) => { e.preventDefault(); try { ensureAudio(); } catch (_) { /* no Web Audio */ } const t = $("ask-text").value; $("ask-text").value = ""; $("ask-text").dispatchEvent(new Event("input")); ask(t); });
   // Enter sends; Shift+Enter starts a new line.
   $("ask-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("ask").requestSubmit(); } });
   $("chips").addEventListener("click", (e) => { const b = e.target.closest("[data-ask]"); if (b) ask(b.dataset.ask); });
@@ -2186,6 +2350,7 @@
     else if (listening()) target = level;
     level += (target - level) * .2;
     g.clearRect(0, 0, 120, 120);
+    if (!active) return;   // at rest the button's own sphere shows, as drawn
     const r = 30 + (active ? level * 16 : 0);
     const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
     grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#9C8CF2"); grad.addColorStop(1, "rgba(91,79,184,0)");

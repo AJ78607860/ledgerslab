@@ -1,4 +1,14 @@
 /* JARVIS sign-in: the same glass, gradient and tokens as jarvis.css. */
+/* The approved typefaces, served by JARVIS itself (SIL Open Font Licence). */
+@font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: Inter; font-weight: 700; font-display: swap; src: url(/fonts/inter-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 500; font-display: swap; src: url(/fonts/space-grotesk-latin-500-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 600; font-display: swap; src: url(/fonts/space-grotesk-latin-600-normal.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-weight: 700; font-display: swap; src: url(/fonts/space-grotesk-latin-700-normal.woff2) format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400; font-display: swap; src: url(/fonts/jetbrains-mono-latin-400-normal.woff2) format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 600; font-display: swap; src: url(/fonts/jetbrains-mono-latin-600-normal.woff2) format("woff2"); }
 :root {
   font: 15px/1.5 Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color-scheme: dark;
@@ -67,3 +77,32 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .error { margin: 0; padding: 9px 12px; border-radius: 10px; color: var(--bad); background: var(--bad-bg); font-size: 13.5px; }
 .foot { margin: 20px 0 0; color: var(--faint); font-size: 12.5px; }
 @media (prefers-reduced-motion: reduce) { .orb { animation: none; } }
+/* The Ledger's Lab logo, as on the website. */
+.eyebrow { display: flex; justify-content: center; color: var(--ink); margin-bottom: 4px; }
+.ll-logo { display: block; }
+/* The moving lines, as in JARVIS: they run behind the sign-in card. */
+:root { --cyan: #8FD8EA; --good: #7DD9AE; }
+:root[data-theme="light"] { --cyan: #1F7E96; --good: #1D7F5C; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) { --cyan: #1F7E96; --good: #1D7F5C; } }
+.backdrop .fx { position: absolute; inset: 0; overflow: hidden; opacity: .55; }
+[data-theme=light] .backdrop .fx { opacity: .45; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .45; } }
+.fx-h { position: absolute; left: 0; width: 140px; height: 2px; border-radius: 2px; animation: fxx 12s linear infinite; }
+.fx-v { position: absolute; top: 0; width: 2px; height: 120px; border-radius: 2px; animation: fxy 14s linear infinite; }
+.fx-ring { position: absolute; width: 120px; height: 120px; border-radius: 50%; border: 1.5px solid; opacity: .25; animation: fxr 7s ease-out infinite; }
+.fx-dot { position: absolute; width: 6px; height: 6px; border-radius: 50%; }
+@keyframes fxx { from { transform: translateX(-160px); } to { transform: translateX(100vw); } }
+@keyframes fxy { from { transform: translateY(-140px); } to { transform: translateY(100vh); } }
+@keyframes fxr { from { transform: scale(.15); opacity: .9; } to { transform: scale(1.6); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .backdrop .fx { display: none; } }
+/* As on the boards: the card is see-through glass, so the lines show through it. */
+.card { backdrop-filter: none; -webkit-backdrop-filter: none; }
+/* AJ, 19 Dec 2026: the lines must be easy to see, "going through like snakes":
+   twice as many, longer, brighter, with a wider glow, in both themes. */
+.backdrop .fx { opacity: .9; }
+[data-theme=light] .backdrop .fx { opacity: .85; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .85; } }
+.fx-h { width: 220px; height: 2px; }
+.fx-v { height: 200px; width: 2px; }
+/* Reduced motion: the lines stay visible, they just do not move. */
+@media (prefers-reduced-motion: reduce) { .backdrop .fx { display: block; } .fx-h, .fx-v, .fx-ring { animation: none; } .fx-h { transform: translateX(30vw); } .fx-v { transform: translateY(30vh); } }

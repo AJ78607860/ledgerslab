@@ -484,6 +484,8 @@ def pause_class(report: dict) -> str:
         return "redteam-inconclusive"
     if error.startswith("impossible as written"):
         return "impossible"
+    if error.startswith("scout:"):
+        return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
     if "retry limit" in error:
@@ -502,6 +504,13 @@ def pause_advice(report: dict) -> str:
                 "passed or resolved and removing `needs-human` alone will not restart it. A "
                 "maintainer can read the red-team evidence on the PR, then close the PR to "
                 "start afresh, or narrow the issue.")
+    if kind == "scout":
+        return ("The scout read this task before any spend and found it asks for changes to "
+                "files the agents may not edit. Make that change in a human-reviewed PR or "
+                "reword the issue (editing it restarts the task), or add the `scout:skip` "
+                "label if the scout misread it, then remove `needs-human`. Removing "
+                "`needs-human` alone pauses it again. `scout:skip` skips only this free "
+                "check: the agents still cannot edit protected files.")
     if kind == "impossible":
         return ("A test the agents may not edit kept failing for builders from two vendors, "
                 "so the task cannot be finished as written and no further vendor was tried. "
@@ -1013,6 +1022,11 @@ def cmd_control(args) -> int:
         return 2
 
 
+def cmd_watchdog(args) -> int:
+    from . import watchdog
+    return watchdog.run(args.repo, dry_run=args.dry_run)
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1189,6 +1203,11 @@ def main(argv=None) -> int:
     s.add_argument("--text", required=True)
     s.add_argument("--max-tasks", type=int, default=10)
     s.set_defaults(fn=cmd_mission)
+    s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
+    s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
+                                                    "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
+    s.add_argument("--dry-run", action="store_true", help="print alerts without sending them")
+    s.set_defaults(fn=cmd_watchdog)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")
