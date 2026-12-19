@@ -54,21 +54,28 @@ def read_records(gh, issue: int, login: str, secret: bytes) -> list[dict]:
     return records
 
 
-def _usd(record: dict) -> float:
+def _usd(record: dict) -> float | None:
+    """The signed cost, or None when the record has none (unknown, not $0)."""
+    value = record.get("usd")
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        value = float(record.get("usd") or 0.0)
+        value = float(value)
     except (TypeError, ValueError):
-        return 0.0
-    return value if value >= 0 else 0.0
+        return None
+    return value if value >= 0 else None
 
 
 def _bucket() -> dict:
     return {"usd": 0.0, "attempts": 0, "failed": 0, "failed_usd": 0.0, "measured": 0,
-            **{k: 0 for k in TOKENS}}
+            "unpriced": 0, **{k: 0 for k in TOKENS}, "_missing": set()}
 
 
 def _add(bucket: dict, record: dict) -> None:
     usd = _usd(record)
+    if usd is None:
+        bucket["unpriced"] += 1      # counted, so the dollar totals are known to be partial
+        usd = 0.0
     bucket["usd"] += usd
     bucket["attempts"] += 1
     if record.get("action") == "failed":
@@ -79,19 +86,22 @@ def _add(bucket: dict, record: dict) -> None:
         bucket["measured"] += 1
         for key in TOKENS:
             value = econ.get(key)
-            if isinstance(value, (int, float)) and value >= 0:
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
                 bucket[key] += int(value)
+            else:
+                bucket["_missing"].add(key)  # one measured record lacked it: total unknown
 
 
 def _finish(bucket: dict) -> dict:
-    out = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bucket.items()}
+    out = {k: (round(v, 4) if isinstance(v, float) else v) for k, v in bucket.items()
+           if k != "_missing"}
     measured = bucket["measured"]
-    if not measured:
-        # Unknown is not zero: no token numbers were signed for these records.
-        for key in TOKENS:
+    for key in TOKENS:
+        if not measured or key in bucket["_missing"]:
+            # Unknown is not zero: no number, or not one for every measured record.
             out[key] = None
-    out["cached_share"] = (round(bucket["cached"] / bucket["input"], 3)
-                           if measured and bucket["input"] else None)
+    out["cached_share"] = (round(out["cached"] / out["input"], 3)
+                           if out["cached"] is not None and out["input"] else None)
     return out
 
 
@@ -117,13 +127,14 @@ def summarise(tasks: dict[int, list[dict]]) -> dict:
             for model in ((r.get("econ") or {}).get("models") or ["unknown"])[:1]:
                 _add(models.setdefault(str(model), _bucket()), r)
             if r.get("action") == "failed" and broken_model(r.get("reason")):
-                broken_usd += _usd(r)
+                broken_usd += _usd(r) or 0.0
         per_task[str(issue)] = {**_finish(task),
                                 "last": (f"{last.get('stage')}:{last.get('action')}"
                                          if last else None)}
     report = _finish(total)
+    # With unpriced records the share would be a guess: say unknown.
     report["waste_share"] = (round(total["failed_usd"] / total["usd"], 3)
-                             if total["usd"] else None)
+                             if total["usd"] and not total["unpriced"] else None)
     report["broken_model_usd"] = round(broken_usd, 4)
     return {"total": report,
             "stages": {s: _finish(b) for s, b in stages.items() if b["attempts"]},
