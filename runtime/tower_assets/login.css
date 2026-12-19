@@ -170,3 +170,33 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 :root[data-theme="light"] .theme-btn .i-moon { display: block; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
 .signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
+
+/* The approved Quadrahelm logo (Living core, option C): Inter Tight 600, tracked -0.04em, the blue square as its full stop. */
+@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
+.qh-word { font-family: "Inter Tight", Inter, ui-sans-serif, sans-serif !important; font-weight: 600 !important; letter-spacing: -.04em !important; gap: .146em !important; }
+.qh-word .qh-dot { width: .229em !important; height: .229em !important; }
+
+/* Sound, beside the dark / light switch. */
+.sound-btn { position: fixed; top: 20px; right: 68px; z-index: 5; display: inline-grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; cursor: pointer;
+  color: var(--ink); background: color-mix(in srgb, var(--ink) 6%, transparent); border: 1px solid var(--line-strong); }
+.sound-btn:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.sound-btn:focus-visible { outline: 2px solid #4465FC; outline-offset: 2px; }
+.sound-btn .i-on { display: none; }
+.sound-btn[aria-pressed="true"] .i-on { display: block; }
+.sound-btn[aria-pressed="true"] .i-off { display: none; }
+
+/* The sign-in intro: the halftone Quadrant builds itself over the page's grid and moving lines,
+   "Welcome to Quadrahelm" rises, then it shatters into cubes and the sign-in assembles. Drawn by login-intro.js. */
+.intro-film { position: fixed; inset: 0; z-index: 4; cursor: pointer; }
+.intro-film canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.intro-title { position: absolute; left: 0; right: 0; margin: 0; display: flex; justify-content: center; align-items: baseline; gap: .24em; white-space: nowrap;
+  font: 600 clamp(30px, 5.2vw, 76px)/1.05 "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; color: var(--crisp, var(--ink)); pointer-events: none; }
+.intro-title .iw { display: inline-block; opacity: 0; }
+.intro-skip { position: absolute; right: 20px; bottom: 20px; font: 500 13px Inter, sans-serif; color: var(--muted); background: none; cursor: pointer;
+  border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 14px; min-height: 44px; }
+.intro-skip:hover, .intro-skip:focus-visible { color: var(--ink); border-color: var(--ink); }
+body.intro-on .signin { opacity: 0; }
+body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !important; }
+@media (prefers-reduced-motion: reduce) { .intro-film { display: none; } }
+.intro-title .qh-word { display: inline-flex; align-items: baseline; }
+.intro-title .qh-dot { display: block; flex: none; background: #8EA4FF; box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); }

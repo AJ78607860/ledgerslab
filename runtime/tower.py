@@ -501,10 +501,12 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     """``hosting`` (hosted mode): {"session": SessionAuth, "auth": AdminAuth,
     "importer": LedgerImporter | None, "ingest_secret": bytes, "secure": bool}.
     Every page then requires a signed-in administrator."""
-    public = {"/login", "/login.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz"}
+    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
         "/login.js": ("text/javascript; charset=utf-8", "login.js"),
+        "/login-intro.js": ("text/javascript; charset=utf-8", "login-intro.js"),
+        "/login-sound.js": ("text/javascript; charset=utf-8", "login-sound.js"),
         "/login.css": ("text/css; charset=utf-8", "login.css"),
         "/": ("text/html; charset=utf-8", "jarvis.html" if jarvis is not None else "index.html"),
         "/tower": ("text/html; charset=utf-8", "index.html"),
