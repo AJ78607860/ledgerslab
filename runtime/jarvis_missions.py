@@ -1,4 +1,4 @@
-"""JARVIS missions: connect, pick a repository, plan a mission, stop.
+"""Quadrahelm missions: connect, pick a repository, plan a mission, stop.
 
 A thin layer over ``tenancy`` and ``onboarding`` for the command centre.
 Everything here is read-only on GitHub: connecting is the customer
@@ -99,7 +99,7 @@ LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 # The Projects page suggests a few tasks right after connecting; the same
 # number is planned again when the operator presses Start, so they match.
 SUGGEST_MAX = 5
-CHANGED = ("The repository changed since JARVIS read it, so these suggestions are out of date. "
+CHANGED = ("The repository changed since Quadrahelm read it, so these suggestions are out of date. "
            "Look at them again, then press Start.")
 
 
@@ -382,7 +382,7 @@ class Missions:
         return out
 
     def suggestions(self, installation, repository: str) -> dict:
-        """What JARVIS suggests starting with on a connected repository: the
+        """What Quadrahelm suggests starting with on a connected repository: the
         plan a mission would make, read from GitHub and not stored as a
         mission. No model runs and nothing is written to GitHub (the
         repository's profile is cached in the tenant's own directory). One
@@ -769,7 +769,7 @@ class Missions:
 
 def from_env(events=None, env=os.environ):
     """Missions for the Tower, or None when JARVIS_MISSIONS=off. The App is
-    optional: without it JARVIS shows connections as not configured."""
+    optional: without it Quadrahelm shows connections as not configured."""
     if env.get("JARVIS_MISSIONS", "on").lower() in ("off", "0", "false"):
         return None
     from .github_app import GitHubApp

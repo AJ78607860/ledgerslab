@@ -1,4 +1,4 @@
-"""Running approved JARVIS missions on connected repositories (#107 step 2).
+"""Running approved Quadrahelm missions on connected repositories (#107 step 2).
 
 Synthetic accounts and repositories only. No network: GitHub is a fake.
 """

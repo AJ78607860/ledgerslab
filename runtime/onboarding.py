@@ -78,7 +78,7 @@ def submit_mission(client, registry: TenantRegistry, installation_id: int, repos
 def preview_mission(client, registry: TenantRegistry, installation_id: int, repository: str,
                     text: str, state_root: str, max_tasks: int = 10, me: str = PEER) -> dict:
     """The plan ``submit_mission`` would store, without storing a mission: what
-    JARVIS suggests on the Projects page. GitHub reads only; no model is called
+    Quadrahelm suggests on the Projects page. GitHub reads only; no model is called
     and nothing is written to GitHub (``onboard`` caches the repository's
     profile in the tenant's own directory). Each task carries its issue or pull
     request title."""

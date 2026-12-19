@@ -1,4 +1,4 @@
-"""Sending an agent to work from JARVIS (the live map, approved 18 Dec 2026).
+"""Sending an agent to work from Quadrahelm (the live map, approved 18 Dec 2026).
 
 The operator's choice is a label the runtime reads as an order preference;
 the independence rules still decide, so no model reviews its own work.

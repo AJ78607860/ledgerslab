@@ -1041,7 +1041,7 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      # B1: anything that could shadow the standard library
                      "hmac.py", "json.py", "subprocess/__init__.py", "newpkg/x.py", "x.pth",
                      "docs/tool.py", "setup.cfg", "pyproject.toml", "sitecustomize.py",
-                     # B2: the JARVIS control plane and everything run in the admin session
+                     # B2: the Quadrahelm control plane and everything run in the admin session
                      "runtime/jarvis.py", "runtime/jarvis_commands.py",
                      "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
                      "runtime/tower_assets/jarvis.js", "runtime/tower_assets/login.js",
@@ -1147,7 +1147,7 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
         todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
-    # The Tower and JARVIS servers and everything served to the admin session:
+    # The Tower and Quadrahelm servers and everything served to the admin session:
     # of the runtime, only the overview API, the /tower page and its script, and
     # static styles and images are agent-writable, and the paid runtime never
     # imports the overview API.

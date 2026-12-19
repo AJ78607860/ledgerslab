@@ -1,4 +1,4 @@
-"""Run approved JARVIS missions on connected repositories.
+"""Run approved Quadrahelm missions on connected repositories.
 
 ``.github/workflows/missions.yml`` (on ``main`` only) calls this in two steps:
 
@@ -132,7 +132,7 @@ def discover(cfg: MissionConfig, reader, app_factory=None, stopped: bool = False
 
 
 def task_status(rec: dict, issue: dict, task: dict) -> str | None:
-    """Why a task won't run, in plain words, or None (used by JARVIS)."""
+    """Why a task won't run, in plain words, or None (used by Quadrahelm)."""
     from .handover import task_digest
     why = ineligible(issue)
     if why:

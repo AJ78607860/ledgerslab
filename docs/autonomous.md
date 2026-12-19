@@ -291,11 +291,11 @@ task's journal on the issue:
   each one uses a step. Every call is still charged to the task budget.
   Autonomous code tasks get 40 steps per agent run; spend stays capped by the
   task budget and the weekly ceiling.
-- **Reasons are signed and shown in JARVIS.** Each `passed`, `rejected` and
+- **Reasons are signed and shown in Quadrahelm.** Each `passed`, `rejected` and
   `failed` record carries the counts of unreadable replies (`unreadable`), of
   actions the runtime refused (`refused`: `safeguard`, `protected`,
   `tests_failing`, `no_changes`, `missing_field`, `bad_value`,
-  `unknown_action`, `other`) and of free retries. JARVIS shows them on the
+  `unknown_action`, `other`) and of free retries. Quadrahelm shows them on the
   task's journal and in the event feed.
 - **A spending limit pauses the task, it does not fail it.** When the task,
   weekly or total budget refuses a call mid-stage, the attempt is signed as
@@ -365,8 +365,8 @@ In this repository autonomous agents may write only what `AGENT_WRITABLE` in
 Everything else is protected, including anything new or unlisted:
 
 - the rest of the runtime;
-- the JARVIS and Tower servers;
-- every other script, HTML page or SVG served to the admin session (JARVIS,
+- the Quadrahelm and Tower servers;
+- every other script, HTML page or SVG served to the admin session (Quadrahelm,
   admin and sign-in pages), since HTML and SVG can carry scripts;
 - test configuration, `conftest.py` and dependency lists;
 - any Python file outside `runtime/` and `tests/`. A root `hmac.py` or
@@ -379,7 +379,7 @@ standard-library module. A test walks everything the paid runtime imports and
 every file under `runtime/`, and fails if any of it is agent-writable beyond
 that list.
 
-Tasks that need protected files, such as a change to the JARVIS page or a
+Tasks that need protected files, such as a change to the Quadrahelm page or a
 new script on `/tower`, need a human-authored pull request. `README.md` stays
 writable but is given to agents as untrusted text. Protected files change only that way.
 

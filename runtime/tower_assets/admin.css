@@ -1,21 +1,12 @@
-/* The Ledgers Lab UI Bible typefaces, served by JARVIS itself (SIL Open Font Licence). */
-@font-face { font-family: "Inter Tight"; font-weight: 400; font-display: swap; src: url(/fonts/inter-tight-latin-400-normal.woff2) format("woff2"); }
-@font-face { font-family: "Inter Tight"; font-weight: 500; font-display: swap; src: url(/fonts/inter-tight-latin-500-normal.woff2) format("woff2"); }
-@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
-@font-face { font-family: "Inter Tight"; font-weight: 700; font-display: swap; src: url(/fonts/inter-tight-latin-700-normal.woff2) format("woff2"); }
-@font-face { font-family: "Instrument Serif"; font-weight: 400; font-display: swap; src: url(/fonts/instrument-serif-latin-400-normal.woff2) format("woff2"); }
-@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-400-normal.woff2) format("woff2"); }
-@font-face { font-family: "IBM Plex Mono"; font-weight: 500; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-500-normal.woff2) format("woff2"); }
-@font-face { font-family: "IBM Plex Mono"; font-weight: 600; font-display: swap; src: url(/fonts/ibm-plex-mono-latin-600-normal.woff2) format("woff2"); }
 :root {
   color-scheme: light;
-  font: 14px/1.5 "Inter Tight", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --page: #f6f6f3; --surface: rgba(255, 255, 255, .82); --raised: #fff; --line: rgba(8, 9, 10, .12);
-  --text: #08090a; --muted: #4e5056; --blue: #2b4df0;
+  font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --page: #f4f5fc; --surface: rgba(255, 255, 255, .82); --raised: #fff; --line: rgba(99, 125, 241, .16);
+  --text: #1d1f3a; --muted: #6a6d8c; --blue: #455ED0;
   --good: #12a37a; --warning: #d58a12; --serious: #e06a2e; --critical: #e0435a;
-  --grad: linear-gradient(135deg, #2b4df0, #3756f2 55%, #4361f4);
-  background: radial-gradient(900px 500px at 85% -10%, rgba(43, 77, 240, .07), transparent 60%),
-              radial-gradient(800px 600px at 5% 110%, rgba(43, 77, 240, .05), transparent 60%), var(--page);
+  --grad: linear-gradient(135deg, #3668F6, #4465FC 55%, #4666F6);
+  background: radial-gradient(900px 500px at 85% -10%, rgba(92, 120, 246, .14), transparent 60%),
+              radial-gradient(800px 600px at 5% 110%, rgba(59, 108, 246, .12), transparent 60%), var(--page);
   background-attachment: fixed; color: var(--text);
 }
 * { box-sizing: border-box; }
@@ -34,7 +25,7 @@ input, select { background: #fff; border: 1px solid var(--line); border-radius: 
 .error { color: var(--critical); }
 .bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 24px; padding: 12px 28px; background: rgba(255, 255, 255, .72); backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { display: flex; gap: 10px; align-items: center; }
-.brand small { display: block; color: var(--muted); font: 10px/1.5 "IBM Plex Mono", ui-monospace, monospace; letter-spacing: .14em; }
+.brand small { display: block; color: var(--muted); font: 10px/1.5 ui-monospace, monospace; letter-spacing: .14em; }
 .mark { width: 28px; height: 28px; border-radius: 8px; background: url(/jarvis-mark.svg) center / cover; box-shadow: 0 6px 16px -6px rgba(93, 122, 252, .7); }
 .status { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line); font-weight: 600; }
 .status .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--muted); }
@@ -104,7 +95,7 @@ td { border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: mid
 .log { list-style: none; margin: 0; padding: 0; font-size: 13px; }
 .log li { padding: 7px 0; border-bottom: 1px solid var(--line); }
 .log small { color: var(--muted); display: block; }
-code { font: 12px "IBM Plex Mono", ui-monospace, monospace; color: #4e5056; }
+code { font: 12px ui-monospace, monospace; color: #4d5280; }
 dialog { background: #fff; color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 20px; width: min(480px, 92vw); }
 dialog::backdrop { background: rgba(29, 31, 58, .35); backdrop-filter: blur(3px); }
 dialog form { display: grid; gap: 10px; }

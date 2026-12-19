@@ -1,7 +1,7 @@
-"""JARVIS voice on ElevenLabs, ported from Caliber CFO's voice gateway.
+"""Quadrahelm voice on ElevenLabs, ported from Caliber CFO's voice gateway.
 
 Speech in and speech out only: what is said becomes text here, the page sends
-that text to the JARVIS command endpoint exactly as if it were typed, and the
+that text to the Quadrahelm command endpoint exactly as if it were typed, and the
 answer's text is turned back into speech here. ElevenLabs never decides
 anything and never sees credentials or the ledger, only the words said and
 the words answered. The key stays on the server.
@@ -175,5 +175,5 @@ class Voice:
         try:
             text = str(json.loads(raw).get("text") or "")
         except (ValueError, AttributeError):
-            raise VoiceError(502, "ElevenLabs sent something JARVIS couldn't read.") from None
+            raise VoiceError(502, "ElevenLabs sent something Quadrahelm couldn't read.") from None
         return re.sub(r"\s+", " ", re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)).strip()

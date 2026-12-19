@@ -13,4 +13,4 @@ No xAI mark yet: Grok keeps its letter badge.
 
 - ledgerslab.svg: the website's mark and outlined wordmark (ledgerslab-web `src/components/Logo.tsx`), dark ink, for light grounds.
 - ledgerslab-light.svg: the same in light ink, for dark grounds.
-Inside JARVIS the logo is inlined in the HTML and takes the text colour.
+Inside Quadrahelm the logo is inlined in the HTML and takes the text colour.
