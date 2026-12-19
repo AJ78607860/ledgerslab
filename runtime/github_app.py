@@ -23,7 +23,7 @@ READ_LEVELS = {"read", "none"}
 # Permissions a read-only reviewer may use. Anything else is dropped from the
 # token request, and every requested permission is downgraded to "read".
 READ_SCOPES = ("metadata", "contents", "pull_requests", "issues", "checks", "statuses",
-               "actions")
+               "actions", "actions_variables")   # each only when the App was granted it
 
 
 class AppAuthError(Exception):

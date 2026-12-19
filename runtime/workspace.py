@@ -220,7 +220,10 @@ class Workspace:
                 if not path.is_symlink():
                     mode = path.stat().st_mode
                     path.chmod(0o755 if path.is_dir() or mode & 0o111 else 0o644)
-            args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile),
+            label = os.environ.get("LEDGERSLAB_CONTAINER_LABEL", "")
+            labels = (["--label", label] if re.fullmatch(r"ledgerslab\.worker-issue=[0-9]{1,9}", label)
+                      else [])   # lets the worker remove it if the task is killed
+            args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile), *labels,
                     "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
                     "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,size=512m",
