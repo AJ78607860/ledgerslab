@@ -15,27 +15,27 @@
   --bg-solid: #191D41; --ink: #F1F2FA; --muted: #B7BCD8; --faint: #9BA1C2;
   --line: rgba(255, 255, 255, .09); --line-strong: rgba(255, 255, 255, .17);
   --glass: rgba(255, 255, 255, .055); --field: rgba(10, 14, 36, .35);
-  --indigo: #B3A8FF; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
-  --grad: linear-gradient(135deg, #6F7FF0, #8F7CF2 60%, #A78BF0);
+  --indigo: #A8B8FF; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
+  --grad: linear-gradient(135deg, #6F7FF0, #7C91F2 60%, #8B9DF0);
   --grid: rgba(170, 180, 255, .045);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 24px 60px -30px rgba(5, 8, 30, .8);
   background: var(--bg-solid);
 }
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg-solid: #F1F1FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
+  --bg-solid: #F1F3FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
   --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
   --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .85);
-  --indigo: #5A4FD6; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
+  --indigo: #4761D4; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
   --grid: rgba(60, 70, 160, .05);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(40, 44, 110, .4);
 }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) {
   color-scheme: light;
-  --bg-solid: #F1F1FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
+  --bg-solid: #F1F3FD; --ink: #1A1D3A; --muted: #4E5478; --faint: #5E6486;
   --line: rgba(40, 44, 110, .09); --line-strong: rgba(40, 44, 110, .17);
   --glass: rgba(255, 255, 255, .72); --field: rgba(255, 255, 255, .85);
-  --indigo: #5A4FD6; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
+  --indigo: #4761D4; --bad: #B03C58; --bad-bg: #FFF0F3; --warn: #8E6316;
   --grid: rgba(60, 70, 160, .05);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .9), 0 24px 60px -30px rgba(40, 44, 110, .4);
 } }
@@ -46,15 +46,15 @@ body { margin: 0; color: var(--ink); display: grid; place-items: center; min-hei
 .backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none;
   background:
     radial-gradient(1100px 420px at 50% 112%, rgba(120, 200, 240, .18), transparent 60%),
-    radial-gradient(820px 520px at 85% -12%, rgba(160, 130, 255, .26), transparent 62%),
+    radial-gradient(820px 520px at 85% -12%, rgba(130, 153, 255, .26), transparent 62%),
     radial-gradient(600px 420px at 0% 0%, rgba(110, 140, 255, .14), transparent 60%),
     linear-gradient(var(--grid) 1px, transparent 1px) 0 0 / 44px 44px,
     linear-gradient(90deg, var(--grid) 1px, transparent 1px) 0 0 / 44px 44px,
     var(--bg-solid); }
 .signin { width: min(420px, 100%); text-align: center; display: flex; flex-direction: column; align-items: center; }
 .orb { width: 76px; height: 76px; border-radius: 50%; margin-bottom: 20px;
-  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #D6E0FF 20%, #9C8CF2 58%, #5B4FB8 100%);
-  box-shadow: 0 0 0 1px var(--line-strong), 0 0 0 10px color-mix(in srgb, var(--indigo) 10%, transparent), 0 0 60px -6px rgba(150, 130, 255, .65); animation: breathe 5s ease-in-out infinite; }
+  background: radial-gradient(circle at 35% 30%, #FFFFFF 0%, #D6E0FF 20%, #8C9FF2 58%, #4F62B8 100%);
+  box-shadow: 0 0 0 1px var(--line-strong), 0 0 0 10px color-mix(in srgb, var(--indigo) 10%, transparent), 0 0 60px -6px rgba(130, 153, 255, .65); animation: breathe 5s ease-in-out infinite; }
 @keyframes breathe { 50% { transform: scale(1.04); } }
 .eyebrow { margin: 0; color: var(--indigo); font-weight: 600; font-size: 12px; letter-spacing: .12em; text-transform: uppercase; }
 h1 { margin: 6px 0 8px; font: 600 28px/1.2 "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; }
@@ -106,3 +106,14 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .fx-v { height: 200px; width: 2px; }
 /* Reduced motion: the lines stay visible, they just do not move. */
 @media (prefers-reduced-motion: reduce) { .backdrop .fx { display: block; } .fx-h, .fx-v, .fx-ring { animation: none; } .fx-h { transform: translateX(30vw); } .fx-v { transform: translateY(30vh); } }
+
+/* Brand glow, Dec 2026: the logo's blue core glows and beats like a heart (double beat, then rest). */
+.ll-logo { overflow: visible; }
+.ll-logo .ll-core { transform-box: fill-box; transform-origin: center; animation: ll-heartbeat 2.4s ease-in-out infinite; }
+@keyframes ll-heartbeat {
+  0%, 40%, 100% { transform: scale(1); opacity: .85; }
+  12% { transform: scale(1.18); opacity: 1; }
+  24% { transform: scale(1); opacity: .85; }
+  32% { transform: scale(1.1); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
