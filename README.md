@@ -17,6 +17,7 @@ Caliber is the intended first proving ground, not a dependency or a commitment t
 - [Engineering rules](AGENTS.md)
 - [Autonomous execution](docs/autonomous.md)
 - [Watchdog and alerts](docs/watchdog.md)
+- [Durable worker](docs/worker.md)
 - [JARVIS command centre](docs/jarvis.md)
 - [Proposed architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

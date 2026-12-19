@@ -344,7 +344,11 @@ def cmd_dispatch(args) -> int:
         project = dispatch_project("ledgerslab")
         if project.repository.lower() != "aj78607860/ledgerslab":
             raise ValueError("the paid pilot is restricted to Ledger’s Lab")
-        if not args.preflight:
+        # The durable worker (docs/worker.md) is the one other executor: it
+        # proves the same thing, that only main's current head spends money,
+        # once it can read main (below, before any paid call).
+        on_worker = autonomous and os.environ.get("LEDGERSLAB_EXECUTOR") == "worker"
+        if not args.preflight and not on_worker:
             verify_workflow_context(os.environ, project.repository, autonomous)
         policy = BudgetPolicy.from_env()
         if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
@@ -366,6 +370,12 @@ def cmd_dispatch(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        if on_worker and not args.preflight:
+            from .worker import WorkerRefused, verify_worker_context
+            try:
+                verify_worker_context(os.environ, gh, project.test_image)
+            except WorkerRefused as exc:
+                raise AppAuthError(str(exc)) from None
         # Production (main) must keep its human merge gate in every mode.
         verify_github_gates(gh, project, per_run_approval=not autonomous)
         if autonomous:
@@ -600,6 +610,11 @@ def cmd_run(args) -> int:
     if args.discover:
         out = {"on": control["on"], "parallel": control["parallel"], "tasks": [],
                "trusted_ids_configured": bool(control["trusted_ids"])}
+        if os.environ.get("LEDGERSLAB_EXECUTOR") == "worker":
+            # The durable worker owns execution: the workflow stands down so
+            # a task never has two executors.
+            _emit({**out, "executor": "worker"})
+            return 0
         if control["on"]:
             repo = os.environ.get("LEDGERSLAB_REPOSITORY", "")
             reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
@@ -1027,6 +1042,20 @@ def cmd_watchdog(args) -> int:
     return watchdog.run(args.repo, dry_run=args.dry_run)
 
 
+def cmd_worker(args) -> int:
+    from pathlib import Path
+
+    from . import worker
+    try:
+        cfg = worker.WorkerConfig(Path(args.state_dir).expanduser().resolve(), poll=args.poll,
+                                  task_timeout=args.task_timeout * 60, max_steps=args.max_steps,
+                                  ci_timeout=args.ci_timeout, update=not args.no_update)
+    except ValueError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    return worker.run(cfg, once=args.once)
+
+
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1164,6 +1193,19 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
+                                      "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
+    s.add_argument("--state-dir", default=os.environ.get("LEDGERSLAB_WORKER_STATE",
+                                                         "~/.ledgerslab-worker"))
+    s.add_argument("--poll", type=float, default=300, help="seconds between passes (30-3600)")
+    s.add_argument("--task-timeout", type=float, default=240,
+                   help="minutes one task may run (10-1440)")
+    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--ci-timeout", type=int, default=900)
+    s.add_argument("--no-update", action="store_true",
+                   help="exit when main moves (for hosts that redeploy) instead of updating")
+    s.add_argument("--once", action="store_true", help="one pass, then wait for its tasks")
+    s.set_defaults(fn=cmd_worker)
     s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
