@@ -773,7 +773,7 @@ def _team(load_providers, runner, task, rotate: int | None):
 def advance_pilot(gh, load_providers, store, login, project, number, digest, authors, secret,
                   max_steps, ci_timeout, *, allow_local=False, clone_url=None, sleep=None,
                   autonomous=False, reserve=None, scores=None, lessons=False,
-                  mission_cap_usd=None, mission_live=None):
+                  mission_cap_usd=None, mission_live=None, router=None):
     """``reserve(usd)`` says whether that much weekly budget is still
     spendable; without it no builder is ever recruited.
 
@@ -781,7 +781,12 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     it (no queue labels needed), and its budget is the lower of the issue's
     own and the per-task cap the operator approved. ``mission_live()`` says
     whether its mission is still approved and unstopped; checked before every
-    stage, so a stop reaches a task already running."""
+    stage, so a stop reaches a task already running.
+
+    ``router(vendors, number)`` returns a ``runtime.router.Route``: the
+    measured choice of first builder (consulted only for a task's first
+    build; an ``agent:<vendor>`` label wins) and the benched vendors, which
+    go last for the first review. It only orders preferences."""
     if gh.repo.lower() != project.repository.lower():
         raise AppAuthError("pilot App does not match the authorised repository")
     if store.stopped() or open_flag(gh, "team:stop"):
@@ -1051,6 +1056,21 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             # vendor that already wrote, failed or was replaced on this change
             # could take it back (and later stages could run out of vendors).
             wanted = None
+        first_build = handoff.stage == READY and not (
+            handoff.builders or handoff.builder is not None or handoff.failed_builders or attempts)
+        if router is not None and autonomous and (first_build or handoff.stage == REVIEW1) \
+                and assigned is None:
+            try:
+                chosen = router([p.vendor for p in runner.peers], number)
+            except Exception:  # routing is a preference: never a reason to stop
+                chosen = None
+            if chosen is not None:
+                if handoff.stage == REVIEW1 and chosen.avoid:
+                    team = sorted(team, key=lambda pair: pair[0].vendor in chosen.avoid)
+                if first_build and not wanted and chosen.builder:
+                    wanted = chosen.builder
+                    out["routed"] = {"builder": chosen.builder, "reason": chosen.reason,
+                                     "benched": list(chosen.avoid)}
         if wanted:
             team = sorted(team, key=lambda pair: pair[0].vendor != wanted)
             out["preferred_vendor"] = wanted

@@ -460,13 +460,23 @@ def cmd_dispatch(args) -> int:
             except ProviderError:
                 return False
 
+        def router(vendors, number):
+            """Measured routing (docs/agent-economics.md): the recent tasks'
+            signed records choose the first builder and bench failing models."""
+            from .economics import read_records
+            from .router import WINDOW, recommend
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={WINDOW}")
+            recent = [i["number"] for i in found if "pull_request" not in i]
+            return recommend(lambda n: read_records(gh, n, login, secret), recent, vendors, number)
+
         try:
             if autonomous:
                 report = _advance_autonomously(
                     gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                               args.approved_digest, authors, secret, args.max_steps,
                                               args.ci_timeout, autonomous=True,
-                                              reserve=reserve), args.issue)
+                                              reserve=reserve, router=router), args.issue)
             else:
                 report = advance_pilot(gh, load_providers, store, login, project, args.issue,
                                        args.approved_digest, authors, secret, args.max_steps,
