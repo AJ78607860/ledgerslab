@@ -631,3 +631,122 @@ def test_an_agent_label_picks_the_first_builder_but_never_undoes_a_failover(remo
     out = advance()
     assert out["failovers"] == [{"from": "anthropic", "to": "google"}], out
     assert out["merged_to_staging"] is True and all(not q for q in scripts.values())
+
+
+# -- a review stage that cannot finish is handed on once (red team #129, 19 Dec) --
+
+def _passed_stage(stage, vendor, head):
+    start = {"action": "start", "stage": stage, "head": head, "attempt": 1,
+             "vendor": vendor, "peer": f"peer-{vendor}"}
+    return [start, {**start, "action": "passed", "result": head, "tests_passed": True}]
+
+
+def _failed_stage(stage, vendor, head, reason="the model kept sending empty replies"):
+    out = []
+    for n in range(1, MAX_ATTEMPTS + 1):
+        start = {"action": "start", "stage": stage, "head": head, "attempt": n,
+                 "vendor": vendor, "peer": f"peer-{vendor}"}
+        out += [start, {**start, "action": "failed", "reason": reason}]
+    return out
+
+
+def test_a_stalled_first_review_goes_once_to_a_vendor_still_independent():
+    head = "1" * 40
+    records = _passed_stage("ready", "a", None)
+    records[1]["result"] = head
+    records += _failed_stage("review:1", "b", head)
+    stuck = Handover(records)
+    assert stuck.stage_stalled and stuck.can_reassign() and stuck.stage_failed_vendor == "b"
+    assert "empty replies" in stuck.stage_failure_reasons("b")
+    for vendor in ("a", "b"):          # never the builder, never the vendor that failed
+        with pytest.raises(AppAuthError):
+            stuck.reassign_intent(vendor)
+    records.append(stuck.reassign_intent("c"))
+    moved = Handover(records)
+    assert not moved.stage_stalled and moved.attempts["review:1"] == []
+    with pytest.raises(AppAuthError):
+        moved.next_intent("b", "peer-b")   # b can't take this stage back
+    assert moved.next_intent("c", "peer-c")["attempt"] == 1
+    # c reviews; b, which wrote nothing, may still red-team and verify.
+    records += _passed_stage("review:1", "c", head)
+    after = Handover(records)
+    assert after.stage == "redteam" and "b" not in after.excluded("redteam")
+    assert "c" in after.excluded("redteam") and "b" not in after.excluded("review:2")
+    # A forged reassignment in the journal is refused.
+    with pytest.raises(AppAuthError, match="reassignment"):
+        Handover(_passed_stage("ready", "a", None)[:1] + [
+            {"action": "reassign", "stage": "review:1", "vendor": "c", "from": "b",
+             "head": head, "round": 0}])
+
+
+def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on():
+    head = "1" * 40
+    records = _passed_stage("ready", "a", None)
+    records[1]["result"] = head
+    records += _passed_stage("review:1", "b", head)
+    records += _failed_stage("redteam", "c", head)
+    stuck = Handover(records)
+    assert stuck.stage_stalled and stuck.can_reassign()
+    # Both other vendors wrote the change, so neither may attack it.
+    for vendor in ("a", "b", "c"):
+        with pytest.raises(AppAuthError):
+            stuck.reassign_intent(vendor)
+    # Only once per stage per round, even with a fourth vendor.
+    records.append(stuck.reassign_intent("d"))
+    records += _failed_stage("redteam", "d", head)
+    final = Handover(records)
+    assert final.stage_stalled and not final.can_reassign()
+    with pytest.raises(AppAuthError):
+        final.reassign_intent("e")
+
+
+def test_a_stalled_stage_pauses_with_its_real_reason():
+    from runtime.__main__ import pause_advice, pause_class
+    report = {"error": "no vendor could finish the red team stage: `google` the model kept "
+                       "sending empty replies (no other independent vendor is available)"}
+    assert pause_class(report) == "stage-stalled"
+    advice = pause_advice(report)
+    assert "Nothing was rejected" in advice and "every review round" not in advice.lower()
+
+
+def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    build = [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+             tests, {"action": "finish", "summary": "Done"}]
+
+    class Broken(list):
+        """While broken, every reply is unreadable, like a model sending nothing."""
+        broken = True
+
+        def pop(self, i=-1):
+            return {"nothing": "here"} if self.broken else super().pop(i)
+
+    # anthropic builds; google, the first reviewer, can't produce a readable reply.
+    scripts = {"anthropic": build, "google": Broken([tests, passed] * 2),
+               "openai": [tests, passed]}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    for _ in range(MAX_ATTEMPTS):
+        got = advance()
+        assert got.get("stage_failed") == "review:1", {k: v for k, v in got.items() if k != "agent_events"}
+    scripts["google"].broken = False          # google works again, for the later stages
+    out = advance()
+    assert out["reassigned"] == [{"stage": "review:1", "from": "google", "to": "openai"}], out
+    assert out["merged_to_staging"] is True, out
+    assert any("could not finish the review stage" in c["body"] for c in api.comments[7])
+    assert not scripts["openai"]                 # openai reviewed in google's place

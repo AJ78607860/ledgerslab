@@ -518,6 +518,8 @@ def ensure_promotion_pr(gh, staging: str = STAGING, reviewer: str | None = None)
 # The share of the task budget that must still be spendable before a failed
 # builder is replaced: enough for one more build and two reviews.
 RECRUIT_SHARE_OF_FAILOVER = 0.3
+# Plain names for the stages, in comments and pause reasons people read.
+STAGE_WORDS = {REVIEW1: "review", REDTEAM: "red team", REVIEW2: "final check"}
 
 
 def retired_pr(pr: dict, handoff: Handover, app_login: str) -> bool:
@@ -910,6 +912,33 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                         "task budget too low" if left < needed else "weekly ceiling reached")
             runner.learn_failure(task, handoff.failures, "builders-exhausted")
             raise AppAuthError(f"no builder could finish the build stage ({declined})")
+        if handoff.stage_stalled and autonomous and runner.staging:
+            # A reviewer, the red team or the verifier used every attempt with
+            # no signed result (empty replies, say). Hand the stage once to a
+            # vendor still independent of this change; then stop for a person,
+            # saying what really happened.
+            if not providers:
+                providers = _team(load_providers, runner, task, number)
+            failed, stage = handoff.stage_failed_vendor, handoff.stage
+            reasons = handoff.stage_failure_reasons(failed)
+            blocked = handoff.excluded(stage) | {failed}
+            vendor = next((p.vendor for p in providers if p.vendor not in blocked), None)
+            left = round(task_usd - handoff.charged_usd, 2) if task_usd is not None else None
+            if handoff.can_reassign() and vendor and (left is None or left > 0):
+                runner.journal.write(handoff.reassign_intent(vendor))
+                gh.write("POST", f"/issues/{number}/comments", {"body": (
+                    f"`{failed}` could not finish the {STAGE_WORDS.get(stage, stage)} stage in "
+                    f"{MAX_ATTEMPTS} attempts ({reasons}), so Ledger's Lab handed it to "
+                    f"`{vendor}`, which did not build or review this change. `{failed}` won't "
+                    "take this stage again on this change. Nothing it started was used.")})
+                out.setdefault("reassigned", []).append({"stage": stage, "from": failed,
+                                                         "to": vendor})
+                continue
+            declined = ("it was already handed on once" if not handoff.can_reassign() else
+                        "no other independent vendor is available" if not vendor else
+                        "the task's budget is spent")
+            raise AppAuthError(f"no vendor could finish the {STAGE_WORDS.get(stage, stage)} stage: "
+                               f"`{failed}` {reasons} ({declined})")
         runner.revision = handoff.findings if handoff.round else None
         runner.builder_notes = handoff.builder_notes if handoff.round else []
         runner.earlier_failures = "; ".join(

@@ -488,6 +488,8 @@ def pause_class(report: dict) -> str:
         return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
+    if error.startswith("no vendor could finish"):
+        return "stage-stalled"
     if "retry limit" in error:
         return "reviews-exhausted"
     if "PR" in error or "branch" in error:
@@ -523,6 +525,13 @@ def pause_advice(report: dict) -> str:
         return ("Its spend so far is in the signed journal. A maintainer can raise its budget "
                 "with a `Budget: $N` line in the issue, then remove `needs-human`; the stage "
                 "starts again where it stopped.")
+    if kind == "stage-stalled":
+        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                "reason is above), and no other vendor is still independent of this change, "
+                "so it was not handed on. Nothing was rejected: the built change is intact. "
+                "Removing `needs-human` alone will not restart it. A maintainer can close the "
+                "PR to start afresh (the agents rebuild it, and the stages fall to vendors in "
+                "a new order), or narrow the issue.")
     if kind == "reviews-exhausted":
         return ("Every review round and any recruited builder has been used, so removing "
                 "`needs-human` alone will not restart it. A maintainer can read the "

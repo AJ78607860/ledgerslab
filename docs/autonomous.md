@@ -320,8 +320,18 @@ task's journal on the issue:
   new PR once it has a change. A PR that a person closed still stops the task.
 - **Classified pauses.** When no bounded path is left, the task is labelled
   `needs-human` with the exact reason and a fixed class in a hidden marker
-  (`builders-exhausted`, `reviews-exhausted`, `pr-mismatch`, `budget`,
-  `runtime-error`), so people and the Control Tower see why.
+  (`builders-exhausted`, `stage-stalled`, `reviews-exhausted`, `pr-mismatch`,
+  `budget`, `runtime-error`), so people and the Control Tower see why.
+- **A stalled review stage is handed on once.** When a reviewer, the red team
+  or the final verifier uses every attempt without a signed result (empty or
+  unreadable replies, the step limit, a crash), the stage goes once per round
+  to another vendor that is still independent of the change, with a signed
+  `reassign` record and a comment saying why. The vendor that could not finish
+  never takes that stage again on the change. With three vendors this is
+  usually possible for the first review only: the red team and the final check
+  must be done by a vendor that wrote none of the change, and often only one is
+  left. Then the task pauses as `stage-stalled`, naming the vendor and its real
+  reasons, instead of claiming that every review round was used.
 - **Earlier pauses.** A task the runtime paused before this recovery existed
   is checked once against its signed journal. If a bounded path exists
   (failover, or a recruit's fresh start), the runtime removes its own
