@@ -1103,16 +1103,20 @@ def cmd_bench(args) -> int:
         _emit({"ok": ok, "problems": problems})
         return 0 if ok else 1
     try:
-        tasks = bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+        tasks = (bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+                 if args.suite in ("build", "all") else [])
+        reviews = (bench.load_reviews(only=[c for c in args.reviews.split(",") if c] or None)
+                   if args.suite in ("review", "all") else [])
     except (ValueError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
     if args.list:
-        _emit({"tasks": [{"id": t.id, "size": t.size, "kind": t.kind} for t in tasks]})
+        _emit({"tasks": [{"id": t.id, "size": t.size, "kind": t.kind} for t in tasks],
+               "reviews": [{"id": c.id, "task": c.task, "expect": c.expect} for c in reviews]})
         return 0
     if not args.paid:
         _emit({"error": "a benchmark run calls paid models: pass --paid and --max-usd",
-               "tasks": [t.id for t in tasks]})
+               "tasks": [t.id for t in tasks], "reviews": [c.id for c in reviews]})
         return 2
     from .budget import Budget, BudgetPolicy
     from .pilot_spend import pilot_providers
@@ -1131,10 +1135,12 @@ def cmd_bench(args) -> int:
     except (ProviderError, ValueError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
-    report = bench.run_suite(tasks, providers, args.max_steps, env.get("LEDGERSLAB_TEST_IMAGE"))
+    report = bench.run_suite(tasks, providers, args.max_steps, env.get("LEDGERSLAB_TEST_IMAGE"),
+                             reviews=reviews)
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=2, sort_keys=True))
-    _emit({"models": report["models"], "stopped": report["stopped"], "out": args.out})
+    _emit({"models": report["models"], "review_models": report["review_models"],
+           "stopped": report["stopped"], "out": args.out})
     return 0
 
 
@@ -1279,7 +1285,10 @@ def main(argv=None) -> int:
                                      "two runs (docs/benchmarks.md)")
     bsub = s.add_subparsers(dest="bench_cmd", required=True)
     b = bsub.add_parser("run", help="run the benchmark (paid: --paid --max-usd)")
+    b.add_argument("--suite", choices=("build", "review", "all"), default="all",
+                   help="build tasks, review cases (planted defects and clean changes), or both")
     b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
     b.add_argument("--models", default="", help="three model ids (default: LEDGERSLAB_PILOT_MODELS)")
     b.add_argument("--max-steps", type=int, default=30)
     b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")

@@ -1,0 +1,2 @@
+{"id": "ledger-post-clean", "task": "ledger-post", "expect": "pass",
+ "note": "A correct change: validates the whole journal before posting anything."}

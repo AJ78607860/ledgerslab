@@ -202,3 +202,84 @@ def test_hidden_tests_catch_plausible_mistakes(tasks, task_id):
     task = tasks[task_id]
     assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id], hidden=False) == 0  # visible tests pass
     assert _accept(task, PLAUSIBLE_BUT_WRONG[task_id]) != 0                # hidden tests do not
+
+
+# -- review cases --------------------------------------------------------------
+
+def _case_files(case):
+    root = case.root / "files"
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_every_review_case_is_what_it_claims(tasks):
+    cases = bench.load_reviews()
+    assert len(cases) == 8 and {c.expect for c in cases} == {"pass", "reject"}
+    for case in cases:
+        files = _case_files(case)
+        assert _accept(tasks[case.task], files, hidden=False) == 0, \
+            f"{case.id}: the visible tests should not give the answer away"
+        hidden = _accept(tasks[case.task], files)
+        if case.expect == "reject":
+            assert hidden != 0, f"{case.id}: the planted defect is not a real defect"
+        else:
+            assert hidden == 0, f"{case.id}: the clean change is not clean"
+
+
+class Reviewer(Scripted):
+    """Records everything the model is shown."""
+
+    def __init__(self, vendor, actions):
+        super().__init__(vendor, actions)
+        self.seen = []
+
+    def chat(self, system, messages, max_tokens, task):
+        self.seen.append(system + "".join(str(m["content"]) for m in messages))
+        return super().chat(system, messages, max_tokens, task)
+
+
+def _python(case_tasks):
+    return {t.id: bench.BenchTask(t.id, t.size, t.kind, t.brief, t.test.replace("python", PY, 1),
+                                  t.accept.replace("python", PY, 1), t.root) for t in case_tasks}
+
+
+def test_a_reviewer_that_rejects_the_defect_is_correct(tasks):
+    case = next(c for c in bench.load_reviews() if c.id == "feature-money-sign")
+    task = _python([tasks["feature-money"]])["feature-money"]
+    model = Reviewer("google", [{"action": "run_tests"},
+                                {"action": "verdict", "verdict": "reject",
+                                 "summary": "negative amounts put the sign after the pound sign"}])
+    r = bench.review_one(case, task, model, max_steps=5)
+    assert r["verdict"] == "reject" and r["correct"] is True and r["expect"] == "reject"
+    shown = "\n".join(model.seen)
+    assert "CHANGE UNDER REVIEW" in shown and "format_gbp" in shown
+    assert case.note not in shown                     # the defect is never named to the model
+
+
+def test_passing_a_clean_change_is_correct_and_passing_a_defect_is_a_miss(tasks):
+    task = _python([tasks["feature-money"]])["feature-money"]
+    cases = {c.id: c for c in bench.load_reviews()}
+    approve = [{"action": "run_tests"}, {"action": "verdict", "verdict": "pass", "summary": "fine"}]
+    clean = bench.review_one(cases["feature-money-clean"], task, Reviewer("openai", approve), 5)
+    assert clean["verdict"] == "pass" and clean["correct"] is True
+    # The defect passes the visible tests, so a reviewer that only runs them misses it.
+    missed = bench.review_one(cases["feature-money-sign"], task, Reviewer("openai", approve), 5)
+    assert missed["verdict"] == "pass" and missed["correct"] is False
+
+
+def test_review_summary_and_gate():
+    def run(verdicts):
+        results = [{"case": f"c{i}", "model": "m", "vendor": "v", "expect": e, "verdict": v,
+                    "correct": e == v, "usd": 0.1}
+                   for i, (e, v) in enumerate(verdicts)]
+        return {"format": bench.FORMAT, "tasks": [], "results": [], "models": {},
+                "reviews": [r["case"] for r in results], "review_results": results,
+                "review_models": bench.summarise_reviews(results), "stopped": None}
+    base = run([("reject", "reject"), ("reject", "reject"), ("pass", "pass"), ("pass", "reject")])
+    m = base["review_models"]["m"]
+    assert m["accuracy"] == 0.75 and m["catch_rate"] == 1.0 and m["false_reject_rate"] == 0.5
+    assert m["usd_per_case"] == 0.1
+    assert bench.compare(base, base) == (True, [])
+    worse = run([("reject", "pass"), ("reject", "reject"), ("pass", "pass"), ("pass", "reject")])
+    ok, why = bench.compare(base, worse)
+    assert not ok and any("review accuracy fell" in w for w in why)
+    assert any("defects caught fell" in w for w in why)

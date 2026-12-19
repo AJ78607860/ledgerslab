@@ -1,0 +1,2 @@
+{"id": "bank-import-brackets", "task": "bank-import", "expect": "reject",
+ "note": "Reads an amount in brackets as positive: (12.00) becomes +1200 instead of -1200."}
