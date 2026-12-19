@@ -99,9 +99,9 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .card { backdrop-filter: none; -webkit-backdrop-filter: none; }
 /* AJ, 19 Dec 2026: the lines must be easy to see, "going through like snakes":
    twice as many, longer, brighter, with a wider glow, in both themes. */
-.backdrop .fx { opacity: .9; }
-[data-theme=light] .backdrop .fx { opacity: .85; }
-@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .85; } }
+.backdrop .fx { opacity: .45; }
+[data-theme=light] .backdrop .fx { opacity: .4; }
+@media (prefers-color-scheme: light) { :root:not([data-theme=dark]) .backdrop .fx { opacity: .4; } }
 .fx-h { width: 220px; height: 2px; }
 .fx-v { height: 200px; width: 2px; }
 /* Reduced motion: the lines stay visible, they just do not move. */
