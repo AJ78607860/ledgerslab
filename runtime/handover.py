@@ -36,6 +36,17 @@ RECRUIT_ROUNDS = 2
 # leaves the two other vendors as independent reviewers. Then a human.
 MAX_FAILOVERS = 2
 MAX_FINDINGS = 2000
+# A builder's working notes, signed into its "passed" record and handed to the
+# builder of the next round only (never to reviewers, who stay independent).
+MAX_HANDOVER_NOTES = 12
+MAX_HANDOVER_NOTE = 400
+
+
+def handover_notes(raw) -> list[str]:
+    """Notes from a signed record, re-validated: strings only, bounded."""
+    if not isinstance(raw, list):
+        return []
+    return [n[:MAX_HANDOVER_NOTE] for n in raw if isinstance(n, str) and n.strip()][-MAX_HANDOVER_NOTES:]
 UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
@@ -165,6 +176,7 @@ class Handover:
         self.round = 0
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
+        self.builder_notes: list[str] = []  # the latest build's signed working notes
         self.interrupted = False  # the last record is a stage intent with no outcome
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
@@ -290,6 +302,7 @@ class Handover:
                     self.verified_head = result
                 if stage == READY:
                     self.builders.add(event["vendor"])
+                    self.builder_notes = handover_notes(event.get("notes"))
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
                 if self.stage == REVIEW2 and self.verified_head == self.head:

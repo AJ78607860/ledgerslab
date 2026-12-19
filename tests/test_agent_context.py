@@ -120,3 +120,12 @@ def test_unreadable_assistant_turns_do_not_break_rendering():
 
 def test_system_prompt_explains_notes():
     assert '"note"' in Agent(Script([]), FakeWS(), "pytest").system("build")
+
+
+def test_signed_handover_notes_are_revalidated():
+    from runtime.handover import MAX_HANDOVER_NOTE, MAX_HANDOVER_NOTES, handover_notes
+    assert handover_notes(None) == [] and handover_notes("a note") == []
+    assert handover_notes(["ok", 3, None, "  ", {"x": 1}]) == ["ok"]
+    many = [f"n{i}" for i in range(MAX_HANDOVER_NOTES + 5)] + ["x" * 900]
+    out = handover_notes(many)
+    assert len(out) == MAX_HANDOVER_NOTES and len(out[-1]) == MAX_HANDOVER_NOTE

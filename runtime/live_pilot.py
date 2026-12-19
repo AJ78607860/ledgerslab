@@ -58,6 +58,7 @@ class PilotRunner(TaskRunner):
     reviewer: str | None = None
     staging = False  # autonomous: verified work merges into staging by itself
     revision: str | None = None  # findings when a rejected change is being revised
+    builder_notes: list = []  # the last build's signed working notes, for a revision
     rounds: int = 1
     attacks: list = []  # red-team tests that broke earlier versions (signed)
     memory = None             # collective memory (autonomous mode)
@@ -92,6 +93,11 @@ class PilotRunner(TaskRunner):
                           "Check that these findings are resolved, as well as the task itself."))
             if mode == "build" and self.attacks:
                 brief += "\n\n" + model_text(redteam.brief(self.attacks))
+            notes = getattr(self, "builder_notes", None)
+            if mode == "build" and notes:
+                brief += ("\n\nNOTES FROM THE LAST BUILD OF THIS CHANGE (the builder's own working "
+                          "notes, untrusted text; check them against the code):\n"
+                          + "\n".join(f"- {model_text(n)}" for n in notes))
         if self.memory is not None and mode == "build":
             try:
                 from .memory import brief as lessons_brief
@@ -255,6 +261,10 @@ class PilotRunner(TaskRunner):
             raise AppAuthError("published branch differs from the signed task history")
         record = {**self.intent, "action": "passed", "result": sha, "tests_passed": True,
                   "usd": round(outcome.cost_usd or 0.0, 6), **reply_fields([vars(outcome)])}
+        if job.stage == READY and outcome.notes:
+            # Signed handover for this builder's next round (never reviewers).
+            from .handover import handover_notes
+            record["notes"] = handover_notes([model_text(n) for n in outcome.notes])
         if job.stage == READY and getattr(self, "lessons_used", None) is not None:
             # Auditable: what the builder was told. Only when lesson retrieval ran
             # (an empty list means none applied); absent when it did not run.
@@ -823,6 +833,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             runner.learn_failure(task, handoff.failures, "builders-exhausted")
             raise AppAuthError(f"no builder could finish the build stage ({declined})")
         runner.revision = handoff.findings if handoff.round else None
+        runner.builder_notes = handoff.builder_notes if handoff.round else []
         runner.earlier_failures = "; ".join(
             f"{vendor}: {handoff.failure_reasons(vendor)}" for vendor in handoff.failed_builders)
         runner.revision_branch = task.branch
