@@ -955,3 +955,13 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 .lmap .core::before { inset: -78px; }
 .lmap .core::after { inset: -168px; }
 @media (prefers-reduced-motion: reduce) { .brand-mark .ll-core, .qh-dot, .qh-core, .po-orb::after, .lmap .core { animation: none; } }
+
+/* Under "Quadrahelm.", the real Ledgers Lab wordmark (drawn as paths), not typed text. */
+.brand small.qh-by { display: block; margin-top: 4px; color: var(--ink); line-height: 0; }
+.brand small.qh-by .ll-word { display: block; height: 13px; width: auto; aspect-ratio: 160 / 30; opacity: .9; }
+
+/* Quadrahelm logo wherever the name stands alone: the name, then the beating blue square as its full stop. */
+.qh-name { display: inline-flex; align-items: baseline; gap: .14em; }
+.qh-name .qh-dot { display: inline-block; flex: none; width: .3em; height: .3em; background: #7B93FF; box-shadow: 0 0 3px 1px #7B93FF, 0 0 8px 2px rgba(123, 147, 255, .5); animation: qh-namebeat 2.4s ease-in-out infinite; }
+@keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }

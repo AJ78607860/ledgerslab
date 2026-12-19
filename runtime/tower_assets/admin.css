@@ -117,3 +117,9 @@ section.login { margin: 0 auto; padding-inline: 24px; }
   32% { transform: scale(1.1); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* Quadrahelm logo wherever the name stands alone: the name, then the beating blue square as its full stop. */
+.qh-name { display: inline-flex; align-items: baseline; gap: .14em; }
+.qh-name .qh-dot { display: inline-block; flex: none; width: .3em; height: .3em; background: #7B93FF; box-shadow: 0 0 3px 1px #7B93FF, 0 0 8px 2px rgba(123, 147, 255, .5); animation: qh-namebeat 2.4s ease-in-out infinite; }
+@keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }
