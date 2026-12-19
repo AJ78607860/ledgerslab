@@ -21,7 +21,7 @@ Caliber is the intended first proving ground, not a dependency or a commitment t
 - [Durable worker](docs/worker.md)
 - [Agent economics](docs/agent-economics.md)
 - [Benchmark set](docs/benchmarks.md)
-- [JARVIS command centre](docs/jarvis.md)
+- [Quadrahelm command centre](docs/jarvis.md)
 - [UI Bible](docs/ui-bible/README.md): the design system for every Ledger's Lab interface
 - [Proposed architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

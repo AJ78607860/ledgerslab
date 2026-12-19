@@ -1,12 +1,12 @@
-"""JARVIS: the conversational command centre over the Control Tower.
+"""Quadrahelm: the conversational command centre over the Control Tower.
 
-JARVIS adds three things to the existing Control Tower, and reuses everything
+Quadrahelm adds three things to the existing Control Tower, and reuses everything
 else (GitHub snapshot, runtime ledger, administrator controls):
 
 * **Live workforce telemetry.** Every stage the runtime runs is recorded on
   its issue as a signed ``ll-pilot-v1`` journal comment (start, passed,
   rejected, released) naming the peer, vendor, stage, head and test outcome.
-  JARVIS reads those records, the GitHub Actions jobs that execute them and
+  Quadrahelm reads those records, the GitHub Actions jobs that execute them and
   the Tower snapshot, and turns them into a world model (projects, tasks,
   agents, pull requests and the edges between them) plus an append-only event
   history. Nothing is invented: an agent exists because a journal record or a
@@ -57,12 +57,12 @@ TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
-# Operator's choice of agent (JARVIS live map): an order preference the
+# Operator's choice of agent (Quadrahelm live map): an order preference the
 # runtime applies only where the independence rules allow (live_pilot).
 AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai")}
 WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
-# Labels JARVIS may only take off: removing needs-human is the administrator
-# letting a paused task continue. JARVIS never applies it.
+# Labels Quadrahelm may only take off: removing needs-human is the administrator
+# letting a paused task continue. Quadrahelm never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
 DISMISSED_KEY = "proposals.dismissed"
 PROPOSAL_KIND = re.compile(r"[a-z][a-z-]{0,39}")
@@ -143,7 +143,7 @@ class PublicReader:
 
 
 class IssueWriter:
-    """The only writes JARVIS can make on GitHub: create a task issue, add or
+    """The only writes Quadrahelm can make on GitHub: create a task issue, add or
     remove one of a few workflow labels, and comment. One repository only.
     Anything else is refused before a request is sent."""
 
@@ -165,12 +165,12 @@ class IssueWriter:
             (method == "GET" and re.fullmatch(r"/issues/\d+", rel)),
         )
         if not any(allowed):
-            raise PermissionError(f"JARVIS may not {method} {rel.split('/')[1]}")
+            raise PermissionError(f"Quadrahelm may not {method} {rel.split('/')[1]}")
         if method in ("POST", "DELETE") and "/labels" in rel:
             names = body["labels"] if body else [rel.rsplit("/", 1)[1]]
             allowed_labels = WRITE_LABELS | (REMOVE_ONLY_LABELS if method == "DELETE" else set())
             if not set(names) <= allowed_labels:
-                raise PermissionError("JARVIS may only change workflow labels")
+                raise PermissionError("Quadrahelm may only change workflow labels")
         headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
         data = None
@@ -1117,8 +1117,8 @@ class Jarvis:
             if self.centre is None:
                 raise PermissionError("The control centre is not configured on this host")
             view = self.centre.view()
-            result = self.centre.change({"master_stop": True}, reason or "JARVIS emergency stop",
-                                        view["control"]["version"], actor="administrator via JARVIS")
+            result = self.centre.change({"master_stop": True}, reason or "Quadrahelm emergency stop",
+                                        view["control"]["version"], actor="administrator via Quadrahelm")
             after = self.centre.view()["control"]["state"]
             if not after or not after.get("master_stop"):
                 raise RuntimeError("The kill switch did not read back as on")
@@ -1128,7 +1128,7 @@ class Jarvis:
             missions = ""
             if self.missions is not None:
                 try:
-                    n = self.missions.stop_all("administrator via JARVIS")
+                    n = self.missions.stop_all("administrator via Quadrahelm")
                     missions = f" {n} planned mission{'s' if n != 1 else ''} stopped."
                 except Exception as exc:
                     missions = f" Stopping missions failed ({type(exc).__name__}); check them."

@@ -696,7 +696,7 @@ def cmd_run(args) -> int:
 
 
 def cmd_missions(args) -> int:
-    """JARVIS missions on connected repositories (``mission_run``).
+    """Quadrahelm missions on connected repositories (``mission_run``).
     ``--discover`` lists approved tasks (free); ``--mission M --issue N``
     advances one of them (paid, writes; never merges)."""
     import fcntl
@@ -930,7 +930,7 @@ def _public_hosts():
 
 
 def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
-    """JARVIS over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
+    """Quadrahelm over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
     control publish token): a fine-grained token with Issues read and write
     on Ledger's Lab only. Voice needs ELEVENLABS_API_KEY. All optional."""
     if os.environ.get("JARVIS", "on").lower() in ("off", "0", "false"):
@@ -957,14 +957,14 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
         jarvis.missions = missions_from_env(jarvis.events)
         if jarvis.missions is not None:
             jarvis.missions.ledger = state_path      # runs pushed by the mission runner
-    except Exception as exc:  # missions are optional; JARVIS still runs
+    except Exception as exc:  # missions are optional; Quadrahelm still runs
         _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
     jarvis.start()
     return jarvis, Voice(urllib_transport)
 
 
 def _assistant_budget(state_path):
-    """The shared spend controls for JARVIS's optional language model: the
+    """The shared spend controls for Quadrahelm's optional language model: the
     Tower's ledger plus the configured control gate (kill switches, model
     registry, budgets). None, and so no assistant, if they cannot be opened."""
     if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
@@ -1360,7 +1360,7 @@ def main(argv=None) -> int:
     s.add_argument("--issues", default="", help="comma-separated issue numbers")
     s.add_argument("--recent", type=int, default=30, help="the newest N agent tasks (1-200)")
     s.set_defaults(fn=cmd_economics)
-    s = sub.add_parser("missions", help="JARVIS missions on connected repositories")
+    s = sub.add_parser("missions", help="Quadrahelm missions on connected repositories")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
     g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")

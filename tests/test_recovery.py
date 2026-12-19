@@ -592,7 +592,7 @@ def test_a_safeguard_refusal_says_where_the_agent_may_write(tmp_path):
         ws._path("tests/test_cohorts.py", write=True)
 
 
-# -- a hand-picked agent (JARVIS live map) never overrides failover ----------------------
+# -- a hand-picked agent (Quadrahelm live map) never overrides failover ----------------------
 
 def test_an_agent_label_picks_the_first_builder_but_never_undoes_a_failover(remote, monkeypatch):  # noqa: F811
     api, gh = _staging(remote)
