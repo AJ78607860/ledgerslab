@@ -528,6 +528,9 @@ def test_caliber_paid_workflows_require_activation():
                 in text)
         assert "LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch" in text
         assert "actions: read" in text and "${{ github.token }}" in text
+        # Only code a human merged to main spends money.
+        assert "github.ref == 'refs/heads/main' && " in text
+        assert "@v5\n" not in text and "@v6\n" not in text  # actions pinned to commits
     agent = (root / "caliber-agent.yml").read_text()
     assert "push:" not in agent
 
