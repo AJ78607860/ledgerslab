@@ -23,7 +23,10 @@ This is the route the GitHub connector was built for (#143, #107). The Tower che
 2. **Founder setup, once.** This is listed in [multi-tenant.md](multi-tenant.md#customer-flow) step 4:
    - open and lock a "missions" issue, and set `LEDGERSLAB_MISSIONS_ISSUE`;
    - create the `ledgerslab-missions` environment;
+   - add `LEDGERSLAB_APP_ID` (variable) and `LEDGERSLAB_APP_PRIVATE_KEY` (secret) for the App, with the administrator control key and trusted ids the records are signed with;
    - give the App contents, pull requests and issues **write**, and accept that change on Caliber.
+
+   The full list is in that section.
 3. **Promote staging to `main`.** Production then has the connector. Set `LEDGERSLAB_APP_SLUG=ledger-s-lab-pilot` on the production service; staging already has it.
 4. **In Quadrahelm → Projects:** switch Caliber on, with branch `ledger/core`, its test command and a weekly budget. Then give a mission ("build the next eligible work"), check the plan and each task's cap, and press **Go**.
 
@@ -33,10 +36,10 @@ This route is older. It hands verified work to Caliber's own merger with `cto:fi
 
 1. **Environment `ledgerslab-caliber-dispatch`:**
    - require a reviewer;
-   - prevent self-review;
-   - do not allow administrators to bypass.
+   - do not allow administrators to bypass;
+   - prevent self-review (advised).
 
-   The runtime reads these rules and refuses to run without them.
+   The runtime reads the environment and refuses to run without the first two. It does not check self-review prevention.
 2. **A separate Caliber App.** `CALIBER_APP_ID` must differ from `LEDGERSLAB_PILOT_APP_ID`; the runtime refuses the same App. Set these:
    - `CALIBER_APP_ID` and `CALIBER_INSTALLATION_ID`, as variables;
    - `CALIBER_REPOSITORY` and `CALIBER_APP_PRIVATE_KEY`, as secrets;
