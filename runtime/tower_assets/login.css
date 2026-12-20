@@ -205,3 +205,34 @@ body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !i
 @media (prefers-reduced-motion: reduce) { .intro-film { display: none; } }
 .intro-title { align-items: center; }
 .intro-title .iw-logo svg { display: block; height: 1.22em; width: auto; overflow: visible; color: inherit; }
+
+/* Brighter, as in the approved video (AJ, 20 Dec): stronger coloured light, a soft blue light behind
+   the logo, a clearer grid and moving lines at nearly double strength. Nothing else on the page changes. */
+.backdrop { background:
+    radial-gradient(760px 560px at 50% 39%, rgba(123, 147, 255, .24), transparent 80%),
+    radial-gradient(1200px 480px at 50% 112%, rgba(120, 200, 240, .42), transparent 72%),
+    radial-gradient(900px 580px at 85% -12%, rgba(130, 153, 255, .55), transparent 72%),
+    radial-gradient(700px 480px at 0% 0%, rgba(110, 140, 255, .34), transparent 68%),
+    linear-gradient(rgba(170, 180, 255, .085) 1px, transparent 1px) 0 0 / 44px 44px,
+    linear-gradient(90deg, rgba(170, 180, 255, .085) 1px, transparent 1px) 0 0 / 44px 44px,
+    var(--bg-solid); }
+[data-theme=light] .backdrop { background:
+    radial-gradient(760px 560px at 50% 39%, rgba(123, 147, 255, .2), transparent 80%),
+    radial-gradient(1200px 480px at 50% 112%, rgba(120, 200, 240, .32), transparent 72%),
+    radial-gradient(900px 580px at 85% -12%, rgba(130, 153, 255, .4), transparent 72%),
+    radial-gradient(700px 480px at 0% 0%, rgba(110, 140, 255, .26), transparent 68%),
+    linear-gradient(rgba(60, 70, 160, .08) 1px, transparent 1px) 0 0 / 44px 44px,
+    linear-gradient(90deg, rgba(60, 70, 160, .08) 1px, transparent 1px) 0 0 / 44px 44px,
+    var(--bg-solid); }
+.backdrop .fx { opacity: .85; }
+[data-theme=light] .backdrop .fx { opacity: .7; }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme=dark]) .backdrop { background:
+    radial-gradient(760px 560px at 50% 39%, rgba(123, 147, 255, .2), transparent 80%),
+    radial-gradient(1200px 480px at 50% 112%, rgba(120, 200, 240, .32), transparent 72%),
+    radial-gradient(900px 580px at 85% -12%, rgba(130, 153, 255, .4), transparent 72%),
+    radial-gradient(700px 480px at 0% 0%, rgba(110, 140, 255, .26), transparent 68%),
+    linear-gradient(rgba(60, 70, 160, .08) 1px, transparent 1px) 0 0 / 44px 44px,
+    linear-gradient(90deg, rgba(60, 70, 160, .08) 1px, transparent 1px) 0 0 / 44px 44px,
+    var(--bg-solid); }
+  :root:not([data-theme=dark]) .backdrop .fx { opacity: .7; } }
