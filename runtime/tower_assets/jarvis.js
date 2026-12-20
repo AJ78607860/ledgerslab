@@ -194,9 +194,17 @@
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
     : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
 
+  // Old titles and notes still say JARVIS: show the new name (AJ, 20 Dec). Links and env names are left alone.
+  const OLD_NAME = /\b(?:JARVIS|Jarvis)\b(?!\.md)/g;
+  function renamed(v) {
+    if (typeof v === "string") return /^https?:|^[\w.-]+\/[\w./-]+$/.test(v) ? v : v.replace(OLD_NAME, "Quadrahelm");
+    if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = renamed(v[i]); return v; }
+    if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/url|href|path|sha|branch|repo/i.test(k)) v[k] = renamed(v[k]); return v; }
+    return v;
+  }
   async function refresh() {
     try {
-      const s = await api("/api/jarvis/state");
+      const s = renamed(await api("/api/jarvis/state"));
       s._received = Date.now() / 1000;
       state = s; stateError = null;
     } catch (err) { stateError = err; }
@@ -2130,7 +2138,7 @@
     let added = 0;
     for (const e of list) {
       if (e.seq <= lastSeq) continue;
-      lastSeq = e.seq; events.push(e); added++;
+      lastSeq = e.seq; events.push(renamed(e)); added++;
       if (fresh && !replay) { animate(e); pulse(e); }
       if (fresh && current && current.onEvent && (!project || !e.project || e.project === project)) current.onEvent(e);
     }
