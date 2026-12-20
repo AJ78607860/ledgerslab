@@ -6,8 +6,11 @@
   try { saved = (JSON.parse(localStorage.getItem("jarvis.prefs") || "{}") || {}).theme; } catch (_) { saved = null; }
   const system = () => (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
   root.dataset.theme = saved === "dark" || saved === "light" ? saved : system();
+  if (saved !== "dark" && saved !== "light") {
+    try { matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { root.dataset.theme = system(); }); } catch (_) { /* old browser */ }
+  }
   const wire = () => {
-    const btn = document.getElementById("theme-btn"); if (!btn) return;
+    const btn = document.getElementById("theme-btn"); if (!btn || !btn.hasAttribute("data-theme-wire")) return;
     const label = () => { const next = root.dataset.theme === "dark" ? "light" : "dark"; btn.setAttribute("aria-label", `Switch to ${next} mode`); btn.title = `Switch to ${next} mode`; };
     btn.addEventListener("click", () => {
       const next = root.dataset.theme === "dark" ? "light" : "dark";

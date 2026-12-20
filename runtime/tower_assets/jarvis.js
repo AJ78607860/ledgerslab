@@ -70,7 +70,7 @@
     if (extra.raw) { if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status), {status: r.status}); return r; }
     const data = await r.json().catch(() => ({error: "unreadable response"}));
     if (!r.ok) throw Object.assign(new Error(data.error || "HTTP " + r.status), {status: r.status, data});
-    return data;
+    return body === undefined ? renamed(data) : data;
   }
 
   // ------------------------------------------------------------------ data
@@ -199,12 +199,12 @@
   function renamed(v) {
     if (typeof v === "string") return /^https?:|^[\w.-]+\/[\w./-]+$/.test(v) ? v : v.replace(OLD_NAME, "Quadrahelm");
     if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = renamed(v[i]); return v; }
-    if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/url|href|path|sha|branch|repo/i.test(k)) v[k] = renamed(v[k]); return v; }
+    if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/^(?:url|href|path|sha|branch|repo|repository|.+_(?:url|path|sha|branch|repo)|.*command.*|.*token.*|.*secret.*|.*key|value|default|model|.+_model|subject|.+_subject)$/i.test(k)) v[k] = renamed(v[k]); return v; }
     return v;
   }
   async function refresh() {
     try {
-      const s = renamed(await api("/api/jarvis/state"));
+      const s = await api("/api/jarvis/state");
       s._received = Date.now() / 1000;
       state = s; stateError = null;
     } catch (err) { stateError = err; }
@@ -219,6 +219,25 @@
     return control;
   }
 
+  // Profile menu: Settings and Sign out.
+  (() => {
+    const btn = document.getElementById("who-btn"), menu = document.getElementById("who-menu");
+    if (!btn || !menu) return;
+    const close = () => { menu.hidden = true; btn.setAttribute("aria-expanded", "false"); };
+    const place = () => {   // fixed, beside the profile: outside the sidebar's scroll box, never over "Stop all agents"
+      const r = btn.getBoundingClientRect(), z = parseFloat(document.documentElement.style.zoom) || 1;
+      const wide = innerWidth / z > 760;
+      menu.style.left = (wide ? r.right / z + 10 : r.left / z) + "px";
+      menu.style.bottom = (wide ? innerHeight / z - r.bottom / z : innerHeight / z - r.top / z + 6) + "px";
+    };
+    btn.addEventListener("click", (e) => { e.stopPropagation(); const open = menu.hidden; if (open) place(); menu.hidden = !open; btn.setAttribute("aria-expanded", String(open)); if (open) { const f = menu.querySelector("a, button"); if (f) f.focus({preventScroll: true}); } });
+    addEventListener("resize", () => { if (!menu.hidden) place(); });
+    document.addEventListener("click", (e) => { if (!menu.hidden && !menu.contains(e.target)) close(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu.hidden) { close(); btn.focus(); } });
+    menu.querySelector("a").addEventListener("click", close);
+    menu.addEventListener("focusout", (e) => { if (!menu.contains(e.relatedTarget) && e.relatedTarget !== btn) close(); });
+    document.getElementById("sign-out").addEventListener("click", async () => { try { await api("/logout", {}); } catch (_) { /* local mode has no session */ } window.location.assign("/login"); });
+  })();
   // ------------------------------------------------------------------ chrome
   function renderChrome() {
     // Who is signed in, from the state (nothing personal is written in the page).
@@ -490,11 +509,13 @@
       const needs = h("div", {class: "need-cards"}), run = h("div", {}), feed = h("div", {id: "dash-feed"});
       const runCount = h("span", {class: "pill c", hidden: true});
       const runPanel = panel("Running now", {more: ["All work", link("tasks")]}, run);
+      const wait = h("div", {class: "wait-list"});
+      const waitPanel = panel("Up next", {more: ["All work", link("tasks")]}, wait);
       runPanel.querySelector("h2").after(runCount);
       const feedPanel = panel("Live activity", {more: ["History and replay", link("replay")], cls: "live"}, feed);
       root.append(
         h("section", {class: "stack", "aria-label": "Needs you"}, h("header", {class: "btn-row"}, h("h2", {text: "Needs you"}), h("span", {class: "muted", text: "Nothing moves until you decide"}), h("span", {class: "spacer"}), h("a", {href: link("needs-you"), text: "Open Needs you"})), needs),
-        runPanel, feedPanel);
+        runPanel, waitPanel, feedPanel);
       loadControl().then(() => current && current.update && current.update());
       return {
         update() {
@@ -504,6 +525,13 @@
           if (att.length > 3) needs.append(h("a", {class: "glass need-card more", href: link("needs-you"), text: `${att.length - 3} more in Needs you`}));
           const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
+          // Waiting: open tasks nobody is working on and that don't need you, so a queued task is never invisible (AJ, 20 Dec).
+          const WAIT_WORD = {"not started": "Waiting to start", passed: "Between stages", released: "Queued for the next stage"};
+          const waiting = tasks().filter((t) => isOpen(t) && !needsYou(t) && (t.phase || {}).state !== "working" && (t.phase || {}).state !== "verified");
+          wait.replaceChildren(...(waiting.length ? waiting.slice(0, 6).map((t) => h("a", {class: "wait-row", href: taskHref(t)},
+            h("span", {class: "num", text: "#" + t.number}), h("b", {text: t.title}), h("span", {class: "muted", text: t.project || ""}), h("span", {class: "spacer"}),
+            h("span", {class: "pill", text: t.attention ? "Not ready yet" : WAIT_WORD[(t.phase || {}).state] || "Waiting"}))) : [h("p", {class: "muted", text: "Nothing is waiting."})]));
+          waitPanel.hidden = !waiting.length;
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
           if (!feed.querySelector(".feed-row")) {
@@ -823,12 +851,13 @@
       h("header", {}, v ? vav(v, 48) : null,
         h("div", {class: "who"}, h("h3", {}, h("a", {href: agentHref(a.peer), text: v ? vendorName(v) : a.label})), h("span", {class: "muted", text: v ? `${COMPANY[v]} · ${a.peer}` : a.peer})),
         badge(a.availability === "working" ? (FN[(a.current || {}).function] || "Working") : "Ready", a.availability === "working" ? "live" : "")),
-      h("p", {class: "doing", text: a.current ? `#${a.current.number} · ${(FN[a.current.function] || a.current.function).toLowerCase()} · ${a.current.title}` : `Free to deploy · last active ${ago(a.last_active)}`}),
+      ((cur, ct) => cur && ct ? h("a", {class: "doing", href: taskHref(ct), title: "See what it is doing"}, `#${cur.number} · ${(FN[cur.function] || cur.function).toLowerCase()} · ${cur.title} →`)
+        : h("p", {class: "doing", text: cur ? `#${cur.number} · ${(FN[cur.function] || cur.function).toLowerCase()} · ${cur.title}` : `Free to deploy · last active ${ago(a.last_active)}`}))(a.current, a.current && state.tasks.find((x) => x.id === a.current.task)),
       h("div", {class: "stat-row"}, stat("Passed", String(a.completed)), stat("Pass rate (vendor)", fit == null ? "—" : fit + "%"), stat("Rejected", String(a.rejected))),
       bars,
       h("p", {class: "model", text: "Model: " + (a.models.join(", ") || (a.configured_model ? a.configured_model + " (configured, not yet reported)" : "not reported"))}),
       h("footer", {}, h("a", {class: "btn", href: agentHref(a.peer), text: "Open"}),
-        h("a", {class: a.availability === "working" ? "btn" : "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
+        a.availability === "working" ? h("a", {class: "btn primary", href: link("map"), text: "Watch live"}) : h("a", {class: "btn primary", href: link("deploy"), text: "⚡ Deploy"})));
     if (v) card.style.setProperty("--vc", vendorColour(v));
     return card;
   }
@@ -2396,7 +2425,7 @@
     if (speaking) speakGen++;       // the reply now playing becomes stale
     if (audio) { const a = audio; audio = null; a.pause(); }
     if (window.speechSynthesis) window.speechSynthesis.cancel();
-    if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
+    if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); document.body.classList.remove("qh-speaking"); }
   }
   // Resolves when the reply has finished playing (or at once when muted).
   // Speech costs ElevenLabs credits, so Quadrahelm speaks only to answer a
@@ -2411,8 +2440,8 @@
     let finished;
     const ended = new Promise((resolve) => { finished = (how) => {
       if (gen !== speakGen) { resolve({interrupted: true}); return; }
-      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); resolve({interrupted: how === "cut"}); }; });
-    speaking = true; voiceLabel("Answering"); orbWake();
+      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); document.body.classList.remove("qh-speaking"); resolve({interrupted: how === "cut"}); }; });
+    speaking = true; voiceLabel("Answering"); orbWake(); document.body.classList.add("qh-speaking");
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
@@ -2600,6 +2629,7 @@
   const orbData = new Uint8Array(128); let orbT = 0;
   function orbDraw() {
     orbFrame = null;
+    if (!$("orb") || !$("orb").offsetParent) return;   // hidden: the block mark shows the state instead
     const c = $("orb"), g = c.getContext("2d"), dpr = window.devicePixelRatio || 1;
     if (c.width !== 120 * dpr) { c.width = 120 * dpr; c.height = 120 * dpr; }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);

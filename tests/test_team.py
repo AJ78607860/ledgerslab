@@ -363,7 +363,7 @@ def test_members_get_no_administrator_route_by_request(hosted):
     source = (Path(__file__).resolve().parents[1] / "runtime" / "tower.py").read_text()
     paths = set(re.findall(r'"(/(?:api|admin|tower|login|logout)[a-z0-9_/.-]*)"', source))
     paths |= {"/" + f.name for f in (Path(__file__).resolve().parents[1] / "runtime" / "tower_assets").glob("*.*")}
-    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/team.html"}
+    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/theme.js", "/jarvis-mark.svg", "/team.html"}
     checked = 0
     for path in sorted(paths - MEMBER_PATHS - public):
         status = _call(base, path, headers=member)[0]

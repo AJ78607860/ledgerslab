@@ -998,3 +998,44 @@ a.gh:hover { color: #7B93FF; text-decoration-color: currentColor; }
 /* Anything that opens GitHub carries the GitHub mark (AJ, 20 Dec). Octicons mark-github, MIT. */
 a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em; flex: none;
   background: currentColor; -webkit-mask: url(/github-mark.svg) center / contain no-repeat; mask: url(/github-mark.svg) center / contain no-repeat; }
+
+/* Quadrahelm's mark is the Ledgers Lab blocks from the sign-in, bigger, no border or bubble (AJ, 20 Dec). */
+.qh-block { display: block; flex: none; color: var(--ink); overflow: visible; }
+.qh-block .ll-core { transform-box: fill-box; transform-origin: center; fill: #7B93FF; filter: drop-shadow(0 0 1.5px #7B93FF) drop-shadow(0 0 5px #7B93FF); animation: ll-heartbeat 2.4s ease-in-out infinite; }
+.dock-head .orb-btn { width: 52px; height: 52px; border-radius: 0; background: none; box-shadow: none; display: grid; place-items: center; }
+.dock-head .orb-btn:hover { transform: scale(1.05); box-shadow: none; }
+.dock-head .orb-btn .qh-block { width: 48px; height: 48px; }
+.dock-head .orb-btn #orb, .dock-head .orb-btn .qh-core { display: none; }
+.dock-head .orb-btn[aria-pressed="true"] .ll-core { animation-duration: .9s; filter: drop-shadow(0 0 3px #A9B9FF) drop-shadow(0 0 10px #7B93FF); }
+.panel-open { gap: 12px; padding: 8px 18px 8px 12px; }
+.panel-open .po-orb { display: none; }
+.panel-open .po-block { width: 34px; height: 34px; }
+@media (prefers-reduced-motion: reduce) { .qh-block .ll-core { animation: none; } }
+
+/* The profile at the bottom left opens a menu with Sign out (AJ, 20 Dec). */
+.nav-who { position: relative; }
+.who-btn { display: flex; align-items: center; gap: 10px; width: 100%; padding: 6px 8px; border: 0; border-radius: 10px; background: none; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.who-btn:hover, .who-btn[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
+.who-btn:focus-visible { outline: 2px solid #4465FC; outline-offset: 2px; }
+.who-caret { margin-left: auto; font-size: 11px; opacity: .7; }
+.who-menu { position: absolute; left: 0; right: 0; bottom: calc(100% + 6px); z-index: 40; display: grid; padding: 6px; border-radius: 12px; border: 1px solid var(--line-strong); background: var(--glass-strong); box-shadow: 0 16px 36px -12px rgba(0, 0, 0, .5); }
+.who-menu a, .who-menu button { display: block; width: 100%; padding: 9px 10px; border: 0; border-radius: 8px; background: none; color: var(--ink); font: 500 14px Inter, sans-serif; text-align: left; cursor: pointer; text-decoration: none; }
+.who-menu a:hover, .who-menu button:hover, .who-menu a:focus-visible, .who-menu button:focus-visible { background: var(--hover); outline: none; }
+.who-menu #sign-out { color: #FF8A9B; }
+:root[data-theme="light"] .who-menu #sign-out { color: #C2334A; }
+
+/* Home → Up next: waiting tasks, so a queued task is never invisible (AJ, 20 Dec). */
+.wait-list { display: grid; gap: 2px; }
+.wait-row { display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-top: 1px solid var(--line); color: var(--ink); text-decoration: none; min-width: 0; }
+.wait-row:first-child { border-top: 0; }
+.wait-row:hover { background: var(--hover); }
+.wait-row b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.wait-row .num { color: var(--muted); font-family: "JetBrains Mono", monospace; font-size: 12px; }
+.wait-row .spacer { flex: 1; }
+a.doing { display: block; color: var(--ink); text-decoration: none; } a.doing:hover { color: #7B93FF; text-decoration: underline; }
+.agent-card footer { flex-wrap: wrap; justify-content: flex-end; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .map-shell:fullscreen::backdrop { background: #F1F3FD; } }
+body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter: drop-shadow(0 0 3px #A9B9FF) drop-shadow(0 0 12px #7B93FF); }
+/* The profile menu opens beside the profile, so it never covers "Stop all agents" (QA #174). */
+.who-menu { position: fixed; right: auto; width: 180px; z-index: 80; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .who-menu #sign-out { color: #C2334A; } }
