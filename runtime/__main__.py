@@ -663,14 +663,10 @@ def cmd_run(args) -> int:
             try:
                 out.update(discover_with_retry(
                     lambda: discover(reader, set(control["trusted_ids"]), stopped=_env_stop())))
-                # Elastic: as many teams as the queue needs, within the ceiling
-                # and what the weekly budget can reserve. Nothing runs when idle.
-                from .workforce import plan
-                out["workforce"] = plan([out["budgets"][str(n)] for n in out["tasks"]],
-                                        control["weekly_usd"], control["parallel"])
-                out["parallel"] = max(1, out["workforce"]["teams"])
-                if out["tasks"] and not out["workforce"]["teams"]:
-                    out["deferred_for_budget"], out["tasks"] = out["tasks"], []
+                from .workforce import execution_window
+                out = execution_window(out, control["weekly_usd"], control["parallel"])
+                # Actions requires a positive matrix width even when work is skipped.
+                out["parallel"] = max(1, out["teams"])
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
                 if transient(exc):
                     # Still failing after the in-run retries: say so, so the

@@ -377,3 +377,20 @@ def test_a_task_process_does_not_need_the_variables_scope(tmp_path):
     import inspect
     from runtime import __main__ as cli
     assert "check_executor=False" in inspect.getsource(cli)
+
+
+def test_elastic_supervision_with_no_provider_calls(tmp_path):
+    from runtime.workforce import plan
+
+    worker, _, procs, _, found = make(tmp_path)
+    for n in (1, 5, 10, 50, 100, 1, 0):
+        wanted = set(range(1, n + 1))
+        previous = set(worker.running)
+        for issue in previous - wanted:
+            procs[issue].code = 0
+        found.update(tasks=sorted(wanted), teams=plan([1] * n, 100, 100)["teams"])
+        result = worker.tick()
+        assert result["launched"] == sorted(wanted - previous)
+        assert set(worker.running) == wanted
+        assert worker.tick()["launched"] == []
+        assert json.loads((tmp_path / "heartbeat.json").read_text())["running"] == sorted(wanted)
