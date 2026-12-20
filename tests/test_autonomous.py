@@ -937,7 +937,15 @@ def test_workforce_scales_with_the_queue_and_never_past_budget_or_ceiling():
     assert plan([5.0], 250)["agents"] == 3
     assert plan([15.0] * 10, 25000)["agents"] == 30
     assert plan([15.0] * 100, 25000)["agents"] == MAX_TEAMS * 3 == 300
-    assert plan([15.0] * 150, 25000)["teams"] == MAX_TEAMS        # hard ceiling
+    assert plan([15.0] * 150, 25000, MAX_TEAMS)["teams"] == MAX_TEAMS
+    assert plan(100_000, None)["teams"] == 100_000
+    bounded = plan([1.0] * 100_000, 250, 100, spent_usd=25)
+    assert bounded["teams"] == 100 and bounded["reserved_usd"] == 100
+    assert bounded["waiting_for_capacity"] == 125
+    assert bounded["deferred_in_order"] == 99_775
+    assert plan(10, None, 0)["teams"] == 0
+    with pytest.raises(ValueError):
+        plan([float("nan")], 10)
     assert plan([15.0] * 100, 25000, ceiling=4)["teams"] == 4
     limited = plan([5.0, 15.0, 40.0, 5.0], 35)                # queue order is kept
     assert limited["teams"] == 2 and limited["budget_limited"] and limited["reserved_usd"] == 20
@@ -989,6 +997,15 @@ def test_recruit_is_a_critic_never_the_stuck_builder():
     assert choose_recruit(history, "anthropic") == "openai"          # most recent critic
     assert choose_recruit(history, "anthropic", {"google": 0.9, "openai": 0.4}) == "google"
     assert choose_recruit([{"vendor": "anthropic"}], "anthropic") is None
+
+
+def test_zero_execution_window_is_idle_and_queue_order_is_visible():
+    from runtime.workforce import plan, simulate
+    for elastic in (False, True):
+        result = simulate(50, elastic=elastic, ceiling=0)
+        assert result["teams"] == result["merged"] == result["usd"] == 0
+        assert result["deferred_for_capacity"] == 50
+    assert plan([40, 0, 5], 10)["deferred_in_order"] == 3
 
 
 def test_simulated_elastic_workforce_outperforms_the_fixed_three_agent_pipeline():

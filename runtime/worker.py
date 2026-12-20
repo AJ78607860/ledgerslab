@@ -366,7 +366,7 @@ def run(cfg: WorkerConfig, env=os.environ, once: bool = False, out=sys.stdout) -
     from .autonomous import SettingsError, apply, discover, settings
     from .github_app import GitHubApp, select_installation
     from .projects import dispatch_project
-    from .workforce import plan
+    from .workforce import execution_window
 
     try:
         control = settings(env)
@@ -400,9 +400,7 @@ def run(cfg: WorkerConfig, env=os.environ, once: bool = False, out=sys.stdout) -
         found = discover(reader(), trusted, stopped=stop)
         if found.get("stopped") or not found.get("tasks"):
             return {**found, "teams": 0}
-        workforce = plan([found["budgets"][str(n)] for n in found["tasks"]],
-                         current["weekly_usd"], current["parallel"])
-        return {**found, "teams": workforce["teams"]}
+        return execution_window(found, current["weekly_usd"], current["parallel"])
 
     worker = Worker(cfg, commit, find, lambda: main_head(reader()), launcher(cfg, env))
     for sig in (signal.SIGTERM, signal.SIGINT):
