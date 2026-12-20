@@ -524,7 +524,8 @@ body.panel-closed .panel-open { display: inline-flex; }
 .steps span { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 99px; color: var(--faint); border: 1px solid var(--line); white-space: nowrap; }
 .steps span.done { color: var(--good); background: var(--good-bg); border-color: transparent; }
 .steps span.now { color: var(--indigo); background: color-mix(in srgb, var(--indigo) 16%, transparent); border-color: transparent; }
-.run-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 64px; gap: 14px; align-items: center; padding: 12px 2px; border-top: 1px solid var(--line); color: var(--ink); }
+.run-row { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(48%) 64px; gap: 6px 14px; align-items: center; padding: 12px 2px; border-top: 1px solid var(--line); color: var(--ink); overflow-wrap: anywhere; }
+.run-row .steps span { min-width: 0; white-space: normal; }
 .run-row:hover { text-decoration: none; background: var(--hover); }
 .feed-row { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-top: 1px solid var(--line); font-size: 13px; }
 .feed-row .t { width: 70px; flex: none; color: var(--faint); font-size: 12px; }
@@ -808,8 +809,6 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
    (body.compact must not put the desktop widths back). */
 @media (max-width: 760px) { body.compact { --nav: 0px; --panel: 0px; } }
 @media (max-width: 760px) {
-  .run-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .run-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
   .feed-row { flex-wrap: wrap; row-gap: 4px; }
   .feed-row .t { flex-basis: 100%; }
   .feed-row .spacer { min-width: 0; }
@@ -827,8 +826,8 @@ body.page-wide:not(.panel-shown) main, body.folded:not(.panel-shown) main { padd
 @media (max-width: 760px) { .side-nav { background: var(--bg-solid) !important; } }
 /* Smaller laptops too: the steps go under the task name instead of squeezing it. */
 @media (max-width: 1100px) {
-  .run-row { grid-template-columns: minmax(0, 1fr) auto; }
-  .run-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 4px; }
+  .run-row { grid-template-columns: minmax(0, 1fr) 64px; }
+  .run-row > .steps { grid-column: 1 / -1; grid-row: 2; }
 }
 .page-composer .page-ask { flex: none; min-height: 26px; }
 /* The Ledger's Lab logo (the website's mark and outlined wordmark, never retyped). */
@@ -1026,12 +1025,19 @@ a[href^="https://github.com/"]::before { content: ""; display: inline-block; wid
 
 /* Home → Up next: waiting tasks, so a queued task is never invisible (AJ, 20 Dec). */
 .wait-list { display: grid; gap: 2px; }
-.wait-row { display: flex; align-items: center; gap: 10px; padding: 9px 4px; border-top: 1px solid var(--line); color: var(--ink); text-decoration: none; min-width: 0; }
+.wait-row { display: grid; grid-template-columns: fit-content(20%) minmax(0, 2fr) minmax(0, 1fr) fit-content(35%); align-items: center; gap: 4px 10px; padding: 9px 4px; border-top: 1px solid var(--line); color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
 .wait-row:first-child { border-top: 0; }
 .wait-row:hover { background: var(--hover); }
-.wait-row b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.wait-row b { font-weight: 600; }
 .wait-row .num { color: var(--muted); font-family: "JetBrains Mono", monospace; font-size: 12px; }
-.wait-row .spacer { flex: 1; }
+.wait-row .spacer { display: none; }
+.wait-row .pill { justify-self: end; white-space: normal; }
+.run-row:focus-visible, .wait-row:focus-visible { outline-offset: -2px; }
+@media (max-width: 760px) {
+  .wait-row { grid-template-columns: fit-content(20%) minmax(0, 1fr); }
+  .wait-row > .muted, .wait-row > .pill { grid-column: 2; }
+  .wait-row .pill { justify-self: start; }
+}
 a.doing { display: block; color: var(--ink); text-decoration: none; } a.doing:hover { color: #7B93FF; text-decoration: underline; }
 .agent-card footer { flex-wrap: wrap; justify-content: flex-end; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .map-shell:fullscreen::backdrop { background: #F1F3FD; } }
