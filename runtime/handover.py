@@ -9,7 +9,7 @@ import hmac
 import json
 import re
 
-from .policy import BUILD_BROKEN_ATTEMPTS, broken_model
+from .policy import BUILD_BROKEN_ATTEMPTS, STAGE_BROKEN_ATTEMPTS, broken_model
 from .github_app import AppAuthError
 from .redteam import INCONCLUSIVE, valid_attack
 from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
@@ -287,6 +287,10 @@ class Handover:
         self.reassigned_to: dict[str, str] = {}  # per stage, this round: who it was handed to
         self._builder: str | None = None
         self.failures: list[dict] = []  # attempts that ended without a result
+        # Signed failures where the model, not the task, failed (policy.broken_model),
+        # at a review, red-team or final-check stage: round, head, stage, vendor,
+        # reason. That vendor is not paid again for that head in that round (#193).
+        self.unresponsive_routes: list[dict] = []
         # Vendors whose signed builds make up the current head since the last
         # fresh start. None of them may review it.
         self.builders: set[str] = set()
@@ -340,6 +344,11 @@ class Handover:
                 self._settled += 1
                 self.failures.append({"stage": stage, "vendor": event["vendor"],
                                       "reason": str(event.get("reason") or "")[:200]})
+                if (stage != READY and broken_model(event.get("reason"))
+                        and event.get("budget") is not True):
+                    self.unresponsive_routes.append({
+                        "round": self.round, "head": self.head, "stage": stage,
+                        "vendor": event["vendor"], "reason": str(event.get("reason"))[:200]})
                 self.interrupted = True  # no signed result: any push is unverified
                 saved = event.get("checkpoint")
                 if stage == READY and SHA.fullmatch(saved or "") and event.get("checkpoint_base") \
@@ -484,13 +493,38 @@ class Handover:
                 reasons.append(item["reason"])
         return "; ".join(reasons) or "no signed result"
 
+    def unresponsive(self) -> set[str]:
+        """Vendors whose model sent no usable answer at a review, red-team or
+        final-check stage on the current head in this round (policy.broken_model,
+        signed). They are not paid again for this head; a new head clears it."""
+        return {r["vendor"] for r in self.unresponsive_routes
+                if r["round"] == self.round and r["head"] == self.head}
+
+    def unresponsive_reason(self, vendor: str) -> str:
+        """Where and why ``vendor`` sent no usable answer on this head: signed text only."""
+        seen = [r for r in self.unresponsive_routes if r["vendor"] == vendor
+                and r["round"] == self.round and r["head"] == self.head]
+        if not seen:
+            return ""
+        stages = []
+        for r in seen:
+            word = STAGE_WORDS.get(r["stage"], r["stage"])
+            if word not in stages:
+                stages.append(word)
+        return (f"sent no usable answer at the {' and '.join(stages)} stage on this change "
+                f"({seen[-1]['reason']})")
+
     @property
     def stage_stalled(self) -> bool:
-        """A review, red-team or verification stage used every attempt
-        without a signed result."""
-        return (self.stage not in (READY, AWAITING_CI) and self.stage in self.attempts
-                and not self.rejected and not self.inconclusive
-                and len(self.attempts[self.stage]) >= MAX_ATTEMPTS)
+        """A review, red-team or verification stage used every attempt without
+        a signed result, or its vendor's model stopped working on this head
+        (policy.STAGE_BROKEN_ATTEMPTS): hand it on rather than pay again."""
+        if (self.stage in (READY, AWAITING_CI) or self.stage not in self.attempts
+                or self.rejected or self.inconclusive):
+            return False
+        attempts = self.attempts[self.stage]
+        return (len(attempts) >= MAX_ATTEMPTS
+                or (bool(attempts) and self.broken_attempts(self.stage) >= STAGE_BROKEN_ATTEMPTS))
 
     @property
     def stage_failed_vendor(self) -> str | None:
@@ -511,10 +545,11 @@ class Handover:
 
     def reassign_intent(self, vendor: str) -> dict:
         """Hand the stalled stage to ``vendor``, which must still be
-        independent of the change and must not have failed this stage."""
+        independent of the change, must not have failed this stage and must
+        not have sent no usable answer on this head."""
         failed = self.stage_failed_vendor
         if (not self.can_reassign() or not vendor or vendor == failed
-                or vendor in self.excluded(self.stage)):
+                or vendor in self.excluded(self.stage) or vendor in self.unresponsive()):
             raise AppAuthError("pilot cannot hand this stage to another vendor")
         return {"action": "reassign", "stage": self.stage, "vendor": vendor, "from": failed,
                 "head": self.head, "round": self.round}
@@ -658,5 +693,9 @@ class Handover:
         assigned = attempts[-1]["vendor"] if attempts else self.reassigned_to.get(self.stage)
         if (assigned and vendor != assigned) or vendor in self.excluded(self.stage):
             raise AppAuthError("pilot cannot reassign a review to an involved vendor")
+        if self.stage != READY and vendor in self.unresponsive():
+            raise AppAuthError(
+                f"no vendor could finish the {STAGE_WORDS.get(self.stage, self.stage)} stage: "
+                f"`{vendor}` {self.unresponsive_reason(vendor)} (not paid again for this head)")
         return {"action": "start", "stage": self.stage, "head": self.head,
                 "attempt": len(attempts) + 1, "vendor": vendor, "peer": peer}
