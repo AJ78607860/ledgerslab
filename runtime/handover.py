@@ -74,7 +74,12 @@ def task_digest(repository: str, issue: dict) -> str:
 
 
 # A task's own budget line (``workforce.task_budget`` reads the same pattern).
-BUDGET_LINE = re.compile(r"^\s*budget:\s*\$?\s*(\d+(?:\.\d+)?)\s*$", re.I | re.M)
+# Spaces and tabs only, never newlines, so the scope sets aside this one line
+# and nothing around it, and the match stays linear on any body.
+BUDGET_LINE = re.compile(r"^[ \t]*budget:[ \t]*\$?[ \t]*(\d+(?:\.\d+)?)[ \t]*$", re.I | re.M)
+# Stands in for a budget line in ``task_scope``. The NUL characters keep it
+# from colliding with anything a person can type into an issue.
+_SET_ASIDE = "\0budget set aside\0"
 
 
 def task_scope(repository: str, issue: dict) -> str:
@@ -86,7 +91,7 @@ def task_scope(repository: str, issue: dict) -> str:
     still binds the exact text, budget included (``task_digest``)."""
     identity = {"repo": repository.lower(), "number": issue["number"], "id": issue["id"],
                 "author": issue["user"]["id"], "title": issue["title"],
-                "body": BUDGET_LINE.sub("Budget: (set aside)", issue.get("body") or ""),
+                "body": BUDGET_LINE.sub(_SET_ASIDE, issue.get("body") or ""),
                 "scope": "instructions-without-budget-v1"}
     return hashlib.sha256(canonical(identity)).hexdigest()
 

@@ -119,7 +119,12 @@ def test_the_scope_ignores_only_the_budget_amount():
                    {"body": BODY.replace("checks", "check")},
                    {"body": BODY.replace("Budget: $3\n", "")},
                    {"body": BODY + "Budget: $3\n"},
-                   {"body": BODY.replace("Budget: $3", "Budget: $3 and more")}):
+                   {"body": BODY.replace("Budget: $3", "Budget: $3 and more")},
+                   # Only the budget line is set aside, never what surrounds it
+                   # (independent QA of 25a78ec, finding 2).
+                   {"body": BODY.replace("\n\nBudget", "\nBudget")},
+                   {"body": BODY.replace("Budget: $3", "Budget:\n\n$3")},
+                   {"body": BODY.replace("Budget: $3", "Budget: (set aside)")}):
         assert task_scope(REPO, {**issue, **change}) != scope
     assert task_scope(REPO.upper(), issue) == scope
     assert task_scope("other/repo", issue) != scope
@@ -202,3 +207,53 @@ def test_a_paused_task_whose_budget_was_raised_is_resumable_from_its_journal(rem
                             "body": "Ledger's Lab paused this task: x."})
     assert resume_if_recoverable(gh, api.issues[7], task_digest(REPO, api.issues[7]),
                                  LOGIN, SECRET)
+
+
+def test_the_budget_line_is_matched_in_linear_time():
+    """Independent QA of 25a78ec, finding 1: ``^\\s*`` under re.M was quadratic
+    on a body of blank lines (12.5 s for 65,000)."""
+    import time
+    issue = {"number": 7, "id": 708, "user": {"id": 1}, "title": "T",
+             "body": "\n" * 200_000 + "Budget: x"}
+    started = time.perf_counter()
+    task_scope(REPO, issue)
+    assert time.perf_counter() - started < 1.0
+
+
+def test_a_record_is_read_only_on_its_own_issue_even_with_the_same_scope(remote):  # noqa: F811
+    """Independent QA of 25a78ec, finding 4: prove the issue check itself, with
+    a record whose digest and scope would otherwise both match."""
+    api, gh = _staging(remote)
+    api.issues[7]["body"] = BODY
+    issue = dict(api.issues[7])
+    journal = Journal(gh, 7, task_digest(REPO, issue), LOGIN, SECRET, task=issue)
+    journal.context["issue"] = 8          # signed for issue 8, same digest and scope
+    journal.write(START)
+    assert _signed(api, gh) == []
+    api.issues[7]["body"] = BODY.replace("$3", "$15")
+    assert _signed(api, gh) == []
+
+
+def test_a_replay_mixing_records_from_before_and_after_this_change(remote):  # noqa: F811
+    """Old records (digest only) and new ones (with scope) make one journal."""
+    api, gh = _staging(remote)
+    api.issues[7]["body"] = BODY
+    issue = dict(api.issues[7])
+    _journal_records(api, gh, issue, [START], task=False)            # before
+    _journal_records(api, gh, issue, [{**START, "action": "failed",  # after
+                                       "reason": "the task budget ran out",
+                                       "budget": True, "usd": 0.5}])
+    api.issues[7]["body"] = BODY.replace("$3", "$15")
+    signed = _signed(api, gh)
+    assert [r["action"] for r in signed] == ["start", "failed"]
+    assert "scope" not in signed[0] and signed[1]["scope"] == task_scope(REPO, api.issues[7])
+    handoff = Handover(signed)
+    assert handoff.spent_usd == 0.5 and handoff.attempts["ready"] == []
+
+
+def test_legacy_records_are_not_searched_when_the_body_has_two_budget_lines(remote):  # noqa: F811
+    api, gh = _staging(remote)
+    api.issues[7]["body"] = BODY + "Budget: $4\n"
+    _journal_records(api, gh, dict(api.issues[7]), [START], task=False)
+    api.issues[7]["body"] = BODY.replace("$3", "$15") + "Budget: $4\n"
+    assert _signed(api, gh) == []
