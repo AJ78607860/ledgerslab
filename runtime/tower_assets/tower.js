@@ -364,6 +364,39 @@ function listItems(items, fallback) {
   return list;
 }
 
+function stageHistory(runs) {
+  const ordered = [...runs].sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
+  if (!ordered.length) return elem("p", "No runtime stages recorded for this issue.", "detail-meta");
+  const attempts = new Map();
+  const agentsByVendor = new Map();
+  for (const run of ordered) {
+    const vendor = text(run.vendor);
+    if (!agentsByVendor.has(vendor)) agentsByVendor.set(vendor, new Set());
+    agentsByVendor.get(vendor).add(text(run.agent_id));
+  }
+  const list = elem("ol", "", "stage-history");
+  list.setAttribute("aria-label", `All ${ordered.length} observed execution stages`);
+  for (const run of ordered) {
+    const role = text(run.function);
+    const attempt = (attempts.get(role) || 0) + 1;
+    attempts.set(role, attempt);
+    const vendor = text(run.vendor);
+    const models = Array.isArray(run.response_models) && run.response_models.length ?
+      run.response_models.map(model => text(model)).join(", ") : "Exact response model unknown";
+    const notes = [];
+    if (attempt > 1) notes.push(`retry: attempt ${attempt} of this role`);
+    if (agentsByVendor.get(vendor).size > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
+    const entry = elem("li");
+    entry.append(
+      `${role} · agent ${text(run.agent_id)} · vendor ${vendor} · response models ${models}`,
+      ` · configured model ${text(run.model)} · outcome ${text(run.outcome)}`,
+      ` · started ${run.started_at == null ? "Unknown" : localTime(run.started_at)} · ${seconds(run.active_seconds)} active`,
+      notes.length ? ` · ${notes.join(" · ")}` : "");
+    list.append(entry);
+  }
+  return list;
+}
+
 function renderDetail(task) {
   const container = byId("detail-content");
   const summary = elem("p");
@@ -405,9 +438,7 @@ function renderDetail(task) {
     elem("p", `${integer(counts.input.value)} input · ${integer(counts.output.value)} output · ${money(counts.cost.value)} estimated USD`, "detail-meta"),
     elem("p", `${counts.cost.reported}/${counts.cost.total} recorded calls priced · ${runs.length} observed execution stages`, "detail-meta"),
     elem("p", `Time from runtime queue entry to first observed execution: ${seconds(task.before_first_run_seconds)}`, "detail-meta"),
-    listItems(runs.slice(0, 5).map(run =>
-      `${run.function} · ${run.agent_id} · ${seconds(run.active_seconds)} active · ${text(run.outcome)}`),
-      "No runtime stages recorded for this issue."),
+    stageHistory(runs),
   ]);
   if (task.invocations.length) {
     const calls = elem("details");
