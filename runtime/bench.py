@@ -70,6 +70,20 @@ def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None) -> list[Be
     return tasks
 
 
+def copy_tree(src: Path, dst: Path) -> None:
+    """Copy a task's files to a working folder the caller can change.
+
+    ``shutil.copytree`` keeps each file's and folder's permissions, so a copy
+    of a read-only checkout stays read-only. Agents run the test suite on
+    exactly such a checkout (a read-only mount, as an unprivileged user), so
+    the copy is made writable by its owner: otherwise every benchmark test
+    fails there, and with it every agent build of this repository."""
+    shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=shutil.copyfile)
+    for path in (dst, *dst.rglob("*")):
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() else 0o644)
+
+
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, timeout=120,
                    env={"GIT_AUTHOR_NAME": "bench", "GIT_AUTHOR_EMAIL": "bench@example.invalid",
@@ -83,7 +97,7 @@ def run_one(task: BenchTask, provider, max_steps: int = 30, test_image: str | No
     base = Path(tempfile.mkdtemp(prefix=f"bench-{task.id}-"))
     try:
         repo = base / "repo"
-        shutil.copytree(task.root / "repo", repo)
+        copy_tree(task.root / "repo", repo)
         _git(repo, "init", "-q")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", "benchmark task")
@@ -99,7 +113,7 @@ def run_one(task: BenchTask, provider, max_steps: int = 30, test_image: str | No
         seconds = round(clock() - started, 1)
         accepted = False
         if out is not None and out.status == "finished":
-            shutil.copytree(task.root / "accept", repo / "accept", dirs_exist_ok=True)
+            copy_tree(task.root / "accept", repo / "accept")
             code, _ = ws.run(task.accept)
             accepted = code == 0
         econ = stage_numbers(out).get("econ", {}) if out is not None else {}
@@ -158,11 +172,11 @@ def review_one(case: ReviewCase, task: BenchTask, provider, max_steps: int = 20,
     base = Path(tempfile.mkdtemp(prefix=f"review-{case.id}-"))
     try:
         repo = base / "repo"
-        shutil.copytree(task.root / "repo", repo)
+        copy_tree(task.root / "repo", repo)
         _git(repo, "init", "-q")
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", "benchmark task")
-        shutil.copytree(case.root / "files", repo, dirs_exist_ok=True)
+        copy_tree(case.root / "files", repo)
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", "change under review")
         diff = subprocess.run(["git", "diff", "HEAD~1", "HEAD"], cwd=repo, capture_output=True,
