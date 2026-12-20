@@ -85,19 +85,28 @@ def _add_proposal(group, kind, issue, title, reason, number=None):
 def build_overview(snapshot, weekly_cap_usd=None, now=None):
     now = _num(now) if _num(now) is not None else _num(snapshot.get("observed_at"))
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") if now is not None else None
-    agents, blockers = [], []
+    agents, blockers, workforce = [], [], []
     unblock, stalled_proposals, retry_limit = {}, {}, {}
     counts = {"queued": 0, "in_progress": 0, "completed_today": 0 if today else None, "blocked": 0}
     completed = 0
     week, workers_seen, stalled = [], [], []
     for project in snapshot.get("projects", []):
         repo = project.get("repository") or project.get("name")
-        workers_seen.extend(project.get("workers", []))
-        stalled.extend(_stalled(repo, project.get("tasks", []), project.get("workers", [])))
-        for worker in project.get("workers", []):
+        workers = project.get("workers")
+        workers_seen.extend(workers or [])
+        stalled.extend(_stalled(repo, project.get("tasks", []), workers or []))
+        busy_runs, busy_agents = 0, set()
+        for worker in workers or []:
             if worker.get("availability") == "busy" and worker.get("finished_at") is None:
-                agents.append({"agent": worker.get("agent_id"), "model": worker.get("model"),
+                agent_id = worker.get("agent_id")
+                busy_runs += 1
+                if isinstance(agent_id, str) and agent_id.strip():
+                    busy_agents.add(agent_id)
+                agents.append({"agent": agent_id, "model": worker.get("model"),
                                "function": worker.get("function"), "task": worker.get("task")})
+        workforce.append({"project": project.get("name") or repo,
+                          "busy_runs": busy_runs if workers is not None else None,
+                          "busy_agents": len(busy_agents) if workers is not None else None})
         for task in project.get("tasks", []):
             status = task.get("status")
             if status == "queued":
@@ -148,4 +157,5 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
             "spend": {"week_usd": week_usd, "weekly_cap_usd": _num(weekly_cap_usd),
                       "per_completed_task_usd": per_task},
             "cohorts": _cohorts(workers_seen), "stalled": stalled,
+            "workforce_by_project": workforce,
             "proposals": [*unblock.values(), *stalled_proposals.values(), *retry_limit.values()]}
