@@ -284,3 +284,9 @@ def test_every_merged_pr_must_be_the_verified_commit():
                                                       head=HEAD, tests_passed=True)]
     n = node(recs(*no_result), status="merged", merged=True)
     assert state(n) == "unknown" and evidence.classify(n)["checks"]["verified_head_merged"] == "unknown"
+
+
+def test_a_merged_pr_with_no_known_head_makes_acceptance_unknown():
+    n = node(recs(*ACCEPTED), status="merged", merged=True)
+    n["prs"] = [{"state": "merged", "merged": True, "head": HEAD}, {"state": "merged", "merged": True, "head": None}]
+    assert state(n) == "unknown" and evidence.classify(n)["checks"]["verified_head_merged"] == "unknown"

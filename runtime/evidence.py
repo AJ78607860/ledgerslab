@@ -50,8 +50,7 @@ def _head_check(final: dict | None, prs: list) -> str:
         return "not yet"
     verified = (final.get("result") or "").lower()   # the signed outcome, not the stage's input head
     merged = {(p.get("head") or "").lower() for p in prs if p.get("state") == "merged" or p.get("merged")}
-    merged.discard("")
-    if not verified or not merged:
+    if not verified or not merged or "" in merged:   # a merged PR with no known head is unknown, not a match
         return "unknown"
     # Every merged pull request must be exactly the verified commit: a second,
     # unverified merge on the same task is not covered by this verification.
