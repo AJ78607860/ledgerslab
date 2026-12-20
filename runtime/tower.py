@@ -528,11 +528,13 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
         "/jarvis.js": ("text/javascript; charset=utf-8", "jarvis.js"),
         "/jarvis-map.js": ("text/javascript; charset=utf-8", "jarvis-map.js"),
         "/jarvis-mark.svg": ("image/svg+xml", "jarvis-mark.svg"),
+        "/github-mark.svg": ("image/svg+xml", "github-mark.svg"),
         "/tower.css": ("text/css; charset=utf-8", "tower.css"),
         "/tower.js": ("text/javascript; charset=utf-8", "tower.js"),
         "/admin": ("text/html; charset=utf-8", "admin.html"),
         "/admin.css": ("text/css; charset=utf-8", "admin.css"),
         "/admin.js": ("text/javascript; charset=utf-8", "admin.js"),
+        "/theme.js": ("text/javascript; charset=utf-8", "theme.js"),
         "/team.js": ("text/javascript; charset=utf-8", "team.js"),
     }
     # The approved typefaces, served from here (SIL Open Font Licence; licences in fonts/).
