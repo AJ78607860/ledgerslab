@@ -33,7 +33,6 @@
     }
     Q.blocks[0].sort((p, q) => q.x - p.x || p.y - q.y); Q.blocks[1].sort((p, q) => q.y - p.y || p.x - q.x);
     Q.blocks[2].sort((p, q) => p.x - q.x || p.y - q.y); Q.blocks[3].sort((p, q) => p.y - q.y || p.x - q.x); }
-  const centreOf = (r) => [(r[0] + r[2] / 2) * U - BOX / 2, (r[1] + r[3] / 2) * U - BOX / 2];
   const cubes = []; { const r = mulberry(77);
     const add = (q, core) => { const cx = q.x + SQ / 2, cy = q.y + SQ / 2, d = Math.hypot(cx, cy) || 1, sp = 380 + r() * 900;
       cubes.push({ x: cx, y: cy, a: core ? 1 : q.a, core, vx: cx / d * sp + (r() - .5) * 420, vy: cy / d * sp + (r() - .5) * 420 - 160, vz: .6 + r() * 2.4, spin: (r() - .5) * 11, delay: d / 900 * .22 + r() * .08 }); };
@@ -49,7 +48,7 @@
   const toHex = (c, fallback) => { c = (c || "").trim(); if (/^#[0-9a-f]{6}$/i.test(c)) return c; const m = c.match(/\d+/g); return m && m.length >= 3 ? "#" + m.slice(0, 3).map(v => ("0" + (+v).toString(16)).slice(-2)).join("") : fallback; };
 
   // ---- layout and colours
-  let W = 0, H = 0, dpr = 1, k = 1, cx = 0, cy = 0, routes = [], coreFrom = [0, 0], INK = "#F1F2FA", MAIN = "#7B93FF", GLOW = "#A8B8FF";
+  let W = 0, H = 0, dpr = 1, k = 1, cx = 0, cy = 0, coreFrom = [0, 0], INK = "#F1F2FA", MAIN = "#7B93FF", GLOW = "#A8B8FF";
   const title = film && film.querySelector(".intro-title"), words = title ? [...title.querySelectorAll(".iw")] : [], dot = title && title.querySelector(".qh-dot");
   function layout() {
     dpr = Math.min(2, window.devicePixelRatio || 1); W = window.innerWidth; H = window.innerHeight;
@@ -58,26 +57,29 @@
     title.style.top = Math.round(cy + size / 2 + size * .1) + "px";
     const css = getComputedStyle(document.documentElement);
     INK = toHex(css.getPropertyValue("--crisp"), toHex(css.getPropertyValue("--ink"), INK)); GLOW = toHex(css.getPropertyValue("--indigo"), GLOW);
-    const box = (sx, sy) => [(sx - cx) / k, (sy - cy) / k], route = (from, to, amp, waves) => { const dx = to[0] - from[0], dy = to[1] - from[1], l = Math.hypot(dx, dy) || 1; return { from, to, nx: -dy / l, ny: dx / l, amp, waves }; };
+    const box = (sx, sy) => [(sx - cx) / k, (sy - cy) / k];
     coreFrom = box(-80, -80);
-    routes = [route(box(W + 80, cy - size * .6), centreOf(BLOCKS[0]), 120, 2.2), route(box(cx + size * .45, H + 80), centreOf(BLOCKS[1]), -140, 1.8),
-              route(box(-80, cy + size * .6), centreOf(BLOCKS[2]), 110, 2.4), route(box(cx - size * .45, -80), centreOf(BLOCKS[3]), -130, 2)];
   }
-  const along = (r, q) => { const w = r.amp * Math.sin(q * Math.PI * r.waves) * (1 - q); return [r.from[0] + (r.to[0] - r.from[0]) * q + r.nx * w, r.from[1] + (r.to[1] - r.from[1]) * q + r.ny * w]; };
 
   // ---- drawing (in box units, around the mark's centre)
   function drawCore(x, y, s, g) {
     if (g > 0) { const r = 260 * s, q = ctx.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, rgba(MAIN, .55 * g)); q.addColorStop(.35, rgba(MAIN, .2 * g)); q.addColorStop(1, rgba(MAIN, 0)); ctx.fillStyle = q; ctx.fillRect(x - r, y - r, r * 2, r * 2); }
     const z = SQ * s; ctx.fillStyle = MAIN; for (const p of Q.core) ctx.fillRect(x + (p.x + SQ / 2) * s - z / 2, y + (p.y + SQ / 2) * s - z / 2, z, z);
   }
+  // The white squares pour out of the blue core, nearest first, turning from blue to white,
+  // and spread in four streams into the four blocks.
+  { const r = mulberry(21);
+    Q.blocks.forEach((list, b) => { list.sort((p, q) => Math.hypot(p.x, p.y) - Math.hypot(q.x, q.y));
+      list.forEach(q => { const o = Q.core[Math.floor(r() * Q.core.length)]; q.ox = o.x; q.oy = o.y; q.bend = (b % 2 ? 1 : -1) * (14 + r() * 26); }); }); }
+  const mix = (h1, h2, f) => { const a = parseInt(h1.slice(1), 16), b = parseInt(h2.slice(1), 16), m = (s) => Math.round((a >> s & 255) + ((b >> s & 255) - (a >> s & 255)) * f);
+    return "#" + [16, 8, 0].map(s => ("0" + m(s).toString(16)).slice(-2)).join(""); };
   function drawSnakes(t) {
-    Q.blocks.forEach((list, b) => { const r = routes[b], n = list.length, t0 = b * BEAT;
-      for (let i = 0; i < n; i++) { const p = Math.max(0, Math.min(1, (t - t0 - (i / n) * .72) / 1.3)); if (p <= 0) continue;
-        const q = list[i]; let x, y, a;
-        if (p < .8) { const h = along(r, ioC(p / .8)); x = h[0] - SQ / 2; y = h[1] - SQ / 2; a = .95; }
-        else { const e = oC((p - .8) / .2), h = along(r, 1); x = h[0] - SQ / 2 + (q.x - h[0] + SQ / 2) * e; y = h[1] - SQ / 2 + (q.y - h[1] + SQ / 2) * e; a = .95 + (q.a - .95) * e; }
-        if (p < .8 && i > n - 6) { ctx.fillStyle = rgba(GLOW, .35); ctx.fillRect(x - SQ * .6, y - SQ * .6, SQ * 2.2, SQ * 2.2); }
-        ctx.fillStyle = rgba(INK, a); ctx.fillRect(x, y, SQ, SQ); } });
+    Q.blocks.forEach((list, b) => { const n = list.length, t0 = b * .35;
+      for (let i = 0; i < n; i++) { const p = Math.max(0, Math.min(1, (t - t0 - (i / n) * 1.15) / .75)); if (p <= 0) continue;
+        const q = list[i], e = oC(p), dx = q.x - q.ox, dy = q.y - q.oy, l = Math.hypot(dx, dy) || 1, sw = q.bend * Math.sin(Math.PI * e);
+        const x = q.ox + dx * e - dy / l * sw, y = q.oy + dy * e + dx / l * sw, z = SQ * (.7 + .3 * e);
+        if (p < 1) { ctx.fillStyle = rgba(GLOW, .28 * (1 - p)); ctx.fillRect(x - z * .6, y - z * .6, z * 2.2, z * 2.2); }
+        ctx.fillStyle = rgba(mix(MAIN, INK, Math.min(1, p * 1.6)), p < .7 ? .95 : .95 + (q.a - .95) * (p - .7) / .3); ctx.fillRect(x, y, z, z); } });
   }
   function drawBlocks(strays, sweep) {
     for (const list of Q.blocks) for (const q of list) { ctx.fillStyle = rgba(INK, q.a); ctx.fillRect(q.x, q.y, SQ, SQ); }
