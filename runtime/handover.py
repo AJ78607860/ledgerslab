@@ -75,8 +75,10 @@ def task_digest(repository: str, issue: dict) -> str:
 
 # A task's own budget line (``workforce.task_budget`` reads the same pattern).
 # Spaces and tabs only, never newlines, so the scope sets aside this one line
-# and nothing around it, and the match stays linear on any body.
-BUDGET_LINE = re.compile(r"^[ \t]*budget:[ \t]*\$?[ \t]*(\d+(?:\.\d+)?)[ \t]*$", re.I | re.M)
+# and nothing around it, and the match stays linear on any body. A carriage
+# return before the newline is allowed: issues written on GitHub's web form
+# end their lines with \r\n.
+BUDGET_LINE = re.compile(r"^[ \t]*budget:[ \t]*\$?[ \t]*(\d+(?:\.\d+)?)[ \t]*\r?$", re.I | re.M)
 # Stands in for a budget line in ``task_scope``. The NUL characters keep it
 # from colliding with anything a person can type into an issue.
 _SET_ASIDE = "\0budget set aside\0"
@@ -92,7 +94,7 @@ def task_scope(repository: str, issue: dict) -> str:
     identity = {"repo": repository.lower(), "number": issue["number"], "id": issue["id"],
                 "author": issue["user"]["id"], "title": issue["title"],
                 "body": BUDGET_LINE.sub(_SET_ASIDE, issue.get("body") or ""),
-                "scope": "instructions-without-budget-v1"}
+                "scope": "instructions-without-budget-v2"}
     return hashlib.sha256(canonical(identity)).hexdigest()
 
 

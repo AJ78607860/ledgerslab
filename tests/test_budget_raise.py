@@ -257,3 +257,26 @@ def test_legacy_records_are_not_searched_when_the_body_has_two_budget_lines(remo
     _journal_records(api, gh, dict(api.issues[7]), [START], task=False)
     api.issues[7]["body"] = BODY.replace("$3", "$15") + "Budget: $4\n"
     assert _signed(api, gh) == []
+
+
+@pytest.mark.parametrize("body", ["Do it.\r\nBudget: $3\r\n", "Budget: $3\r\n\r\nmore",
+                                  "Do it.\r\nBudget: $3"])
+def test_bodies_with_windows_line_endings_keep_their_budget_and_scope(body):
+    """Independent QA of baa2b86: GitHub's web form writes \\r\\n. The explicit
+    budget must still be read (never the larger size default), and raising it
+    must still keep the journal."""
+    from runtime.workforce import task_budget
+    issue = {"number": 7, "id": 708, "user": {"id": 1}, "title": "T", "body": body}
+    assert task_budget(issue) == 3.0
+    raised = {**issue, "body": body.replace("$3", "$15")}
+    assert task_budget(raised) == 15.0
+    assert task_scope(REPO, raised) == task_scope(REPO, issue)
+    assert task_scope(REPO, {**issue, "body": "Other.\r\n" + body}) != task_scope(REPO, issue)
+
+
+def test_legacy_records_on_a_windows_line_ending_body_are_kept(remote):  # noqa: F811
+    api, gh = _staging(remote)
+    api.issues[7]["body"] = BODY.replace("\n", "\r\n")
+    _journal_records(api, gh, dict(api.issues[7]), [START], task=False)
+    api.issues[7]["body"] = BODY.replace("\n", "\r\n").replace("$3", "$15")
+    assert len(_signed(api, gh)) == 1
