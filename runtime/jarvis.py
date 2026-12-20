@@ -709,7 +709,8 @@ class Jarvis:
         if (peer or "").startswith("unidentified-"):
             return "Unidentified " + (vendor or "agent")
         return {"anthropic": "Anthropic peer", "openai": "OpenAI peer", "google": "Google peer",
-                "xai": "xAI peer", "x-ai": "xAI peer"}.get(base.lower(), _safe(peer, 60))
+                "xai": "xAI peer", "x-ai": "xAI peer", "moonshotai": "Moonshot AI peer",
+                "deepseek": "DeepSeek peer", "qwen": "Qwen peer", "mistralai": "Mistral AI peer"}.get(base.lower(), _safe(peer, 60))
 
     @staticmethod
     def _attention(task):

@@ -17,6 +17,10 @@ on:
         default: all
         type: choice
         options: [all, build, review]
+      models:
+        description: "Optional: 2 to 8 OpenRouter model IDs, comma-separated, one per vendor (for example moonshotai/kimi-k2,deepseek/deepseek-chat). Empty = the team's models."
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -42,8 +46,10 @@ jobs:
       - name: Check the inputs
         env:
           MAX_USD: ${{ inputs.max_usd }}
+          BENCH_MODELS: ${{ inputs.models }}
         run: |
           [[ "$MAX_USD" =~ ^[0-9]+(\.[0-9]{1,2})?$ ]] || { echo "max_usd must be a plain amount, like 10 or 12.50"; exit 2; }
+          [[ -z "$BENCH_MODELS" || "$BENCH_MODELS" =~ ^[a-z0-9._:-]+/[a-z0-9._:-]+(,[a-z0-9._:-]+/[a-z0-9._:-]+){1,7}$ ]] || { echo "models must be 2 to 8 vendor/model IDs, comma-separated"; exit 2; }
       - name: Prepare reviewed test dependencies
         id: test-image
         run: |
@@ -63,6 +69,7 @@ jobs:
         env:
           MAX_USD: ${{ inputs.max_usd }}
           SUITE: ${{ inputs.suite }}
+          BENCH_MODELS: ${{ inputs.models }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
           LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
           LEDGERSLAB_PILOT_OPENROUTER_KEY: ${{ secrets.LEDGERSLAB_PILOT_OPENROUTER_KEY || secrets.OPENROUTER_API_KEY }}
@@ -78,8 +85,9 @@ jobs:
         run: |
           case "$SUITE" in all|build|review) ;; *) echo "unknown suite"; exit 2 ;; esac
           rc=0
+          set -- ; [[ -n "$BENCH_MODELS" ]] && set -- --models "$BENCH_MODELS"
           python -m runtime --state "$RUNNER_TEMP/bench.db" bench run --paid --max-usd "$MAX_USD" \
-            --suite "$SUITE" --out bench-results.json > summary.json || rc=$?
+            --suite "$SUITE" --out bench-results.json "$@" > summary.json || rc=$?
           { echo "## Benchmark ($SUITE, cap \$$MAX_USD)"; echo; echo '```json'; cat summary.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
