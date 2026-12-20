@@ -177,7 +177,8 @@
   const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
   const peerOf = (id) => (id || "").replace(/^agent:/, "");
   // Each AI company has a soft colour and a friendly name across Quadrahelm.
-  const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"]};
+  const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"],
+    moonshotai: ["Kimi", "#B7A6F5"], deepseek: ["DeepSeek", "#7FA8F7"], qwen: ["Qwen", "#C9A6F2"], mistralai: ["Mistral", "#F5B27A"]};
   const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
   // The friendly name, plus the peer id when two agents share a vendor.
@@ -839,7 +840,7 @@
       },
     };
   }
-  const COMPANY = {anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google"};
+  const COMPANY = {anthropic: "Anthropic", openai: "OpenAI", xai: "xAI", google: "Google", moonshotai: "Moonshot AI", deepseek: "DeepSeek", qwen: "Alibaba Qwen", mistralai: "Mistral AI"};
   function agentCard(a) {
     // As drawn on the approved Agents board, keeping every fact the old card
     // showed (model, recent results, link to the agent's page).

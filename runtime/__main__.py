@@ -1176,7 +1176,7 @@ def cmd_bench(args) -> int:
     budget = Budget(store, BudgetPolicy(total_usd=args.max_usd, weekly_usd=args.max_usd),
                     prices={})
     try:
-        providers = pilot_providers(env, budget)
+        providers = pilot_providers(env, budget, bench=True)
     except (ProviderError, ValueError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
@@ -1334,7 +1334,7 @@ def main(argv=None) -> int:
                    help="build tasks, review cases (planted defects and clean changes), or both")
     b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
-    b.add_argument("--models", default="", help="three model ids (default: LEDGERSLAB_PILOT_MODELS)")
+    b.add_argument("--models", default="", help="2 to 8 model ids from distinct vendors, comma-separated (default: LEDGERSLAB_PILOT_MODELS)")
     b.add_argument("--max-steps", type=int, default=30)
     b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
