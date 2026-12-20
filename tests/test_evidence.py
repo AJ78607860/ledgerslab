@@ -257,3 +257,30 @@ def test_accepted_only_when_the_verified_commit_is_the_merged_commit():
         assert state(n) == "unknown"
         assert evidence.classify(n)["checks"]["verified_head_merged"] == "unknown"
     assert state(node(good, status="merged", merged=True, merged_head=HEAD.upper())) == "verified_accepted"
+
+
+def test_every_merged_pr_must_be_the_verified_commit():
+    """QA of #177: a second, unverified merged PR on the same task is not accepted;
+    a closed, unmerged PR with the verified head proves nothing; only `result` counts."""
+    good = recs(*ACCEPTED)
+    other = "b" * 40
+
+    def with_prs(prs):
+        n = node(good, status="merged", merged=True)
+        n["prs"] = prs
+        return n
+    two = with_prs([{"state": "merged", "merged": True, "head": HEAD},
+                    {"state": "merged", "merged": True, "head": other}])
+    assert state(two) == "unknown" and evidence.classify(two)["checks"]["verified_head_merged"] == "no"
+    closed = with_prs([{"state": "merged", "merged": True, "head": other},
+                       {"state": "closed", "merged": None, "head": HEAD}])
+    assert state(closed) == "unknown"
+    short = with_prs([{"state": "merged", "merged": True, "head": HEAD[:7]}])
+    assert state(short) == "unknown"
+    assert state(with_prs([{"state": "merged", "merged": True, "head": HEAD},
+                           {"state": "closed", "merged": None, "head": other}])) == "verified_accepted"
+    # Only the signed outcome counts: a verification record without `result` proves no commit.
+    no_result = [r for r in ACCEPTED[:-1]] + [record("passed", "review:2", "peer-openai", "openai", 5,
+                                                      head=HEAD, tests_passed=True)]
+    n = node(recs(*no_result), status="merged", merged=True)
+    assert state(n) == "unknown" and evidence.classify(n)["checks"]["verified_head_merged"] == "unknown"

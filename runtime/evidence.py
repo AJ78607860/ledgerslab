@@ -45,15 +45,17 @@ def _state(state: str, why: str, checks: dict) -> dict:
 
 
 def _head_check(final: dict | None, prs: list) -> str:
-    """Whether the verified commit is the merged pull request's head commit."""
+    """Whether the verified commit is the head of every merged pull request."""
     if not final:
         return "not yet"
-    verified = (final.get("result") or final.get("head") or "").lower()
+    verified = (final.get("result") or "").lower()   # the signed outcome, not the stage's input head
     merged = {(p.get("head") or "").lower() for p in prs if p.get("state") == "merged" or p.get("merged")}
     merged.discard("")
     if not verified or not merged:
         return "unknown"
-    return "yes" if verified in merged else "no"
+    # Every merged pull request must be exactly the verified commit: a second,
+    # unverified merge on the same task is not covered by this verification.
+    return "yes" if merged == {verified} else "no"
 
 
 def classify(task: dict) -> dict | None:
