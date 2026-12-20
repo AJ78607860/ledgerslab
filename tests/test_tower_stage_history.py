@@ -74,7 +74,7 @@ def test_empty_history_message():
 def test_retry_and_same_vendor_workers_distinguished():
     out = _run([_stage(1, function="build", vendor="v"), _stage(2, function="build", vendor="v")])
     assert "retry" not in out["items"][0]
-    assert "retry: attempt 2" in out["items"][1]
+    assert "possible retry: occurrence 2" in out["items"][1]
     assert "same-vendor workers: 2" in out["items"][0]
 
 

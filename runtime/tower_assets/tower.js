@@ -384,7 +384,7 @@ function stageHistory(runs) {
     const models = Array.isArray(run.response_models) && run.response_models.length ?
       run.response_models.map(model => text(model)).join(", ") : "Exact response model unknown";
     const notes = [];
-    if (attempt > 1) notes.push(`retry: attempt ${attempt} of this role`);
+    if (attempt > 1) notes.push(`possible retry: occurrence ${attempt} of this role (retry link not reported)`);
     if (agentsByVendor.get(vendor).size > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
     const entry = elem("li");
     entry.append(
