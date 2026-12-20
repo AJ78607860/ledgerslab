@@ -157,7 +157,7 @@ h1 { margin-bottom: 26px; }
 .eyebrow.intro { color: var(--crisp); }
 .eyebrow.intro .ll-logo { filter: drop-shadow(0 0 1px var(--edge)) drop-shadow(0 0 10px var(--edge)); shape-rendering: geometricPrecision; }
 h1 .qh-word { color: var(--crisp); text-shadow: 0 0 1px var(--edge), 0 0 18px var(--edge); -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; }
-h1 .welcome { color: var(--ink); font-size: 17px; }
+h1 .welcome { color: var(--ink); font-size: 24px; font-weight: 600; font-family: "Space Grotesk", Inter, sans-serif; }
 h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); }
 
 /* Dark / light switch, top right (AJ, 19 Dec). Dark shows the sun, light shows the moon. */
@@ -172,9 +172,9 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 .signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
 
 /* The Quadrahelm logo, as in the Tower (logos/quadrahelm.svg): the name with its blue square full stop, which beats. */
-h1 .qh-logo { display: block; height: 62px; width: auto; max-width: 100%; margin: 4px auto 0; overflow: visible; color: var(--crisp, var(--ink)); }
+h1 .qh-logo { display: block; height: 76px; width: auto; max-width: 100%; margin: 4px auto 0; overflow: visible; color: var(--crisp, var(--ink)); }
 .qh-logo .qh-core { transform-box: fill-box; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite; }
-@media (max-width: 420px) { h1 .qh-logo { height: 50px; } }
+@media (max-width: 420px) { h1 .qh-logo { height: 58px; } h1 .welcome { font-size: 20px !important; } }
 /* The Ledgers Lab core: the blue square of small blocks at the centre of the Quadrant, above the logo. It beats. */
 .core-grid-wrap { display: flex; justify-content: center; margin-bottom: 22px; animation: ll-drop .8s cubic-bezier(.3, 1.4, .5, 1) .2s both; }
 .ll-core-grid { width: 56px; height: 56px; overflow: visible; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite;
