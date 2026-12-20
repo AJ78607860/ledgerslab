@@ -172,14 +172,11 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
 .signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
 
-/* The Quadrahelm logo, as in the Tower (logos/quadrahelm.svg): the name with its blue square full stop, which beats. */
-h1 .qh-logo { display: block; height: 65px; width: auto; max-width: 100%; margin: 4px auto 0; overflow: visible; color: var(--crisp, var(--ink)); }
-.qh-logo .qh-core { transform-box: fill-box; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite; }
 /* The Ledgers Lab core: the blue square of small blocks at the centre of the Quadrant, above the logo. It beats. */
 .core-grid-wrap { display: flex; justify-content: center; margin-bottom: 22px; animation: ll-drop .8s cubic-bezier(.3, 1.4, .5, 1) .2s both; }
 .ll-core-grid { width: 60px; height: 60px; overflow: visible; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite;
   filter: drop-shadow(0 0 5px rgba(123, 147, 255, .75)) drop-shadow(0 0 18px rgba(123, 147, 255, .45)); }
-@media (prefers-reduced-motion: reduce) { .qh-logo .qh-core, .ll-core-grid, .core-grid-wrap { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .ll-core-grid, .core-grid-wrap { animation: none; } }
 
 /* Sound, beside the dark / light switch. */
 .sound-btn { position: fixed; top: 20px; right: 68px; z-index: 5; display: inline-grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; cursor: pointer;
@@ -204,7 +201,6 @@ body.intro-on .signin { opacity: 0; }
 body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { .intro-film { display: none; } }
 .intro-title { align-items: center; }
-.intro-title .iw-logo svg { display: block; height: 1.22em; width: auto; overflow: visible; color: inherit; }
 
 /* Brighter, as in the approved video (AJ, 20 Dec): stronger coloured light, a soft blue light behind
    the logo, a clearer grid and moving lines at nearly double strength. Nothing else on the page changes. */
@@ -244,8 +240,6 @@ body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !i
 .eyebrow.intro .ll-logo { width: auto !important; height: 36px !important; }
 h1 { margin: 6px 0 26px !important; }
 h1 .welcome { font: 600 34px/1.2 "Space Grotesk", Inter, sans-serif !important; letter-spacing: -.01em !important; color: var(--ink) !important; margin: 0 !important; }
-h1 .qh-logo { margin: 6px auto 0; }
-@media (max-width: 420px) { h1 .welcome { font-size: 28px !important; } h1 .qh-logo { height: 54px; } }
 /* After the intro the parts rise into place 80 ms apart, as in the video (700 ms, 12 px). */
 @keyframes si-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 .from-intro .signin > * { animation: si-rise .7s cubic-bezier(.2, .7, .2, 1) both !important; }
@@ -260,3 +254,12 @@ h1 .qh-logo { margin: 6px auto 0; }
 /* Ledgers Lab brand (AJ, 20 Dec): website blue on buttons; Quadrahelm logo in Inter Tight 600, as on the approved board. */
 .primary { box-shadow: 0 8px 22px -10px rgba(43, 77, 240, .9); }
 h1 .qh-word { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
+
+/* The Quadrahelm logo as in the Tower (AJ, 20 Dec: "Inter Tight, like the Tower"): Inter Tight 600, -0.04em, the
+   blue square full stop. On the closing screen it stands as tall as the approved video's logo. */
+h1 .qh-word { display: flex !important; justify-content: center; font-size: 54px !important; line-height: 1.1; margin-top: 4px; }
+@media (max-width: 420px) { h1 .qh-word { font-size: 44px !important; } }
+.intro-title .qh-word { display: inline-flex; align-items: baseline; gap: .12em; font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
+.intro-title .qh-dot { display: block; flex: none; width: .2em; height: .2em; background: #8EA4FF;
+  box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); animation: qh-beat 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .intro-title .qh-dot { animation: none; } }
