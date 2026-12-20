@@ -732,6 +732,8 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
                     poll_seconds=20 if has_token else 75,
                     assistant=Assistant.from_env(urllib_transport, _assistant_budget(state_path)),
                     bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
+    from .jarvis_brain import Brain
+    jarvis.brain = Brain(urllib_transport)  # used only when a language model is configured
     from .jarvis_missions import from_env as missions_from_env
     try:
         jarvis.missions = missions_from_env(jarvis.events)

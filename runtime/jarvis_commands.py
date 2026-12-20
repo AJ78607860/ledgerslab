@@ -3,8 +3,9 @@
 Text (typed or transcribed) is matched against a fixed set of intents. Every
 answer is composed from the live world model; every action becomes a proposal
 the operator confirms, and is executed by ``Jarvis.execute`` through a real
-API. Unmatched questions go to an optional language model that is given the
-same world model and may only answer, never act.
+API. With an optional language model configured, every message goes first to
+``jarvis_brain``: the model reads through read-only tools and may act only by
+proposing one of these same commands, which the operator still confirms.
 """
 from __future__ import annotations
 
@@ -334,7 +335,8 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
                     "body": body, "labels": labels, "proposal": found["key"]}, summary)
 
 
-def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None):
+def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None,
+            _brain=True):
     context = context or {}
     raw = (text or "").strip()[:500]
     text = WAKE.sub("", raw).strip()
@@ -381,6 +383,31 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     if re.fullmatch(r"(help|what can you do\??|commands)", low):
         out["reply"] = HELP
         return out
+
+    # -- the brain: with a language model configured, it reads first and may
+    # only act through the commands below (``_brain=False`` stops recursion).
+    if _brain and jarvis.assistant is not None:
+        from .jarvis_brain import Brain
+        brain = getattr(jarvis, "brain", None) or Brain()
+        try:
+            result = brain.think(jarvis, text, state, context or {},
+                                 lambda command: respond(jarvis, command, context, can_write, name,
+                                                         owner, _brain=False))
+            for key in ("ui", "proposal", "subject", "understood_as"):
+                if key in result:
+                    out[key] = result[key]
+            out["reply"] = result.get("reply", "")
+            out["assistant"] = True
+            return out
+        except BudgetRefused as exc:
+            note = (f"My language model is held by the spend controls ({str(exc)[:120]}), "
+                    "so I'm on built-in commands only. ")
+            res = respond(jarvis, text, context, can_write, name, owner, _brain=False)
+            res["reply"] = note + res.get("reply", "")
+            res["assistant_refused"] = True
+            return res
+        except Exception as exc:
+            log.warning("brain failed: %s", type(exc).__name__)
 
     # -- navigation ---------------------------------------------------------
     for pattern, view in ((r"dependenc", "dependencies"), (r"collaborat", "collaboration"),
@@ -440,6 +467,12 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     if m or m2:
         investigation = bool(m2) or (m and m[1].lower() in ("investigation", "research mission", "mission"))
         what = (m[2] if m else m2[1]).strip().rstrip(".")
+        existing = re.match(r"#?([1-9][0-9]{0,6})\b", what) if m else None
+        if existing:
+            out["reply"] = (f"#{existing[1]} already exists. To let the queue start it, say “mark "
+                            f"#{existing[1]} ready”; its Budget line in the issue decides what it may spend, "
+                            "and only you change that, on GitHub.")
+            return out
         if THIS.fullmatch(what.split()[-1] if what else "") or what.lower() in ("this", "this issue", "it"):
             if kind == "task":
                 what = f"the problem in #{subject['number']} ({subject['title']})"
@@ -508,7 +541,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
 
     # -- task controls -----------------------------------------------------------
     control = None
-    if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
+    if re.search(r"\b(mark|make|set|label)\b.{0,30}\bready\b", low) and "not ready" not in low:
+        control = ("add_label", "ready", "make ready")
+    elif re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
         control = ("add_label", "hold", "pause")
     elif re.search(r"\b(resume|unpause|release the hold|take .* off hold|continue)\b", low):
         control = ("remove_label", "hold", "resume")
@@ -534,7 +569,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         effect = {"pause": "The queue skips held tasks; a stage already running finishes its current step.",
                   "resume": "The queue may pick it up again on its next wake.",
                   "prioritise": "Priority tasks are taken first.",
-                  "deprioritise": "It returns to oldest-first order."}[verb]
+                  "deprioritise": "It returns to oldest-first order.",
+                  "make ready": ("The queue may start it on its next wake, if it is an agent task "
+                                 "and not on hold. Its Budget line decides what it may spend.")}[verb]
         ui("select", id=subject["id"])
         return propose({"kind": action, "label": label, "number": subject["number"],
                         "project": subject["project"]},
@@ -613,7 +650,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         out["reply"] = overview(state, project)
         return out
 
-    if jarvis.assistant is not None:
+    if _brain and jarvis.assistant is not None:
         try:
             out["reply"] = jarvis.assistant.answer(text, state, context)
             out["assistant"] = True

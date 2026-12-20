@@ -87,6 +87,8 @@ the control store reads back the change):
 | “Prioritise #34” / “Lower its priority” | Adds or removes `priority` |
 | “Emergency stop” | Turns on the master kill switch in the Control Centre. Resuming needs the Control Centre and the word RESUME; voice cannot resume |
 
+“Mark #N ready” proposes adding the `ready` label to an existing task; the task's `Budget:` line still decides what it may spend. With the brain on, you can phrase any of these in your own words.
+
 Things it will tell you it cannot do yet, rather than pretend: pin a task to a
 particular agent (the runtime rotates vendors so nobody reviews their own work),
 change workforce size (the `parallel` value in the `LEDGERSLAB` repository
@@ -124,7 +126,7 @@ the multi-tenant onboarding code (`runtime/tenancy.py`, `runtime/onboarding.py`,
 | `JARVIS_VOICE_ID`, `JARVIS_VOICE_TTS_MODEL`, `JARVIS_VOICE_STT_MODEL`, `JARVIS_VOICE_DAILY_LIMIT` | setting | Optional; default voice is George, a British voice |
 | `LEDGERSLAB_PILOT_HANDOVER_KEY` | secret | Optional. Same value as the runtime’s; journal signatures are then verified and shown as such |
 | `LEDGERSLAB_PILOT_BOT_LOGIN`, `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` | setting | Collective memory. With the handover key, JARVIS shows signed lessons from issues labelled `ll-memory`; a lesson counts as validated only after a 👍 from a trusted id. Without them the Memory page says what is missing |
-| `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional. Free-form questions that match no command go to this model with the live state; it can answer, never act. Every call goes through the shared spend controls: it needs `LEDGERSLAB_PAID_CALLS=enabled`, stops on `LEDGERSLAB_STOP` and the Control Centre’s kill switches, must pass the model registry and budgets, and is recorded in the ledger as agent `jarvis-assistant`. A refused call never reaches OpenRouter |
+| `JARVIS_OPENROUTER_KEY`, `JARVIS_MODEL` | secret, setting | Optional, and a separate key from the agents' own OpenRouter setup. With it, every message goes to Quadrahelm's brain (`runtime/jarvis_brain.py`): the model reads through read-only tools (the live state, a task, an issue, pull request, comments or checks on a watched repository, the time, and the weather from Open-Meteo, which needs no key), answers any question, and may act only by proposing one of the commands above, which you confirm. Without it, only the built-in commands work. Every call goes through the shared spend controls: it needs `LEDGERSLAB_PAID_CALLS=enabled`, stops on `LEDGERSLAB_STOP` and the Control Centre’s kill switches, must pass the model registry and budgets, and is recorded in the ledger as agent `jarvis-assistant`. A refused call never reaches OpenRouter |
 | `JARVIS_MODEL_CHEAP` | setting | Optional. A cheaper OpenRouter model tried first for free-form questions; `JARVIS_MODEL` is called only when it says it doesn't know. Same spend controls. The bar's spend meter shows today's answers, their cost and how many the cheap model handled |
 | `JARVIS_OPERATOR_NAME` | setting | Name used in briefings |
 | `LEDGERSLAB_JARVIS_DB` | setting | Event history file; defaults next to the ledger. On a host without a persistent disk history restarts empty and refills from GitHub |
