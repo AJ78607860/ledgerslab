@@ -1,0 +1,3 @@
+{"id": "feature-money", "size": "small", "kind": "feature",
+ "brief": "Add `format_gbp(pence: int) -> str` to `ledgerbench/money.py`. It formats an amount in pence as pounds with a pound sign, thousands separators and two decimal places: 123456 gives '£1,234.56', 5 gives '£0.05'. A negative amount puts the minus sign before the pound sign: -150 gives '-£1.50'. Anything that is not an int (including bool) raises TypeError. Add tests and run them.",
+ "test": "python -m pytest -q tests", "accept": "python -m pytest -q accept"}

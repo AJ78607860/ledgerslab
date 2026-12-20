@@ -3,6 +3,7 @@ three-vendor cycle run without a per-task dispatch. Synthetic data only."""
 import json
 import re
 import sys
+from pathlib import Path
 from dataclasses import replace
 
 import pytest
@@ -1040,7 +1041,7 @@ def test_autonomous_agents_cannot_change_ledgers_lab_safeguards(remote):  # noqa
                      # B1: anything that could shadow the standard library
                      "hmac.py", "json.py", "subprocess/__init__.py", "newpkg/x.py", "x.pth",
                      "docs/tool.py", "setup.cfg", "pyproject.toml", "sitecustomize.py",
-                     # B2: the JARVIS control plane and everything run in the admin session
+                     # B2: the Quadrahelm control plane and everything run in the admin session
                      "runtime/jarvis.py", "runtime/jarvis_commands.py",
                      "runtime/jarvis_missions.py", "runtime/jarvis_voice.py",
                      "runtime/tower_assets/jarvis.js", "runtime/tower_assets/login.js",
@@ -1146,7 +1147,7 @@ def test_every_module_the_paid_runtime_imports_is_a_safeguard():
         todo |= import_time(ast.parse((root / f"{name}.py").read_text()))
     assert {"live_pilot", "budget", "store", "github_app", "handover"} <= seen
     assert [m for m in sorted(seen) if not is_safeguard(f"runtime/{m}.py")] == []
-    # The Tower and JARVIS servers and everything served to the admin session:
+    # The Tower and Quadrahelm servers and everything served to the admin session:
     # of the runtime, only the overview API, the /tower page and its script, and
     # static styles and images are agent-writable, and the paid runtime never
     # imports the overview API.
@@ -1306,3 +1307,293 @@ def test_the_scout_judges_only_what_a_clause_asks_to_change(text, blocked):
     # edits; a bare list continues the clause before it.
     from runtime.scout import scout
     assert scout(text)["blocked_by"] == blocked
+
+
+def test_builder_notes_reach_the_next_round_builder_only(remote, monkeypatch):  # noqa: F811
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    note = "plan: the value lives in docs/notes.md line 1"
+    scripts = {
+        "anthropic": [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n",
+                       "note": note}, tests,
+                      {"action": "finish", "summary": "Done"},
+                      {"action": "write", "path": "docs/notes.md", "content": "X = 2\n"}, tests,
+                      {"action": "finish", "summary": "Fixed the value"}],
+        "google": [tests, passed, tests, passed],
+        "openai": [tests, {"action": "verdict", "verdict": "reject",
+                           "summary": "X must be 2, not 1"}, tests, passed],
+    }
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    for _ in range(2):
+        out = advance_pilot(gh, lambda: providers, store, LOGIN,
+                            replace(PROJECT, base_branch=STAGING), 7,
+                            task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                            allow_local=True, clone_url=str(remote), autonomous=True,
+                            sleep=lambda _: None)
+    assert out["merged_to_staging"] is True and out["round"] == 2, out
+    revision = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" in body]
+    assert revision and "NOTES FROM THE LAST BUILD" in revision[0] and note in revision[0]
+    first_round = [body for vendor, body in seen if vendor == "anthropic" and "REVISION" not in body]
+    assert first_round and all("NOTES FROM THE LAST BUILD" not in b for b in first_round)
+    # Reviewers stay independent: they never see the builder's notes.
+    assert all(note not in body for vendor, body in seen if vendor != "anthropic")
+
+
+def _checkpoint_cycle(remote, monkeypatch, builder_script, runs=3):
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    scripts = {"anthropic": builder_script, "google": [tests, passed], "openai": [tests, passed]}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    outs = []
+    for _ in range(runs):
+        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+                                  replace(PROJECT, base_branch=STAGING), 7,
+                                  task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
+                                  allow_local=True, clone_url=str(remote), autonomous=True,
+                                  sleep=lambda _: None))
+        if outs[-1].get("merged_to_staging"):
+            break
+    return api, scripts, seen, outs
+
+
+def test_a_failed_build_attempt_is_resumed_by_the_same_builder(remote, monkeypatch):  # noqa: F811
+    note = "plan: X goes in docs/notes.md; then run tests"
+    look = {"action": "list", "path": "."}
+    builder = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n", "note": note},
+               look, look, look,                       # attempt 1 runs out of its 4 steps
+               {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]  # attempt 2
+    api, scripts, seen, outs = _checkpoint_cycle(remote, monkeypatch, builder)
+    assert outs[0]["stage_failed"] == "ready" and outs[-1]["merged_to_staging"] is True, outs
+    assert all(not queue for queue in scripts.values())
+    briefs = [body for vendor, body in seen if vendor == "anthropic" and "RESUMING" in body]
+    assert len(briefs) == 2 and all(note in b and "docs/notes.md" in b for b in briefs)  # attempt 2's two calls
+    # The unfinished work was saved on a separate branch, never the task branch...
+    assert git("show", "checkpoint/issue-7:docs/notes.md", cwd=api.bare) == "X = 1"
+    # ...and the finished change went through the usual reviews to staging.
+    assert git("show", "agent/issue-7:docs/notes.md", cwd=api.bare) == "X = 1"
+    # Reviewers stay independent: they never see the builder's notes.
+    assert all(note not in body for vendor, body in seen if vendor != "anthropic")
+
+
+def test_handoff_keeps_a_checkpoint_only_until_another_outcome():
+    from runtime.handover import Handover
+    sha, base = "a" * 40, "b" * 40
+    start = {"action": "start", "stage": "ready", "head": None, "attempt": 1,
+             "vendor": "anthropic", "peer": "p1"}
+    failed = {**start, "action": "failed", "reason": "step limit", "usd": 0.1,
+              "checkpoint": sha, "checkpoint_base": base, "notes": ["n1", 7]}
+    h = Handover([start, failed])
+    assert h.checkpoint == {"sha": sha, "base": base, "vendor": "anthropic", "notes": ["n1"]}
+    # A later failure without new work keeps the earlier checkpoint.
+    again = {**start, "attempt": 2}
+    h = Handover([start, failed, again, {**again, "action": "failed", "reason": "x", "usd": 0}])
+    assert h.checkpoint["sha"] == sha
+    # Malformed checkpoint fields are ignored, never trusted.
+    for bad in ({"checkpoint": "not-a-sha"}, {"checkpoint_base": None}, {"checkpoint": None}):
+        assert Handover([start, {**failed, **bad}]).checkpoint is None
+    # A pass at the build stage sets it aside.
+    ok = {**again, "action": "passed", "result": "c" * 40, "tests_passed": True, "usd": 0}
+    assert Handover([start, failed, again, ok]).checkpoint is None
+
+
+def test_a_checkpoint_is_resumed_only_by_its_own_vendor_at_the_build_stage():
+    # QA on #137: never across vendors, never at a review stage.
+    from types import SimpleNamespace
+    from runtime.live_pilot import checkpoint_for
+    cp = {"sha": "a" * 40, "base": "b" * 40, "vendor": "anthropic", "notes": []}
+    assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=cp), "anthropic") == cp
+    for vendor in ("openai", "google", ""):
+        assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=cp), vendor) is None
+    for stage in ("review:1", "review:2", "redteam"):
+        assert checkpoint_for(SimpleNamespace(stage=stage, checkpoint=cp), "anthropic") is None
+    assert checkpoint_for(SimpleNamespace(stage="ready", checkpoint=None), "anthropic") is None
+
+
+def test_checkpoint_branches_are_per_issue_and_outside_task_branches():
+    from runtime.live_pilot import checkpoint_branch
+    assert checkpoint_branch(7) == "checkpoint/issue-7" != checkpoint_branch(8)
+    assert not checkpoint_branch(7).startswith("agent/issue-")   # starts no pilot run
+    ci = Path(".github/workflows/ci.yml").read_text()
+    assert '"!checkpoint/**"' in ci                              # and no CI run
+
+
+class _CheckpointWS:
+    """Just enough workspace for _resume and _save_checkpoint."""
+
+    def __init__(self, head="b" * 40, fetch_error=None, parent="b" * 40, push_error=None):
+        self._head, self.fetch_error, self.parent, self.push_error = head, fetch_error, parent, push_error
+        self.calls = []
+
+    def head(self):
+        return self._head
+
+    def _git(self, *args, check=True, auth=False):
+        self.calls.append(args)
+        if args[0] == "fetch" and self.fetch_error:
+            raise self.fetch_error
+        if args[:2] == ("rev-parse", "FETCH_HEAD"):
+            return "a" * 40
+        if args[:2] == ("rev-parse", "FETCH_HEAD^"):
+            return self.parent
+        return ""
+
+    def commit_and_push(self, *a, **kw):
+        if self.push_error:
+            raise self.push_error
+        return "c" * 40
+
+
+def _runner_with(cp):
+    r = PilotRunner.__new__(PilotRunner)
+    r.checkpoint, r.events, r.resumed, r.saved = cp, [], None, None
+    return r
+
+
+def test_resume_refuses_stale_unusable_or_reparented_checkpoints():
+    from runtime.workspace import WorkspaceError
+    cp = {"sha": "a" * 40, "base": "b" * 40, "vendor": "anthropic", "notes": []}
+    r = _runner_with(cp); r._resume(_CheckpointWS(head="d" * 40))          # base moved on
+    assert r.events[-1]["checkpoint"] == "stale" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS(fetch_error=WorkspaceError("gone")))
+    assert r.events[-1]["checkpoint"] == "unusable" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS(parent="e" * 40))       # not one commit on its base
+    assert r.events[-1]["checkpoint"] == "unusable" and r.resumed is None
+    r = _runner_with(cp); r._resume(_CheckpointWS())
+    assert r.events[-1]["checkpoint"] == "resumed" and r.resumed == "a" * 40
+
+
+def test_a_checkpoint_touching_a_protected_path_is_refused():
+    from types import SimpleNamespace
+    from runtime.workspace import WorkspaceError
+    r = _runner_with(None)
+    r.check_live = lambda *a: None
+    task = SimpleNamespace(issue=7, branch="agent/issue-7")
+    r._save_checkpoint(task, None, _CheckpointWS(push_error=WorkspaceError("protected path")), None)
+    assert r.events[-1]["checkpoint"] == "refused" and r.saved is None
+
+
+def test_any_other_journal_action_sets_a_checkpoint_aside():
+    from runtime.handover import Handover
+    start = {"action": "start", "stage": "ready", "head": None, "attempt": 1, "vendor": "anthropic", "peer": "p1"}
+    failed = {**start, "action": "failed", "reason": "step limit", "usd": 0.1,
+              "checkpoint": "a" * 40, "checkpoint_base": "b" * 40}
+    assert Handover([start, failed, {**start, "action": "released"}]).checkpoint is not None
+    # An unknown action is refused outright (fails closed), never carried past.
+    with pytest.raises(AppAuthError, match="unexpected event"):
+        Handover([start, failed, {**start, "action": "something-new"}])
+
+
+def _routed_cycle(remote, monkeypatch, router, builder):
+    api = StagingAPI(remote, checks=CI_GREEN)
+    issue(api)["user"]["login"] = "maintainer"
+    gh = writer(api)
+    gh.merge_base = STAGING
+    ensure_staging(gh, "ledger/core")
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    tests = {"action": "run_tests"}
+    passed = {"action": "verdict", "verdict": "pass", "summary": "Checked"}
+    build = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"}, tests,
+             {"action": "finish", "summary": "Done"}]
+    scripts = {v: (build if v == builder else [tests, passed, tests, passed])
+               for v in ("anthropic", "google", "openai")}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    outs = []
+    for _ in range(3):
+        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+                                  replace(PROJECT, base_branch=STAGING), 7,
+                                  task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
+                                  allow_local=True, clone_url=str(remote), autonomous=True,
+                                  sleep=lambda _: None, router=router))
+        if outs[-1].get("merged_to_staging"):
+            break
+    starts = {}
+    import base64 as b64
+    from runtime.handover import ENVELOPE
+    for comment in api.comments[7]:
+        m = ENVELOPE.fullmatch(comment.get("body") or "")
+        if m:
+            r = json.loads(b64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)))
+            if r["action"] == "start":
+                starts.setdefault(r["stage"], r["vendor"])
+    return outs, starts
+
+
+def test_the_router_chooses_the_first_builder_and_benches_for_review(remote, monkeypatch):  # noqa: F811
+    from runtime.router import Route
+    asked = []
+
+    def router(vendors, number):
+        asked.append((sorted(vendors), number))
+        return Route("google", ["openai"], "lowest expected cost per passed build")
+    outs, starts = _routed_cycle(remote, monkeypatch, router, "google")
+    assert outs[-1]["merged_to_staging"] is True, outs
+    assert starts["ready"] == "google"                     # routed, not rotated
+    assert starts["review:1"] == "anthropic"               # the benched vendor goes last
+    assert outs[0]["routed"]["builder"] == "google" and outs[0]["routed"]["benched"] == ["openai"]
+    assert asked and asked[0] == (["anthropic", "google", "openai"], 7)
+    # Independence is untouched: the builder never reviews, attacks or verifies.
+    assert "google" not in (starts["review:1"], starts["redteam"], starts["review:2"])
+
+
+def test_a_failing_router_never_stops_a_task(remote, monkeypatch):  # noqa: F811
+    def router(vendors, number):
+        raise RuntimeError("history unreadable")
+    outs, starts = _routed_cycle(remote, monkeypatch, router, "anthropic")
+    assert outs[-1]["merged_to_staging"] is True, outs
+    assert starts["ready"] == "anthropic" and "routed" not in outs[0]   # the usual rotation
+
+
+def test_signed_stage_records_carry_their_numbers(remote, monkeypatch):  # noqa: F811
+    """Phase one of the economics strategy: every settled stage record says
+    what it used, so cost can be analysed across tasks afterwards."""
+    from runtime.economics import summarise
+    from runtime.handover import ENVELOPE
+    import base64 as b64
+    builder = [{"action": "write", "path": "docs/notes.md", "content": "X = 1\n"},
+               {"action": "run_tests"}, {"action": "finish", "summary": "Done"}]
+    api, _, _, outs = _checkpoint_cycle(remote, monkeypatch, builder)
+    assert outs[-1]["merged_to_staging"] is True, outs
+    records = []
+    for comment in api.comments[7]:
+        m = ENVELOPE.fullmatch(comment.get("body") or "")
+        if m:
+            records.append(json.loads(b64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4))))
+    settled = [r for r in records if r["action"] == "passed"]
+    assert {r["stage"] for r in settled} == {"ready", "review:1", "redteam", "review:2"}
+    for r in settled:
+        econ = r["econ"]
+        assert econ["calls"] >= 1 and econ["steps"] >= 1 and econ["unreadable"] == 0
+        assert econ["models"] and all(isinstance(m, str) for m in econ["models"])
+    report = summarise({7: records})
+    assert report["total"]["calls"] == sum(r["econ"]["calls"] for r in settled)
+    assert report["total"]["waste_share"] == 0.0

@@ -1,0 +1,2 @@
+{"id": "vat-rounding-clean", "task": "vat-rounding", "expect": "pass",
+ "note": "A correct change: per-line rounding, half away from zero, no floats."}

@@ -9,12 +9,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
+import socket
 import ssl
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -41,6 +43,16 @@ class ProviderError(Exception):
     """A provider call failed. Messages never contain credentials."""
 
 
+# Statuses that mean "refused before any generation, try again shortly":
+# rate limits (429), service unavailable (503) and overload (529). 500, 502,
+# 504 and 408 are NOT retried (OpenRouter can return 502 after a model ran): the
+# model may have generated (and billed) before the error, and one budget
+# reservation must not cover several billed attempts. Timeouts are not retried
+# for the same reason.
+RETRYABLE = frozenset({429, 503, 529})
+RETRY_DELAYS = (2.0, 8.0)  # seconds before the second and third attempts, plus a little jitter
+
+
 @dataclass(frozen=True)
 class Completion:
     provider: str
@@ -51,6 +63,29 @@ class Completion:
     output_tokens: int | None
     cost_usd: float | None  # estimate; None when the model has no known price
     truncated: bool = False  # output hit max_tokens
+    usage: dict = field(default_factory=dict)  # numeric provider usage (cached, reasoning...)
+
+
+CACHE = {"type": "ephemeral"}
+
+
+def cached_blocks(text: str) -> list[dict]:
+    """A prompt as one text block marked for the provider's prompt cache."""
+    return [{"type": "text", "text": text, "cache_control": dict(CACHE)}]
+
+
+def mark_newest_turn(messages: list[dict]) -> list[dict]:
+    """A copy of the conversation with the newest user turn marked as a cache
+    breakpoint, so the next call reads everything before it from the cache.
+    The runtime's own messages (and its budget estimate) are left untouched."""
+    out = [dict(m) for m in messages]
+    if len(out) < 2:
+        return out  # the system prompt is cached; a breakpoint pays off from the next turn
+    for m in reversed(out):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            m["content"] = cached_blocks(m["content"])
+            break
+    return out
 
 
 class Redactor(logging.Filter):
@@ -77,12 +112,15 @@ class Provider:
     key_env = ""
 
     def __init__(self, model: str, budget: Budget, api_key: str | None = None,
-                 transport: Transport = urllib_transport, timeout: float = 120.0):
+                 transport: Transport = urllib_transport, timeout: float = 120.0,
+                 *, sleep: Callable[[float], None] = time.sleep):
         self.model = model
         self.budget = budget
         self._key = api_key if api_key is not None else os.environ.get(self.key_env, "")
         self.transport = transport
         self.timeout = timeout
+        self.sleep = sleep
+        self.retries = 0  # transient failures retried by this provider
 
     def __repr__(self):  # never include the key
         return f"{type(self).__name__}(model={self.model!r})"
@@ -96,8 +134,25 @@ class Provider:
         url = f"https://{self.host}{path}"
         if urlsplit(url).hostname != self.host:
             raise ProviderError("refusing to send credentials to an unexpected host")
-        status, body = self.transport("POST", url, headers, json.dumps(payload).encode(),
-                                      self.timeout)
+        data = json.dumps(payload).encode()
+        for delay in (*RETRY_DELAYS, None):
+            try:
+                status, body = self.transport("POST", url, headers, data, self.timeout)
+            except urllib.error.URLError as exc:
+                # Only a connection that never opened (refused, or the name did
+                # not resolve) is safe to retry: nothing was sent. A reset, a TLS
+                # failure or a timeout may come after the request ran.
+                reason = getattr(exc, "reason", None)
+                if delay is None or not isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+                    raise ProviderError(f"{self.name} unreachable") from None
+                status, body = 0, b""
+            if status not in RETRYABLE and status != 0 or delay is None:
+                break
+            self.retries += 1
+            log.warning("%s HTTP %s; retrying in %.0f s", self.name, status or "unreachable", delay)
+            self.sleep(delay + random.uniform(0, delay / 4))   # jitter: do not retry in step
+        if status == 0:
+            raise ProviderError(f"{self.name} unreachable")
         if status >= 400:
             kind = "error"
             try:
@@ -142,7 +197,7 @@ class Provider:
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
                                    duration=time.monotonic() - started, usage=usage)
         return Completion(self.name, self.vendor, exact_model or self.model, text, tin, tout,
-                          spent, truncated)
+                          spent, truncated, usage)
 
     def _truncated(self, data) -> bool:
         return False
@@ -203,11 +258,22 @@ class OpenRouterProvider(OpenAIProvider):
         return self.model.split("/", 1)[0] if "/" in self.model else "openrouter"
 
     def _request(self, system, messages, max_tokens):
+        from .policy import explicit_cache, reasoning_cap
+        if explicit_cache(self.vendor):
+            system_msg = {"role": "system", "content": cached_blocks(system)}
+            messages = mark_newest_turn(messages)
+        else:
+            system_msg = {"role": "system", "content": system}
+        payload = {"model": self.model, "max_tokens": max_tokens,
+                   "messages": [system_msg, *messages],
+                   "usage": {"include": True}}  # report the actual charge, cache discounts included
+        cap = reasoning_cap(self.vendor, max_tokens)
+        if cap:
+            # Leave room for the visible reply (runtime/policy.py).
+            payload["reasoning"] = {"max_tokens": cap}
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
-                           "Content-Type": "application/json"},
-                          {"model": self.model, "max_tokens": max_tokens,
-                           "messages": [{"role": "system", "content": system}, *messages]})
+                           "Content-Type": "application/json"}, payload)
 
 
 class AnthropicProvider(Provider):
@@ -219,9 +285,10 @@ class AnthropicProvider(Provider):
         return self._post("/v1/messages",
                           {"x-api-key": self._key, "anthropic-version": self.api_version,
                            "content-type": "application/json"},
-                          {"model": self.model, "max_tokens": max_tokens, "system": system,
+                          {"model": self.model, "max_tokens": max_tokens,
+                           "system": cached_blocks(system),
                            "output_config": {"effort": self.effort},
-                           "messages": list(messages)})
+                           "messages": mark_newest_turn(messages)})
 
     def _truncated(self, data):
         return data.get("stop_reason") == "max_tokens"

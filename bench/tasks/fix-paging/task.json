@@ -1,0 +1,3 @@
+{"id": "fix-paging", "size": "small", "kind": "bug fix",
+ "brief": "Bug: `ledgerbench.paging.pages(total, size)` must return how many pages are needed to show `total` items, `size` per page. It returns too few when the last page is partly full (11 items, 5 per page, gives 2 instead of 3). Fix it. `size` below 1 must raise ValueError; `total` below 0 must raise ValueError. Keep the function's name and signature. Run the tests.",
+ "test": "python -m pytest -q tests", "accept": "python -m pytest -q accept"}

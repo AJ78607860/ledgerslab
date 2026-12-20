@@ -57,7 +57,7 @@ def open_flag(gh: WriteClient, label: str) -> bool:
 
 def issue_queue_blocked(issue: dict, require_labels: bool = True) -> bool:
     """True when an issue is not an open, unheld agent-task that is ready.
-    A JARVIS mission's task is approved by its signed record instead of the
+    A Quadrahelm mission's task is approved by its signed record instead of the
     queue labels (``require_labels=False``); the hold labels still apply."""
     labels = {label.get("name") for label in issue.get("labels") or [] if isinstance(label, dict)}
     if issue.get("state") != "open" or (require_labels and not {TASK_LABEL, "ready"} <= labels):
@@ -378,6 +378,7 @@ class TaskRunner:
             self.store._tx(lambda db: db.execute(
                 "UPDATE worker_runs SET prompt_version=? WHERE id=?", (version, run_id)))
             o = agent.run(mode, self._brief(task, ws, mode, diff))
+            self.last_outcome = o  # its numbers go into the signed stage record
             self.events.append({"stage": job.stage, "vendor": provider.vendor,
                                 "status": o.status, "steps": o.steps, "edits": o.edits,
                                 "tests_passed": o.tests_passed,

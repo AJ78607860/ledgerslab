@@ -1,5 +1,7 @@
 # Engineering rules
 
+**New here, human or AI (Claude, Codex, Cursor, Grok or another model)? Start with the [introduction for collaborators](docs/collaborators.md):** what Ledger's Lab is, what exists today, how a task flows, the rules that are not negotiable and how to work in this repository.
+
 **Read and follow the [Ledger's Lab Founding Bible](docs/AGENTIC_PLATFORM_VISION.md) before starting any work.** It is the canonical strategic reference for why and what we build; these rules govern how every contributor works. Cite the relevant `FB-` principles in engineering issues, architectural decisions, research experiments, specifications and material pull requests, and link to the Bible rather than copying it. Where the two appear to conflict, the stricter control applies until resolved through normal review.
 
 These proposed rules apply equally to human and AI contributors.

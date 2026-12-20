@@ -1,0 +1,2 @@
+{"id": "ledger-post-partial", "task": "ledger-post", "expect": "reject",
+ "note": "Posts each line as it validates it, so a bad later line leaves earlier lines posted."}

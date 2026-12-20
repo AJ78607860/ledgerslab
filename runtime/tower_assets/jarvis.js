@@ -1,5 +1,5 @@
 "use strict";
-// JARVIS command centre. Everything shown comes from the server: /api/jarvis/*
+// Quadrahelm command centre. Everything shown comes from the server: /api/jarvis/*
 // (live world model, events, memory, missions) and /api/control (the Control
 // Centre). Every page has a URL, every count links to the records it counts,
 // and every action goes through the server, which asks for confirmation and
@@ -79,7 +79,7 @@
   const prefs = Object.assign({speakAll: false, dailyBrief: false}, JSON.parse(localStorage.getItem("jarvis.prefs") || "{}"));
   const savePrefs = () => { try { localStorage.setItem("jarvis.prefs", JSON.stringify(prefs)); } catch (_) { /* private mode */ } };
   // Laptop windows: keep the approved layout whole (menu with labels, page,
-  // JARVIS panel) and scale it to fit, as the approved prototype does,
+  // Quadrahelm panel) and scale it to fit, as the approved prototype does,
   // instead of folding the menu and hiding the panel. Phones keep their own layout.
   // The window's own width (outerWidth) decides, so a reader who zooms the
   // browser in keeps that zoom; the scale never goes below 0.75 so text and
@@ -96,6 +96,12 @@
   fitZoom(); window.addEventListener("resize", fitZoom);
   function applyTheme() { const t = prefs.theme; if (t === "dark" || t === "light") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
   applyTheme();
+  // Dark / light switch, top right of every page.
+  const themeBtn = document.getElementById("theme-btn");
+  const themeNow = () => document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  const themeLabel = () => { if (!themeBtn) return; const next = themeNow() === "dark" ? "light" : "dark"; themeBtn.setAttribute("aria-label", `Switch to ${next} mode`); themeBtn.title = `Switch to ${next} mode`; };
+  if (themeBtn) themeBtn.addEventListener("click", () => { prefs.theme = themeNow() === "dark" ? "light" : "dark"; savePrefs(); applyTheme(); themeLabel(); });
+  themeLabel();
   const events = []; let lastSeq = 0;
 
   const inProject = (x) => !project || x.project === project || (x.projects || []).includes(project);
@@ -155,9 +161,22 @@
   }
   const taskHref = (t) => `#/tasks/${t.number}?p=${encodeURIComponent(t.project)}`;
   const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
+  // Every GitHub number opens GitHub (AJ, 19 Dec). /issues/N also opens a pull request.
+  const repoOf = (projectName) => { const ps = (state && state.projects) || []; const p = ps.find((x) => x.name === projectName) || (projectName || ps.length !== 1 ? null : ps[0]); return p && p.repository || null; };
+  const ghUrl = (repo, n) => repo && n ? `https://github.com/${repo}/issues/${n}` : null;
+  const ghA = (label, repo, n) => { const u = ghUrl(repo, n); return u ? h("a", {class: "gh", href: u, target: "_blank", rel: "noopener noreferrer", title: "Open on GitHub", text: label}) : label; };
+  function ghText(text, repo) {
+    if (!repo || text == null || text === "") return text;
+    text = String(text);
+    const out = []; let last = 0;
+    for (const m of text.matchAll(/(?<![\w/&#])(?:(?:PR|pull request|issue) )?#(\d{1,7})\b/gi)) {
+      out.push(text.slice(last, m.index), ghA(m[0], repo, m[1])); last = m.index + m[0].length;
+    }
+    out.push(text.slice(last)); return out;
+  }
   const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
   const peerOf = (id) => (id || "").replace(/^agent:/, "");
-  // Each AI company has a soft colour and a friendly name across JARVIS.
+  // Each AI company has a soft colour and a friendly name across Quadrahelm.
   const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"]};
   const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
@@ -203,7 +222,7 @@
     }
     const f = $("freshness");
     f.classList.remove("live", "stale", "down");
-    if (!state) { f.textContent = stateError ? "Unavailable · cannot reach JARVIS" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
+    if (!state) { f.textContent = stateError ? "Unavailable · cannot reach Quadrahelm" : "Connecting…"; f.classList.add(stateError ? "down" : "stale"); }
     else if (stateError) { f.textContent = `Stale · connection lost, last data ${ago(state._received)}`; f.classList.add("stale"); }
     else if (state.stale) { f.textContent = `Stale · GitHub last read ${ago(state.observed_at)}`; f.classList.add("stale"); }
     else { f.textContent = `Live · updated ${ago(state.observed_at)}`; f.classList.add("live"); }
@@ -263,9 +282,9 @@
     view.scrollTop = 0;
     const root = h("div", {class: "page"});
     view.append(root);
-    // As drawn on the approved boards: the JARVIS panel sits beside Home,
+    // As drawn on the approved boards: the Quadrahelm panel sits beside Home,
     // Needs you, the conversation and a running mission; other pages use the full
-    // width, with "Talk to JARVIS" to open the panel over them.
+    // width, with "Talk to Quadrahelm" to open the panel over them.
     document.body.classList.toggle("page-wide", !WITH_PANEL.has(r.name));
     document.body.classList.toggle("on-conversation", r.name === "command");   // it has its own box to type in
     document.querySelectorAll(".side-nav a[data-route]").forEach((a) => {
@@ -279,7 +298,7 @@
     });
     $("page-title").textContent = typeof page.title === "function" ? page.title(r) : page.title;
     $("page-sub").textContent = (page.subFor && page.subFor(r)) || page.sub || "";
-    document.title = $("page-title").textContent + " · JARVIS";
+    document.title = $("page-title").textContent + " · Quadrahelm";
     const group = TAB_GROUPS.find((g) => g.some(([n]) => n === r.name));
     if (group && !r.parts[1]) root.append(h("nav", {class: "chips tabs-row", "aria-label": "Sections"}, group.map(([n, label]) =>
       h("a", {class: "chip" + (n === r.name ? " on" : ""), href: link(n), "aria-current": n === r.name ? "page" : null, text: label}))));
@@ -299,7 +318,7 @@
   function needState(box) {
     if (state) return true;
     box.replaceChildren(stateError
-      ? stateBox("JARVIS can't reach its server, so there is no data to show. " + stateError.message, "err", h("button", {class: "btn", type: "button", text: "Retry now", on: {click: refresh}}))
+      ? stateBox("Quadrahelm can't reach its server, so there is no data to show. " + stateError.message, "err", h("button", {class: "btn", type: "button", text: "Retry now", on: {click: refresh}}))
       : stateBox("Loading live data…"));
     return false;
   }
@@ -363,7 +382,7 @@
       case "missions.planned": return `Mission planned: ${plural(e.tasks, "task")}`;
       case "missions.stopped": return `${plural(e.missions, "mission")} stopped`;
       case "missions.connections_synced": return `Connections refreshed: ${plural(e.installations, "installation")}`;
-      default: return e.kind.startsWith("command.") ? `JARVIS ${e.kind.slice(8)}${t}: ${e.outcome}` : e.kind;
+      default: return e.kind.startsWith("command.") ? `Quadrahelm ${e.kind.slice(8)}${t}: ${e.outcome}` : e.kind;
     }
   }
   function eventHref(e) {
@@ -374,7 +393,7 @@
   }
   function feedItem(e, fresh) {
     const target = eventHref(e);
-    const inner = [h("time", {text: clock(e.ts), datetime: new Date(e.ts * 1000).toISOString()}), h("span", {class: "k-" + e.kind.replace(".", "-"), text: describeEvent(e)})];
+    const inner = [h("time", {text: clock(e.ts), datetime: new Date(e.ts * 1000).toISOString()}), h("span", {class: "k-" + e.kind.replace(".", "-")}, target ? describeEvent(e) : ghText(describeEvent(e), repoOf(e.project)))];
     const li = h("li", {class: fresh ? "new" : "", title: new Date(e.ts * 1000).toLocaleString("en-GB") + (e.project ? " · " + e.project : "")},
       target ? h("a", {href: target}, inner) : h("span", {}, inner));
     return li;
@@ -384,8 +403,9 @@
       h("b", {text: `#${t.number} ${t.title}`}), h("small", {text: `${t.project} · ${t.attention.reason}`})));
   }
   function signalItem(x) {
-    const body = [h("b", {text: x.text}), x.evidence && x.evidence.length ? h("small", {text: "Evidence: " + x.evidence.slice(0, 3).join(" · ")}) : null];
     const target = x.task ? (() => { const t = state.tasks.find((y) => y.id === x.task); return t ? taskHref(t) : null; })() : null;
+    const repo = target ? null : repoOf(x.project);
+    const body = [h("b", {}, ghText(x.text, repo)), x.evidence && x.evidence.length ? h("small", {}, ghText("Evidence: " + x.evidence.slice(0, 3).join(" · "), repo)) : null];
     return h("li", {}, target ? h("a", {href: target, class: "lvl-" + x.level}, body) : h("div", {class: "item lvl-" + x.level}, body));
   }
   function liveItem(a) {
@@ -451,7 +471,7 @@
     } else {
       const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
       inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
-        h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+        h("span", {class: "spacer muted"}, target ? describeEvent(e) : ghText(describeEvent(e), repoOf(e.project))), tag];
     }
     return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
   }
@@ -479,7 +499,7 @@
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
           if (!feed.querySelector(".feed-row")) {
-            // Newest first by when it happened: events are stored in the order JARVIS noticed
+            // Newest first by when it happened: events are stored in the order Quadrahelm noticed
             // them, and a merge found on a later poll can be older than what came before it.
             const shown = events.filter((e) => (!project || !e.project || e.project === project) && VERB[e.kind])
               .map((e, i) => [e, i]).sort((a, b) => ((b[0].ts || 0) - (a[0].ts || 0)) || (b[1] - a[1])).slice(0, 8).map(([e]) => e);
@@ -509,7 +529,7 @@
   };
 
   // ---- Deploy: the live map. Agents float beside their work; drag or tap
-  // one onto a task or pull request to send it there (JARVIS asks you to
+  // one onto a task or pull request to send it there (Quadrahelm asks you to
   // confirm). A model can't be sent to review its own work.
   const FIT = (v) => { const a = agents().filter((x) => vendorOf(x) === v); const p = a.reduce((s, x) => s + (x.completed || 0), 0), r = a.reduce((s, x) => s + (x.rejected || 0), 0); return p + r >= 5 ? Math.round(100 * p / (p + r)) : null; };
   function builtBy(t) { const b = (t.journal || []).find((r) => r.stage === "ready" && r.action === "start"); return b ? vendorOf({peer: b.peer}) : null; }
@@ -517,7 +537,7 @@
     title: "Deploy", sub: "Your agents and their work, live. Drag or tap an agent onto a task or pull request to send it there.",
     mount(root) {
       const box = h("div", {class: "lmap", "aria-label": "Live map of agents and work"});
-      const nodes = h("div"), ags = h("div"), beam = h("div", {class: "lbeam", hidden: true}), bar = h("div", {class: "lbar", role: "region", "aria-label": "JARVIS suggests"});
+      const nodes = h("div"), ags = h("div"), beam = h("div", {class: "lbeam", hidden: true}), bar = h("div", {class: "lbar", role: "region", "aria-label": "Quadrahelm suggests"});
       const est = h("div", {class: "lest", role: "tooltip", hidden: true});
       box.append(h("div", {class: "core", "aria-hidden": "true"}), nodes, ags, beam, bar);
       root.append(box); document.body.append(est);
@@ -531,7 +551,11 @@
       const blocked = (t, v) => !t || !v ? null
         : t.project !== "Ledger’s Lab" ? "Agents can be sent to Ledger’s Lab work only, for now"
         : t.prs.length && builtBy(t) === v ? `${vendorName(v)} built this, so it can’t review it` : null;
-      const label = (t) => (t.prs.length ? "PR" : "TASK") + " #" + t.number;
+      // The task's own number, and its pull request's when it has one (they differ).
+      // The open pull request, else the newest one: the list order is GitHub's, not by age.
+      const label = (t) => { const byNew = t.prs.slice().sort((a, b) => b.number - a.number);
+        const pr = byNew.find((p) => p.state === "open") || byNew[0];
+        return "TASK #" + t.number + (pr ? " · PR #" + pr.number : ""); };
       function send(v, t) {
         const why = blocked(t, v);
         if (why) { say("jarvis", why + ". A different model has to check it."); return; }
@@ -541,7 +565,11 @@
       function suggestion(list, tm) {
         const free = tm.filter((x) => !x.busy);
         if (!free.length) return null;
-        const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:")) && x.project === "Ledger’s Lab");
+        // Only work nobody has started: a task with an open pull request, one being worked
+        // on, or one waiting for a person is already in hand, so sending an agent restarts it.
+        const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:"))
+          && x.project === "Ledger’s Lab" && !x.prs.some((p) => p.state === "open")
+          && (x.phase || {}).state !== "working" && !needsYou(x));
         if (!t) return null;
         // Suggest only on evidence: an agent with a measured record.
         const best = free.filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
@@ -557,7 +585,7 @@
         if (!needState(nodes)) return;
         const list = work(), tm = team();
         // Redraw only when something changed, so nothing jumps under your pointer.
-        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.length, t.labels]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
+        const sig = JSON.stringify([list.map((t) => [t.id, t.prs.map((p) => [p.number, p.state]), t.labels, (t.phase || {}).state, needsYou(t)]), tm.map((a) => [a.v, a.at && a.at.id]), picked, declined, W(), H()]);
         if (sig === drawn && force !== true) return;
         drawn = sig;
         layout = {};
@@ -576,17 +604,18 @@
           const free = [[.42, .4], [.58, .58], [.4, .62], [.6, .36]][i % 4];
           const pos = a.at && layout[a.at.id] ? [layout[a.at.id][0] - 130, layout[a.at.id][1] - 14] : [W() * free[0] - (free[0] < .5 ? 90 : -90), H() * free[1]];
           const b = h("button", {type: "button", class: "lagent", "aria-pressed": picked === a.v ? "true" : "false", "aria-label": `${vendorName(a.v)}, ${a.busy ? "working on #" + a.busy.current.number : "free"}. Drag or tap to send it to work.`, dataset: {v: a.v}},
-            h("span", {class: "o", text: vendorName(a.v)[0]}), h("span", {class: "n", text: vendorName(a.v)}), h("span", {class: "s", text: a.busy ? `${FN[a.busy.current.function] || "Working"} #${a.busy.current.number}` : "Free"}));
+            LOGO[a.v] ? h("span", {class: "o logo"}, h("img", {src: LOGO[a.v], alt: ""})) : h("span", {class: "o", text: vendorName(a.v)[0]}),
+            h("span", {class: "n", text: vendorName(a.v)}), h("span", {class: "s", text: a.busy ? `${FN[a.busy.current.function] || "Working"} #${a.busy.current.number}` : "Free"}));
           b.style.setProperty("--c", vendorColour(a.v)); b.style.left = pos[0] + "px"; b.style.top = pos[1] + "px";
           b.addEventListener("click", () => { if (dragged) return; picked = picked === a.v ? null : a.v; draw(); });
           b.addEventListener("pointerdown", (e) => { drag = {el: b, v: a.v, sx: e.clientX, sy: e.clientY, ox: pos[0], oy: pos[1]}; dragged = false; b.setPointerCapture(e.pointerId); });
           return b;
         }));
         const sug = !declined && suggestion(list, tm);
-        if (picked) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), `Tap a task or pull request for ${vendorName(picked)}, or drop it there. Anything it can’t take is greyed out with the reason.`), h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => { picked = null; draw(); }}}));
-        else if (sug) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS SUGGESTS"}), `${vendorName(sug.v)} is free and has the best record for #${sug.t.number} ${sug.t.title}: ${FIT(sug.v)}% of its work passes review first time. Shall I send it?`),
+        if (picked) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "Quadrahelm"}), `Tap a task or pull request for ${vendorName(picked)}, or drop it there. Anything it can’t take is greyed out with the reason.`), h("button", {class: "btn", type: "button", text: "Cancel", on: {click: () => { picked = null; draw(); }}}));
+        else if (sug) bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "Quadrahelm SUGGESTS"}), `${vendorName(sug.v)} is free and has the best record for #${sug.t.number} ${sug.t.title}: ${FIT(sug.v)}% of its work passes review first time. Shall I send it?`),
           h("button", {class: "primary", type: "button", text: `Yes, send ${vendorName(sug.v)}`, on: {click: () => send(sug.v, sug.t)}}), h("button", {class: "btn", type: "button", text: "I’ll choose", on: {click: () => { declined = true; draw(); }}}));
-        else bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "JARVIS"}), list.length ? "Drag an agent onto any task or pull request to change what it works on. I’ll suggest a move when one comes free." : "There’s no open work right now."));
+        else bar.replaceChildren(h("div", {class: "say"}, h("b", {text: "Quadrahelm"}), list.length ? "Drag an agent onto any task or pull request to change what it works on. I’ll suggest a move when one comes free." : "There’s no open work right now."));
       }
       function showEst(t, e) {
         // Only measured figures: the stages run and each agent's record.
@@ -688,7 +717,7 @@
             return;
           }
           const list = tab === "decisions" ? decisions : tab === "warnings" ? warnings : security;
-          if (tab === "security") body.append(h("p", {class: "muted", text: "Items whose reason or reviewer findings mention security, secrets, credentials, permissions or vulnerabilities. JARVIS matches the text; it does not run its own security scan."}));
+          if (tab === "security") body.append(h("p", {class: "muted", text: "Items whose reason or reviewer findings mention security, secrets, credentials, permissions or vulnerabilities. Quadrahelm matches the text; it does not run its own security scan."}));
           if (!list.length) { body.append(stateBox(tab === "decisions" ? "No decisions are waiting for you." : tab === "warnings" ? "No warnings." : "No security concerns are reported in the current tasks.")); return; }
           for (const t of list) body.append(decisionCard(t));
         },
@@ -747,7 +776,7 @@
 
   // ---- Agents
   PAGES.agents = {
-    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let JARVIS choose.",
+    title: (r) => r.parts[1] ? "Agent" : "Agents", nav: "agents", subFor: (r) => r.parts[1] ? "Its current work, model, results and controls" : null, sub: "AI peers from different companies. Pick one and deploy it, or let Quadrahelm choose.",
     mount(root, r) { return r.parts[1] ? agentDetail(root, r.parts[1]) : agentList(root, r); },
   };
   function agentList(root, r) {
@@ -913,7 +942,7 @@
         if (!t) {
           const proj = state.projects.find((x) => x.name === projectName);
           const gh = proj && proj.repository ? h("a", {class: "btn go", href: `https://github.com/${proj.repository}/issues/${number}`, target: "_blank", rel: "noopener", text: "Open #" + number + " on GitHub ↗"}) : null;
-          body.replaceChildren(stateBox(`Task #${number} is closed or older than the recent window JARVIS reads, so its details aren't loaded here.`, "", h("div", {class: "btn-row"}, gh, h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))));
+          body.replaceChildren(stateBox(`Task #${number} is closed or older than the recent window Quadrahelm reads, so its details aren't loaded here.`, "", h("div", {class: "btn-row"}, gh, h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))));
           return;
         }
         const acts = h("div", {class: "btn-row"},
@@ -969,7 +998,7 @@
       const f = PR_FILTERS[r.q.get("f")] ? r.q.get("f") : "open";
       let q = (r.q.get("q") || "").toLowerCase();
       const head = h("div", {class: "toolbar"}), count = h("div", {class: "count-line"}), tbody = h("tbody");
-      root.append(h("p", {class: "lede", text: "Pull requests JARVIS links to a task (up to two per task). Review and merging happen on GitHub; merges to main stay with you."}), head,
+      root.append(h("p", {class: "lede", text: "Pull requests Quadrahelm links to a task (up to two per task). Review and merging happen on GitHub; merges to main stay with you."}), head,
         h("div", {class: "toolbar"}, searchBox("Search by number, title or branch…", q, (v) => { q = v; draw(); })), count,
         h("div", {class: "glass table-wrap"}, h("table", {class: "data responsive"}, h("thead", {}, h("tr", {}, ["Pull request", "State", "Task", "Branch", "GitHub"].map((x) => h("th", {text: x})))), tbody)));
       function draw() {
@@ -981,7 +1010,7 @@
         tbody.replaceChildren(...list.map((p) => {
           const task = state.tasks.find((t) => t.project === p.project && t.prs.some((x) => x.number === p.number));
           const tr = h("tr", {},
-            h("td", {class: "title-cell"}, h("b", {text: `#${p.number} ${p.title}`}), h("div", {class: "muted", text: p.project})),
+            h("td", {class: "title-cell"}, h("b", {}, p.url ? h("a", {class: "gh", href: p.url, target: "_blank", rel: "noopener noreferrer", title: "Open on GitHub", text: `#${p.number} ${p.title}`}) : `#${p.number} ${p.title}`), h("div", {class: "muted", text: p.project})),
             h("td", {"data-label": "State"}, badge(p.state + (p.draft ? " · draft" : ""), p.state === "merged" ? "good" : p.state === "open" ? "live" : "")),
             h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : "—"),
             h("td", {"data-label": "Branch", class: "mono", text: p.branch || "unknown"}),
@@ -1018,7 +1047,7 @@
         const counts = Object.fromEntries(Object.entries(RUN_FILTERS).map(([k, [, fn]]) => [k, all.filter(fn).length]));
         head.replaceChildren(filterChips("runs", RUN_FILTERS, f, counts, {w}));
         const list = all.filter(RUN_FILTERS[f][1]).filter((x) => !q || `${x.name} ${x.workflow} #${x.issue || ""} ${x.project}`.toLowerCase().includes(q));
-        count.textContent = `${plural(list.length, "job")} · ${RUN_FILTERS[f][0].toLowerCase()}${w === "24h" ? " · last 24 hours" : ""}. JARVIS reads jobs from the 20 latest workflow runs that are active or finished in the last 3 hours; older runs are on GitHub.`;
+        count.textContent = `${plural(list.length, "job")} · ${RUN_FILTERS[f][0].toLowerCase()}${w === "24h" ? " · last 24 hours" : ""}. Quadrahelm reads jobs from the 20 latest workflow runs that are active or finished in the last 3 hours; older runs are on GitHub.`;
         tbody.replaceChildren(...list.map((x) => {
           const task = x.issue ? state.tasks.find((t) => t.project === x.project && t.number === x.issue) : null;
           const result = x.conclusion || x.status || "unknown";
@@ -1026,7 +1055,7 @@
           return h("tr", {},
             h("td", {class: "title-cell"}, h("b", {text: x.name}), h("div", {class: "muted", text: `${x.workflow} · ${x.project}${x.event ? " · " + x.event : ""}`})),
             h("td", {"data-label": "Result"}, badge(result, result === "success" ? "good" : result === "failure" ? "bad" : ACTIVE_RUN.includes(result) ? "live" : "")),
-            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : x.issue ? `#${x.issue}` : "queue housekeeping"),
+            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : x.issue ? ghA(`#${x.issue}`, repoOf(x.project), x.issue) : "queue housekeeping"),
             h("td", {"data-label": "Started", text: x.started ? stamp(x.started) : "unknown"}),
             h("td", {"data-label": "Duration", text: dur}),
             h("td", {"data-label": "Log"}, ext("Open log", x.url)));
@@ -1052,7 +1081,7 @@
       function draw() {
         if (!needState(charts)) return;
         const L = state.learning;
-        if (!L) { charts.replaceChildren(stateBox("This host's JARVIS doesn't report learning data yet.")); effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet.")); return; }
+        if (!L) { charts.replaceChildren(stateBox("This host's Quadrahelm doesn't report learning data yet.")); effect.replaceChildren(stateBox("This host's Quadrahelm doesn't report this yet.")); return; }
         note.textContent = L.note;
         const E = L.lessons_effect;
         if (E) {
@@ -1061,7 +1090,7 @@
             h("small", {text: x.ended ? `${x.passed} of ${x.ended} first builds finished` + (x.pass_rate == null ? `; a rate needs 5` : "") : "no builds yet"}));
           effect.replaceChildren(h("div", {class: "card-grid"}, side("With lessons", E.with), side("Without lessons", E.without)),
             h("p", {class: "muted", text: "Each task's first build over the weeks shown: did the builder finish (tests passing) before review? Lessons are only those a person confirmed, chosen by how closely they match the task, so this shows a pattern, not proof that lessons caused it. Unknown until each side has 5 tasks."}));
-        } else effect.replaceChildren(stateBox("This host's JARVIS doesn't report this yet."));
+        } else effect.replaceChildren(stateBox("This host's Quadrahelm doesn't report this yet."));
         charts.replaceChildren(L.vendors.length ? h("div", {class: "learn-grid"}, L.vendors.map((v) => {
           const total = v.weeks.reduce((n, w) => n + w.ended, 0), passed = v.weeks.reduce((n, w) => n + w.passed, 0);
           const latest = [...v.weeks].reverse().find((w) => w.pass_rate !== null);
@@ -1245,7 +1274,7 @@
       const sync = h("button", {class: "btn", type: "button", hidden: true, text: "Refresh connections"});
       const repo = h("select", {id: "ms-repo", required: true}), text = h("textarea", {id: "ms-text", rows: "3", maxlength: "4000", required: true, placeholder: "Clear the eligible pull request backlog first, then continue with the next feature."});
       const plan = h("button", {type: "submit", class: "primary", text: "Plan mission"}), status = h("span", {class: "muted", role: "status"});
-      const note = h("p", {class: "lede", text: "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks."});
+      const note = h("p", {class: "lede", text: "Connect a repository, pick it, and describe the outcome. Quadrahelm reads the repository and plans bounded tasks."});
       const form = h("form", {class: "glass panel"}, h("header", {}, h("h2", {text: "New mission"})),
         h("label", {class: "ms-field"}, "Repository", repo), h("label", {class: "ms-field"}, "Mission", text), h("div", {class: "btn-row"}, plan, status));
       root.append(note, h("div", {class: "grid-2"}, panel("Connections", {}, app, h("div", {class: "btn-row", style: "margin-bottom:10px"}, install, sync), tenants), form), panel("Missions", {}, list), detail);
@@ -1260,7 +1289,7 @@
           : "The Ledger’s Lab GitHub App is not configured on this host (LEDGERSLAB_APP_ID and LEDGERSLAB_APP_PRIVATE_KEY), so no repository can be connected or read yet.";
         install.hidden = !(m.install_url && m.app === "configured"); if (m.install_url) install.href = m.install_url;
         sync.hidden = m.app !== "configured";
-        if (m.execution) note.textContent = "Connect a repository, pick it, and describe the outcome. JARVIS reads the repository and plans bounded tasks. " + m.execution;
+        if (m.execution) note.textContent = "Connect a repository, pick it, and describe the outcome. Quadrahelm reads the repository and plans bounded tasks. " + m.execution;
         const keep = repo.value; repo.replaceChildren();
         tenants.replaceChildren(...((m.tenants || []).length ? m.tenants.map((t) => {
           if (t.status === "active") t.repositories.forEach((x) => repo.append(h("option", {value: t.installation + "|" + x, text: x})));
@@ -1289,7 +1318,7 @@
         out.push(h("p", {class: "muted", text: "Spent so far: " + usd(d.spend_usd) + (d.estimate && d.estimate.max_usd ? " of up to $" + Number(d.estimate.max_usd).toFixed(2) : "")}));
         out.push(h("ul", {class: "ms-prog"}, (d.progress || []).map((p) => {
           const [label, tone] = STATUS[p.status] || [p.status, ""];
-          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
+          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {}, ghA("#" + p.issue, d.repository || (d.mission && d.mission.repository) || repoOf(d.project), p.issue), " "), p.title || ""),
               h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
               p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: "pull request #" + p.pr.number}) : null),
             p.now ? h("p", {class: "ms-now", text: p.now + (p.spend_usd ? " · $" + Number(p.spend_usd).toFixed(2) + " so far" : "")}) : null,
@@ -1381,41 +1410,263 @@
   };
 
   // ---- Projects (approved screens, 17 Dec 2026): every connected repository and how the agents work there
+  // ---- Connect GitHub and the connected Projects page (approved boards, 18 Dec 2026)
+  const KIND_LABEL = {build: "Build", fix_trunk: "Fix", improve: "Review", finish_check: "Finish", security_audit: "Audit"};
+  function updatedAgo(iso) {
+    const t = Date.parse(iso || "");
+    if (!t) return null;
+    const d = Math.floor((Date.now() - t) / 86400000);
+    if (d <= 0) return "updated today"; if (d === 1) return "updated yesterday";
+    if (d < 14) return `updated ${d} days ago`; if (d < 60) return `updated ${Math.floor(d / 7)} weeks ago`;
+    return `updated ${Math.floor(d / 30)} months ago`;
+  }
+  const tick = (cls) => h("span", {class: "cg-tick" + (cls ? " " + cls : ""), "aria-hidden": "true"});
+  function cgBox(checked, label) {
+    // A real checkbox, drawn as on the board: gradient with a tick when on.
+    const input = h("input", {type: "checkbox", class: "cg-input", checked: !!checked, "aria-label": label});
+    return [input, h("label", {class: "cg-check"}, input, h("span", {class: "cg-box", "aria-hidden": "true"}, tick()))];
+  }
+  const moneyCap = (v) => v == null ? "no cap known" : "≤ $" + Number(v).toFixed(2);
+
+  PAGES["connect-github"] = {
+    title: "Connect GitHub", nav: "projects", sub: "Pick the repositories the agents may work on",
+    mount(root) {
+      const say = h("p", {class: "muted", role: "status"});
+      const steps = h("div", {class: "cg-steps"}), lists = h("div", {class: "cg-lists"});
+      const can = ["Read the code of the repositories you pick, and nothing else", "Open branches and pull requests, and comment on them", "Run your tests in its own isolated workers"];
+      const cannot = ["Merge into your main branch: that is always you", "Change repository settings, secrets or other members’ access", "Pay, move money or see your card: no AI ever does"];
+      const perms = h("div", {class: "grid-2 cg-perms"},
+        panel("Quadrahelm can", {}, h("ul", {class: "cg-can"}, can.map((t) => h("li", {}, tick("good"), h("span", {text: t}))))),
+        panel("Quadrahelm can’t", {}, h("ul", {class: "cg-can"}, cannot.map((t) => h("li", {}, h("span", {class: "cg-x", "aria-hidden": "true", text: "✕"}), h("span", {text: t}))))));
+      const note = h("section", {class: "glass panel"}, h("p", {class: "muted cg-note", text: "Your repositories, runs and records are kept in your own workspace, separate from every other customer. Removing a repository here or uninstalling the app on GitHub stops the agents at once; nothing they made is deleted."}));
+      root.append(steps, say, lists, perms, note);
+      function step(n, title, sub, st, extra) {
+        return h("div", {class: "glass cg-step " + st, "aria-current": st === "now" ? "step" : null},
+          h("span", {class: "cg-num", "aria-hidden": "true"}, st === "done" ? tick("good") : n),
+          h("div", {}, h("b", {text: title}), h("br"), h("span", {class: "muted", text: sub}), extra || null));
+      }
+      let data = null;
+      function draw() {
+        const d = data || {}, insts = d.installations || [];
+        const configured = d.app === "configured";
+        const install = configured && d.install_url ? h("a", {class: "btn go cg-install", href: d.install_url, target: "_blank", rel: "noopener", text: "Install on GitHub ↗"}) : null;
+        steps.replaceChildren(
+          insts.length ? step("1", "Install the Quadrahelm app on GitHub", "Done on " + insts.map((i) => i.account).join(", ") + " · GitHub’s own page", "done")
+            : step("1", "Install the Quadrahelm app on GitHub", configured ? "On GitHub’s own page. Come back here afterwards." : "The Quadrahelm GitHub app isn’t set up on this host yet (LEDGERSLAB_APP_ID and LEDGERSLAB_APP_PRIVATE_KEY).", "now", install),
+          step("2", "Choose repositories", "Only these can be read or changed", insts.length ? "now" : "next"),
+          step("3", "Send your first agents", "From the Deploy map or a mission", "next"));
+        const rows = [];   // every repository row across installations, for the one Connect button
+        // First time here: the customer already chose these on GitHub, so all start ticked.
+        const fresh = !insts.some((i) => i.repositories.some((x) => x.connected));
+        const connectBtn = h("button", {type: "button", class: "primary", text: "Connect"}), msg = h("span", {class: "muted", role: "status"});
+        let busy = false;   // one Connect at a time: ticking a box mid-request doesn't re-enable it
+        const count = () => {
+          if (busy) return;
+          const on = rows.filter((x) => x.box.checked).length, off = rows.filter((x) => !x.box.checked && x.repo.connected).length;
+          connectBtn.textContent = `Connect ${plural(on, "repository", "repositories")}`;
+          connectBtn.disabled = !on && !off;
+          msg.textContent = off ? `${plural(off, "repository", "repositories")} will be disconnected, and ${off === 1 ? "its" : "their"} missions stopped.` : "You can change these any time in Projects.";
+        };
+        lists.replaceChildren(...insts.map((inst, k) => {
+          const items = inst.repositories.map((repo) => {
+            const [box, boxL] = cgBox(repo.connected || fresh, "Connect " + repo.repository);
+            // Empty means the repository's own rules decide; GitHub's default branch is shown as the hint.
+            const branch = h("input", {class: "mono", value: repo.base_branch || "", placeholder: repo.default_branch ? repo.default_branch + " (GitHub’s default)" : "from the repository’s rules", maxlength: "100", "aria-label": "Branch for pull requests, " + repo.repository});
+            const test = h("input", {class: "mono", value: repo.test_command || "", placeholder: "found from your CI", maxlength: "300", "aria-label": "Test command, " + repo.repository});
+            const desc = [repo.language, updatedAgo(repo.pushed_at)].filter(Boolean).join(" · ") || (inst.details === "ok" ? (repo.private ? "Private" : "") : "Details unavailable from GitHub just now");
+            const row = h("div", {class: "cg-row" + (repo.connected || fresh ? "" : " off")}, boxL,
+              h("div", {class: "cg-name"}, h("b", {text: repo.repository}), h("span", {class: "muted", text: desc + (repo.paused ? " · paused" : "")})),
+              h("label", {class: "cg-field"}, h("span", {text: "Branch for pull requests"}), branch),
+              h("label", {class: "cg-field"}, h("span", {text: "Test command (optional)"}), test));
+            box.addEventListener("change", () => { row.classList.toggle("off", !box.checked); count(); });
+            rows.push({inst, repo, box, branch, test});
+            return row;
+          });
+          const last = k === insts.length - 1;
+          const manage = inst.manage_url ? h("a", {class: "btn", href: inst.manage_url, target: "_blank", rel: "noopener", text: "Add or remove repositories on GitHub ↗"}) : null;
+          return h("section", {class: "glass panel cg-list"},
+            h("header", {}, h("h2", {text: "Repositories on " + inst.account}), h("span", {class: "muted cg-right", text: plural(inst.repositories.length, "repository", "repositories") + " shared with Quadrahelm on GitHub"})),
+            items.length ? items : h("p", {class: "muted", text: "No repository is shared with Quadrahelm on this account yet. Add one on GitHub."}),
+            h("div", {class: "btn-row cg-actions"}, last ? connectBtn : null, manage, h("span", {class: "cg-grow"}), last ? msg : null));
+        }));
+        count();
+        connectBtn.addEventListener("click", async () => {
+          const repositories = rows.filter((x) => x.box.checked || x.repo.connected).map((x) => ({
+            installation: x.inst.installation, repository: x.repo.repository, connect: x.box.checked,
+            base_branch: x.branch.value.trim() || null, test_command: x.test.value.trim() || null}));
+          if (busy) return;
+          busy = true; connectBtn.disabled = true; msg.textContent = "Connecting…";
+          try {
+            const res = await api("/api/jarvis/projects/connect", {repositories});
+            if ((res.failed || []).length) {
+              busy = false; count();
+              msg.textContent = "Saved, but " + res.failed.map((f) => f.repository + ": " + f.error).join(" ");
+              return;
+            }
+            go(link("projects"));
+          } catch (err) { busy = false; count(); msg.textContent = "Not connected: " + err.message; }
+        });
+        if (d.inactive) say.textContent = `${plural(d.inactive, "other installation")} on GitHub ${d.inactive === 1 ? "is" : "are"} suspended or disconnected, so ${d.inactive === 1 ? "its" : "their"} repositories aren’t shown.`;
+      }
+      async function load(sync) {
+        say.textContent = "Reading your repositories from GitHub…";
+        try {
+          if (sync) { try { await api("/api/jarvis/missions/sync", {}); } catch (_) { /* the read below says what's wrong */ } }
+          data = await api("/api/jarvis/github/repositories", undefined, {soft: true});
+          say.textContent = "";
+          if (data.app === "configured" && !(data.installations || []).length) say.textContent = "No GitHub account has installed the Quadrahelm app yet.";
+        } catch (err) {
+          data = {};
+          say.textContent = err.status === 401 ? "Sign in as the administrator to connect repositories." : "Couldn’t read GitHub: " + err.message;
+        }
+        draw();
+      }
+      load(true);
+      return {update: () => {}};
+    },
+  };
+
   PAGES.projects = {
-    title: "Projects", sub: "Repositories the agents may work on, and their missions. Only you add one; each stays isolated.",
+    title: "Projects", sub: "Your connected repositories and their missions",
     mount(root, r) {
-      // As drawn: the repositories on the left, the chosen one on the right
-      // (its missions and every setting it had before).
-      const rows = h("div", {class: "glass pj-rows"}), detail = h("div", {class: "pj-detail"}), say = h("p", {class: "muted", role: "status"});
+      // As drawn (Connected board): a banner, the connected repositories, and
+      // what Quadrahelm suggests starting with. Each repository's full settings
+      // open under the table.
+      const banner = h("section", {class: "glass panel cg-banner"}), say = h("p", {class: "muted", role: "status"});
+      const table = h("div", {class: "cg-table", role: "table", "aria-label": "Connected repositories"});
+      const others = h("p", {class: "muted cg-others"}), sugg = h("section", {class: "glass panel cg-sugg", hidden: true});
+      const detail = h("div", {class: "pj-detail"});
       const tour = h("button", {type: "button", class: "btn", text: "Replay the tour"});
       tour.addEventListener("click", () => showTour(true));
-      let chosen = r && r.q.get("repo");
-      root.append(h("div", {class: "btn-row", style: "margin-bottom:12px"}, h("a", {class: "btn", href: "#/missions", text: "+ Connect a repository"}), tour), say,
-        h("div", {class: "pj-split"}, rows, detail),
+      let chosen = r && r.q.get("repo"), open = !!(r && r.q.get("settings") === "1"), reading = null, suggested = null;
+      root.append(banner, say, h("section", {class: "glass panel cg-repos"}, h("header", {}, h("h2", {text: "Repositories"})), table, others), sugg, detail,
+        h("div", {class: "btn-row"}, tour),
         h("p", {class: "muted", text: "Fixed, not settings: production merges are always a person’s; the branch must be protected with required checks; no AI ever makes a payment. AI runs on Ledger’s Lab’s own account for now."}));
+      let ps = [];
+      const stateOf = (p) => {
+        const s = p.settings || {};
+        if (reading === p.repository) return ["Reading the code", "v"];
+        if (p.connection !== "active") return ["Disconnected", "warn"];
+        if (s.paused) return ["Paused", "warn"];
+        if (p.active) return ["Running", "good"];
+        if (!s.weekly_usd) return ["Needs a budget", "warn"];
+        return ["Ready", "good"];
+      };
+      function remember() { history.replaceState(null, "", link("projects", {repo: chosen, settings: open ? "1" : null})); }
+      function drawTable() {
+        const on = ps.filter((p) => (p.settings || {}).enabled);
+        const names = on.map((p) => p.repository);
+        const shown = names.length > 3 ? [...names.slice(0, 3), plural(names.length - 3, "more")] : names;
+        const list = shown.length <= 1 ? shown.join("") : shown.slice(0, -1).join(", ") + " and " + shown[shown.length - 1];
+        banner.replaceChildren(...(on.length
+          ? [tick("good big"), h("div", {class: "cg-grow"}, h("b", {text: plural(on.length, "repository", "repositories") + " connected"}), h("br"), h("span", {class: "muted", text: `The agents may work on ${list}, and nothing else. Each one’s state is below.`})), h("a", {class: "btn", href: link("connect-github"), text: "Connect more"})]
+          : [h("div", {class: "cg-grow"}, h("b", {text: "No repository connected yet"}), h("br"), h("span", {class: "muted", text: "Choose the repositories the agents may work on. They can’t see any others."})), h("a", {class: "primary", href: link("connect-github"), text: "Connect GitHub"})]));
+        const head = h("div", {class: "cg-tr cg-th", role: "row"}, ["Repository", "State", "Tasks", "AI work", ""].map((t) => h("span", {role: "columnheader", text: t})));
+        table.hidden = !on.length;
+        table.replaceChildren(...(on.length ? [head] : []), ...on.map((p) => {
+          const [label, tone] = stateOf(p), s = p.settings || {};
+          const pick = h("button", {type: "button", class: "cg-repo", "aria-pressed": String(p.repository === chosen)}, h("b", {text: p.repository}), h("span", {class: "muted", text: "pull requests to " + (s.base_branch || "the default branch")}));
+          pick.addEventListener("click", () => { chosen = p.repository; remember(); drawTable(); drawDetail(); suggest(); });
+          const set = h("button", {type: "button", class: "cg-link", "aria-expanded": String(open && p.repository === chosen), text: "Settings"});
+          set.addEventListener("click", () => { open = !(open && chosen === p.repository); chosen = p.repository; remember(); drawTable(); drawDetail(); suggest(); });
+          return h("div", {class: "cg-tr" + (p.repository === chosen ? " on" : ""), role: "row"},
+            h("span", {role: "cell"}, pick),
+            h("span", {role: "cell", class: "cg-state"}, h("span", {class: "pill " + tone, text: label}), p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null),
+            h("span", {role: "cell", class: "mono", "aria-label": plural(p.tasks || 0, "task") + " running", text: String(p.tasks || 0)}),
+            h("span", {role: "cell", class: "mono muted", title: "AI work this week", text: p.spent_week_usd == null ? "—" : "$" + Number(p.spent_week_usd).toFixed(2)}),
+            h("span", {role: "cell"}, set));
+        }));
+        const rest = ps.length - on.length;
+        others.replaceChildren(...(!on.length ? ["Nothing connected. Connect GitHub to pick repositories."] : []),
+          ...(rest ? [`${plural(rest, "repository", "repositories")} shared on GitHub but not connected. `, h("a", {href: link("connect-github"), text: "Connect " + (rest === 1 ? "it" : "them")})] : []));
+        others.hidden = !rest && !!on.length;
+      }
+      function drawDetail() {
+        const pick = ps.find((p) => p.repository === chosen);
+        detail.replaceChildren(...(pick && open ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
+      }
+      async function suggest() {
+        const p = ps.find((x) => x.repository === chosen && (x.settings || {}).enabled);
+        if (!p) { sugg.hidden = true; return; }
+        if (suggested && suggested.repository === p.repository && suggested.installation === p.installation) { drawSugg(p); return; }
+        sugg.hidden = false; reading = p.repository; drawTable();
+        sugg.replaceChildren(h("header", {}, h("h2", {text: "Quadrahelm suggests starting with"})), h("p", {class: "muted", role: "status", text: "Reading " + p.repository + "…"}));
+        const want = p.repository;
+        let d;
+        try { d = await api("/api/jarvis/projects/suggestions?installation=" + encodeURIComponent(p.installation) + "&repository=" + encodeURIComponent(p.repository), undefined, {soft: true}); }
+        catch (err) { d = {error: err.message, repository: p.repository, installation: p.installation}; }
+        if (chosen !== want) return;   // the operator picked another repository meanwhile
+        reading = null; drawTable();
+        suggested = d.error ? null : d;   // a failed read is shown, never kept: Retry reads again
+        drawSugg(p, d);
+      }
+      function drawSugg(p, failed) {
+        const d = failed || suggested || {};
+        sugg.hidden = false;
+        const ready = h("span", {class: "pill " + (d.error ? "warn" : "good"), text: d.error ? "Couldn’t read" : "Ready"});
+        const headr = h("header", {}, h("h2", {text: "Quadrahelm suggests starting with"}), h("span", {class: "cg-grow"}), ready);
+        if (d.error) {
+          const retry = h("button", {type: "button", class: "btn", text: "Try again"});
+          retry.addEventListener("click", () => suggest());
+          sugg.replaceChildren(headr, h("p", {class: "muted", text: "Couldn’t read " + p.repository + ": " + d.error}), h("div", {class: "btn-row cg-actions"}, retry));
+          return;
+        }
+        const tasks = d.tasks || [];
+        const lede = h("p", {class: "muted", text: `Read from ${d.repository} ${ago(d.read_at)}. Nothing starts until you press Start.`});
+        const picks = tasks.map((t, i) => {
+          const title = t.title || (t.ref ? (t.kind === "improve" || t.kind === "finish_check" ? "Pull request #" : "Issue #") + t.ref : "Security review");
+          const [box, boxL] = cgBox(i < 2, "Include " + title);
+          return {t, box, row: h("div", {class: "cg-sug"}, boxL,
+            h("div", {class: "cg-grow"}, h("b", {text: title}), h("br"), h("span", {class: "muted"}, t.ref ? [ghA("#" + t.ref, d.repository, t.ref), " · "] : "", t.reason)),
+            h("span", {class: "pill v", text: KIND_LABEL[t.kind] || t.kind}), h("span", {class: "mono muted", text: moneyCap(t.max_usd)}))};
+        });
+        const start = h("button", {type: "button", class: "primary", text: "⚡ Start"}), out = h("span", {class: "muted", role: "status"});
+        const mine = h("a", {class: "btn", href: "#/missions", text: "Describe my own mission"});
+        const blocked = d.start_blocked || (!d.writes_allowed ? "This repository isn’t ready for agents to write to it: " + ((d.governance_gaps || []).join("; ") || "see the plan on Missions") + "."
+          : (d.clarifications || []).length ? "Answer first: " + d.clarifications.join("; ") : !d.runner ? "The mission runner isn’t switched on for this host yet, so nothing can start." : null);
+        let busy = false;   // one Start at a time
+        const sum = () => {
+          if (busy) return;
+          const on = picks.filter((x) => x.box.checked), cap = on.reduce((n, x) => n + (x.t.max_usd || 0), 0);
+          const unknown = on.some((x) => x.t.max_usd == null) ? " plus tasks with no known cap" : "";
+          start.textContent = "⚡ Start " + plural(on.length, "task");
+          start.disabled = !on.length || !!blocked;
+          const budget = Number(d.weekly_usd);
+          out.textContent = blocked || (cap > budget ? `Up to $${cap.toFixed(2)}${unknown}, more than your $${budget.toFixed(0)} this week: work stops at the budget`
+            : `Up to $${cap.toFixed(2)}${unknown} of your $${budget.toFixed(0)} this week`);
+        };
+        picks.forEach((x) => x.box.addEventListener("change", sum));
+        start.addEventListener("click", async () => {
+          const chosenTasks = picks.filter((x) => x.box.checked).map((x) => ({kind: x.t.kind, ref: x.t.ref}));
+          if (busy) return;
+          busy = true; start.disabled = true; out.textContent = "Starting…";
+          try {
+            const res = await api("/api/jarvis/projects/start-suggested", {installation: d.installation, repository: d.repository, tasks: chosenTasks});
+            suggested = null; await load();
+            say.textContent = res.execution || "Started.";
+          } catch (err) { busy = false; sum(); out.textContent = "Not started: " + err.message; }
+        });
+        // A missing budget is the usual first blocker: one press opens the settings at it.
+        const fix = d.start_blocked && !d.weekly_usd ? h("button", {type: "button", class: "btn", text: "Set the weekly budget"}) : null;
+        if (fix) fix.addEventListener("click", () => {
+          open = true; remember(); drawTable(); drawDetail();
+          const input = detail.querySelector("input[type=number]");
+          if (input) { input.scrollIntoView({behavior: reduced() ? "auto" : "smooth", block: "center"}); input.focus({preventScroll: true}); }
+        });
+        sugg.replaceChildren(headr, lede,
+          ...(tasks.length ? picks.map((x) => x.row) : [h("p", {class: "cg-sug muted", text: "Nothing to suggest yet: no open issue or pull request here is marked ready for the agents. Describe your own mission instead."})]),
+          h("div", {class: "btn-row cg-actions"}, tasks.length ? start : null, mine, fix, h("span", {class: "cg-grow"}), out));
+        if (tasks.length) sum();
+      }
       async function load() {
         let d;
         try { d = await api("/api/jarvis/projects", undefined, {soft: true}); }
         catch (err) { say.textContent = err.status === 401 ? "Sign in as the administrator to see projects." : err.message; return; }
-        const ps = d.projects || [];
-        say.textContent = ps.length ? "" : "No connected repository yet. Connect one from Missions.";
-        if (!ps.some((p) => p.repository === chosen)) chosen = ps.length ? ps[0].repository : null;
-        rows.hidden = !ps.length;
-        rows.replaceChildren(...ps.map((p) => {
-          const st = p.start_blocked ? ["Not ready", "warn"] : p.active ? ["Running", "good"] : (p.settings || {}).enabled ? ["Ready", ""] : ["Off", ""];
-          const b = (p.settings || {}).weekly_usd, spent = p.spent_week_usd;
-          const row = h("button", {type: "button", class: "pj-row" + (p.repository === chosen ? " on" : ""), "aria-pressed": String(p.repository === chosen)},
-            h("span", {class: "pj-name"}, h("b", {text: p.repository.split("/").pop()}), h("small", {class: "mono", text: p.repository})),
-            h("span", {class: "mono muted", title: "Branch", "aria-label": "Branch " + ((p.settings || {}).base_branch || "default"), text: (p.settings || {}).base_branch || "default"}),
-            h("span", {class: "pill " + st[1], text: st[0]}),
-            h("span", {class: "mono", title: "Missions running", "aria-label": plural(p.active || 0, "mission") + " running", text: String(p.active || 0)}),
-            h("span", {class: "mono muted", title: "Spent this week / weekly budget", "aria-label": `Spent ${spent == null ? "unknown" : "$" + Math.round(spent)} of ${b == null ? "no budget set" : "$" + b} this week`, text: `${spent == null ? "—" : "$" + Math.round(spent)} / ${b == null ? "not set" : "$" + b}`}),
-            h("span", {class: "muted", "aria-hidden": "true", text: "›"}));
-          row.addEventListener("click", () => { chosen = p.repository; history.replaceState(null, "", link("projects", {repo: chosen})); load(); });
-          return row;
-        }));
-        const pick = ps.find((p) => p.repository === chosen);
-        detail.replaceChildren(...(pick ? [card(pick), h("a", {class: "btn primary pj-mission", href: "#/missions", text: "⚡ New mission for " + pick.repository.split("/").pop()})] : []));
+        ps = d.projects || [];
+        say.textContent = "";
+        const on = ps.filter((p) => (p.settings || {}).enabled);
+        if (!ps.some((p) => p.repository === chosen)) chosen = on.length ? on[0].repository : null;
+        drawTable(); drawDetail(); suggest();
       }
       function card(p) {
         const s = p.settings || {}, msg = h("span", {class: "muted", role: "status"});
@@ -1428,7 +1679,7 @@
         save.addEventListener("click", async () => {
           save.disabled = true; msg.textContent = "Saving…";
           const settings = {base_branch: branch.value.trim() || null, test_command: testCmd.value.trim() || null, weekly_usd: budget.value === "" ? null : Number(budget.value), enabled: on.checked, paused: pause.checked, propose_tasks: prop.checked};
-          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); msg.textContent = "Saved."; await load(); }
+          try { await api("/api/jarvis/projects/settings", {installation: p.installation, repository: p.repository, settings}); suggested = null; await load(); say.textContent = "Saved " + p.repository + "."; }
           catch (err) { msg.textContent = "Not saved: " + err.message; }
           finally { save.disabled = false; }
         });
@@ -1436,11 +1687,11 @@
         const needs = p.needs_you ? h("span", {class: "pill warn", text: p.needs_you + " need" + (p.needs_you === 1 ? "s" : "") + " you"}) : null;
         const act = async (path, label, btn) => {
           btn.disabled = true; msg.textContent = label + "…";
-          try { const r = await api(path, {installation: p.installation, repository: p.repository}); msg.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed. ${plural(r.missions_stopped || 0, "mission")} stopped.`; await load(); }
+          try { const res = await api(path, {installation: p.installation, repository: p.repository}); suggested = null; await load(); say.textContent = path.endsWith("suggest") ? "Suggested tasks are a plan on Missions: check it, then press Go." : `Removed ${p.repository}. ${plural(res.missions_stopped || 0, "mission")} stopped.`; }
           catch (err) { msg.textContent = err.message; btn.disabled = false; }
         };
-        const suggest = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
-        suggest.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggest));
+        const suggestBtn = h("button", {type: "button", class: "btn", text: "Suggest tasks"});
+        suggestBtn.addEventListener("click", () => act("/api/jarvis/projects/suggest", "Planning", suggestBtn));
         const remove = h("button", {type: "button", class: "btn danger", text: "Remove from agents"});
         let armed = false;   // two presses, no browser dialog
         remove.addEventListener("click", () => {
@@ -1453,7 +1704,7 @@
           h("div", {class: "grid-2"}, h("label", {class: "ms-field"}, "Branch agents open pull requests against", branch), h("label", {class: "ms-field"}, "Weekly budget, USD", budget)),
           h("label", {class: "ms-field"}, "Test command", testCmd),
           h("div", {class: "btn-row"}, onL, pauseL, propL),
-          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggest : null, remove, msg),
+          h("div", {class: "btn-row"}, save, s.propose_tasks ? suggestBtn : null, remove, msg),
           h("p", {class: "muted"}, "Removing switches the project off and stops its missions. To take away GitHub access, ", h("a", {href: "https://github.com/settings/installations", target: "_blank", rel: "noopener", text: "uninstall the App on GitHub"}), "."));
       }
       load();
@@ -1463,9 +1714,9 @@
 
   // ---- First-visit tour (approved screens, 17 Dec 2026)
   const TOUR = [
-    ["Connect your first repository", "Open Missions and press Connect a repository. Choose which repositories the agents may work on; they can’t see any others."],
+    ["Connect your first repository", "Open Projects and press Connect GitHub. Choose which repositories the agents may work on; they can’t see any others."],
     ["Set up the project", "On Projects, switch it on and set its weekly budget and branch. Work stops cleanly at the budget."],
-    ["Give a mission", "On Missions, describe the outcome. JARVIS reads the repository and plans tasks with a cost cap for each. Choose the tasks, then press Go."],
+    ["Give a mission", "On Missions, describe the outcome. Quadrahelm reads the repository and plans tasks with a cost cap for each. Choose the tasks, then press Go."],
     ["Watch it, stop it", "Each task is built, reviewed by a different AI, red-teamed and tested. Stop mission halts one mission; Emergency stop, at the top, halts every agent."],
     ["You merge", "Finished work arrives as a pull request. Nothing reaches production until you merge it. No AI ever makes a payment."],
   ];
@@ -1477,7 +1728,7 @@
     const box = h("div", {class: "tour", role: "dialog", "aria-modal": "true", "aria-label": "Welcome tour"},
       h("div", {class: "tour-card glass"}, step, title, body, h("div", {class: "btn-row"}, next, skip)));
     const done = () => { try { localStorage.setItem("jarvis.tour.done", "1"); } catch (e) { /* storage off: fine */ } box.remove(); };
-    const draw = () => { step.textContent = `Welcome to JARVIS · step ${i + 1} of ${TOUR.length}`; title.textContent = TOUR[i][0]; body.textContent = TOUR[i][1]; next.textContent = i === TOUR.length - 1 ? "Finish" : "Next"; next.focus(); };
+    const draw = () => { step.textContent = `Welcome to Quadrahelm · step ${i + 1} of ${TOUR.length}`; title.textContent = TOUR[i][0]; body.textContent = TOUR[i][1]; next.textContent = i === TOUR.length - 1 ? "Finish" : "Next"; next.focus(); };
     next.addEventListener("click", () => { if (++i >= TOUR.length) done(); else draw(); });
     skip.addEventListener("click", done);
     box.addEventListener("keydown", (e) => { if (e.key === "Escape") done(); });
@@ -1587,7 +1838,7 @@
     if (view !== "dependencies") {
       for (const a of agents()) {
         nodes.push({id: a.id, kind: "agent", label: a.label, sub: a.current ? (FN[a.current.function] || "") + " #" + a.current.number : a.availability,
-                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(),
+                    initial: (a.vendor || a.peer || "A").replace("peer-", "")[0].toUpperCase(), logo: LOGO[vendorOf(a)] || null,
                     title: `${a.label}\n${a.models.join(", ") || a.configured_model || "model not reported"}\nClick to open`, classes: a.availability, aria: `Agent ${a.label}, ${a.availability}`});
       }
     }
@@ -1665,7 +1916,8 @@
           agentsAt.set(e.agent, {working: e.kind === "stage.started" ? id : null});
         }
         const nodes = [], edges = [];
-        for (const [id, a] of agentsAt) nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(), classes: a.working ? "working" : "idle"});
+        for (const [id, a] of agentsAt) nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(),
+          logo: LOGO[vendorOf({peer: peerOf(id)})] || null, classes: a.working ? "working" : "idle"});
         for (const x of tasksAt.values()) {
           const live = state && state.tasks.find((y) => y.id === x.id);
           nodes.push({id: x.id, kind: "task", project: x.project, label: "#" + x.number, sub: live ? live.title.slice(0, 26) : "", check: x.state === "verified",
@@ -1781,7 +2033,7 @@
 
   // ---- Settings
   PAGES.settings = {
-    title: "Settings", sub: "Your preferences and where JARVIS gets its data",
+    title: "Settings", sub: "Your preferences and where Quadrahelm gets its data",
     mount(root) {
       // As drawn: Voice and Appearance on the left, Data sources on the
       // right; capabilities and the session controls kept below them.
@@ -1792,10 +2044,10 @@
       const saved = h("p", {class: "muted", role: "status"});
       const pref = (key, label, help, onChange) => h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!prefs[key], on: {change: (e) => { prefs[key] = e.target.checked; savePrefs(); saved.textContent = `Saved: ${label} ${e.target.checked ? "on" : "off"}.`; if (onChange) onChange(e); }}}),
         h("span", {}, h("b", {text: label}), h("br"), h("span", {class: "muted", text: help})));
-      prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: JARVIS only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
-        pref("dailyBrief", "Daily briefing", "The first time you open JARVIS each day it gives you the briefing."),
+      prefsBox.append(pref("speakAll", "Read every reply aloud", "Off: Quadrahelm only speaks when you talk to it with the microphone. On: it also reads replies to typed questions and button clicks, which uses ElevenLabs credits each time."),
+        pref("dailyBrief", "Daily briefing", "The first time you open Quadrahelm each day it gives you the briefing."),
         h("label", {class: "pref"}, h("input", {type: "checkbox", class: "switch", checked: !!wake, on: {change: (e) => setWake(e.target)}}),
-          h("span", {}, h("b", {text: "Wake word “Jarvis”"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Jarvis” using your browser’s speech recognition. Pauses while you’re talking to JARVIS. Off unless you switch it on; it asks first."}))), saved);
+          h("span", {}, h("b", {text: "Wake word “Quadrahelm”"}), h("br"), h("span", {class: "muted", text: "Listens in this tab for “Quadrahelm” using your browser’s speech recognition. Pauses while you’re talking to Quadrahelm. Off unless you switch it on; it asks first."}))), saved);
       looks.append(h("div", {class: "btn-row", role: "group", "aria-label": "Appearance"}, [["dark", "Dark"], ["light", "Light"], ["system", "Match my system"]].map(([k, l]) =>
             h("button", {type: "button", class: "chip" + ((prefs.theme || "system") === k ? " on" : ""), "aria-pressed": (prefs.theme || "system") === k ? "true" : "false", text: l,
               on: {click: () => { prefs.theme = k; savePrefs(); applyTheme(); saved.textContent = `Saved: appearance ${l.toLowerCase()}.`; mount(); }}}))),
@@ -1832,11 +2084,11 @@
 
   // ---- Command workspace
   PAGES.command = {
-    title: "Conversation", nav: "needs-you", sub: "Talk to JARVIS: questions, instructions and navigation",
+    title: "Conversation", nav: "needs-you", sub: "Talk to Quadrahelm: questions, instructions and navigation",
     mount(root) {
       const log = h("div", {class: "convo full", id: "convo-full", "aria-live": "polite"});
       // As drawn: this page has its own box to type in (the panel's mic stays in the panel).
-      const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask JARVIS, or tell it what to do", "aria-label": "Message JARVIS"});
+      const input = h("textarea", {rows: "2", class: "page-ask", placeholder: "Ask Quadrahelm, or tell it what to do", "aria-label": "Message Quadrahelm"});
       const send = () => { const t = input.value.trim(); if (t) { input.value = ""; ask(t, {inPage: true}); } };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); input.style.height = "auto"; } });
       // Same composer as the panel: box on top, a row below with the hint and a round Send arrow.
@@ -1963,8 +2215,9 @@
     for (const m of text.matchAll(/#(\d{1,7})\b/g)) {
       const n = Number(m[1]);
       const t = state && state.tasks.find((x) => x.number === n && (!project || x.project === project));
-      if (!t) continue;
-      out.push(text.slice(last, m.index), h("a", {href: taskHref(t), text: m[0]}));
+      const gh = t ? null : ghUrl(repoOf(project), n);
+      if (!t && !gh) continue;
+      out.push(text.slice(last, m.index), t ? h("a", {href: taskHref(t), text: m[0]}) : h("a", {class: "gh", href: gh, target: "_blank", rel: "noopener noreferrer", text: m[0]}));
       last = m.index + m[0].length;
     }
     out.push(text.slice(last));
@@ -1999,7 +2252,7 @@
     if (!proposal) return;
     let reason = "";
     if (proposal.kind === "master_stop") {
-      reason = window.prompt("Reason for the emergency stop (recorded in the audit log):", "Emergency stop via JARVIS") || "";
+      reason = window.prompt("Reason for the emergency stop (recorded in the audit log):", "Emergency stop via Quadrahelm") || "";
       if (!reason.trim()) { say("jarvis", "Cancelled: a reason is required for the kill switch."); return; }
     }
     pending = null;
@@ -2059,7 +2312,7 @@
   function renderAttachment() {
     const chip = $("attach-chip"); if (!chip) return;
     chip.hidden = !attached; chip.textContent = attached ? "📄 " + attached.name + "  ✕" : "";
-    chip.title = attached ? "Attached for JARVIS to read. Click to remove." : "";
+    chip.title = attached ? "Attached for Quadrahelm to read. Click to remove." : "";
   }
   async function attachFile(file) {
     if (!file) return;
@@ -2083,8 +2336,8 @@
   let voiceTurn = false;  // was the latest request spoken (microphone or wake word)?
   async function ask(text, opts = {}) {
     text = (text || "").trim();
-    // Talking to JARVIS keeps its panel open on every page until you close
-    // it, so a reply or a confirmation never disappears when JARVIS opens a page.
+    // Talking to Quadrahelm keeps its panel open on every page until you close
+    // it, so a reply or a confirmation never disappears when Quadrahelm opens a page.
     if (text && !opts.inPage && window.innerWidth > 760) { document.body.classList.add("panel-shown"); document.body.classList.remove("panel-closed"); }
     voiceTurn = !!opts.voice;
     if (!text && attached) text = "Summarise this file.";
@@ -2116,10 +2369,10 @@
   $("estop").addEventListener("click", () => ask("emergency stop"));
 
   // ------------------------------------------------------------------ voice
-  // One controller owns the microphone, the wake word and JARVIS's voice, so
+  // One controller owns the microphone, the wake word and Quadrahelm's voice, so
   // they never fight: tapping the orb or the mic asks one question; the
   // Hands-free switch keeps listening after each answer; pressing the mic
-  // while JARVIS talks interrupts it and listens at once; JARVIS's own voice
+  // while Quadrahelm talks interrupts it and listens at once; Quadrahelm's own voice
   // never reaches the microphone (echo cancellation, and the reply's audio is
   // never routed into the mic analyser); a turn ends when you stop talking,
   // measured against the room's own noise level.
@@ -2138,7 +2391,7 @@
     if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
   }
   // Resolves when the reply has finished playing (or at once when muted).
-  // Speech costs ElevenLabs credits, so JARVIS speaks only to answer a
+  // Speech costs ElevenLabs credits, so Quadrahelm speaks only to answer a
   // spoken request, unless "Read every reply aloud" is switched on.
   async function speak(text, voice = false) {
     if (!text || !(voice || prefs.speakAll)) return;
@@ -2300,7 +2553,7 @@
     if (conversation) { say("jarvis", "Hands-free on. After each answer I'll listen again. Say “stop” or switch it off to end."); if (!listening()) listenNow(); }
     else { if (listening()) stopListening(); say("jarvis", "Hands-free off."); }
   });
-  // One tap, one question. Pressing while JARVIS talks interrupts and listens.
+  // One tap, one question. Pressing while Quadrahelm talks interrupts and listens.
   function askByVoice() {
     try { ensureAudio(); } catch (_) { /* no Web Audio: level meter off */ }
     if (listening()) { stopListening(); return; }
@@ -2319,14 +2572,14 @@
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (box.checked) {
       if (!SR) { box.checked = false; say("jarvis", "Wake word needs browser speech recognition, which this browser lacks."); return; }
-      if (!window.confirm("Allow JARVIS to listen continuously for the word “Jarvis” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; say("jarvis", "Wake word left off."); return; }
+      if (!window.confirm("Allow Quadrahelm to listen continuously for the word “Quadrahelm” in this tab? Audio is handled by your browser's speech service. Untick to stop.")) { box.checked = false; say("jarvis", "Wake word left off."); return; }
       wake = new SR(); wake.lang = "en-GB"; wake.continuous = true; wake.interimResults = false;
       wake.onresult = (ev) => {
         const text = ev.results[ev.results.length - 1][0].transcript.trim();
-        if (/^\s*(hey |ok )?jarvis\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?jarvis[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
+        if (/^\s*(hey |ok )?(quadra ?helm|jarvis)\b/i.test(text)) { const rest = text.replace(/^\s*(hey |ok )?(quadra ?helm|jarvis)[,\s]*/i, ""); if (rest) ask(rest, {voice: true}); else askByVoice(); }
       };
       // Restart after the browser's own timeout, but never while the mic or
-      // JARVIS's voice has the floor: one listener at a time.
+      // Quadrahelm's voice has the floor: one listener at a time.
       wake.onend = () => { if (wake && !wakePaused && !listening() && !speaking) try { wake.start(); } catch (_) { /* restarting */ } };
       wake.start(); say("jarvis", "Listening for my name. Switch Wake word off in Settings to stop.");
     } else if (wake) { const w = wake; wake = null; w.stop(); say("jarvis", "Wake word off. I've stopped listening for my name."); }
@@ -2350,19 +2603,14 @@
     else if (listening()) target = level;
     level += (target - level) * .2;
     g.clearRect(0, 0, 120, 120);
-    if (!active) return;   // at rest the button's own sphere shows, as drawn
-    const r = 30 + (active ? level * 16 : 0);
-    const grad = g.createRadialGradient(52, 50, 4, 60, 60, r + 16);
-    grad.addColorStop(0, "#ffffff"); grad.addColorStop(.3, "#D6E0FF"); grad.addColorStop(.7, "#9C8CF2"); grad.addColorStop(1, "rgba(91,79,184,0)");
-    g.fillStyle = grad; g.beginPath(); g.arc(60, 60, r + 16, 0, Math.PI * 2); g.fill();
-    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5; g.beginPath();
-    for (let i = 0; i <= 64; i++) {
-      const a = i / 64 * Math.PI * 2;
-      const wobble = active ? Math.sin(a * 5 + orbT * 6) * 3 * (0.3 + level * 3) : 0;
-      const rr = r - 6 + wobble; const x = 60 + Math.cos(a) * rr, y = 60 + Math.sin(a) * rr;
-      i ? g.lineTo(x, y) : g.moveTo(x, y);
-    }
-    g.stroke();
+    if (!active) return;   // at rest the button's own beating core shows, as drawn
+    // The square core swells with the voice and glows (Quadrahelm, option C).
+    const side = 22 + level * 30;
+    g.save(); g.shadowColor = "#7B93FF"; g.shadowBlur = 14 + level * 26; g.fillStyle = "#7B93FF";
+    g.fillRect(60 - side / 2, 60 - side / 2, side, side); g.restore();
+    g.strokeStyle = listening() ? "rgba(143,216,234,.95)" : "rgba(255,255,255,.75)"; g.lineWidth = 1.5;
+    const ring = side / 2 + 8 + Math.sin(orbT * 6) * 2 * (0.3 + level * 3);
+    g.strokeRect(60 - ring, 60 - ring, ring * 2, ring * 2);
     if (active) orbFrame = requestAnimationFrame(orbDraw);
   }
   function orb() { orbWake(); }

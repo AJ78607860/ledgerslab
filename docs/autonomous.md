@@ -54,6 +54,30 @@ the work without anyone dispatching that task.
 
 A failed stage is retried, up to three attempts, with the same model.
 
+## When a provider fails
+
+Model calls ([`runtime/providers.py`](../runtime/providers.py)) retry only refusals that come before any generation: rate limits (HTTP 429), service unavailable (503), overload (529), and a connection that never opened (refused, or the name did not resolve). Up to three attempts, about 2 and 8 seconds apart with a little jitter. One budget reservation and one charge per call. Errors that may follow generation (500, 502, 504, 408, timeouts, resets, TLS failures) are not retried, so a call is never billed twice under one reservation; the stage-level retry handles those as before. Client errors fail at once.
+
+There is no model fallback: a second model would be priced at the first one's rate and could change who did the work. A second key or route when OpenRouter itself is down needs administrator secrets and is not part of this.
+
+## How an agent keeps its context
+
+Each stage is one agent loop of at most `max_steps` turns ([`runtime/agent.py`](../runtime/agent.py)). To stop agents losing the thread on longer work:
+
+- **Working notes.** Any action may carry a `note` (up to 400 characters): a plan, a fact found, what is left. The newest 12 notes are shown in full after every result, so they survive when older results are shortened. Notes cost no extra turn and are treated as untrusted model text; they are not published.
+- **A budget, not a count.** The newest results are kept in full up to 48,000 characters (always at least the newest two); older ones are cut to 300 characters. Many small results stay visible; one huge file no longer pushes everything else out.
+- **Stale reads.** A read of a file the agent changed afterwards is marked stale, so it works from the current file, not an old copy.
+
+- **Handover between rounds.** When a build passes, its notes are signed into the journal with the result. If a reviewer or the red team rejects the change, the builder of the next round gets those notes with the findings, so it does not start from nothing. Reviewers, the red team and the verifier never see them: they stay independent.
+
+- **Checkpoints within a stage.** If a build attempt runs out of steps, or finishes with failing tests, the runtime saves its unfinished work on a separate branch, `checkpoint/issue-N` (never the task branch), and signs that commit, its base and the builder's notes into the journal. The same vendor's next attempt, in the same round and on the same base, starts with that work back in its working tree, uncommitted, and is told so. The work is unverified: it is committed, tested, red-teamed and reviewed like any other. A checkpoint is never handed to another vendor, a pass, rejection, failover or recruit sets it aside, and a checkpoint that touches a protected or safeguard path is refused like any other commit.
+
+Durable workers that survive the 55-minute job limit are next; see the long-running agents design.
+
+## Running beyond GitHub Actions
+
+To run tasks for hours rather than 55 minutes, and continuously rather than on GitHub's schedule, see the [durable worker](worker.md).
+
 ## Red team
 
 Before final verification, every change faces a red team that tries to break
@@ -267,11 +291,11 @@ task's journal on the issue:
   each one uses a step. Every call is still charged to the task budget.
   Autonomous code tasks get 40 steps per agent run; spend stays capped by the
   task budget and the weekly ceiling.
-- **Reasons are signed and shown in JARVIS.** Each `passed`, `rejected` and
+- **Reasons are signed and shown in Quadrahelm.** Each `passed`, `rejected` and
   `failed` record carries the counts of unreadable replies (`unreadable`), of
   actions the runtime refused (`refused`: `safeguard`, `protected`,
   `tests_failing`, `no_changes`, `missing_field`, `bad_value`,
-  `unknown_action`, `other`) and of free retries. JARVIS shows them on the
+  `unknown_action`, `other`) and of free retries. Quadrahelm shows them on the
   task's journal and in the event feed.
 - **A spending limit pauses the task, it does not fail it.** When the task,
   weekly or total budget refuses a call mid-stage, the attempt is signed as
@@ -280,7 +304,14 @@ task's journal on the issue:
   never reported one. It is not retried, because a retry cannot help. The task
   is paused as `budget`, and the stopped attempt is not counted, so raising
   the budget with a `Budget: $N` line and removing `needs-human` resumes the
-  same stage with the work before it kept.
+  same stage with the work before it kept. Change only the amount: the task's
+  journal is scoped to its instructions with the budget amount set aside
+  (`task_scope` in `runtime/handover.py`), so its signed head, attempts and
+  spend so far still count. Any other edit to the title or body is a new task
+  with a new journal; if a pull request already exists, it then pauses as
+  `pr-mismatch` for a person. Records signed before this scope existed are
+  recognised when the text differs from today's only in that amount (whole
+  dollars up to 1,000, or up to two decimal places under 100).
 - **Failed attempts are signed.** When a stage attempt ends without a result
   (step limit, abandonment, failing tests, a runtime error), a `failed` record
   with fixed reason codes and its cost is signed. A runner that is killed
@@ -300,8 +331,18 @@ task's journal on the issue:
   new PR once it has a change. A PR that a person closed still stops the task.
 - **Classified pauses.** When no bounded path is left, the task is labelled
   `needs-human` with the exact reason and a fixed class in a hidden marker
-  (`builders-exhausted`, `reviews-exhausted`, `pr-mismatch`, `budget`,
-  `runtime-error`), so people and the Control Tower see why.
+  (`builders-exhausted`, `stage-stalled`, `reviews-exhausted`, `pr-mismatch`,
+  `budget`, `runtime-error`), so people and the Control Tower see why.
+- **A stalled review stage is handed on once.** When a reviewer, the red team
+  or the final verifier uses every attempt without a signed result (empty or
+  unreadable replies, the step limit, a crash), the stage goes once per round
+  to another vendor that is still independent of the change, with a signed
+  `reassign` record and a comment saying why. The vendor that could not finish
+  never takes that stage again in that round. With three vendors this is
+  usually possible for the first review only: the red team and the final check
+  must be done by a vendor that wrote none of the change, and often only one is
+  left. Then the task pauses as `stage-stalled`, naming the vendor and its real
+  reasons, instead of claiming that every review round was used.
 - **Earlier pauses.** A task the runtime paused before this recovery existed
   is checked once against its signed journal. If a bounded path exists
   (failover, or a recruit's fresh start), the runtime removes its own
@@ -331,8 +372,8 @@ In this repository autonomous agents may write only what `AGENT_WRITABLE` in
 Everything else is protected, including anything new or unlisted:
 
 - the rest of the runtime;
-- the JARVIS and Tower servers;
-- every other script, HTML page or SVG served to the admin session (JARVIS,
+- the Quadrahelm and Tower servers;
+- every other script, HTML page or SVG served to the admin session (Quadrahelm,
   admin and sign-in pages), since HTML and SVG can carry scripts;
 - test configuration, `conftest.py` and dependency lists;
 - any Python file outside `runtime/` and `tests/`. A root `hmac.py` or
@@ -345,7 +386,7 @@ standard-library module. A test walks everything the paid runtime imports and
 every file under `runtime/`, and fails if any of it is agent-writable beyond
 that list.
 
-Tasks that need protected files, such as a change to the JARVIS page or a
+Tasks that need protected files, such as a change to the Quadrahelm page or a
 new script on `/tower`, need a human-authored pull request. `README.md` stays
 writable but is given to agents as untrusted text. Protected files change only that way.
 
