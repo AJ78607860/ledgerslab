@@ -161,6 +161,19 @@
   }
   const taskHref = (t) => `#/tasks/${t.number}?p=${encodeURIComponent(t.project)}`;
   const taskHrefN = (projectName, number) => `#/tasks/${number}?p=${encodeURIComponent(projectName)}`;
+  // Every GitHub number opens GitHub (AJ, 19 Dec). /issues/N also opens a pull request.
+  const repoOf = (projectName) => { const ps = (state && state.projects) || []; const p = ps.find((x) => x.name === projectName) || (projectName || ps.length !== 1 ? null : ps[0]); return p && p.repository || null; };
+  const ghUrl = (repo, n) => repo && n ? `https://github.com/${repo}/issues/${n}` : null;
+  const ghA = (label, repo, n) => { const u = ghUrl(repo, n); return u ? h("a", {class: "gh", href: u, target: "_blank", rel: "noopener noreferrer", title: "Open on GitHub", text: label}) : label; };
+  function ghText(text, repo) {
+    if (!repo || text == null || text === "") return text;
+    text = String(text);
+    const out = []; let last = 0;
+    for (const m of text.matchAll(/(?<![\w/&#])(?:(?:PR|pull request|issue) )?#(\d{1,7})\b/gi)) {
+      out.push(text.slice(last, m.index), ghA(m[0], repo, m[1])); last = m.index + m[0].length;
+    }
+    out.push(text.slice(last)); return out;
+  }
   const agentHref = (peer) => `#/agents/${encodeURIComponent(peer)}`;
   const peerOf = (id) => (id || "").replace(/^agent:/, "");
   // Each AI company has a soft colour and a friendly name across Quadrahelm.
@@ -380,7 +393,7 @@
   }
   function feedItem(e, fresh) {
     const target = eventHref(e);
-    const inner = [h("time", {text: clock(e.ts), datetime: new Date(e.ts * 1000).toISOString()}), h("span", {class: "k-" + e.kind.replace(".", "-"), text: describeEvent(e)})];
+    const inner = [h("time", {text: clock(e.ts), datetime: new Date(e.ts * 1000).toISOString()}), h("span", {class: "k-" + e.kind.replace(".", "-")}, target ? describeEvent(e) : ghText(describeEvent(e), repoOf(e.project)))];
     const li = h("li", {class: fresh ? "new" : "", title: new Date(e.ts * 1000).toLocaleString("en-GB") + (e.project ? " · " + e.project : "")},
       target ? h("a", {href: target}, inner) : h("span", {}, inner));
     return li;
@@ -390,8 +403,9 @@
       h("b", {text: `#${t.number} ${t.title}`}), h("small", {text: `${t.project} · ${t.attention.reason}`})));
   }
   function signalItem(x) {
-    const body = [h("b", {text: x.text}), x.evidence && x.evidence.length ? h("small", {text: "Evidence: " + x.evidence.slice(0, 3).join(" · ")}) : null];
     const target = x.task ? (() => { const t = state.tasks.find((y) => y.id === x.task); return t ? taskHref(t) : null; })() : null;
+    const repo = target ? null : repoOf(x.project);
+    const body = [h("b", {}, ghText(x.text, repo)), x.evidence && x.evidence.length ? h("small", {}, ghText("Evidence: " + x.evidence.slice(0, 3).join(" · "), repo)) : null];
     return h("li", {}, target ? h("a", {href: target, class: "lvl-" + x.level}, body) : h("div", {class: "item lvl-" + x.level}, body));
   }
   function liveItem(a) {
@@ -457,7 +471,7 @@
     } else {
       const tag = h("span", {class: "tag", text: verb}); tag.style.color = col;
       inner = [h("span", {class: "t", text: ago(e.ts)}), v ? vav(v, 26) : null, h("b", {text: v ? vendorName(v) : (e.actor || "")}),
-        h("span", {class: "spacer muted", text: describeEvent(e)}), tag];
+        h("span", {class: "spacer muted"}, target ? describeEvent(e) : ghText(describeEvent(e), repoOf(e.project))), tag];
     }
     return target ? h("a", {class: "feed-row", href: target}, inner) : h("div", {class: "feed-row"}, inner);
   }
@@ -996,7 +1010,7 @@
         tbody.replaceChildren(...list.map((p) => {
           const task = state.tasks.find((t) => t.project === p.project && t.prs.some((x) => x.number === p.number));
           const tr = h("tr", {},
-            h("td", {class: "title-cell"}, h("b", {text: `#${p.number} ${p.title}`}), h("div", {class: "muted", text: p.project})),
+            h("td", {class: "title-cell"}, h("b", {}, p.url ? h("a", {class: "gh", href: p.url, target: "_blank", rel: "noopener noreferrer", title: "Open on GitHub", text: `#${p.number} ${p.title}`}) : `#${p.number} ${p.title}`), h("div", {class: "muted", text: p.project})),
             h("td", {"data-label": "State"}, badge(p.state + (p.draft ? " · draft" : ""), p.state === "merged" ? "good" : p.state === "open" ? "live" : "")),
             h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : "—"),
             h("td", {"data-label": "Branch", class: "mono", text: p.branch || "unknown"}),
@@ -1041,7 +1055,7 @@
           return h("tr", {},
             h("td", {class: "title-cell"}, h("b", {text: x.name}), h("div", {class: "muted", text: `${x.workflow} · ${x.project}${x.event ? " · " + x.event : ""}`})),
             h("td", {"data-label": "Result"}, badge(result, result === "success" ? "good" : result === "failure" ? "bad" : ACTIVE_RUN.includes(result) ? "live" : "")),
-            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : x.issue ? `#${x.issue}` : "queue housekeeping"),
+            h("td", {"data-label": "Task"}, task ? h("a", {href: taskHref(task), text: `#${task.number}`}) : x.issue ? ghA(`#${x.issue}`, repoOf(x.project), x.issue) : "queue housekeeping"),
             h("td", {"data-label": "Started", text: x.started ? stamp(x.started) : "unknown"}),
             h("td", {"data-label": "Duration", text: dur}),
             h("td", {"data-label": "Log"}, ext("Open log", x.url)));
@@ -1304,7 +1318,7 @@
         out.push(h("p", {class: "muted", text: "Spent so far: " + usd(d.spend_usd) + (d.estimate && d.estimate.max_usd ? " of up to $" + Number(d.estimate.max_usd).toFixed(2) : "")}));
         out.push(h("ul", {class: "ms-prog"}, (d.progress || []).map((p) => {
           const [label, tone] = STATUS[p.status] || [p.status, ""];
-          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {text: "#" + p.issue + " "}), p.title || ""),
+          return h("li", {}, h("div", {class: "ms-row"}, h("span", {class: "ms-task"}, h("b", {}, ghA("#" + p.issue, d.repository || (d.mission && d.mission.repository) || repoOf(d.project), p.issue), " "), p.title || ""),
               h("span", {class: "pill" + (tone ? " " + tone : ""), text: label}),
               p.pr && p.pr.url ? h("a", {href: p.pr.url, target: "_blank", rel: "noopener", text: "pull request #" + p.pr.number}) : null),
             p.now ? h("p", {class: "ms-now", text: p.now + (p.spend_usd ? " · $" + Number(p.spend_usd).toFixed(2) + " so far" : "")}) : null,
@@ -1603,7 +1617,7 @@
           const title = t.title || (t.ref ? (t.kind === "improve" || t.kind === "finish_check" ? "Pull request #" : "Issue #") + t.ref : "Security review");
           const [box, boxL] = cgBox(i < 2, "Include " + title);
           return {t, box, row: h("div", {class: "cg-sug"}, boxL,
-            h("div", {class: "cg-grow"}, h("b", {text: title}), h("br"), h("span", {class: "muted", text: (t.ref ? "#" + t.ref + " · " : "") + t.reason})),
+            h("div", {class: "cg-grow"}, h("b", {text: title}), h("br"), h("span", {class: "muted"}, t.ref ? [ghA("#" + t.ref, d.repository, t.ref), " · "] : "", t.reason)),
             h("span", {class: "pill v", text: KIND_LABEL[t.kind] || t.kind}), h("span", {class: "mono muted", text: moneyCap(t.max_usd)}))};
         });
         const start = h("button", {type: "button", class: "primary", text: "⚡ Start"}), out = h("span", {class: "muted", role: "status"});
@@ -2201,8 +2215,9 @@
     for (const m of text.matchAll(/#(\d{1,7})\b/g)) {
       const n = Number(m[1]);
       const t = state && state.tasks.find((x) => x.number === n && (!project || x.project === project));
-      if (!t) continue;
-      out.push(text.slice(last, m.index), h("a", {href: taskHref(t), text: m[0]}));
+      const gh = t ? null : ghUrl(repoOf(project), n);
+      if (!t && !gh) continue;
+      out.push(text.slice(last, m.index), t ? h("a", {href: taskHref(t), text: m[0]}) : h("a", {class: "gh", href: gh, target: "_blank", rel: "noopener noreferrer", text: m[0]}));
       last = m.index + m[0].length;
     }
     out.push(text.slice(last));

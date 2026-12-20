@@ -304,7 +304,14 @@ task's journal on the issue:
   never reported one. It is not retried, because a retry cannot help. The task
   is paused as `budget`, and the stopped attempt is not counted, so raising
   the budget with a `Budget: $N` line and removing `needs-human` resumes the
-  same stage with the work before it kept.
+  same stage with the work before it kept. Change only the amount: the task's
+  journal is scoped to its instructions with the budget amount set aside
+  (`task_scope` in `runtime/handover.py`), so its signed head, attempts and
+  spend so far still count. Any other edit to the title or body is a new task
+  with a new journal; if a pull request already exists, it then pauses as
+  `pr-mismatch` for a person. Records signed before this scope existed are
+  recognised when the text differs from today's only in that amount (whole
+  dollars up to 1,000, or up to two decimal places under 100).
 - **Failed attempts are signed.** When a stage attempt ends without a result
   (step limit, abandonment, failing tests, a runtime error), a `failed` record
   with fixed reason codes and its cost is signed. A runner that is killed
