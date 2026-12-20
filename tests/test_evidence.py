@@ -45,10 +45,9 @@ def test_only_merged_independently_verified_signed_work_is_accepted():
 
 
 def test_forged_records_are_dropped_and_prove_nothing():
-    forged = [record(*r, key=b"x" * 32) if isinstance(r, tuple) else r for r in []]
     final = record("passed", "review:2", "peer-openai", "openai", 5, key=b"x" * 32,
                    result=HEAD, tests_passed=True)
-    rs = recs(*ACCEPTED[:5], final, *forged)
+    rs = recs(*ACCEPTED[:5], final)
     assert not any(r["stage"] == "review:2" and r["action"] == "passed" for r in rs)
     assert state(node(rs, status="merged", merged=True)) == "unknown"
 
@@ -160,3 +159,86 @@ def test_unsigned_costs_are_named_not_counted_as_zero(tmp_path):
     reader.journal = _failures([("openai", None), ("anthropic", 1.0), ("google", 0.5)])
     hit = next(x for x in j.poll()["signals"] if x["kind"] == "same_failure")
     assert "$1.50 signed, 1 attempt(s) with no signed cost" in hit["evidence"][1]
+
+
+
+# -- independent QA of f081802 -------------------------------------------------
+
+def test_any_record_after_the_verification_stops_acceptance():
+    for action, extra in (("failed", {"reason": "x"}), ("rejected", {"findings": "x"}),
+                          ("released", {})):
+        rs = recs(*ACCEPTED, record(action, "review:2", "peer-openai", "openai", 6, **extra))
+        e = evidence.classify(node(rs, status="merged", merged=True))
+        assert e["state"] == "unknown" and e["checks"]["nothing_after_verification"] == "no", action
+
+
+def test_no_build_record_or_an_unnamed_builder_proves_no_independence():
+    lone = recs(*ACCEPTED[4:])                                    # only the verification
+    e = evidence.classify(node(lone, status="merged", merged=True))
+    assert e["state"] == "unknown" and e["checks"]["independent_verifier"] == "builder unknown"
+    unnamed = recs(record("start", "ready", "peer-x", "", 0), record("passed", "ready", "peer-x", "", 1),
+                   *ACCEPTED[2:])
+    assert state(node(unnamed, status="merged", merged=True)) == "unknown"
+    assert state(node(lone, status="merged", merged=True, agent_task=False)) == "unknown"
+
+
+def test_classification_uses_the_whole_journal_not_the_newest_30(tmp_path):
+    """Google built it; 16 challenger rounds later Google also verified it.
+    The newest 30 records alone hide the build."""
+    j, reader = make_jarvis(tmp_path)
+    rs = [record("start", "ready", "peer-google", "google", 0),
+          record("passed", "ready", "peer-google", "google", 1, result=HEAD)]
+    n = 2
+    for _ in range(16):
+        rs += [record("start", "review:1", "peer-openai", "openai", n),
+               record("passed", "review:1", "peer-openai", "openai", n + 1, result=HEAD)]
+        n += 2
+    rs += [record("start", "review:2", "peer-google-2", "google", n),
+           record("passed", "review:2", "peer-google-2", "google", n + 1, result=HEAD)]
+    for i, c in enumerate(rs):              # minutes run past 59: keep times valid and ordered
+        c["created_at"] = f"2027-01-15T{8 + i // 60:02d}:{i % 60:02d}:00Z"
+    reader.journal = rs
+    reader.issue.update(state="closed")
+    original = reader.get
+
+    def merged(path):
+        out = original(path)
+        if "/pulls?" in path:
+            out = [{**p, "state": "closed", "merged_at": "2027-01-15T09:00:00Z"} for p in out]
+        return out
+    reader.get = merged
+    task = next(t for t in j.poll()["tasks"] if t["number"] == 34)
+    assert len(task["journal"]) == 30
+    assert task["evidence"]["state"] != "verified_accepted"
+    assert task["evidence"]["checks"]["independent_verifier"] == "no"
+
+
+def test_a_failed_attempt_still_asks_for_attention(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    reader.journal = _failures([("openai", 0.4)])
+    original = reader.get
+    reader.get = lambda p: {"workflow_runs": []} if "/actions/runs?" in p else original(p)
+    task = next(t for t in j.poll()["tasks"] if t["number"] == 34)
+    assert task["phase"]["state"] == "failed"
+    assert task["attention"]["level"] == "warning" and "tests did not pass" in task["attention"]["reason"]
+
+
+def test_the_signal_clears_once_the_task_recovers(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    reader.journal = _failures([("openai", 0.41), ("openai", 0.55), ("anthropic", 1.33)]) + [
+        record("start", "ready", "peer-anthropic", "anthropic", 10),
+        record("passed", "ready", "peer-anthropic", "anthropic", 11, result=HEAD, tests_passed=True)]
+    assert not [x for x in j.poll()["signals"] if x["kind"] == "same_failure"]
+
+
+def test_two_failure_kinds_on_one_task_give_one_signal(tmp_path):
+    j, reader = make_jarvis(tmp_path)
+    rs, n = [], 0
+    for vendor in ("openai", "anthropic", "google"):
+        rs += [record("start", "ready", f"peer-{vendor}", vendor, n),
+               record("failed", "ready", f"peer-{vendor}", vendor, n + 1, usd=0.1,
+                      reason="tests did not pass; step limit reached")]
+        n += 2
+    reader.journal = rs
+    hits = [x for x in j.poll()["signals"] if x["kind"] == "same_failure"]
+    assert len(hits) == 1 and len({x["id"] for x in hits}) == 1

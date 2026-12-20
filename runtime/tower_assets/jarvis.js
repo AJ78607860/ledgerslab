@@ -992,8 +992,9 @@
               ["Labels", t.labels.join(", ") || "none"],
               ["Run", t.job ? ext(t.job.name, t.job.url) : "no active run observed"],
               ["Created", t.created_at ? stamp(isoTs(t.created_at)) : "unknown"], ["Updated", t.updated_at ? stamp(isoTs(t.updated_at)) : "unknown"],
-              ["Evidence", t.evidence ? h("span", {}, h("b", {text: t.evidence.label}), " · " + t.evidence.why) : "outside the evidence contract (not an agent task)"],
-              ...(t.evidence ? Object.entries(t.evidence.checks).map(([k, v]) => ["  " + k.replace(/_/g, " "), String(v)]) : []),
+              ["Evidence", t.evidence ? h("div", {}, h("b", {text: t.evidence.label}), h("div", {class: "muted", text: t.evidence.why}),
+                h("ul", {class: "checks"}, Object.entries(t.evidence.checks).map(([k, v]) => h("li", {text: `${k.replace(/_/g, " ")}: ${v}`}))))
+                : "outside the evidence contract (not an agent task)"],
             ])),
             panel("Blockers and pull requests", {},
               t.blockers.length ? h("ul", {class: "items"}, t.blockers.map((b) => h("li", {}, h("div", {class: "item lvl-warning", text: b})))) : h("p", {class: "muted", text: "No blockers recorded."}),

@@ -55,17 +55,23 @@ def classify(task: dict) -> dict | None:
     phase = task.get("phase") or {}
     finals = [i for i, r in enumerate(records) if r.get("action") == "passed" and r.get("stage") == VERIFY]
     final = records[finals[-1]] if finals else None
-    builders = {r.get("vendor") for r in records if r.get("stage") == BUILD and r.get("vendor")}
+    builds = [r for r in records if r.get("stage") == BUILD]
+    builders = {r.get("vendor") for r in builds}
     signed = bool(records) and all(r.get("verified") is True for r in records)
     checks = {
         "signed": "yes" if signed else ("no records" if not records else "not checked"),
         "final_verification": "passed" if final else "not yet",
+        # The verification must be the last word: any record after it (a new
+        # stage, a failure, a rejection or a release) means it may not
+        # describe what was merged.
         "nothing_after_verification": (
-            "yes" if final and not any(r.get("action") == "start" for r in records[finals[-1] + 1:])
-            else "no" if final else "not yet"),
+            "yes" if final and finals[-1] == len(records) - 1 else "no" if final else "not yet"),
+        # Independence needs a known builder: no signed build record, or one
+        # that does not name its vendor, proves nothing about independence.
         "independent_verifier": (
-            "yes" if final and final.get("vendor") and final.get("vendor") not in builders
-            else "no" if final else "not yet"),
+            "not yet" if not final
+            else "builder unknown" if not builds or None in builders or "" in builders
+            else "yes" if final.get("vendor") and final.get("vendor") not in builders else "no"),
         "merged": "yes" if merged else "no",
         "exact_head_ci": "enforced by the runtime's merge gate; not re-checked here",
     }

@@ -588,7 +588,9 @@ class Jarvis:
                     "agent_task": "agent-task" in t["labels"],
                 }
                 node["attention"] = self._attention(node)
-                node["evidence"] = evidence.classify(node)
+                # On the whole journal: the node keeps only the newest 30 records,
+                # and an earlier build decides whether the verifier was independent.
+                node["evidence"] = evidence.classify({**node, "journal": records})
                 tasks.append(node)
                 for dep in t["dependencies"]:
                     edges.append({"source": f"task:{name}#{dep}", "target": node["id"], "kind": "depends"})
@@ -740,6 +742,11 @@ class Jarvis:
             return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
         if phase["state"] == "stalled":
             return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
+        if phase["state"] == "failed":
+            last = next((r for r in reversed(task["journal"]) if r["action"] == "failed"), None)
+            return {"level": "warning", "reason": "The last attempt failed"
+                    + (f": {last['reason']}" if last and last.get("reason") else "")
+                    + ". The runtime retries or hands it to another vendor while budget allows."}
         if task["status"] == "failed":
             return {"level": "critical", "reason": "Retry limit reached"}
         if task["status"] == "awaiting approval":
@@ -801,7 +808,7 @@ class Jarvis:
                 add("repeated_rejection", "warning", f"The same rejection reason has come up {len(hits)} times "
                     f"({', '.join(numbers)}): “{r['findings'][:140]}”", t,
                     [f"{x['peer']} at {x['ts']}" for _, x in hits])
-        self._same_failure(add, tasks, live, now)
+        self._same_failure(add, out, live, now)
         working = sum(a["availability"] == "working" for a in agents)
         queued = [t for t in live if t["agent_task"] and "ready" in t["labels"] and t["phase"]["state"]
                   in ("not started",) and not set(t["labels"]) & set(HOLD_LABELS) and t["status"] != "blocked"]
@@ -840,7 +847,7 @@ class Jarvis:
     # giving up are consequences, not causes, so they are not grouped on.)
     ENVIRONMENT_KINDS = ("tests failing", "protected test", "step limit", "safeguard refused")
 
-    def _same_failure(self, add, tasks, live, now, window=72 * 3600):
+    def _same_failure(self, add, out, live, now, window=72 * 3600):
         """Builders from two or more vendors failing the same way, on one task
         or across tasks, within three days. Retrying with another model or a
         bigger budget will not help; the task or its environment needs a look
@@ -854,31 +861,42 @@ class Jarvis:
             missing = len(records) - len(known)
             return text + (f", {missing} attempt(s) with no signed cost" if missing else "")
 
+        def still_failing(t):
+            outcome = next((r for r in reversed(t["journal"]) if r["action"] != "start"), None)
+            return bool(outcome) and outcome["action"] == "failed"
+
         across = defaultdict(list)
         for t in live:
+            if not still_failing(t):
+                continue          # it has recovered since: nothing to look at
             by_kind = defaultdict(list)
             for r in failures(t):
                 for kind in failure_kinds(r.get("reason")):
                     if kind in self.ENVIRONMENT_KINDS:
                         by_kind[kind].append(r)
                         across[kind].append((t, r))
-            for kind, records in by_kind.items():
+            shared = [(kind, rs) for kind, rs in by_kind.items()
+                      if len(rs) >= 3 and len({r["vendor"] for r in rs if r.get("vendor")}) >= 2]
+            if shared:     # one signal per task: the kind seen most often
+                kind, records = max(shared, key=lambda item: len(item[1]))
                 vendors = sorted({r["vendor"] for r in records if r.get("vendor")})
-                if len(records) >= 3 and len(vendors) >= 2:
-                    add("same_failure", "critical",
-                        f"#{t['number']}: builders from {len(vendors)} vendors failed the same way "
-                        f"{len(records)} times ({kind}). That points at the task or the test environment, "
-                        "not the model: look before retrying or raising its budget.", t,
-                        [", ".join(vendors), spend(records), f"last: {records[-1].get('reason') or kind}"])
-        for kind, hits in across.items():
+                add("same_failure", "critical",
+                    f"#{t['number']}: builders from {len(vendors)} vendors failed the same way "
+                    f"{len(records)} times ({kind}). That usually points at the task or the test "
+                    "environment rather than the model: look before retrying or raising its budget.", t,
+                    [", ".join(vendors), spend(records), f"last: {records[-1].get('reason') or kind}"])
+        for kind, hits in sorted(across.items()):
             numbers = sorted({t["number"] for t, _ in hits})
             vendors = sorted({r["vendor"] for _, r in hits if r.get("vendor")})
             if len(numbers) >= 2 and len(vendors) >= 2 and len(hits) >= 4:
-                add("same_failure_across_tasks", "critical",
-                    f"{len(numbers)} tasks ({', '.join(f'#{n}' for n in numbers)}) failed the same way "
-                    f"{len(hits)} times ({kind}) with builders from {len(vendors)} vendors. Check the test "
-                    "environment before anything else runs.", hits[-1][0],
-                    [", ".join(vendors), spend([r for _, r in hits])])
+                first = min((t for t, _ in hits), key=lambda t: (t["project"], t["number"]))
+                out.append({"id": f"same_failure_across_tasks:{kind}", "kind": "same_failure_across_tasks",
+                            "level": "critical",
+                            "text": f"{len(numbers)} tasks ({', '.join(f'#{n}' for n in numbers)}) failed the "
+                                    f"same way {len(hits)} times ({kind}) with builders from {len(vendors)} "
+                                    "vendors. Check the test environment before anything else runs.",
+                            "task": first["id"], "number": first["number"], "project": first["project"],
+                            "evidence": [", ".join(vendors), spend([r for _, r in hits])]})
 
     def _summary(self, tasks, agents, now):
         day = now - 86400
