@@ -989,3 +989,8 @@ a.gh:hover { color: #7B93FF; text-decoration-color: currentColor; }
 :root[data-theme="light"] .kpi.live b, :root[data-theme="light"] .msg.jarvis > b { color: #2B4DF0; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .kpi.live b, :root:not([data-theme="dark"]) .msg.jarvis > b { color: #2B4DF0; } }
 .brand strong, .qh-name { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
+
+/* The live map expanded (full screen) keeps the theme: dark stays dark (AJ, 20 Dec). */
+.map-shell.fullscreen, .map-shell:fullscreen { background: var(--bg-solid); background-image: var(--bg); }
+.map-shell:fullscreen::backdrop { background: #191D41; }
+:root[data-theme="light"] .map-shell:fullscreen::backdrop { background: #F1F3FD; }
