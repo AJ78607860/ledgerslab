@@ -246,11 +246,17 @@ h1 .welcome { font: 600 34px/1.2 "Space Grotesk", Inter, sans-serif !important; 
 .from-intro .signin > :nth-child(2) { animation-delay: .08s !important; }
 .from-intro .signin > :nth-child(3) { animation-delay: .16s !important; }
 .from-intro .signin > :nth-child(4) { animation-delay: .24s !important; }
+.from-intro .signin > :nth-child(5) { animation-delay: .32s !important; }
 .from-intro .intro .bar, .from-intro .intro .word { animation: none !important; }
 .from-intro .intro .ll-core { animation: ll-heartbeat 2.4s ease-in-out infinite !important; }
 .from-intro .ll-core-grid { animation: qh-beat 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .from-intro .signin > *, .from-intro .intro .ll-core, .from-intro .ll-core-grid { animation: none !important; } }
 .signin { zoom: var(--si-zoom, 1); }
+/* Team sign-in with GitHub (#166): shown only when switched on. */
+.team { margin-bottom: 14px; }
+a.github { display: inline-flex; align-items: center; justify-content: center; gap: 10px; text-decoration: none; }
+.note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
+
 /* Ledgers Lab brand (AJ, 20 Dec): website blue on buttons; Quadrahelm logo in Inter Tight 600, as on the approved board. */
 .primary { box-shadow: 0 8px 22px -10px rgba(43, 77, 240, .9); }
 h1 .qh-word { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
