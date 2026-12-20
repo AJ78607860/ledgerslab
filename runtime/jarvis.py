@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
+
+from . import evidence
 
 log = logging.getLogger("ledgerslab.jarvis")
 
@@ -250,12 +253,20 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "reason": _safe(data.get("reason"), 200) or None,
             "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
+            "usd": _usd(data.get("usd")),
             "bot": _safe(user.get("login"), 60),
             # Lessons the builder was given (issue references only), signed with the record.
             "lessons": _lesson_refs(data.get("lessons")),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _usd(value) -> float | None:
+    """A signed stage cost in dollars, kept only when it is a finite amount of at least 0."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    return round(float(value), 6)
 
 
 def _lesson_refs(value) -> list | None:
@@ -292,6 +303,10 @@ def task_phase(records):
             phase.update(state="rejected", since=r["ts"])
         elif r["action"] == "released":
             phase.update(state="released", since=r["ts"])
+        elif r["action"] == "failed":
+            # The attempt ended without a result (its reason is signed): it is
+            # not still working, and it is not a stall.
+            phase.update(state="failed", since=r["ts"])
     if phase["state"] == "passed" and phase["stage"] == "review:2":
         phase["state"] = "verified"
     return phase
@@ -569,11 +584,14 @@ class Jarvis:
                     "blockers": t["blockers"], "dependencies": t["dependencies"],
                     "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
                     "phase": phase, "job": job, "journal": records[-30:],
-                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged")}
+                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
                             for p in t["prs"]],
                     "agent_task": "agent-task" in t["labels"],
                 }
                 node["attention"] = self._attention(node)
+                # On the whole journal: the node keeps only the newest 30 records,
+                # and an earlier build decides whether the verifier was independent.
+                node["evidence"] = evidence.classify({**node, "journal": records})
                 tasks.append(node)
                 for dep in t["dependencies"]:
                     edges.append({"source": f"task:{name}#{dep}", "target": node["id"], "kind": "depends"})
@@ -726,6 +744,11 @@ class Jarvis:
             return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
         if phase["state"] == "stalled":
             return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
+        if phase["state"] == "failed":
+            last = next((r for r in reversed(task["journal"]) if r["action"] == "failed"), None)
+            return {"level": "warning", "reason": "The last attempt failed"
+                    + (f": {last['reason']}" if last and last.get("reason") else "")
+                    + ". The runtime retries or hands it to another vendor while budget allows."}
         if task["status"] == "failed":
             return {"level": "critical", "reason": "Retry limit reached"}
         if task["status"] == "awaiting approval":
@@ -787,6 +810,7 @@ class Jarvis:
                 add("repeated_rejection", "warning", f"The same rejection reason has come up {len(hits)} times "
                     f"({', '.join(numbers)}): “{r['findings'][:140]}”", t,
                     [f"{x['peer']} at {x['ts']}" for _, x in hits])
+        self._same_failure(add, out, live, now)
         working = sum(a["availability"] == "working" for a in agents)
         queued = [t for t in live if t["agent_task"] and "ready" in t["labels"] and t["phase"]["state"]
                   in ("not started",) and not set(t["labels"]) & set(HOLD_LABELS) and t["status"] != "blocked"]
@@ -820,6 +844,62 @@ class Jarvis:
         out.sort(key=lambda x: rank[x["level"]])
         return out
 
+    # Failures that say more about the task or the test environment than about
+    # a model: these kinds repeat whoever builds. (Running out of budget or
+    # giving up are consequences, not causes, so they are not grouped on.)
+    ENVIRONMENT_KINDS = ("tests failing", "protected test", "step limit", "safeguard refused")
+
+    def _same_failure(self, add, out, live, now, window=72 * 3600):
+        """Builders from two or more vendors failing the same way, on one task
+        or across tasks, within three days. Retrying with another model or a
+        bigger budget will not help; the task or its environment needs a look
+        first. Spend is the signed total, with unsigned attempts noted."""
+        def failures(t):
+            return [r for r in t["journal"] if r["action"] == "failed" and (r["ts"] or 0) >= now - window]
+
+        def spend(records):
+            known = [r["usd"] for r in records if r.get("usd") is not None]
+            text = f"${sum(known):.2f} signed"
+            missing = len(records) - len(known)
+            return text + (f", {missing} attempt(s) with no signed cost" if missing else "")
+
+        def still_failing(t):
+            outcome = next((r for r in reversed(t["journal"]) if r["action"] != "start"), None)
+            return bool(outcome) and outcome["action"] == "failed"
+
+        across = defaultdict(list)
+        for t in live:
+            if not still_failing(t):
+                continue          # it has recovered since: nothing to look at
+            by_kind = defaultdict(list)
+            for r in failures(t):
+                for kind in failure_kinds(r.get("reason")):
+                    if kind in self.ENVIRONMENT_KINDS:
+                        by_kind[kind].append(r)
+                        across[kind].append((t, r))
+            shared = [(kind, rs) for kind, rs in by_kind.items()
+                      if len(rs) >= 3 and len({r["vendor"] for r in rs if r.get("vendor")}) >= 2]
+            if shared:     # one signal per task: the kind seen most often
+                kind, records = max(shared, key=lambda item: len(item[1]))
+                vendors = sorted({r["vendor"] for r in records if r.get("vendor")})
+                add("same_failure", "critical",
+                    f"#{t['number']}: builders from {len(vendors)} vendors failed the same way "
+                    f"{len(records)} times ({kind}). That usually points at the task or the test "
+                    "environment rather than the model: look before retrying or raising its budget.", t,
+                    [", ".join(vendors), spend(records), f"last: {records[-1].get('reason') or kind}"])
+        for kind, hits in sorted(across.items()):
+            numbers = sorted({t["number"] for t, _ in hits})
+            vendors = sorted({r["vendor"] for _, r in hits if r.get("vendor")})
+            if len(numbers) >= 2 and len(vendors) >= 2 and len(hits) >= 4:
+                first = min((t for t, _ in hits), key=lambda t: (t["project"], t["number"]))
+                out.append({"id": f"same_failure_across_tasks:{kind}", "kind": "same_failure_across_tasks",
+                            "level": "critical",
+                            "text": f"{len(numbers)} tasks ({', '.join(f'#{n}' for n in numbers)}) failed the "
+                                    f"same way {len(hits)} times ({kind}) with builders from {len(vendors)} "
+                                    "vendors. Check the test environment before anything else runs.",
+                            "task": first["id"], "number": first["number"], "project": first["project"],
+                            "evidence": [", ".join(vendors), spend([r for _, r in hits])]})
+
     def _summary(self, tasks, agents, now):
         day = now - 86400
         recent = [r for t in tasks for r in t["journal"] if (r["ts"] or 0) >= day]
@@ -830,13 +910,14 @@ class Jarvis:
             "agents_known": len(agents),
             "tasks_in_flight": sum(t["phase"]["state"] == "working" for t in tasks),
             "tasks_open": sum(t["status"] not in ("merged", "closed") for t in tasks),
-            "blocked": sum(t["status"] == "blocked" or t["phase"]["state"] in ("rejected", "stalled")
+            "blocked": sum(t["status"] == "blocked" or t["phase"]["state"] in ("rejected", "stalled", "failed")
                            for t in tasks if t["status"] not in ("merged", "closed")),
             "needs_you": sum(1 for t in tasks if t["attention"] and t["attention"]["level"] != "info"),
             "stages_passed_24h": sum(r["action"] == "passed" for r in recent),
             "rejections_24h": sum(r["action"] == "rejected" for r in recent),
             "verified_24h": sum(r["action"] == "passed" and r["stage"] == "review:2" for r in recent),
             "merged_24h": len(merged),
+            "evidence": evidence.counts(tasks),
         }
 
     @staticmethod
