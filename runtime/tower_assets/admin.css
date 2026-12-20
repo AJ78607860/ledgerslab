@@ -145,5 +145,6 @@ section.login { margin: 0 auto; padding-inline: 24px; }
 :root[data-theme="dark"] .kill { background: linear-gradient(180deg, rgba(224, 67, 90, .10), rgba(21, 25, 53, .9)) !important; }
 :root[data-theme="dark"] .budget .tick { background: var(--page); }
 :root[data-theme="dark"] th { background: #10132A; }
-a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em;
+a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em; flex: none;
   background: currentColor; -webkit-mask: url(/github-mark.svg) center / contain no-repeat; mask: url(/github-mark.svg) center / contain no-repeat; }
+@media (max-width: 700px) { table { display: block; overflow-x: auto; max-width: 100%; } }

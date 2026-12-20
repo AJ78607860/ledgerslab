@@ -216,5 +216,5 @@ footer span { margin: 0 4px; }
 :root[data-theme="dark"] .dep { background: rgba(123, 147, 255, .10); border-color: var(--line); }
 :root[data-theme="dark"] .dep:hover { background: rgba(123, 147, 255, .2); }
 :root[data-theme="dark"] .detail-head { background: #10132A; }
-a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em;
+a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em; flex: none;
   background: currentColor; -webkit-mask: url(/github-mark.svg) center / contain no-repeat; mask: url(/github-mark.svg) center / contain no-repeat; }

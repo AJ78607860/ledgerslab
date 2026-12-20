@@ -640,3 +640,28 @@ def test_every_paid_workflow_job_receives_administrator_controls():
         for name in ("LEDGERSLAB_CONTROL_ISSUE:", "LEDGERSLAB_CONTROL_REQUIRED:",
                      "LEDGERSLAB_CONTROL_KEY:", "LEDGERSLAB_CONTROL_TRUSTED_IDS:"):
             assert text.count(name) >= paid, f"{wf.name} paid job lacks {name}"
+
+
+def test_benchmark_may_compare_more_vendors_but_the_work_team_stays_three():
+    """AJ, 20 Dec: bring in Kimi, DeepSeek, Qwen and Mistral for the benchmark first.
+    The work team is still exactly three distinct vendors."""
+    models = "openai/m,anthropic/m,moonshotai/kimi-k2,deepseek/deepseek-chat,qwen/qwen3,mistralai/m"
+    cap = {**SAFE_KEY, "limit": 5, "limit_remaining": 4, "usage_weekly": 0}
+
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/key"):
+            return 200, json.dumps({"data": cap}).encode()
+        return 200, json.dumps({"data": [{"id": m, "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+                                         for m in models.split(",")]}).encode()
+    budget = Budget(Store(), BudgetPolicy(weekly_usd=250), enabled=True)
+    env = {**pilot_env(), "LEDGERSLAB_PILOT_MODELS": models}
+    providers = pilot_providers(env, budget, transport, bench=True)
+    assert {p.vendor for p in providers} == {"openai", "anthropic", "moonshotai", "deepseek", "qwen", "mistralai"}
+    with pytest.raises(ProviderError, match="exactly three"):
+        pilot_providers(env, budget, transport)
+    for bad in ("openai/a,openai/b", "openai/a", "openai/a,unknown/b",
+                ",".join(f"openai/m{i}" for i in range(9))):
+        with pytest.raises(ProviderError, match="2 to 8"):
+            pilot_providers({**env, "LEDGERSLAB_PILOT_MODELS": bad}, budget, transport, bench=True)
+    team = {**env, "LEDGERSLAB_PILOT_MODELS": "moonshotai/kimi-k2,deepseek/deepseek-chat,anthropic/m"}
+    assert len(pilot_providers(team, budget, transport)) == 3
