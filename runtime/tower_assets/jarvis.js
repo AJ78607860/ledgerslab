@@ -22,7 +22,7 @@
     return e;
   }
   const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const FN = {build: "Building", challenge: "Challenging", verify: "Verifying"};
+  const FN = {build: "Building", challenge: "Reviewing", redteam: "Red team", verify: "Verifying"};
   const DONE = ["merged", "closed"];
   const nowS = () => (state && state.now) ? state.now + (Date.now() / 1000 - state._received) : Date.now() / 1000;
   function ago(ts) {
@@ -194,8 +194,10 @@
   const agentName = (peer) => { const v = vendorOf({peer}); if (!v) return peer;
     const same = state ? state.agents.filter((a) => vendorOf(a) === v).length : 1; return same > 1 ? `${vendorName(v)} · ${peer}` : vendorName(v); };
   const vendorColour = (v) => (VENDOR[v] || [null, "var(--indigo)"])[1];
-  // The company's own mark where we have it (supplied by AJ); a letter otherwise.
-  const LOGO = {anthropic: "/logos/claude.svg", openai: "/logos/openai.svg", google: "/logos/gemini.svg"};
+  // The company's own mark where we have it; a letter otherwise.
+  const LOGO = {anthropic: "/logos/claude.svg", openai: "/logos/openai.svg", google: "/logos/gemini.svg",
+    xai: "/logos/grok.svg", moonshotai: "/logos/kimi.svg", deepseek: "/logos/deepseek-color.svg",
+    qwen: "/logos/qwen-color.svg", mistralai: "/logos/mistral-color.svg"};
   function vav(v, size) {
     if (LOGO[v]) { const e = h("span", {class: "vav logo", "aria-hidden": "true"}, h("img", {src: LOGO[v], alt: ""}));
       e.style.setProperty("--vc", vendorColour(v)); if (size) e.style.width = e.style.height = size + "px"; return e; }
@@ -212,10 +214,60 @@
     if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/^(?:url|href|path|sha|branch|repo|repository|.+_(?:url|path|sha|branch|repo)|.*command.*|.*token.*|.*secret.*|.*key|value|default|model|.+_model|subject|.+_subject)$/i.test(k)) v[k] = renamed(v[k]); return v; }
     return v;
   }
+  // Only follow a decision in this signed-in tab. A label change isn't a worker start.
+  const followups = new Map(), alerts = new Map();
+  function recoveryStatus(snapshot, t, receipt) {
+    if (!snapshot || snapshot.stale || snapshot.poll_error || !t ||
+        !snapshot.projects.some(p => p.name === t.project && p.status === "connected"))
+      return "Cannot verify the current task status.";
+    if (!(snapshot.observed_at > receipt.confirmed_at) || !receipt.issue_version ||
+        !(Date.parse(t.updated_at) >= Date.parse(receipt.issue_version)))
+      return "Hold cleared. Waiting for a fresh GitHub update.";
+    if (!isOpen(t)) return "GitHub reports this task " + t.status + ".";
+    if (t.labels.includes("needs-human")) return "Human hold returned. " + (t.attention?.reason || "Open the journal.");
+    if (!t.journal_current) return "Hold cleared. Current task journal unavailable.";
+    const start = [...t.journal].reverse().find(r => r.verified && r.action === "start" && r.ts > receipt.confirmed_at);
+    if (!start) return "Hold cleared. No new signed worker start observed.";
+    return "Signed start recorded for " + start.function + ". Latest stage status · " + t.phase.state;
+  }
+  function renderRecovery() {
+    let box = $("qh-recovery");
+    if (!box) {
+      box = h("aside", {id:"qh-recovery", class:"notice", role:"status",
+        style:"position:fixed;right:1rem;top:5rem;z-index:30;max-width:min(26rem,90vw);max-height:35vh;overflow:auto"});
+      document.body.append(box);
+    }
+    const rows = [];
+    for (const [id, item] of new Map([...alerts, ...followups])) {
+      if (project && project !== item.project) continue;
+      const t = state?.tasks.find(x => x.id === id);
+      const message = stateError || state?.stale || state?.poll_error ? "Waiting for fresh data." :
+        followups.has(id) ? recoveryStatus(state, t, item) : t?.attention?.reason;
+      if (!message) continue;
+      rows.push(h("div", {}, h("a", {href: t ? taskHref(t) : link("needs-you"),
+        text: item.project + " #" + item.number}), " · " + message + " ",
+        h("button", {class:"btn", type:"button", text:"Dismiss", on:{click:() => {
+          alerts.delete(id); followups.delete(id); renderRecovery();
+        }}})));
+    }
+    const signature = JSON.stringify(rows.map(row => [row.textContent, row.firstChild.href]));
+    if (box.dataset.signature === signature) return;
+    box.dataset.signature = signature;
+    box.hidden = !rows.length;
+    box.replaceChildren(...rows);
+  }
   async function refresh() {
     try {
       const s = await api("/api/jarvis/state");
       s._received = Date.now() / 1000;
+      if (state && s.observed_at < state.observed_at) return;
+      if (state && !s.stale && !s.poll_error) {
+        const previous = new Map(state.tasks.map(t => [t.id, t]));
+        for (const t of s.tasks) {
+          if (!decision(t)) alerts.delete(t.id);
+          else if (!decision(previous.get(t.id) || {})) alerts.set(t.id, {project:t.project, number:t.number});
+        }
+      }
       state = s; stateError = null;
     } catch (err) { stateError = err; }
     renderChrome(); renderSuggestions(); renderSpend();
@@ -250,6 +302,7 @@
   })();
   // ------------------------------------------------------------------ chrome
   function renderChrome() {
+    renderRecovery();
     // Who is signed in, from the state (nothing personal is written in the page).
     const who = document.querySelector(".nav-who");
     if (who) {
@@ -489,7 +542,7 @@
   const VERB = {"stage.started": "STARTED", "stage.passed": "PASSED", "stage.rejected": "REJECTED", "stage.failed": "FAILED", "pr.merged": "MERGED", "job.started": "RUN", "job.completed": "RUN DONE"};
   // Live activity rows as drawn: who, what they did (mono caps), the task, its
   // project, and the outcome as a tag. Other events keep their sentence.
-  const DID = {build: ["BUILDING", "BUILT"], challenge: ["RED-TEAMING", "RED-TEAMED"], verify: ["REVIEWING", "REVIEWED"]};
+  const DID = {build: ["BUILDING", "BUILT"], challenge: ["REVIEWING", "REVIEWED"], redteam: ["RED-TEAMING", "RED-TEAMED"], verify: ["VERIFYING", "VERIFIED"]};
   function feedRow(e) {
     const v = vendorOf({peer: peerOf(e.agent)}), target = eventHref(e);
     const verb = VERB[e.kind] || e.kind.split(".").pop().toUpperCase();
@@ -500,8 +553,8 @@
     if (did && e.kind.startsWith("stage.") && v) {
       const word = e.kind === "stage.started" ? did[0] : did[1];
       const still = e.kind === "stage.started" && state && state.tasks.some((t) => t.number === e.task && (!e.project || t.project === e.project) && t.phase && t.phase.state === "working" && t.phase.peer === peerOf(e.agent) && t.phase.function === e.function);
-      const out = e.kind === "stage.started" ? (still ? "LIVE" : "STARTED") : e.kind === "stage.passed" ? (e.function === "build" ? (e.tests_passed ? "TESTS GREEN" : "BUILT") : "APPROVED")
-        : e.kind === "stage.rejected" ? (e.function === "challenge" ? "BREAK FOUND" : "CHANGES ASKED") : "NOT FINISHED";
+      const out = e.kind === "stage.started" ? (still ? "LIVE" : "STARTED") : e.kind === "stage.passed" ? (e.function === "build" ? (e.tests_passed ? "TESTS GREEN" : "BUILT") : e.function === "redteam" ? "ATTACK HELD" : "PASSED")
+        : e.kind === "stage.rejected" ? (e.function === "redteam" ? "BREAK FOUND" : "CHANGES ASKED") : "NOT FINISHED";
       const tg = h("span", {class: "tag", text: out}); tg.style.color = col;
       inner = [h("span", {class: "t", text: ago(e.ts)}), vav(v, 26), h("b", {text: vendorName(v)}), h("span", {class: "did", text: word}),
         e.task ? h("span", {class: "num", text: "#" + e.task}) : null, h("span", {class: "spacer muted", text: e.project || ""}), tg];
@@ -615,7 +668,7 @@
         // on, or one waiting for a person is already in hand, so sending an agent restarts it.
         const t = list.find((x) => !x.labels.some((l) => l.startsWith("agent:") || l.startsWith("reviewer:"))
           && x.project === "Ledger’s Lab" && !x.prs.some((p) => p.state === "open")
-          && (x.phase || {}).state !== "working" && !needsYou(x));
+          && !x.job && !x.journal?.length && (x.phase || {}).state !== "working" && !needsYou(x));
         if (!t) return null;
         // Suggest only on evidence: an agent with a measured record.
         const best = free.filter((x) => !blocked(t, x.v) && FIT(x.v) != null).sort((a, b) => FIT(b.v) - FIT(a.v))[0];
@@ -792,13 +845,14 @@
     card.append(h("div", {class: critical ? "tag-approval" : "tag-info", text: critical ? "Needs your decision" : "For information"}));
     card.append(h("h3", {}, h("a", {href: taskHref(t), text: `#${t.number} ${t.title}`})));
     card.append(h("div", {class: "why", text: t.attention.reason}));
+    const lastCheck = [...t.journal].reverse().find(r => ["failed", "passed", "rejected"].includes(r.action));
     const lastRej = [...t.journal].reverse().find((r) => r.action === "rejected");
     card.append(dl([
       ["Project", t.project], ["Status", t.status],
       ["Stage", t.phase.function ? `${t.phase.function} · ${t.phase.state}` : t.phase.state],
       ["Rounds", `${t.phase.rounds} round${t.phase.rounds === 1 ? "" : "s"}, ${t.phase.rejections} rejection${t.phase.rejections === 1 ? "" : "s"}`],
       ["Blockers", t.blockers.join("; ") || "none recorded"],
-      ["Last reviewer", lastRej ? `${lastRej.peer} at ${stamp(lastRej.ts)}` : "none"],
+      ["Last outcome", lastCheck ? `${lastCheck.function} · ${lastCheck.vendor} · ${lastCheck.action} · ${stamp(lastCheck.ts)}` : "none recorded"],
     ]));
     const findings = t.attention.findings || (lastRej && lastRej.findings);
     if (findings) card.append(h("div", {}, h("b", {text: "Reviewer findings (agent recommendation, untrusted text)"}), h("pre", {class: "findings", text: findings})));
@@ -806,7 +860,7 @@
     const row = h("div", {class: "btn-row"});
     const lab = t.project === "Ledger’s Lab";
     if (canWrite() && lab && isOpen(t)) {
-      if (t.labels.includes("needs-human")) row.append(h("button", {class: "btn go", type: "button", text: "Approve: let it continue", title: "Removes needs-human after you confirm", on: {click: () => ask(`let #${t.number} continue`)}}));
+      if (t.labels.includes("needs-human")) row.append(h("button", {class: "btn go", type: "button", text: "Check before clearing hold", title: "Removes needs-human after you confirm", on: {click: () => ask(`let #${t.number} continue`)}}));
       if (!t.labels.includes("hold")) row.append(h("button", {class: "btn danger", type: "button", text: "Reject: keep it on hold", title: "Adds the hold label after you confirm", on: {click: () => ask(`pause #${t.number}`)}}));
       else row.append(h("button", {class: "btn", type: "button", text: "Release the hold", on: {click: () => ask(`resume #${t.number}`)}}));
     }
@@ -900,6 +954,7 @@
           h("div", {class: "grid-2"},
             panel("Current assignment", {}, cur ? dl([
               ["Task", h("a", {href: taskHrefN(cur.project, cur.number), text: `#${cur.number} ${cur.title}`})],
+              ["Time Machine", watchLink(cur)],
               ["Function", FN[cur.function] || cur.function], ["Since", `${stamp(cur.since)} (${ago(cur.since)})`],
               ["Execution", cur.job ? h("span", {}, badge(cur.job.status || "running", "live"), " ", ext(cur.job.name, cur.job.url)) : "no active run observed"],
               ["Repository", repo || "unknown"], ["Branch", branch || "no branch observed yet"],
@@ -994,7 +1049,7 @@
           body.replaceChildren(stateBox(`Task #${number} is closed or older than the recent window Quadrahelm reads, so its details aren't loaded here.`, "", h("div", {class: "btn-row"}, gh, h("a", {class: "btn", href: link("tasks", {f: "all"}), text: "All tasks"}))));
           return;
         }
-        const acts = h("div", {class: "btn-row"},
+        const acts = h("div", {class: "btn-row"}, watchLink(t),
           h("button", {class: "btn", type: "button", text: "Explain", on: {click: () => ask(`why is #${t.number} ${t.status}?`)}}),
           h("a", {class: "btn", href: t.url, target: "_blank", rel: "noopener noreferrer", text: "Issue on GitHub ↗"}),
           t.prs.map((p) => h("a", {class: "btn", href: p.url, target: "_blank", rel: "noopener noreferrer", text: `PR #${p.number} ↗`})),
@@ -1004,7 +1059,7 @@
                                                 : h("button", {class: "btn", type: "button", text: "Pause", on: {click: () => ask(`pause #${t.number}`)}}));
           acts.append(t.labels.includes("priority") ? h("button", {class: "btn", type: "button", text: "Lower priority", on: {click: () => ask(`lower priority of #${t.number}`)}})
                                                     : h("button", {class: "btn", type: "button", text: "Prioritise", on: {click: () => ask(`prioritise #${t.number}`)}}));
-          if (t.labels.includes("needs-human")) acts.append(h("button", {class: "btn go", type: "button", text: "Let it continue", on: {click: () => ask(`let #${t.number} continue`)}}));
+          if (t.labels.includes("needs-human")) acts.append(h("button", {class: "btn go", type: "button", text: "Check before clearing hold", on: {click: () => ask(`let #${t.number} continue`)}}));
         }
         body.replaceChildren(
           h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
@@ -1916,7 +1971,7 @@
     return {nodes, edges};
   }
   function renderMap() {
-    if (replay || !state || !map) return;
+    if (current?.watch || replay || !state || !map) return;
     const {nodes, edges} = graphModel(state);
     map.setData(nodes, edges);
     if (!renderMap.fitted && nodes.length) { renderMap.fitted = true; setTimeout(() => map.fit(), 900); }
@@ -1924,10 +1979,83 @@
   }
 
   // ---- Replay (Time Machine)
-  let replay = null;
+  let replay = null, streamReady = false;
+  function watchLink(t) {
+    return h("a", {class: "btn primary", href: link("replay", {live: 1, p: t.project, task: t.number}), text: "Watch live"});
+  }
+  function watchTasks(snapshot, selected, scope, task) {
+    if (!snapshot || (task && !scope) || (selected && scope && selected !== scope)) return [];
+    return snapshot.tasks.filter(t => (!selected || t.project === selected) &&
+      (!scope || t.project === scope) && (task ? String(t.number) === task : isOpen(t)));
+  }
+  function watchLive(root, r) {
+    const scope = r.q.get("p"), task = r.q.get("task");
+    const status = h("span", {role: "status"}), log = h("ol", {class: "feed replay-log"});
+    const slot = h("div", {class: "map-slot"});
+    const history = h("a", {class: "btn", href: link("replay"), text: "History and replay"});
+    const heading = h("div", {class: "replay-controls"}, status, history);
+    if (task) heading.append(h("a", {class: "btn", href: link("replay", {live: 1}), text: "Live project"}));
+    root.append(panel("Time Machine · Watch live", {}, heading),
+      h("div", {class: "grid-2 replay-grid"}, slot, panel("Stage history", {note: "Latest first"}, log)));
+    slot.append($("map-shell"));
+    map.setData([], []);
+    const oldView = map.view;
+    map.dim(null);
+    map.setView("execution");
+    $("map-shell").classList.add("watch-live");
+    let fitted = "", timer, closed = false;
+    function draw() {
+      const list = watchTasks(state, project, scope, task);
+      const stale = !state || stateError || state.stale || !streamReady;
+      const nodes = new Map(), edges = [], rows = [];
+      const roles = {ready: "Blue · Build / repair", redteam: "Red · Attack", "review:1": "Review", "review:2": "Final check"};
+      status.textContent = [stale ? "Waiting for fresh data" : "Live", scope || project || "All projects",
+        task && list.length ? "#" + task + " · " + list[0].title + " · " + list[0].status : ""].filter(Boolean).join(" · ");
+      for (const t of list) {
+        const paused = t.labels.some(l => ["hold", "needs-human"].includes(l)) || t.status === "blocked";
+        const running = !stale && !paused && t.phase.state === "working" && isOpen(t);
+        nodes.set(t.id, {id: t.id, kind: "task", label: "#" + t.number, sub: paused ? "Paused" : t.status,
+          title: t.title, classes: paused ? "blocked" : running ? "working" : ""});
+        const peers = new Map();
+        for (const x of t.journal) {
+          rows.push({t, x});
+          if (x.peer) peers.set(x.peer, x);
+        }
+        for (const [peer, x] of peers) {
+          const id = "agent:" + peer, active = running && t.phase.peer === peer && x.action === "start";
+          if (!nodes.has(id) || active) nodes.set(id, {id, kind: "agent", label: peerOf(id),
+            initial: peerOf(id)[0]?.toUpperCase(), sub: roles[x.stage] || x.stage,
+            logo: LOGO[vendorOf({peer})] || null, classes: active ? "working" : "idle"});
+          edges.push({source: id, target: t.id, kind: "works", active});
+        }
+      }
+      map.setData([...nodes.values()], edges);
+      const key = JSON.stringify([...nodes.keys()]);
+      if (key !== fitted && nodes.size) { clearTimeout(timer); timer = setTimeout(() => map.fit(), 500); }
+      fitted = key;
+      $("map-empty").hidden = !!nodes.size;
+      if (!nodes.size) $("map-empty").textContent = "No matching tasks in the current project.";
+      log.replaceChildren(...rows.sort((a,b) => b.x.ts - a.x.ts).map(({t,x}) =>
+        h("li", {}, h("a", {href: taskHref(t)}, h("time", {text: stamp(x.ts)}),
+          h("span", {text: [t.project + " #" + t.number, roles[x.stage] || x.stage, x.peer || x.vendor,
+            x.action, x.attempt && "Attempt " + x.attempt, x.reason].filter(Boolean).join(" · ")})))));
+      if (!rows.length) log.append(h("li", {text: "No recorded stages yet."}));
+    }
+    draw();
+    return {watch: true, update: draw, onEvent(e) {
+      if (!streamReady || stateError || state?.stale || !watchTasks(state, project, scope, task)
+          .some(t => t.project === e.project && t.number === e.task)) return;
+      if (!closed) animate(e);
+    }, leave() {
+      closed = true; clearTimeout(timer); map.setData([], []);
+      $("map-shell").classList.remove("watch-live"); map.setView(oldView); $("map-empty").hidden = true;
+    }};
+  }
   PAGES.replay = {
-    title: "Work", nav: "tasks", sub: "Time Machine: recorded runtime events, historical not live",
-    mount(root) {
+    title: "Work", nav: "tasks", subFor: r => r.q.get("live") === "1" ? "Time Machine · Live" : "Time Machine · Historical replay",
+    mount(root, r) {
+      if (r.q.get("live") === "1") return watchLive(root, r);
+      let closed = false, generation = 0;
       const range = h("select", {"aria-label": "Window"}, [["6", "last 6 hours"], ["24", "last 24 hours"], ["72", "last 3 days"], ["168", "last 7 days"]].map(([v, t]) => h("option", {value: v, text: t})));
       range.value = "24";
       const speed = h("select", {"aria-label": "Speed"}, [["60", "60×"], ["300", "300×"], ["1200", "1200×"], ["3600", "3600×"]].map(([v, t]) => h("option", {value: v, text: t})));
@@ -1937,12 +2065,14 @@
       const slot = h("div", {class: "map-slot"});
       // As drawn: the Time Machine controls on top; the map and the timeline below.
       root.append(panel("Time Machine", {note: "replays recorded events on the map"}, h("div", {class: "replay-controls"}, play, scrub, h("label", {}, "From ", range), h("label", {}, "Speed ", speed),
-          h("a", {class: "btn", href: link("dashboard"), text: "Back to live"}))),
+          h("a", {class: "btn", href: link("replay", {live: 1}), text: "Watch live"}))),
         h("div", {class: "grid-2 replay-grid"}, h("div", {class: "stack"}, slot), panel("Timeline", {note: "historical, not live"}, log)));
       slot.append($("map-shell"));
       async function load() {
+        const request = ++generation;
         const hours = Number(range.value), now = Date.now() / 1000;
         const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
+        if (closed || request !== generation) return;
         if (!data) { log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded."}))); return; }
         const evs = data.events.filter((e) => !project || !e.project || e.project === project);
         const from = evs.length ? Math.max(now - hours * 3600, evs[0].ts - 30) : now - hours * 3600;
@@ -1979,7 +2109,7 @@
         map.setData(nodes, edges);
         const empty = $("map-empty"); empty.hidden = nodes.length > 0;
         empty.textContent = replay.events.length ? "No agent had started a stage yet at this point. Press Play or drag the timeline." : "";
-        if (!replay.fitted && nodes.length) { replay.fitted = true; setTimeout(() => map.fit(), 900); }
+        if (!replay.fitted && nodes.length) { replay.fitted = true; setTimeout(() => { if (!closed) map.fit(); }, 900); }
         $("replay-clock").textContent = new Date(t * 1000).toLocaleString("en-GB");
         scrub.value = Math.round(1000 * (t - replay.from) / Math.max(1, replay.to - replay.from));
         log.querySelectorAll("li[data-i]").forEach((li) => li.classList.toggle("past", replay.events[Number(li.dataset.i)].ts <= t));
@@ -1987,13 +2117,13 @@
       function tick(prev) {
         if (!replay || !replay.playing) return;
         requestAnimationFrame((now) => {
-          if (!replay) return;
+          if (closed || !replay?.playing) return;
           const dt = prev ? (now - prev) / 1000 : 0, sp = Number(speed.value);
           let t = Math.min(replay.to, replay.t + dt * sp);
           const next = replay.events.find((e) => e.ts > replay.t);
           if (next && next.ts - t > sp * 1.5) t = next.ts - sp * .5;
           if (!next) t = replay.to;
-          for (const e of replay.events) if (e.ts > replay.t && e.ts <= t) setTimeout(() => animate(e), 30);
+          for (const e of replay.events) if (e.ts > replay.t && e.ts <= t) setTimeout(() => { if (!closed) animate(e); }, 30);
           apply(t);
           if (t >= replay.to) { replay.playing = false; play.textContent = "▶ Play"; return; }
           tick(now);
@@ -2001,6 +2131,7 @@
       }
       play.addEventListener("click", async () => {
         if (!replay) await load();
+        if (closed) return;
         if (!replay) return;
         replay.playing = !replay.playing;
         play.textContent = replay.playing ? "❚❚ Pause" : "▶ Play";
@@ -2010,7 +2141,7 @@
       range.addEventListener("change", load);
       map.setData([], []);
       load();
-      return {leave() { replay = null; $("replay-banner").hidden = true; $("map-empty").hidden = true; map.setData([], []); renderMap.fitted = false; }};
+      return {leave() { closed = true; replay = null; $("replay-banner").hidden = true; $("map-empty").hidden = true; map.setData([], []); renderMap.fitted = false; }};
     },
   };
 
@@ -2174,7 +2305,8 @@
       map.shock(task, "");
       const t = state && state.tasks.find((x) => x.id === task);
       const builder = t && (t.journal.find((r) => r.stage === "ready") || {}).peer;
-      if (builder) setTimeout(() => map.flow(task, "agent:" + builder, "reject"), 500);
+      const owner = current;
+      if (builder) setTimeout(() => { if (current === owner) map.flow(task, "agent:" + builder, "reject"); }, 500);
     } else if (e.kind === "pr.merged" && task) map.shock(task, "pass");
     else if (e.kind === "job.started" && task) map.highlight(task);
   }
@@ -2183,7 +2315,7 @@
     for (const e of list) {
       if (e.seq <= lastSeq) continue;
       lastSeq = e.seq; events.push(renamed(e)); added++;
-      if (fresh && !replay) { animate(e); pulse(e); }
+      if (fresh && !replay && !current?.watch) { animate(e); pulse(e); }
       if (fresh && current && current.onEvent && (!project || !e.project || e.project === project)) current.onEvent(e);
     }
     if (events.length > 400) events.splice(0, events.length - 400);
@@ -2250,12 +2382,17 @@
       if ((data.events || []).length < 500) return;
     }
   }
+  function streamStatus(ok) {
+    streamReady = ok;
+    if (current?.watch) current.update();
+  }
   function connectStream() {
-    if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); if (d) handleEvents(d.events, true); }, 15000); return; }
+    if (!window.EventSource) { setInterval(async () => { const d = await api("/api/jarvis/events?after=" + lastSeq).catch(() => null); streamStatus(!!d); if (d) handleEvents(d.events, true); }, 15000); return; }
     const open = () => {
       const src = new EventSource("/api/jarvis/stream?after=" + lastSeq);
+      src.onopen = () => streamStatus(true);
       src.addEventListener("jarvis", (m) => { try { handleEvents([JSON.parse(m.data)], true); } catch (_) { /* ignore a malformed event */ } });
-      src.onerror = () => { src.close(); setTimeout(open, 4000); };
+      src.onerror = () => { streamStatus(false); src.close(); setTimeout(open, 4000); };
     };
     open();
   }
@@ -2311,12 +2448,17 @@
     const busy = say("jarvis", "Working on it", {busy: true});
     try {
       const res = await api("/api/jarvis/confirm", {token: proposal.token, reason});
+      if (res.ok && res.hold_cleared) {
+        const task = state.tasks.find(t => t.project === res.project && t.number === res.number);
+        if (task) { followups.set(task.id, res); renderRecovery(); }
+      }
       Object.assign(busy, {busy: false, text: res.message, err: res.ok === false, at: Date.now()}); renderConvo(); speak(res.message, voiceTurn);
       setTimeout(refresh, 1500);
-    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "That didn't go through, so nothing changed. " + err.message, at: Date.now()}); renderConvo(); }
+    } catch (err) { Object.assign(busy, {busy: false, err: true, text: "Couldn't confirm the result. Check GitHub before trying again. " + err.message, at: Date.now()}); renderConvo(); }
     if (current && current.update) current.update();
   }
   function cancelPending() { pending = null; say("jarvis", "Cancelled. Nothing was changed."); if (current && current.update) current.update(); }
+  let lastActivity = null;
   function reply(res, busy) {
     if (res.proposal) pending = res.proposal;
     Object.assign(busy, {busy: false, text: res.reply, proposal: res.proposal || null, at: Date.now()});
@@ -2400,13 +2542,23 @@
     if (opts.voice && conversation && /^(stop|goodbye|bye|that'?s all|thanks?,? that'?s all|end( the)? conversation|stop listening)\b/i.test(bare)) { endConversation("Hands-free off. Tap the orb to ask again."); return; }
     if (pending && /^(yes|yeah|confirm|proceed|do it|go ahead|affirmative)\b/i.test(bare)) return confirmPending();
     if (pending && /^(no|cancel|stop|abort|never ?mind)\b/i.test(bare)) return cancelPending();
+    const previous = lastActivity;
+    lastActivity = null;
     const busy = say("jarvis", "Thinking", {busy: true});
     const r = route();
     const selected = r.name === "tasks" && r.parts[1] ? (state && (state.tasks.find((t) => t.number === Number(r.parts[1]) && (!r.q.get("p") || t.project === r.q.get("p"))) || {}).id)
       : r.name === "agents" && r.parts[1] ? "agent:" + r.parts[1] : null;
     try {
       const file = attached; attached = null; renderAttachment();
-      const spoken = reply(await api("/api/jarvis/command", {text, attachment: file || undefined, context: {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"}}), busy);
+      const context = {selected, last_subject: lastSubject, project, view: map ? map.view : "execution"};
+      if (previous && previous.filter === project && Date.now() - previous.at < 120000) {
+        context.activity_window = previous.window;
+        context.activity_project = previous.project;
+      }
+      const res = await api("/api/jarvis/command", {text, attachment: file || undefined, context});
+      if (res.activity_window) lastActivity = {window: res.activity_window, project: res.activity_project,
+        filter: project, at: Date.now()};
+      const spoken = reply(res, busy);
       // Two-way conversation: once the answer has been spoken, listen again.
       if (opts.voice && conversation) { const done = await spoken; if (conversation && !pending && !(done && done.interrupted)) setTimeout(() => { if (conversation && !listening()) listenNow(); }, 350); }
     } catch (err) { Object.assign(busy, {busy: false, err: true, text: "I couldn't reach the command service, so nothing happened: " + err.message}); renderConvo(); if (conversation) endConversation(); }
@@ -2676,11 +2828,28 @@
   document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
   $("show-done").addEventListener("change", (e) => { showDone = e.target.checked; renderMap(); });
   $("fit").addEventListener("click", () => map.fit());
+  // Fit after the actual canvas resizes, including native exit and CSS fallback.
+  let fitFrame = 0;
+  function refitCanvas() {
+    cancelAnimationFrame(fitFrame);
+    fitFrame = requestAnimationFrame(() => {
+      if (!$("map").clientWidth || !$("map").clientHeight) return;
+      map.followFit = true;
+      map.reheat(.3);
+      map.fit();
+    });
+  }
+  for (const event of ["pointerdown", "wheel", "keydown"]) {
+    $("map").addEventListener(event, () => { map.followFit = false; }, {capture: true, passive: true});
+  }
+  document.addEventListener("fullscreenchange", refitCanvas);
+  if (window.ResizeObserver) new ResizeObserver(refitCanvas).observe($("map"));
+  else window.addEventListener("resize", refitCanvas);
   function enterFullscreen() {
     const shell = $("map-shell");
-    if (shell.requestFullscreen && !document.fullscreenElement) shell.requestFullscreen().then(() => setTimeout(() => map.fit(), 300)).catch(() => shell.classList.toggle("fullscreen"));
+    if (shell.requestFullscreen && !document.fullscreenElement) shell.requestFullscreen().catch(() => { shell.classList.toggle("fullscreen"); refitCanvas(); });
     else if (document.fullscreenElement) document.exitFullscreen();
-    else shell.classList.toggle("fullscreen");
+    else { shell.classList.toggle("fullscreen"); refitCanvas(); }
   }
   $("full").addEventListener("click", enterFullscreen);
   document.addEventListener("keydown", (e) => {
@@ -2699,7 +2868,7 @@
     },
     onDropTask: (task, agent) => {
       const n = (String(task.id).match(/#(\d+)$/) || [])[1];
-      if (n) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
+      if (n && !current?.watch) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
     },
   });
   window.addEventListener("error", (e) => say("jarvis", "Something in this page failed: " + (e.message || "unknown error") + ". Reload the page; if it keeps happening, tell your administrator.", {err: true}));

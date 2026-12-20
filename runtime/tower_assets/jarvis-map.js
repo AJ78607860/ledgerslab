@@ -238,7 +238,15 @@
     }
 
     _loop() {
-      if (this.alpha > .01) { this._step(); this._paint(); }
+      if (this.alpha > .01) {
+        this._step(); this._paint();
+        // Resizing changes the force targets. Follow the settling layout until
+        // it cools, unless the viewer has taken control of the camera.
+        if (this.followFit) {
+          this.fit();
+          if (this.alpha <= .01) this.followFit = false;
+        }
+      }
       requestAnimationFrame(this._loop);
     }
 

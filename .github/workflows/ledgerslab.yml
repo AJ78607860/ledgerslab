@@ -151,8 +151,17 @@ jobs:
           python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
           cp .github/pilot-requirements.txt "$context/requirements.txt"
           python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          # Keep the offline build context free of npm, credentials and repository files.
+          archive=node-v24.24.0-linux-x64.tar.xz
+          checksum=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17
+          curl --fail --silent --show-error --retry 2 --max-time 90 \
+            "https://nodejs.org/dist/v24.24.0/$archive" -o "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/$archive" | sha256sum --check -
+          tar -xJOf "$RUNNER_TEMP/$archive" "node-v24.24.0-linux-x64/bin/node" > "$context/node"
           docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
           FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+          COPY --chmod=0755 node /usr/local/bin/node
+          RUN node -e "require('node:assert/strict').equal(process.version, 'v24.24.0')"
           COPY requirements.txt /tmp/requirements.txt
           COPY wheels /tmp/wheels/
           RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
@@ -161,6 +170,7 @@ jobs:
       - name: Advance the task
         env:
           ISSUE: ${{ matrix.issue }}
+          LEDGERSLAB_WORKFORCE_MODELS: ${{ vars.LEDGERSLAB_WORKFORCE_MODELS }}
           LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}

@@ -1080,7 +1080,8 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                 from .jarvis_commands import respond
                 context = body.get("context") if isinstance(body.get("context"), dict) else {}
                 context = {k: str(v)[:200] for k, v in context.items()
-                           if k in ("selected", "last_subject", "project", "view") and v}
+                           if k in ("selected", "last_subject", "project", "view",
+                                    "activity_window", "activity_project") and v}
                 return self._json(200, respond(jarvis, str(body.get("text") or ""), context,
                                                can_write=self._operator(),
                                                name=os.environ.get("JARVIS_OPERATOR_NAME") or None,

@@ -783,3 +783,51 @@ def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # n
     assert out["merged_to_staging"] is True, out
     assert any("could not finish the review stage" in c["body"] for c in api.comments[7])
     assert not scripts["openai"]                 # openai reviewed in google's place
+
+
+def test_fourth_vendor_completes_review_during_persistent_outage(remote, monkeypatch):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    from runtime.providers import OpenRouterProvider
+    providers[0].budget.prices[("openrouter", "qwen/test")] = (1.0, 2.0)
+    providers.append(OpenRouterProvider("qwen/test", providers[0].budget, api_key="k" * 20))
+    providers[:] = [providers[2], providers[0], providers[3], providers[1]]
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    build = [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+             tests, {"action": "finish", "summary": "Done"}]
+
+    class Broken(list):
+        """While broken, every reply is unreadable, like a model sending nothing."""
+        broken = True
+
+        def pop(self, i=-1):
+            return {"nothing": "here"} if self.broken else super().pop(i)
+
+    # anthropic builds; google, the first reviewer, can't produce a readable reply.
+    scripts = {"anthropic": build, "google": Broken([tests, passed] * 2),
+               "openai": [tests, passed], "qwen": [tests, passed] * 2}
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    for _ in range(MAX_ATTEMPTS):
+        got = advance()
+        assert got.get("stage_failed") == "review:1", {k: v for k, v in got.items() if k != "agent_events"}
+    # Keep Google down. Qwen handles red-team testing and final verification.
+    out = advance()
+    assert out["reassigned"] == [{"stage": "review:1", "from": "google", "to": "openai"}]
+    assert out["merged_to_staging"] is True, out
+    assert any(v == "qwen" for v, _ in seen)
+    assert not scripts["openai"]
+    assert scripts["google"].broken

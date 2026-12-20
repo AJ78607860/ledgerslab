@@ -50,8 +50,8 @@ log = logging.getLogger("ledgerslab.jarvis")
 API = "https://api.github.com"
 ENVELOPE = re.compile(r"<!-- ll-pilot-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MIN_RATE_SAMPLES = 5  # below this a percentage misleads; show counts only
-FUNCTIONS = {"ready": "build", "review:1": "challenge", "review:2": "verify"}
-FUNCTION_LABEL = {"build": "Builder", "challenge": "Challenger", "verify": "Verifier"}
+FUNCTIONS = {"ready": "build", "review:1": "challenge", "redteam": "redteam", "review:2": "verify"}
+FUNCTION_LABEL = {"build": "Builder", "challenge": "Challenger", "redteam": "Red team", "verify": "Verifier"}
 ACTIVE_WINDOW = 55 * 60          # a stage with no outcome is "working" at most this long
 STALE_AFTER = 180                # seconds without a successful poll before data is stale
 JOB_ISSUE = re.compile(r"\((?:issue[: ]*)?#?([1-9][0-9]{0,6})\)")
@@ -360,6 +360,18 @@ class EventLog:
                 (since, until if until is not None else 1e12, int(limit))).fetchall()
         return [self._row(r) for r in rows]
 
+    def activity_counts(self, since, until, projects):
+        """Count scoped events before any replay display limit is applied."""
+        counts = Counter()
+        with self._lock:
+            for project in projects:
+                rows = self.db.execute(
+                    "SELECT kind, COUNT(*) FROM jarvis_events WHERE ts>=? AND ts<=? "
+                    "AND project=? AND kind IN ('stage.started','stage.passed','stage.rejected',"
+                    "'stage.failed','pr.merged') GROUP BY kind", (since, until, project))
+                counts.update(dict(rows))
+        return counts
+
     def last_seq(self):
         with self._lock:
             return self.db.execute("SELECT COALESCE(MAX(seq),0) FROM jarvis_events").fetchone()[0]
@@ -451,6 +463,50 @@ class Jarvis:
             raise LookupError("no GitHub reader")
         return reader.get("/repos/" + self.tower.projects[project] + suffix)
 
+    def continuation_blocker(self, current, project, budget_failure):
+        """Replay cost evidence at proposal and again before removing the hold."""
+        from types import SimpleNamespace
+        from .github_app import AppAuthError
+        from .handover import Journal, Handover, task_digest
+        from .policy import later_reserve
+        from .workforce import task_budget
+
+        unknown = "Cannot verify the stage allowance. Check the signed task history before clearing the hold."
+        agent_task = any(l.get("name") == "agent-task" for l in current["labels"])
+        if not (agent_task or budget_failure):
+            return None
+        repo = self.tower.projects.get(project)
+        if not (repo and self.key and self.bot and current.get("updated_at")):
+            return unknown
+        try:
+            gh = SimpleNamespace(repo=repo, base="", get=lambda path: self._repo_get(project, path))
+            records = Journal(gh, current["number"], task_digest(repo, current),
+                              self.bot, self.key, task=current).read()
+            if not records:
+                return unknown
+            replay = Handover(records)
+            cap = task_budget(current)
+            reserve = later_reserve(replay.stage, cap)
+            if cap - replay.charged_usd <= reserve:
+                return (f"No allowance left for {replay.stage}. Of ${cap:.2f}, "
+                        f"${replay.charged_usd:.2f} is accounted for and ${reserve:.2f} "
+                        "reserved for later checks. Review the budget or split the task. Hold kept.")
+            if replay.stage_stalled:
+                if not replay.can_reassign():
+                    return "This stage already used its handoff. Inspect the failed checks before retrying. Hold kept."
+                excluded = replay.excluded(replay.stage) | {replay.stage_failed_vendor}
+                from .pilot_spend import VENDORS
+                configured = {m.split("/")[0] for m in self.configured.values()}
+                if not (configured.intersection(VENDORS) - excluded):
+                    return (f"No independent replacement for {replay.stage} is visible on this dashboard. "
+                            "Check the worker and dashboard provider settings. Hold kept.")
+            if replay.inconclusive:
+                return "Red-team testing was inconclusive. Inspect the test evidence. Hold kept."
+            if replay.rejected:
+                return "The runtime stopped after rejection. Read the findings and revise the task. Hold kept."
+        except (AppAuthError, LookupError, ValueError, TypeError, RuntimeError, OSError, AttributeError):
+            return unknown
+
     def _journals(self, project, tasks):
         """Journal records for tasks the runtime has touched, re-read only
         when the issue changed (its updated_at moved)."""
@@ -458,6 +514,7 @@ class Jarvis:
         candidates = [t for t in tasks if "agent-task" in t["labels"] or
                       any(p["branch"].startswith("agent/issue-") for p in t["prs"])]
         candidates.sort(key=lambda t: t.get("updated_at") or "", reverse=True)
+        candidates.sort(key=lambda t: "needs-human" not in t["labels"])
         for task in candidates[: self.journal_limit]:
             key = (project, task["number"])
             cached = self._journal_cache.get(key)
@@ -584,6 +641,9 @@ class Jarvis:
                     "blockers": t["blockers"], "dependencies": t["dependencies"],
                     "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
                     "phase": phase, "job": job, "journal": records[-30:],
+                    "journal_current": bool(t.get("updated_at") and
+                                            self._journal_cache.get((name, t["number"]), (None,))[0]
+                                            == t["updated_at"]),
                     "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
                             for p in t["prs"]],
                     "agent_task": "agent-task" in t["labels"],
@@ -741,6 +801,12 @@ class Jarvis:
             why = ("Rejected by an independent verifier" if phase["state"] == "rejected" else
                    f"Runtime stopped after {phase['rejections']} rejection(s) and asked for a human"
                    if phase["rejections"] else "Runtime asked for a human")
+            if "needs-human" in task["labels"] and phase["state"] == "failed":
+                failed = next((r for r in reversed(task["journal"]) if r["action"] == "failed"), None)
+                if failed:
+                    why = f"{failed['function']} failed on {failed['vendor']}. Check the task journal before retrying."
+                if failed and "budget" in (failed.get("reason") or "").lower():
+                    why = "The last attempt exhausted its stage budget. Clearing the hold adds no funds."
             return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
         if phase["state"] == "stalled":
             return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
@@ -1262,6 +1328,23 @@ class Jarvis:
                     "message": f"Posted your reply on #{number}. The runtime reads replies on its next wake."}
         if kind in ("add_label", "remove_label"):
             label = action["label"]
+            continuing = kind == "remove_label" and label == "needs-human"
+            if continuing:
+                current = self.writer.issue(number)
+                if not isinstance(current.get("labels"), list):
+                    raise RuntimeError("Could not verify the current GitHub labels")
+                if not any(l.get("name") == label for l in current["labels"]):
+                    self._log_action(action, "already clear", number)
+                    return {"ok": False, "number": number,
+                            "message": f"#{number} already had this hold cleared. No change made. "
+                                       "No worker start confirmed."}
+                if current.get("state") == "closed" or "pull_request" in current:
+                    raise PermissionError("This is no longer an open task.")
+                if action.get("updated_at") and current.get("updated_at") != action["updated_at"]:
+                    raise PermissionError("The issue changed. Refresh before deciding on the new hold.")
+                blocker = self.continuation_blocker(current, action["project"], action.get("budget_failure"))
+                if blocker:
+                    return {"ok": False, "number": number, "message": blocker}
             replaced = [old for old in action.get("replace", []) if old in AGENT_LABELS and old != label]
             if kind == "add_label":
                 # Choosing another agent replaces the earlier choice for that
@@ -1279,6 +1362,14 @@ class Jarvis:
             if action.get("note"):
                 self.writer.comment(number, action["note"])
             self._log_action(action, "done", number)
+            if continuing:
+                remaining = sorted(labels & set(HOLD_LABELS))
+                note = ("Still held by " + ", ".join(remaining) + "." if remaining else
+                        "The runtime must still check eligibility and available budget.")
+                return {"ok": True, "number": number, "hold_cleared": True, "project": action["project"],
+                        "confirmed_at": self.clock(), "issue_version": check.get("updated_at"),
+                        "message": f"GitHub cleared the human hold on #{number}. {note} "
+                                   "No worker start confirmed."}
             verb = "added to" if kind == "add_label" else "removed from"
             return {"ok": True, "number": number,
                     "message": f"Verified on GitHub: `{label}` {verb} #{number}."}
@@ -1291,6 +1382,9 @@ class Jarvis:
 
 
 def configured_models(env=os.environ):
+    pool = env.get("LEDGERSLAB_WORKFORCE_MODELS", "").strip()
+    if pool:
+        return [m.strip() for m in pool.split(",") if m.strip()]
     raw = (env.get("LEDGERSLAB") or "").strip()
     models = []
     if raw:

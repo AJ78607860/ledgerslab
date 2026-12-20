@@ -1039,3 +1039,4 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 /* The profile menu opens beside the profile, so it never covers "Stop all agents" (QA #174). */
 .who-menu { position: fixed; right: auto; width: 180px; z-index: 80; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .who-menu #sign-out { color: #C2334A; } }
+.map-shell.watch-live .map-toolbar .seg, .map-shell.watch-live .map-toolbar .toggle { display: none; }

@@ -760,7 +760,9 @@ VENDOR_LABELS = ("anthropic", "openai", "google", "xai", "moonshotai", "deepseek
 
 def _team(load_providers, runner, task, rotate: int | None):
     providers = load_providers()
-    if len(providers) != 3 or len({provider.vendor for provider in providers}) != 3:
+    elastic = runner.staging and not getattr(runner, "mission", False) and rotate is not None
+    if (len(providers) < 3 or (not elastic and len(providers) != 3)
+            or len({provider.vendor for provider in providers}) != len(providers)):
         raise AppAuthError("pilot requires three distinct underlying model vendors")
     if rotate is not None:
         # Flat team: which model builds, improves or verifies rotates
@@ -860,7 +862,15 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         out["task_budget_usd"] = task_usd
 
     for _ in range(4 * MAX_ROUNDS):
-        handoff = Handover(runner.journal.read())
+        records = runner.journal.read()
+        handoff = Handover(records)
+        if autonomous and runner.staging and not mission and handoff.stage_stalled:
+            # Observe the verified incident before a reassignment can clear attempts.
+            failures = [r for r in records if r.get("action") == "failed"
+                        and r.get("stage") == handoff.stage and r.get("head") == handoff.head
+                        and r.get("vendor") == handoff.stage_failed_vendor]
+            runner.learn_failure(task, failures[-len(handoff.attempts[handoff.stage]):],
+                                 "checks-exhausted")
         if autonomous and runner.staging and compete.pending(handoff) and compete.requested(issue):
             # Two vendors build separately; only the scored winner enters the cycle.
             if not providers:
@@ -1076,6 +1086,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         if wanted:
             team = sorted(team, key=lambda pair: pair[0].vendor != wanted)
             out["preferred_vendor"] = wanted
+        if len(providers) > 3 and assigned is None and handoff.stage != READY:
+            # Don't prefer a vendor that exhausted its attempts earlier in this
+            # round. Existing assignments and independence checks still apply.
+            exhausted = {v for prior in handoff.reassigned.values() for v in prior}
+            team.sort(key=lambda pair: pair[0].vendor in exhausted)
         pair = next(((p, model) for p, model in team
                      if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
         if pair is None:

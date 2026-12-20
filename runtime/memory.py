@@ -128,8 +128,9 @@ class Memory:
         lesson.status = "unverified"  # only a trusted human can validate
         if not lesson.text or OUT_OF_SCOPE.search(lesson.text):
             return False
-        if any(old.text == lesson.text for old in self.read()):
-            return False
+        for old in self.read():
+            if old.text == lesson.text and old.evidence.get("head") == lesson.evidence.get("head"):
+                return False
         payload = canonical({**asdict(lesson), "repo": self.gh.repo.lower()})
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         summary = (f"**Candidate lesson** from #{lesson.evidence.get('issue')}"
@@ -236,6 +237,37 @@ def lessons_from_corrections(history: list[dict], *, issue: int, pr: int, title:
     return lessons
 
 
+def _check_incident(failures: list[dict], issue: int, title: str) -> Lesson | None:
+    """One check on one head. No model text or issue instructions in the brief."""
+    from .policy import broken_model
+    from .pilot_spend import VENDORS
+
+    stages = {"review:1": "review", "redteam": "red team", "review:2": "verification"}
+    if not failures:
+        return None
+    first = failures[0]
+    stage, vendor, head = first.get("stage"), first.get("vendor"), first.get("head")
+    if (stage not in stages or vendor not in VENDORS or not re.fullmatch("[0-9a-f]{40}", head or "")
+            or any((f.get("stage"), f.get("vendor"), f.get("head")) != (stage, vendor, head)
+                   for f in failures)):
+        return None
+    broken = [f for f in failures if broken_model(f.get("reason"))]
+    if not broken:
+        return None
+    costs = [f.get("usd") for f in broken]
+    priced = [c for c in costs if type(c) in (int, float) and 0 <= c < 1e6]
+    attempts = "attempt" if len(broken) == 1 else "attempts"
+    return Lesson(
+        text=(f"Task #{issue} at {head[:12]} had {len(broken)} failed {stages[stage]} "
+              f"{attempts} with unreadable replies from {vendor}. "
+              "The failure gave no verdict on the code."),
+        task=title[:200], kind="failure", status="unverified", confidence=0.5,
+        evidence={"issue": issue, "head": head, "outcome": "checks-exhausted",
+                  "stage": stage, "vendor": vendor, "attempts": len(broken),
+                  "priced_attempts": len(priced),
+                  "usd": round(sum(priced), 6) if len(priced) == len(costs) else None})
+
+
 def lesson_from_failures(failures: list[dict], *, issue: int, title: str,
                          outcome: str) -> Lesson | None:
     """A failed or impossible task is a candidate lesson too. Its text is built
@@ -243,6 +275,8 @@ def lesson_from_failures(failures: list[dict], *, issue: int, title: str,
     from model or issue text, so it says what went wrong rather than what an
     agent believed. Like every lesson it reaches agents only after a trusted
     person's thumbs-up."""
+    if outcome == "checks-exhausted":
+        return _check_incident(failures, issue, title)
     by_vendor: dict[str, list[str]] = {}
     for item in failures:
         vendor = str(item.get("vendor") or "")
