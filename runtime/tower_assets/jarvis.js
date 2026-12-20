@@ -224,7 +224,14 @@
     const btn = document.getElementById("who-btn"), menu = document.getElementById("who-menu");
     if (!btn || !menu) return;
     const close = () => { menu.hidden = true; btn.setAttribute("aria-expanded", "false"); };
-    btn.addEventListener("click", (e) => { e.stopPropagation(); const open = menu.hidden; menu.hidden = !open; btn.setAttribute("aria-expanded", String(open)); if (open) { const f = menu.querySelector("a, button"); if (f) f.focus(); } });
+    const place = () => {   // fixed, beside the profile: outside the sidebar's scroll box, never over "Stop all agents"
+      const r = btn.getBoundingClientRect(), z = parseFloat(document.documentElement.style.zoom) || 1;
+      const wide = innerWidth / z > 760;
+      menu.style.left = (wide ? r.right / z + 10 : r.left / z) + "px";
+      menu.style.bottom = (wide ? innerHeight / z - r.bottom / z : innerHeight / z - r.top / z + 6) + "px";
+    };
+    btn.addEventListener("click", (e) => { e.stopPropagation(); const open = menu.hidden; if (open) place(); menu.hidden = !open; btn.setAttribute("aria-expanded", String(open)); if (open) { const f = menu.querySelector("a, button"); if (f) f.focus({preventScroll: true}); } });
+    addEventListener("resize", () => { if (!menu.hidden) place(); });
     document.addEventListener("click", (e) => { if (!menu.hidden && !menu.contains(e.target)) close(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu.hidden) { close(); btn.focus(); } });
     menu.querySelector("a").addEventListener("click", close);
