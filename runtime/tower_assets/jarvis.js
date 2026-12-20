@@ -179,7 +179,7 @@
   // Each AI company has a soft colour and a friendly name across Quadrahelm.
   const VENDOR = {anthropic: ["Claude", "var(--v-anthropic)"], openai: ["GPT", "var(--v-openai)"], xai: ["Grok", "var(--v-xai)"], google: ["Gemini", "var(--v-google)"],
     moonshotai: ["Kimi", "#B7A6F5"], deepseek: ["DeepSeek", "#7FA8F7"], qwen: ["Qwen", "#C9A6F2"], mistralai: ["Mistral", "#F5B27A"]};
-  const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", ""); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
+  const vendorOf = (a) => { const v = String((a && (a.vendor || a.peer)) || "").toLowerCase().replace("peer-", "").replace(/^x-ai\b/, "xai"); return VENDOR[v] ? v : (Object.keys(VENDOR).find((k) => v.includes(k)) || null); };
   const vendorName = (v) => (VENDOR[v] || [v || "Agent"])[0];
   // The friendly name, plus the peer id when two agents share a vendor.
   const agentName = (peer) => { const v = vendorOf({peer}); if (!v) return peer;

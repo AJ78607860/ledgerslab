@@ -59,7 +59,8 @@ TOKEN = re.compile(
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
 # Operator's choice of agent (Quadrahelm live map): an order preference the
 # runtime applies only where the independence rules allow (live_pilot).
-AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai")}
+AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai",
+                                                                     "moonshotai", "deepseek", "qwen", "mistralai")}
 WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
 # Labels Quadrahelm may only take off: removing needs-human is the administrator
 # letting a paused task continue. Quadrahelm never applies it.

@@ -14,7 +14,7 @@ from tests.test_jarvis import REPO, Writer, make_jarvis, respond
 def test_preference_labels_are_read_per_stage():
     issue = {"labels": [{"name": "agent:openai"}, {"name": "reviewer:xai"}]}
     assert preferred_vendor(issue, "ready") == "openai"
-    assert preferred_vendor(issue, "review:1") == "xai" and preferred_vendor(issue, "review:2") == "xai"
+    assert preferred_vendor(issue, "review:1") == "x-ai" and preferred_vendor(issue, "review:2") == "x-ai"  # OpenRouter vendor prefix
     assert preferred_vendor(issue, "redteam") is None             # the red team is never chosen by hand
     assert preferred_vendor({"labels": [{"name": "agent:someone"}]}, "ready") is None
     assert preferred_vendor({"labels": []}, "ready") is None
@@ -139,3 +139,8 @@ def test_an_agent_is_never_sent_to_an_issue_that_is_not_agent_work(tmp_path):
     j.poll()
     r = respond(j, "send Claude to #34", can_write=True)
     assert r["proposal"] is None and "isn't agent work" in r["reply"] and writer.calls == []
+
+
+def test_new_vendors_can_be_asked_for_by_label():
+    for v in ("moonshotai", "deepseek", "qwen", "mistralai"):
+        assert preferred_vendor({"labels": [{"name": f"agent:{v}"}]}, "ready") == v
