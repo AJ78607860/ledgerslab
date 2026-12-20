@@ -189,3 +189,32 @@ footer span { margin: 0 4px; }
 @keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }
 .qh-name { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
+
+/* Dark mode (AJ, 20 Dec): the classic tables follow Quadrahelm's dark / light choice. */
+.theme-btn { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; margin-left: 8px; border: 1px solid #dcddec; border-radius: 8px; background: var(--surface); color: inherit; cursor: pointer; }
+.theme-btn .i-moon { display: none; }
+:root[data-theme="light"] .theme-btn .i-sun { display: none; }
+:root[data-theme="light"] .theme-btn .i-moon { display: block; }
+:root[data-theme="dark"] { color-scheme: dark; color: #E6E8F5; background: #090B14; --muted: #9AA1C8; --line: rgba(123, 147, 255, .16); --purple: #9DB0FF; --surface: #121528; }
+:root[data-theme="dark"] .skip-link:focus { background: #121528; }
+:root[data-theme="dark"] .rail { background: rgba(14, 17, 34, .8); border-right-color: var(--line); color: #E6E8F5; }
+:root[data-theme="dark"] .rail nav a:hover, :root[data-theme="dark"] .rail nav a.selected { color: #9DB0FF; background: rgba(123, 147, 255, .14); }
+:root[data-theme="dark"] .controls button, :root[data-theme="dark"] .table-footer button, :root[data-theme="dark"] .theme-btn,
+:root[data-theme="dark"] .project-filter, :root[data-theme="dark"] .field-filters input, :root[data-theme="dark"] .field-filters select { background: #151935; color: #E6E8F5; border-color: var(--line); }
+:root[data-theme="dark"] .project-filter:hover { background: #1B2045; }
+:root[data-theme="dark"] .project-filter[aria-pressed="true"] { background: rgba(123, 147, 255, .2); color: #C9D3FF; border-color: rgba(123, 147, 255, .35); }
+:root[data-theme="dark"] th { background: #10132A; color: #9AA1C8; }
+:root[data-theme="dark"] td, :root[data-theme="dark"] th { border-bottom-color: rgba(123, 147, 255, .12); }
+:root[data-theme="dark"] tr.active td { background: rgba(123, 147, 255, .10); }
+:root[data-theme="dark"] .load-error { background: rgba(224, 67, 90, .14); color: #FF9AA8; }
+:root[data-theme="dark"] .violet, :root[data-theme="dark"] .badge.in-review, :root[data-theme="dark"] .badge.awaiting-approval, :root[data-theme="dark"] .badge.queued { background: rgba(123, 147, 255, .16); color: #B9C6FF; }
+:root[data-theme="dark"] .mint, :root[data-theme="dark"] .badge.running, :root[data-theme="dark"] .badge.busy, :root[data-theme="dark"] .badge.merged, :root[data-theme="dark"] .badge.success, :root[data-theme="dark"] .badge.connected { background: rgba(18, 163, 122, .16); color: #7FE0BE; }
+:root[data-theme="dark"] .amber, :root[data-theme="dark"] .badge.awaiting-ci, :root[data-theme="dark"] .badge.in-progress { background: rgba(213, 138, 18, .16); color: #F3C77A; }
+:root[data-theme="dark"] .sky { background: rgba(59, 130, 246, .16); color: #9CC3FF; }
+:root[data-theme="dark"] .badge.blocked, :root[data-theme="dark"] .badge.failed, :root[data-theme="dark"] .badge.failure, :root[data-theme="dark"] .badge.stale { background: rgba(224, 67, 90, .16); color: #FF9AA8; }
+:root[data-theme="dark"] .badge, :root[data-theme="dark"] .badge.neutral, :root[data-theme="dark"] .badge.skipped { background: rgba(154, 161, 200, .14); color: #C3C8E6; }
+:root[data-theme="dark"] .dep { background: rgba(123, 147, 255, .10); border-color: var(--line); }
+:root[data-theme="dark"] .dep:hover { background: rgba(123, 147, 255, .2); }
+:root[data-theme="dark"] .detail-head { background: #10132A; }
+a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em; flex: none;
+  background: currentColor; -webkit-mask: url(/github-mark.svg) center / contain no-repeat; mask: url(/github-mark.svg) center / contain no-repeat; }

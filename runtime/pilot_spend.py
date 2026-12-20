@@ -18,7 +18,10 @@ import re
 from .budget import cost
 from .providers import OpenRouterProvider, ProviderError, urllib_transport
 
-VENDORS = ("openai", "anthropic", "x-ai", "google")
+# OpenRouter vendor prefixes a model may come from. The work team is still
+# exactly three distinct vendors; the benchmark may compare more (AJ, 20 Dec).
+VENDORS = ("openai", "anthropic", "x-ai", "google", "moonshotai", "deepseek", "qwen", "mistralai")
+BENCH_MAX_MODELS = 8
 
 
 def _positive(value) -> bool:
@@ -140,8 +143,10 @@ class PilotOpenRouter(OpenRouterProvider):
         return response
 
 
-def pilot_providers(env, budget, transport=urllib_transport):
-    """No fallback to credentials whose project caps cannot be verified."""
+def pilot_providers(env, budget, transport=urllib_transport, bench=False):
+    """No fallback to credentials whose project caps cannot be verified.
+    ``bench``: the benchmark compares 2 to BENCH_MAX_MODELS models from distinct
+    known vendors; the work team is always exactly three."""
     key = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY")
     label = env.get("LEDGERSLAB_PILOT_KEY_LABEL")
     models = [model.strip() for model in env.get("LEDGERSLAB_PILOT_MODELS", "").split(",")]
@@ -151,7 +156,10 @@ def pilot_providers(env, budget, transport=urllib_transport):
         raise ProviderError("the OpenRouter key and its exact label are required")
     if not cap:
         raise ProviderError("a weekly budget is required")
-    if len(models) != 3 or len(vendors) != 3 or not vendors <= set(VENDORS):
+    if bench:
+        if not (2 <= len(models) <= BENCH_MAX_MODELS) or len(vendors) != len(models) or not vendors <= set(VENDORS):
+            raise ProviderError(f"the benchmark compares 2 to {BENCH_MAX_MODELS} explicit model IDs from distinct known vendors")
+    elif len(models) != 3 or len(vendors) != 3 or not vendors <= set(VENDORS):
         raise ProviderError("configure exactly three explicit model IDs from distinct pilot vendors")
     providers = [PilotOpenRouter(model, budget, key, label, cap, transport) for model in models]
     providers[0].verify_cap()

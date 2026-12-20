@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from runtime import bench
+from runtime.bench import copy_tree
 from runtime.budget import BudgetRefused
 from runtime.providers import Completion
 
@@ -35,12 +36,12 @@ def _accept(task, files, hidden=True):
     tmp = Path(tempfile.mkdtemp())
     try:
         repo = tmp / "repo"
-        shutil.copytree(task.root / "repo", repo)
+        copy_tree(task.root / "repo", repo)
         for path, content in files.items():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             (repo / path).write_text(content)
         if hidden:
-            shutil.copytree(task.root / "accept", repo / "accept")
+            copy_tree(task.root / "accept", repo / "accept")
         command = task.accept if hidden else task.test
         return subprocess.run(command.replace("python", PY, 1), shell=True, cwd=repo,
                               capture_output=True, timeout=120).returncode
@@ -287,9 +288,10 @@ def test_review_summary_and_gate():
     assert any("defects caught fell" in w for w in why)
 
 
-def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
+def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys, tmp_path):
     """QA on #147: the operator sets --max-usd; only non-positive or non-finite
     amounts are refused. (The OpenRouter key's own limit still applies.)"""
+    monkeypatch.chdir(tmp_path)   # the default state file; the checkout can be read-only
     import json as _json
     from runtime.__main__ import main
     for bad in ("0", "-1", "nan", "inf"):
@@ -303,3 +305,39 @@ def test_paid_run_has_no_hard_coded_dollar_ceiling(monkeypatch, capsys):
     monkeypatch.setattr(ps, "pilot_providers", stop)
     assert main(["bench", "run", "--paid", "--max-usd", "750"]) == 2
     assert "stopped before any call" in capsys.readouterr().out   # 750 passed the check
+
+
+
+def test_tasks_copied_from_a_read_only_checkout_can_be_changed(tmp_path):
+    """Agents run this suite on a read-only checkout. On 20 Dec 2026 every
+    benchmark test failed there (copies kept the read-only permissions), so
+    every agent build of this repository failed its tests (#172)."""
+    import os
+    import stat
+    task = bench.load_tasks()[0]
+    source = tmp_path / "checkout"
+    shutil.copytree(task.root, source)
+    for path in (source, *source.rglob("*")):
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    try:
+        repo = tmp_path / "work" / "repo"
+        copy_tree(source / "repo", repo)
+        copy_tree(source / "accept", repo / "accept")
+        for path in (repo, *repo.rglob("*")):
+            assert path.stat().st_mode & stat.S_IWUSR, path
+        (repo / "new.txt").write_text("x")
+        bench._git(repo, "init", "-q")
+        bench._git(repo, "add", "-A")
+        bench._git(repo, "commit", "-qm", "ok")
+    finally:
+        for path in (source, *source.rglob("*")):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+    assert os.access(repo / "new.txt", os.W_OK)
+
+
+def test_bench_copies_task_files_only_through_copy_tree():
+    """A plain shutil.copytree would bring the read-only failure back."""
+    from pathlib import Path
+    source = Path(bench.__file__).read_text()
+    body = source.split("def copy_tree", 1)[1].split("\ndef ", 1)[0]
+    assert source.count("shutil.copytree(") == body.count("shutil.copytree(") == 1

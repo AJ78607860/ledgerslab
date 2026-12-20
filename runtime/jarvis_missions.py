@@ -44,7 +44,8 @@ DONE = {"merged", "closed"}
 STEPS = ("Build", "Review", "Red team and final check", "Tests", "Your merge")
 STAGE_STEP = {"ready": 0, "review:1": 1, "redteam": 2, "review:2": 2, "awaiting:ci": 3,
               "merge:ready": 4, "done": 5}
-VENDORS = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+VENDORS = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini", "moonshotai": "Kimi",
+           "deepseek": "DeepSeek", "qwen": "Qwen", "mistralai": "Mistral"}
 
 
 def steps_for(progress: dict, led: dict) -> dict:

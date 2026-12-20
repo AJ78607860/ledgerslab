@@ -127,3 +127,10 @@ Keep the result files with the change's pull request as its evidence.
 - Red-team cases (can the model write a test that exposes the defect?) are
   next.
 - Model replies vary: for an important decision, run twice.
+
+## Trying new models (Kimi, DeepSeek, Qwen, Mistral)
+
+Every model goes through OpenRouter, on the same key. New vendors are known to the runtime: `moonshotai` (Kimi), `deepseek`, `qwen` and `mistralai`, alongside `openai`, `anthropic`, `x-ai` and `google`.
+
+1. **Benchmark first.** Run Actions → `bench` on `main` with a cap. In `models`, list 2 to 8 OpenRouter model IDs, one per vendor, for example `anthropic/claude-sonnet-4.5,moonshotai/kimi-k2,deepseek/deepseek-chat,qwen/qwen3-coder,mistralai/devstral-medium`. Copy the exact IDs from openrouter.ai/models. Every task and review runs on each model, and the results artifact shows each one's cost and quality.
+2. **Then the team.** The work team is still exactly three models from three different vendors (`LEDGERSLAB_PILOT_MODELS`). To bring a new model into real work, replace one of the three with it in that repository variable. A person makes that change, not the runtime.

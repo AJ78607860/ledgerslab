@@ -514,7 +514,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     administrator counts as one, and a member reaches only ``MEMBER_PATHS``."""
     from .team import MEMBER_PATHS, STATE_COOKIE, TEAM_COOKIE, TeamError
     team = (hosting or {}).get("team")
-    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz",
+    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/theme.js", "/jarvis-mark.svg", "/healthz",
               "/auth/github/status"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
@@ -528,11 +528,13 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
         "/jarvis.js": ("text/javascript; charset=utf-8", "jarvis.js"),
         "/jarvis-map.js": ("text/javascript; charset=utf-8", "jarvis-map.js"),
         "/jarvis-mark.svg": ("image/svg+xml", "jarvis-mark.svg"),
+        "/github-mark.svg": ("image/svg+xml", "github-mark.svg"),
         "/tower.css": ("text/css; charset=utf-8", "tower.css"),
         "/tower.js": ("text/javascript; charset=utf-8", "tower.js"),
         "/admin": ("text/html; charset=utf-8", "admin.html"),
         "/admin.css": ("text/css; charset=utf-8", "admin.css"),
         "/admin.js": ("text/javascript; charset=utf-8", "admin.js"),
+        "/theme.js": ("text/javascript; charset=utf-8", "theme.js"),
         "/team.js": ("text/javascript; charset=utf-8", "team.js"),
     }
     # The approved typefaces, served from here (SIL Open Font Licence; licences in fonts/).
