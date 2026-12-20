@@ -1,4 +1,4 @@
-"""What JARVIS understands, and how it answers.
+"""What Quadrahelm understands, and how it answers.
 
 Text (typed or transcribed) is matched against a fixed set of intents. Every
 answer is composed from the live world model; every action becomes a proposal
@@ -19,13 +19,21 @@ from .budget import BudgetRefused
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
-WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?jarvis[\s,.:!-]*", re.I)
+WAKE = re.compile(r"^\s*(?:hey\s+|ok\s+|okay\s+)?(?:quadrahelm|quadra\s*helm|jarvis)[\s,.:!-]*", re.I)
 NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b", re.I)
 THIS = re.compile(r"\b(this|that|it|selected|current one)\b", re.I)
 PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "Ledger’s Lab",
                  "ledger's": "Ledger’s Lab", "lab": "Ledger’s Lab", "arena": "Arena"}
 FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "verify": "verifying"}
 
+
+AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
+                "grok": "xai", "xai": "xai", "gemini": "google", "google": "google"}
+AGENT_NAME = {"anthropic": "Claude", "openai": "GPT", "xai": "Grok", "google": "Gemini"}
+# Taking an agent away: a phrase straight after its name ("Claude on hold",
+# "GPT off this", "Grok to stop"), never words later in the sentence.
+NOT_SEND_RE = re.compile(r"^\s*(?:on hold\b|off\b|away\b|to stop\b|to pause\b|from\b)")
+SEND_RE = re.compile(r"\b(?:send|deploy|move|put|assign|reassign)\s+(claude|anthropic|gpt|openai|grok|xai|gemini|google)\b")
 
 def _ago(ts, now):
     if not ts:
@@ -261,7 +269,7 @@ HELP = ("I can tell you what the workforce is doing, explain a task or agent, sh
         "brief you, compare agents, and show the dependency, collaboration or execution views. "
         "I can create a task, pause or resume a task, change its priority, and engage the emergency stop, "
         "each after you confirm. On a connected repository I can plan a mission (read-only). Try: “What's happening with Caliber?”, “Why is #34 blocked?”, "
-        "“Create a task: document the JARVIS voice commands”, “Plan a mission on owner/repo: clear the "
+        "“Create a task: document the Quadrahelm voice commands”, “Plan a mission on owner/repo: clear the "
         "pull request backlog”.")
 
 
@@ -278,7 +286,7 @@ def _mission(jarvis, out, ui, repository, goal, can_write):
                         "request backlog, then build the next feature.")
         return out
     try:
-        result = jarvis.missions.plan(None, repository, goal, "administrator via JARVIS")
+        result = jarvis.missions.plan(None, repository, goal, "administrator via Quadrahelm")
     except (MissionsError, TenantError) as exc:
         out["reply"] = f"I couldn't plan that: {exc}"
         return out
@@ -327,7 +335,7 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
             "- If the original task is too large, split it into smaller issues instead of building it.\n"
             "- Tests pass.\n\n"
             f"Budget: ${PROPOSAL_BUDGET_USD}\n\n"
-            "_Approved through JARVIS by the administrator._")
+            "_Approved through Quadrahelm by the administrator._")
     labels = ["agent-task", "ready"]
     summary = (f"I'll open “{title}” on {repo}, labelled agent-task and ready with a "
                f"${PROPOSAL_BUDGET_USD} budget, so the agents pick it up.")
@@ -499,7 +507,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                    "competing explanations and a recommendation.\n- Unverified claims are marked as such.\n"
                    if investigation else
                    "- The change is limited to what is described above.\n- Tests pass.\n")
-                + "\n_Created through JARVIS by the administrator._")
+                + "\n_Created through Quadrahelm by the administrator._")
         labels = ["agent-task", "ready"] + (["documentation"] if investigation else [])
         note = (" Two agents" if re.search(r"\b(two|2)\b", low) else "")
         summary = (f"I'll open an issue on {repo} titled “{title}”, labelled {', '.join(labels)}, so the "
@@ -520,7 +528,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = ("I can reply on Ledger's Lab tasks only, and only when writes are configured."
                             if task is not None or jarvis.writer is None else f"I can't find #{m.group(1)} on Ledger's Lab.")
             return out
-        body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through JARVIS._"
+        body = m.group(2).strip()[:2000] + "\n\n_Reply from the administrator through Quadrahelm._"
         ui("select", id=task["id"])
         return propose({"kind": "comment", "number": task["number"], "project": task["project"], "body": body},
                        f"I'll post your reply on #{task['number']} as a comment: “{m.group(2).strip()[:160]}”.")
@@ -541,6 +549,57 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "project": subject["project"]},
                        f"I'll remove `needs-human` from #{subject['number']} so the runtime may continue it. "
                        "If every review round has been used, it will not restart on its own; read the findings first.")
+
+    m = SEND_RE.search(low)
+    # "put Claude on hold", "move GPT off this": those take an agent away,
+    # so they belong to the controls below, never to sending.
+    if m and (NOT_SEND_RE.match(low[m.end(1):]) or re.search(r"\b(?:take|remove)\s+\w+\s+(?:off|away|from)\b", low)):
+        m = None
+    if m:
+        rest = low[m.end(1):]
+        num = re.search(r"#(\d+)", rest)
+        role_word = re.search(r"\b(review|build|fix)", rest)
+        vendor = AGENT_VENDOR[m.group(1)]
+        number = int(num.group(1)) if num else (subject["number"] if kind == "task" else None)
+        same = [t for t in state["tasks"] if t["number"] == number] if number else []
+        task = (next((t for t in same if kind == "task" and t["project"] == subject["project"]), None)
+                or next((t for t in same if t["project"] == "Ledger’s Lab"), None)
+                or (same[0] if same else None))
+        if task is None:
+            out["reply"] = "Which task or pull request? Say its number, or drop the agent on it on the live map."
+            return out
+        if task["status"] in ("merged", "closed"):
+            out["reply"] = f"#{task['number']} is {task['status']}; there is nothing to send {m.group(1).title()} to."
+            return out
+        if jarvis.writer is None or task["project"] != "Ledger’s Lab":
+            out["reply"] = "I can send agents to Ledger's Lab tasks only, and only when writes are configured."
+            return out
+        if not task.get("agent_task"):
+            # Settings issues (such as Missions) and ordinary issues are not agent work.
+            out["reply"] = (f"#{task['number']} isn't agent work (it has no `agent-task` label), so no agent would "
+                            "pick it up. Ask me to create a task, or label the issue agent-task and ready first.")
+            return out
+        word = role_word.group(1) if role_word else None
+        # The builder can be chosen only before the first build: after that
+        # the runtime keeps whoever is fixing it, or hands it on (live_pilot).
+        started = bool(task["prs"] or task.get("attempts") or (task.get("phase") or {}).get("stage"))
+        if word in ("build", "fix") and started:
+            out["reply"] = (f"#{task['number']} has already been built, so its builder can't be chosen now: "
+                            "the runtime keeps whoever is fixing it, or hands it to another agent if they can't. "
+                            f"You can send {AGENT_NAME[vendor]} to review it instead.")
+            return out
+        role = "reviewer" if (word == "review" or (not word and started)) else "agent"
+        label = f"{role}:{vendor}"
+        if label in task["labels"]:
+            out["reply"] = f"#{task['number']} already asks for {AGENT_NAME[vendor]} as its {'reviewer' if role == 'reviewer' else 'builder'}."
+            return out
+        ui("select", id=task["id"])
+        replace = sorted(l for l in task["labels"] if l.startswith(role + ":") and l.split(":", 1)[1] in AGENT_NAME)
+        return propose({"kind": "add_label", "label": label, "replace": replace, "number": task["number"], "project": task["project"]},
+                       f"I'll ask for {AGENT_NAME[vendor]} to {'review' if role == 'reviewer' else 'build and fix'} "
+                       f"#{task['number']} by adding the `{label}` label" + (f" in place of `{', '.join(replace)}`" if replace else "") + ". The runtime gives it the next "
+                       f"{'review' if role == 'reviewer' else 'build (the first build only)'} stage, unless {AGENT_NAME[vendor]} already "
+                       "worked on this change: no model reviews its own work, and budgets still apply.")
 
     # -- task controls -----------------------------------------------------------
     control = None
@@ -587,11 +646,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "and only an administrator can change it: GitHub → Settings → Secrets and variables → "
                         "Actions → Variables. I can't change it from here, and I won't pretend to.")
         return out
-    if re.search(r"\breassign\b|\bassign\b.*\bto (the )?(openai|anthropic|google|xai)", low):
-        out["reply"] = ("The runtime assigns functions itself, rotating vendors so no model reviews its own work; "
-                        "pinning a task to a particular agent isn't supported yet. I can pause it, prioritise it, "
-                        "or open a new task instead.")
-        return out
+
 
     # -- questions ------------------------------------------------------------------
     if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):
@@ -749,7 +804,7 @@ class Assistant:
                                                 "completed", "rejected")} for a in state["agents"]],
             "selected": context.get("selected"),
         }
-        system = ("You are JARVIS, the British-voiced command centre for Ledger's Lab's AI engineering workforce. "
+        system = ("You are Quadrahelm, the British-voiced command centre for Ledger's Lab's AI engineering workforce. "
                   "Answer in at most three short spoken sentences, using only the JSON state provided. "
                   "If the state doesn't contain the answer, say you don't know. Never claim you performed an "
                   "action. Never invent numbers.")

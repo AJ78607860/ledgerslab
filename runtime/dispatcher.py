@@ -62,6 +62,8 @@ class Metrics:
     errors: int = 0
     stale: int = 0
     control_releases: int = 0
+    active_workers: int = 0
+    peak_workers: int = 0
     busy_seconds: float = 0.0
     latencies: list = field(default_factory=list)
 
@@ -74,7 +76,9 @@ class Dispatcher:
             raise ValueError("peer ids must be unique")
         self.store = store
         self.peers = peers
-        self.concurrency = concurrency or len(peers)
+        if concurrency is not None and (type(concurrency) is not int or concurrency < 1):
+            raise ValueError("dispatcher concurrency must be positive")
+        self.concurrency = len(peers) if concurrency is None else concurrency
         self.job_timeout = job_timeout or store.lease_ttl * 0.8
         self.idle_exit = idle_exit
         self.keys = keys
@@ -129,6 +133,15 @@ class Dispatcher:
             del self._held[scope]
         return min(self._held.values(), default=None)
 
+    async def _invoke(self, peer: Peer, job: Job) -> Result:
+        """Count overlapping worker calls only, including failed calls."""
+        self.metrics.active_workers += 1
+        self.metrics.peak_workers = max(self.metrics.peak_workers, self.metrics.active_workers)
+        try:
+            return await peer.worker(job)
+        finally:
+            self.metrics.active_workers -= 1
+
     async def _run_one(self, peer: Peer) -> bool:
         if self.store.stopped("peer:" + peer.id, "vendor:" + peer.vendor):
             return False
@@ -145,7 +158,7 @@ class Dispatcher:
         job = Job(claim.key, claim.stage, claim.head_sha, claim.fence, claim.peer)
         begin = time.monotonic()
         try:
-            result = await asyncio.wait_for(peer.worker(job), self.job_timeout)
+            result = await asyncio.wait_for(self._invoke(peer, job), self.job_timeout)
         except asyncio.CancelledError:
             raise
         except ControlBlocked as exc:

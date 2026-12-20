@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+from pathlib import Path
 import logging
 import math
 import os
@@ -344,7 +345,20 @@ def cmd_dispatch(args) -> int:
         project = dispatch_project("ledgerslab")
         if project.repository.lower() != "aj78607860/ledgerslab":
             raise ValueError("the paid pilot is restricted to Ledger’s Lab")
-        if not args.preflight:
+        # The durable worker (docs/worker.md) is the one other executor: it
+        # proves the same thing, that only main's current head spends money,
+        # once it can read main (below, before any paid call).
+        on_worker = autonomous and os.environ.get("LEDGERSLAB_EXECUTOR") == "worker"
+        if on_worker:
+            # The worker stops a task with SIGTERM to its process group. Exit
+            # through the normal path so cleanup runs (the isolated test
+            # container is removed in a finally block).
+            import signal
+
+            def _stop(*_):
+                raise SystemExit(143)
+            signal.signal(signal.SIGTERM, _stop)
+        if not args.preflight and not on_worker:
             verify_workflow_context(os.environ, project.repository, autonomous)
         policy = BudgetPolicy.from_env()
         if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
@@ -366,6 +380,13 @@ def cmd_dispatch(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        if on_worker and not args.preflight:
+            from .worker import WorkerRefused, verify_worker_context
+            try:
+                verify_worker_context(os.environ, gh, project.test_image,
+                                      check_executor=False)   # the worker checked it
+            except WorkerRefused as exc:
+                raise AppAuthError(str(exc)) from None
         # Production (main) must keep its human merge gate in every mode.
         verify_github_gates(gh, project, per_run_approval=not autonomous)
         if autonomous:
@@ -440,13 +461,23 @@ def cmd_dispatch(args) -> int:
             except ProviderError:
                 return False
 
+        def router(vendors, number):
+            """Measured routing (docs/agent-economics.md): the recent tasks'
+            signed records choose the first builder and bench failing models."""
+            from .economics import read_records
+            from .router import WINDOW, recommend
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={WINDOW}")
+            recent = [i["number"] for i in found if "pull_request" not in i]
+            return recommend(lambda n: read_records(gh, n, login, secret), recent, vendors, number)
+
         try:
             if autonomous:
                 report = _advance_autonomously(
                     gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
                                               args.approved_digest, authors, secret, args.max_steps,
                                               args.ci_timeout, autonomous=True,
-                                              reserve=reserve), args.issue)
+                                              reserve=reserve, router=router), args.issue)
             else:
                 report = advance_pilot(gh, load_providers, store, login, project, args.issue,
                                        args.approved_digest, authors, secret, args.max_steps,
@@ -484,8 +515,12 @@ def pause_class(report: dict) -> str:
         return "redteam-inconclusive"
     if error.startswith("impossible as written"):
         return "impossible"
+    if error.startswith("scout:"):
+        return "scout"
     if error.startswith("no builder could finish"):
         return "builders-exhausted"
+    if error.startswith("no vendor could finish"):
+        return "stage-stalled"
     if "retry limit" in error:
         return "reviews-exhausted"
     if "PR" in error or "branch" in error:
@@ -502,6 +537,13 @@ def pause_advice(report: dict) -> str:
                 "passed or resolved and removing `needs-human` alone will not restart it. A "
                 "maintainer can read the red-team evidence on the PR, then close the PR to "
                 "start afresh, or narrow the issue.")
+    if kind == "scout":
+        return ("The scout read this task before any spend and found it asks for changes to "
+                "files the agents may not edit. Make that change in a human-reviewed PR or "
+                "reword the issue (editing it restarts the task), or add the `scout:skip` "
+                "label if the scout misread it, then remove `needs-human`. Removing "
+                "`needs-human` alone pauses it again. `scout:skip` skips only this free "
+                "check: the agents still cannot edit protected files.")
     if kind == "impossible":
         return ("A test the agents may not edit kept failing for builders from two vendors, "
                 "so the task cannot be finished as written and no further vendor was tried. "
@@ -514,6 +556,21 @@ def pause_advice(report: dict) -> str:
         return ("Its spend so far is in the signed journal. A maintainer can raise its budget "
                 "with a `Budget: $N` line in the issue, then remove `needs-human`; the stage "
                 "starts again where it stopped.")
+    if kind == "stage-stalled":
+        error = str(report.get("error") or "")
+        if "budget is spent" in error:
+            return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                    "reason is above), and the task's budget was spent before the stage could be "
+                    "handed to another independent vendor. Nothing was rejected. A maintainer can "
+                    "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
+                    "stage is then handed on.")
+        why = ("it was already handed on once in this round" if "handed on once" in error else
+               "no other vendor is still independent of this change")
+        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
+                f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "
+                "the built change is intact. Removing `needs-human` alone will not restart it. "
+                "A maintainer can close the PR to start afresh (the agents rebuild it, and the "
+                "stages fall to vendors in a new order), or narrow the issue.")
     if kind == "reviews-exhausted":
         return ("Every review round and any recruited builder has been used, so removing "
                 "`needs-human` alone will not restart it. A maintainer can read the "
@@ -533,11 +590,14 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     import re
 
     from .github_app import AppAuthError
-    from .handover import MAX_ATTEMPTS, MAX_FAILOVERS, MAX_RECRUITS, MAX_ROUNDS, RECRUIT_ROUNDS
+    from .handover import (MAX_ATTEMPTS, MAX_FAILOVERS, MAX_REASSIGNS, MAX_RECRUITS,
+                           MAX_ROUNDS, RECRUIT_ROUNDS)
     report: dict = {}
+    rounds = MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS
     try:
-        for _ in range(MAX_ATTEMPTS * (MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS + MAX_FAILOVERS)
-                       + MAX_RECRUITS + MAX_FAILOVERS):
+        # Each review stage handed on in a round adds its own attempts (3 stages).
+        for _ in range(MAX_ATTEMPTS * (rounds + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds)
+                       + MAX_RECRUITS + MAX_FAILOVERS + 3 * MAX_REASSIGNS * rounds):
             report = advance()
             if not report.get("stage_failed"):
                 break
@@ -591,6 +651,11 @@ def cmd_run(args) -> int:
     if args.discover:
         out = {"on": control["on"], "parallel": control["parallel"], "tasks": [],
                "trusted_ids_configured": bool(control["trusted_ids"])}
+        if os.environ.get("LEDGERSLAB_EXECUTOR") == "worker":
+            # The durable worker owns execution: the workflow stands down so
+            # a task never has two executors.
+            _emit({**out, "executor": "worker"})
+            return 0
         if control["on"]:
             repo = os.environ.get("LEDGERSLAB_REPOSITORY", "")
             reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
@@ -598,14 +663,10 @@ def cmd_run(args) -> int:
             try:
                 out.update(discover_with_retry(
                     lambda: discover(reader, set(control["trusted_ids"]), stopped=_env_stop())))
-                # Elastic: as many teams as the queue needs, within the ceiling
-                # and what the weekly budget can reserve. Nothing runs when idle.
-                from .workforce import plan
-                out["workforce"] = plan([out["budgets"][str(n)] for n in out["tasks"]],
-                                        control["weekly_usd"], control["parallel"])
-                out["parallel"] = max(1, out["workforce"]["teams"])
-                if out["tasks"] and not out["workforce"]["teams"]:
-                    out["deferred_for_budget"], out["tasks"] = out["tasks"], []
+                from .workforce import execution_window
+                out = execution_window(out, control["weekly_usd"], control["parallel"])
+                # Actions requires a positive matrix width even when work is skipped.
+                out["parallel"] = max(1, out["teams"])
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
                 if transient(exc):
                     # Still failing after the in-run retries: say so, so the
@@ -628,6 +689,161 @@ def cmd_run(args) -> int:
     apply(control)
     args.autonomous, args.preflight, args.approved_digest = True, False, None
     return cmd_dispatch(args)
+
+
+def cmd_missions(args) -> int:
+    """Quadrahelm missions on connected repositories (``mission_run``).
+    ``--discover`` lists approved tasks (free); ``--mission M --issue N``
+    advances one of them (paid, writes; never merges)."""
+    import fcntl
+
+    from .autonomous import SettingsError, apply, settings
+    from .budget import WEEK_SECONDS
+    from .caliber import open_flag
+    from .control import gate_from_env
+    from .github_app import InstallationClient, write_client
+    from .handover import approved_issue
+    from .live_pilot import advance_pilot
+    from .mission_records import RecordError
+    from .mission_run import (MissionConfig, discover, installation_for, policy_for, project_for,
+                              record_for, verify_context, week_spend)
+    from .pilot_gates import verify_branch_rules
+    from .pilot_spend import pilot_providers
+    from .providers import urllib_transport
+
+    try:
+        control = settings()
+        cfg = MissionConfig()
+    except (SettingsError, ValueError) as exc:
+        _emit({"error": str(exc)})
+        return 2
+    reader = InstallationClient(os.environ.get("GITHUB_TOKEN", ""), {}, urllib_transport)
+
+    def blocked() -> str | None:
+        """The administrator's switches: off, LEDGERSLAB_STOP, master stop."""
+        if not control["on"] or _env_stop():
+            return "switched off"
+        gate = gate_from_env(os.environ, reader)
+        return gate.execution_block() if gate is not None else None
+
+    if args.discover:
+        why = blocked()
+        if why:
+            _emit({"on": False, "tasks": [], "reason": why[:80]})
+            return 0
+        try:
+            tasks = discover(cfg, reader)
+        except (RecordError, AppAuthError, OSError, RuntimeError) as exc:
+            _emit({"error": str(exc)[:160], "tasks": []})
+            return 2
+        _emit({"on": True, "tasks": [f"{t['mission']}:{t['issue']}" for t in tasks][:50]})
+        return 0
+    why = blocked()
+    if why:
+        _emit({"switched_off": True, "reason": why[:80]})
+        return 0
+    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
+        _emit({"error": "paid calls disabled"})
+        return 2
+    if not (args.issue and args.issue > 0) or not 1 <= args.max_steps <= 40 \
+            or not 1 <= args.ci_timeout <= 1200:
+        _emit({"error": "--issue must be positive, --max-steps 1-40, --ci-timeout 1-1200"})
+        return 2
+    if args.state == ":memory:":
+        _emit({"error": "missions need a ledger file (--state), not :memory:"})
+        return 2
+    apply(control)          # models, key label and Ledger's Lab's own weekly ceiling
+    store = lock = None
+    try:
+        verify_context(os.environ)
+        records = cfg.records(reader)
+        rec, task = record_for(cfg, reader, args.mission, args.issue)
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("configure a dedicated pilot handover signing secret")
+        project = project_for(rec, os.environ.get("LEDGERSLAB_TEST_IMAGE"))
+        app = cfg.app()
+        installation = installation_for(app, rec)
+        gh = write_client(app, installation, rec["repository"])
+        logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
+        login = app.app()["slug"] + "[bot]"
+        verify_branch_rules(gh, project)          # a person merges; checks required; no bypass
+        if open_flag(gh, "team:stop"):
+            _emit({"stopped": True})
+            return 0
+        authors = {task["author_id"]}
+        approved_issue(gh, args.issue, task["digest"], authors)   # unchanged since approval
+        policy = policy_for(rec, BudgetPolicy.from_env())
+        lock = open(os.path.realpath(args.state) + ".missions.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("another mission pass owns this ledger") from None
+        store = Store(args.state, lease_ttl=3600)
+        started = store.clock()
+        # Spend that carries across runs: every mission task on this
+        # repository, from its signed journal, over the past week.
+        earlier = week_spend(gh, [r for r in records.values()
+                                  if r["repository"] == rec["repository"]],
+                             login, secret, started - WEEK_SECONDS)
+        cap = policy.weekly_cap
+        if earlier >= cap:
+            _emit({"error": "the project's weekly budget is spent", "mission": rec["mission"]})
+            return 0
+        # This run's ledger may spend only what is left of the week.
+        import dataclasses as _dc
+        policy = _dc.replace(policy, weekly_usd=round(cap - earlier, 4))
+        budget = Budget(store, policy, prices={})
+        loaded = []
+
+        def week_total() -> float:
+            return earlier + budget.spent(since=started - 1)
+
+        def load_providers():
+            if week_total() >= cap:
+                raise ValueError("weekly budget exhausted")
+            loaded[:] = pilot_providers(os.environ, budget)
+            return loaded
+
+        def reserve(usd):
+            if not loaded or week_total() + usd > cap:
+                return False
+            try:
+                return loaded[0].verify_cap() >= usd
+            except ProviderError:
+                return False
+
+        def still_approved() -> bool:
+            """Re-read the signed records: a stop reaches a running task at its
+            next stage. Unreadable counts as stopped."""
+            try:
+                live = cfg.records(reader).get(rec["mission"])
+            except (RecordError, AppAuthError, OSError, RuntimeError):
+                return False
+            return bool(live) and not live["stopped"] and blocked() is None
+
+        report = _advance_autonomously(
+            gh, lambda: advance_pilot(gh, load_providers, store, login, project, args.issue,
+                                      task["digest"], authors, secret, args.max_steps,
+                                      args.ci_timeout, autonomous=True, reserve=reserve,
+                                      lessons=True, mission_cap_usd=task["cap_usd"],
+                                      mission_live=still_approved),
+            args.issue)
+        report["mission"], report["weekly_cap_usd"] = rec["mission"], cap
+        report["week_spent_usd"] = round(week_total(), 4)
+        _emit(report)
+        return 2 if report.get("stage_failed") or report.get("error") else 0
+    except (AppAuthError, RecordError, ValueError, ProviderError, OSError, RuntimeError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    finally:
+        if store is not None:
+            try:
+                store.db.close()
+            except Exception:
+                pass
+        if lock is not None:
+            lock.close()
 
 
 def cmd_tower(args) -> int:
@@ -674,9 +890,13 @@ def cmd_tower(args) -> int:
                 serve_setup(int(os.environ.get("PORT", args.port)), missing, _public_hosts())
                 return 2
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
+            from .providers import urllib_transport as _transport
+            from .team import team_from_env
             hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
-                       "ingest_secret": secret}
+                       "ingest_secret": secret,
+                       # Invite-only GitHub sign-in (#166): off unless switched on.
+                       "team": team_from_env(args.state, _transport)}
             host, port = "0.0.0.0", int(os.environ.get("PORT", args.port))
             public_host = _public_hosts()
             if not public_host:
@@ -710,7 +930,7 @@ def _public_hosts():
 
 
 def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
-    """JARVIS over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
+    """Quadrahelm over the Tower. Writes need LEDGERSLAB_JARVIS_TOKEN (or the
     control publish token): a fine-grained token with Issues read and write
     on Ledger's Lab only. Voice needs ELEVENLABS_API_KEY. All optional."""
     if os.environ.get("JARVIS", "on").lower() in ("off", "0", "false"):
@@ -737,14 +957,16 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
     from .jarvis_missions import from_env as missions_from_env
     try:
         jarvis.missions = missions_from_env(jarvis.events)
-    except Exception as exc:  # missions are optional; JARVIS still runs
+        if jarvis.missions is not None:
+            jarvis.missions.ledger = state_path      # runs pushed by the mission runner
+    except Exception as exc:  # missions are optional; Quadrahelm still runs
         _emit({"warning": "missions unavailable", "reason": type(exc).__name__})
     jarvis.start()
     return jarvis, Voice(urllib_transport)
 
 
 def _assistant_budget(state_path):
-    """The shared spend controls for JARVIS's optional language model: the
+    """The shared spend controls for Quadrahelm's optional language model: the
     Tower's ledger plus the configured control gate (kill switches, model
     registry, budgets). None, and so no assistant, if they cannot be opened."""
     if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
@@ -856,6 +1078,113 @@ def cmd_control(args) -> int:
     except (ControlError, ControlUnavailable, ValueError) as exc:
         _emit({"error": str(exc)})
         return 2
+
+
+def cmd_watchdog(args) -> int:
+    from . import watchdog
+    return watchdog.run(args.repo, dry_run=args.dry_run)
+
+
+def cmd_worker(args) -> int:
+    from pathlib import Path
+
+    from . import worker
+    try:
+        cfg = worker.WorkerConfig(Path(args.state_dir).expanduser().resolve(), poll=args.poll,
+                                  task_timeout=args.task_timeout * 60, max_steps=args.max_steps,
+                                  ci_timeout=args.ci_timeout, update=not args.no_update)
+    except ValueError as exc:
+        _emit({"error": str(exc)})
+        return 2
+    return worker.run(cfg, once=args.once)
+
+
+def cmd_economics(args) -> int:
+    """Where the money went: spend, tokens and waste from the signed journals."""
+    from .economics import read_records, summarise
+    from .github_app import select_installation
+    from .projects import dispatch_project
+    try:
+        issues = [int(x) for x in args.issues.split(",") if x.strip()] if args.issues else []
+        if not issues and not 1 <= args.recent <= 200:
+            raise ValueError("give --issues N,M or --recent 1-200")
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("the report verifies signed records: set LEDGERSLAB_PILOT_HANDOVER_KEY")
+        project = dispatch_project("ledgerslab")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
+        gh = app.readonly_token(installation, project.repository)
+        gh.repo, gh.base = project.repository, gh.repo_path(project.repository)
+        login = app.app()["slug"] + "[bot]"
+        if not issues:
+            found = gh.get(f"{gh.base}/issues?state=all&labels=agent-task&sort=updated"
+                           f"&direction=desc&per_page={args.recent}")
+            issues = [i["number"] for i in found if "pull_request" not in i]
+        report = summarise({n: read_records(gh, n, login, secret) for n in issues})
+    except (ValueError, AppAuthError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    _emit(report)
+    return 0
+
+
+def cmd_bench(args) -> int:
+    """The benchmark set (docs/benchmarks.md): run it, or compare two runs."""
+    from . import bench
+    if args.bench_cmd == "compare":
+        try:
+            base = json.loads(Path(args.base).read_text())
+            candidate = json.loads(Path(args.candidate).read_text())
+        except (OSError, ValueError) as exc:
+            _emit({"error": f"cannot read results: {type(exc).__name__}"})
+            return 2
+        ok, problems = bench.compare(base, candidate, args.max_cost_rise, args.max_pass_drop)
+        _emit({"ok": ok, "problems": problems})
+        return 0 if ok else 1
+    try:
+        tasks = (bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+                 if args.suite in ("build", "all") else [])
+        reviews = (bench.load_reviews(only=[c for c in args.reviews.split(",") if c] or None)
+                   if args.suite in ("review", "all") else [])
+    except (ValueError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    if args.list:
+        _emit({"tasks": [{"id": t.id, "size": t.size, "kind": t.kind} for t in tasks],
+               "reviews": [{"id": c.id, "task": c.task, "expect": c.expect} for c in reviews]})
+        return 0
+    if not args.paid:
+        _emit({"error": "a benchmark run calls paid models: pass --paid and --max-usd",
+               "tasks": [t.id for t in tasks], "reviews": [c.id for c in reviews]})
+        return 2
+    from .budget import Budget, BudgetPolicy
+    from .pilot_spend import pilot_providers
+    from .providers import ProviderError
+    # No hard-coded ceiling: the operator sets the cap, and the OpenRouter key's
+    # own limit (verify_cap) still bounds it.
+    if not (math.isfinite(args.max_usd) and args.max_usd > 0):
+        _emit({"error": "--max-usd must be a positive number of US dollars"})
+        return 2
+    env = dict(os.environ)
+    if args.models:
+        env["LEDGERSLAB_PILOT_MODELS"] = args.models
+    store = Store(args.state)
+    budget = Budget(store, BudgetPolicy(total_usd=args.max_usd, weekly_usd=args.max_usd),
+                    prices={})
+    try:
+        providers = pilot_providers(env, budget, bench=True)
+    except (ProviderError, ValueError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    report = bench.run_suite(tasks, providers, args.max_steps, env.get("LEDGERSLAB_TEST_IMAGE"),
+                             reviews=reviews)
+    if args.out:
+        Path(args.out).write_text(json.dumps(report, indent=2, sort_keys=True))
+    _emit({"models": report["models"], "review_models": report["review_models"],
+           "stopped": report["stopped"], "out": args.out})
+    return 0
 
 
 def cmd_stop(args) -> int:
@@ -995,6 +1324,52 @@ def main(argv=None) -> int:
     s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("bench", help="the benchmark set: run models on fixed tasks, or compare "
+                                     "two runs (docs/benchmarks.md)")
+    bsub = s.add_subparsers(dest="bench_cmd", required=True)
+    b = bsub.add_parser("run", help="run the benchmark (paid: --paid --max-usd)")
+    b.add_argument("--suite", choices=("build", "review", "all"), default="all",
+                   help="build tasks, review cases (planted defects and clean changes), or both")
+    b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
+    b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
+    b.add_argument("--models", default="", help="2 to 8 model ids from distinct vendors, comma-separated (default: LEDGERSLAB_PILOT_MODELS)")
+    b.add_argument("--max-steps", type=int, default=30)
+    b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
+    b.add_argument("--paid", action="store_true", help="allow paid model calls")
+    b.add_argument("--list", action="store_true", help="list the tasks and stop")
+    b.add_argument("--out", default="", help="write the full results here (JSON)")
+    b = bsub.add_parser("compare", help="fail (exit 1) if a candidate run is worse than a base run")
+    b.add_argument("base")
+    b.add_argument("candidate")
+    b.add_argument("--max-cost-rise", type=float, default=0.2)
+    b.add_argument("--max-pass-drop", type=float, default=0.0)
+    s.set_defaults(fn=cmd_bench)
+    s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
+                                      "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
+    s.add_argument("--state-dir", default=os.environ.get("LEDGERSLAB_WORKER_STATE",
+                                                         "~/.ledgerslab-worker"))
+    s.add_argument("--poll", type=float, default=300, help="seconds between passes (30-3600)")
+    s.add_argument("--task-timeout", type=float, default=240,
+                   help="minutes one task may run (10-1440)")
+    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--ci-timeout", type=int, default=900)
+    s.add_argument("--no-update", action="store_true",
+                   help="exit when main moves (for hosts that redeploy) instead of updating")
+    s.add_argument("--once", action="store_true", help="one pass, then wait for its tasks")
+    s.set_defaults(fn=cmd_worker)
+    s = sub.add_parser("economics", help="spend, tokens and waste by stage, vendor and model, "
+                                         "from the signed journals")
+    s.add_argument("--issues", default="", help="comma-separated issue numbers")
+    s.add_argument("--recent", type=int, default=30, help="the newest N agent tasks (1-200)")
+    s.set_defaults(fn=cmd_economics)
+    s = sub.add_parser("missions", help="Quadrahelm missions on connected repositories")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
+    g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")
+    s.add_argument("--issue", type=int, default=0)
+    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--ci-timeout", type=int, default=900)
+    s.set_defaults(fn=cmd_missions)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=3000)
@@ -1026,6 +1401,11 @@ def main(argv=None) -> int:
     s.add_argument("--text", required=True)
     s.add_argument("--max-tasks", type=int, default=10)
     s.set_defaults(fn=cmd_mission)
+    s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
+    s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
+                                                    "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
+    s.add_argument("--dry-run", action="store_true", help="print alerts without sending them")
+    s.set_defaults(fn=cmd_watchdog)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")

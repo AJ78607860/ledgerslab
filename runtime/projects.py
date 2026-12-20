@@ -14,6 +14,8 @@ class Project:
     base_branch: str
     checks: frozenset[str]
     test_image: str | None = None
+    # A connected repository's own test command (mission settings). None: Python's pytest.
+    test_command: str | None = None
 
     def key(self, issue: int) -> str:
         return f"{self.repository.lower()}#{issue}"

@@ -1,5 +1,5 @@
 "use strict";
-// JARVIS live intelligence map: a small force-directed graph in SVG with
+// Quadrahelm live intelligence map: a small force-directed graph in SVG with
 // zoom, pan, draggable nodes, collapsible project groups and event-driven
 // animations. It draws only what it is given; it never invents activity.
 (() => {
@@ -32,8 +32,8 @@
         const g = svg("linearGradient", {id, x1: 0, y1: 0, x2: 1, y2: 1}, defs);
         svg("stop", {offset: 0, "stop-color": a}, g); svg("stop", {offset: 1, "stop-color": b}, g);
       };
-      grad("agentGrad", "#3b6cf6", "#a855f7");
-      grad("projGrad", "#5b5bd6", "#8b5cf6");
+      grad("agentGrad", "#3b6cf6", "#5572f7");
+      grad("projGrad", "#5b71d6", "#5c78f6");
       const marker = svg("marker", {id: "arrow", viewBox: "0 0 10 10", refX: 22, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse"}, defs);
       svg("path", {d: "M0,0 L10,5 L0,10 z", fill: "rgba(213,138,18,.7)"}, marker);
       this.viewport = svg("g", {}, this.root);
@@ -98,7 +98,12 @@
         if (n.kind === "agent") {
           svg("circle", {class: "halo", r: r + 6}, g);
           svg("circle", {class: "body", r}, g);
-          const t = svg("text", {class: "initial", "text-anchor": "middle", dy: 4}, g); t.textContent = n.initial || "A";
+          if (n.logo) {   // the company's own logo on a white disc
+            svg("circle", {class: "logo-disc", r: r - 2, fill: "#FFFFFF"}, g);
+            svg("image", {href: n.logo, x: -(r * .6), y: -(r * .6), width: r * 1.2, height: r * 1.2}, g);
+          } else {
+            const t = svg("text", {class: "initial", "text-anchor": "middle", dy: 4}, g); t.textContent = n.initial || "A";
+          }
         } else if (n.kind === "pr") {
           svg("rect", {x: -r, y: -r, width: 2 * r, height: 2 * r, rx: 3}, g);
         } else {
@@ -250,7 +255,8 @@
 
     _toGraph(ev) {
       const r = this.root.getBoundingClientRect();
-      return {x: (ev.clientX - r.left - this.transform.x) / this.transform.k, y: (ev.clientY - r.top - this.transform.y) / this.transform.k};
+      const z = parseFloat(document.documentElement.style.zoom) || 1;   // page scaled to fit (fitZoom)
+      return {x: ((ev.clientX - r.left) / z - this.transform.x) / this.transform.k, y: ((ev.clientY - r.top) / z - this.transform.y) / this.transform.k};
     }
 
     _dragStart(ev, n) {
@@ -280,13 +286,13 @@
       });
       this.root.addEventListener("pointermove", (ev) => {
         if (!pan) return;
-        this.transform.x = pan.ox + ev.clientX - pan.x; this.transform.y = pan.oy + ev.clientY - pan.y; this._applyTransform();
+        const z = parseFloat(document.documentElement.style.zoom) || 1; this.transform.x = pan.ox + (ev.clientX - pan.x) / z; this.transform.y = pan.oy + (ev.clientY - pan.y) / z; this._applyTransform();
       });
       this.root.addEventListener("pointerup", () => { pan = null; });
       this.root.addEventListener("wheel", (ev) => {
         ev.preventDefault();
         const r = this.root.getBoundingClientRect();
-        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        const z = parseFloat(document.documentElement.style.zoom) || 1, mx = (ev.clientX - r.left) / z, my = (ev.clientY - r.top) / z;
         const k = Math.max(.2, Math.min(3, this.transform.k * Math.exp(-ev.deltaY * .0015)));
         this.transform.x = mx - (mx - this.transform.x) * k / this.transform.k;
         this.transform.y = my - (my - this.transform.y) * k / this.transform.k;

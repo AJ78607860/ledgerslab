@@ -1,12 +1,12 @@
-"""JARVIS: the conversational command centre over the Control Tower.
+"""Quadrahelm: the conversational command centre over the Control Tower.
 
-JARVIS adds three things to the existing Control Tower, and reuses everything
+Quadrahelm adds three things to the existing Control Tower, and reuses everything
 else (GitHub snapshot, runtime ledger, administrator controls):
 
 * **Live workforce telemetry.** Every stage the runtime runs is recorded on
   its issue as a signed ``ll-pilot-v1`` journal comment (start, passed,
   rejected, released) naming the peer, vendor, stage, head and test outcome.
-  JARVIS reads those records, the GitHub Actions jobs that execute them and
+  Quadrahelm reads those records, the GitHub Actions jobs that execute them and
   the Tower snapshot, and turns them into a world model (projects, tasks,
   agents, pull requests and the edges between them) plus an append-only event
   history. Nothing is invented: an agent exists because a journal record or a
@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -41,6 +42,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
+
+from . import evidence
 
 log = logging.getLogger("ledgerslab.jarvis")
 
@@ -57,9 +60,13 @@ TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})")
 HOLD_LABELS = ("hold", "needs-aj", "needs-human", "design:needed")
-WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"}
-# Labels JARVIS may only take off: removing needs-human is the administrator
-# letting a paused task continue. JARVIS never applies it.
+# Operator's choice of agent (Quadrahelm live map): an order preference the
+# runtime applies only where the independence rules allow (live_pilot).
+AGENT_LABELS = {f"{role}:{v}" for role in ("agent", "reviewer") for v in ("anthropic", "openai", "google", "xai",
+                                                                     "moonshotai", "deepseek", "qwen", "mistralai")}
+WRITE_LABELS = {"hold", "priority", "agent-task", "ready", "documentation"} | AGENT_LABELS
+# Labels Quadrahelm may only take off: removing needs-human is the administrator
+# letting a paused task continue. Quadrahelm never applies it.
 REMOVE_ONLY_LABELS = {"needs-human"}
 DISMISSED_KEY = "proposals.dismissed"
 PROPOSAL_KIND = re.compile(r"[a-z][a-z-]{0,39}")
@@ -140,7 +147,7 @@ class PublicReader:
 
 
 class IssueWriter:
-    """The only writes JARVIS can make on GitHub: create a task issue, add or
+    """The only writes Quadrahelm can make on GitHub: create a task issue, add or
     remove one of a few workflow labels, and comment. One repository only.
     Anything else is refused before a request is sent."""
 
@@ -162,12 +169,12 @@ class IssueWriter:
             (method == "GET" and re.fullmatch(r"/issues/\d+", rel)),
         )
         if not any(allowed):
-            raise PermissionError(f"JARVIS may not {method} {rel.split('/')[1]}")
+            raise PermissionError(f"Quadrahelm may not {method} {rel.split('/')[1]}")
         if method in ("POST", "DELETE") and "/labels" in rel:
             names = body["labels"] if body else [rel.rsplit("/", 1)[1]]
             allowed_labels = WRITE_LABELS | (REMOVE_ONLY_LABELS if method == "DELETE" else set())
             if not set(names) <= allowed_labels:
-                raise PermissionError("JARVIS may only change workflow labels")
+                raise PermissionError("Quadrahelm may only change workflow labels")
         headers = {"Authorization": f"token {self._token}", "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-jarvis"}
         data = None
@@ -246,10 +253,28 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "reason": _safe(data.get("reason"), 200) or None,
             "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
+            "usd": _usd(data.get("usd")),
             "bot": _safe(user.get("login"), 60),
+            # Lessons the builder was given (issue references only), signed with the record.
+            "lessons": _lesson_refs(data.get("lessons")),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _usd(value) -> float | None:
+    """A signed stage cost in dollars, kept only when it is a finite amount of at least 0."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    return round(float(value), 6)
+
+
+def _lesson_refs(value) -> list | None:
+    """The lessons a build was given: issue references like "#55" only. None
+    when the record does not say (lesson retrieval did not run)."""
+    if not isinstance(value, list):
+        return None
+    return [x for x in value if isinstance(x, str) and re.fullmatch(r"#\d{1,7}", x)][:20]
 
 
 def _codes(value) -> dict | None:
@@ -278,6 +303,10 @@ def task_phase(records):
             phase.update(state="rejected", since=r["ts"])
         elif r["action"] == "released":
             phase.update(state="released", since=r["ts"])
+        elif r["action"] == "failed":
+            # The attempt ended without a result (its reason is signed): it is
+            # not still working, and it is not a stall.
+            phase.update(state="failed", since=r["ts"])
     if phase["state"] == "passed" and phase["stage"] == "review:2":
         phase["state"] = "verified"
     return phase
@@ -556,11 +585,14 @@ class Jarvis:
                     "blockers": t["blockers"], "dependencies": t["dependencies"],
                     "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
                     "phase": phase, "job": job, "journal": records[-30:],
-                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged")}
+                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
                             for p in t["prs"]],
                     "agent_task": "agent-task" in t["labels"],
                 }
                 node["attention"] = self._attention(node)
+                # On the whole journal: the node keeps only the newest 30 records,
+                # and an earlier build decides whether the verifier was independent.
+                node["evidence"] = evidence.classify({**node, "journal": records})
                 tasks.append(node)
                 for dep in t["dependencies"]:
                     edges.append({"source": f"task:{name}#{dep}", "target": node["id"], "kind": "depends"})
@@ -697,7 +729,8 @@ class Jarvis:
         if (peer or "").startswith("unidentified-"):
             return "Unidentified " + (vendor or "agent")
         return {"anthropic": "Anthropic peer", "openai": "OpenAI peer", "google": "Google peer",
-                "xai": "xAI peer", "x-ai": "xAI peer"}.get(base.lower(), _safe(peer, 60))
+                "xai": "xAI peer", "x-ai": "xAI peer", "moonshotai": "Moonshot AI peer",
+                "deepseek": "DeepSeek peer", "qwen": "Qwen peer", "mistralai": "Mistral AI peer"}.get(base.lower(), _safe(peer, 60))
 
     @staticmethod
     def _attention(task):
@@ -712,6 +745,11 @@ class Jarvis:
             return {"level": "critical", "reason": why, "findings": last.get("findings") if last else None}
         if phase["state"] == "stalled":
             return {"level": "critical", "reason": "Stage has no outcome and its run is no longer active"}
+        if phase["state"] == "failed":
+            last = next((r for r in reversed(task["journal"]) if r["action"] == "failed"), None)
+            return {"level": "warning", "reason": "The last attempt failed"
+                    + (f": {last['reason']}" if last and last.get("reason") else "")
+                    + ". The runtime retries or hands it to another vendor while budget allows."}
         if task["status"] == "failed":
             return {"level": "critical", "reason": "Retry limit reached"}
         if task["status"] == "awaiting approval":
@@ -773,6 +811,7 @@ class Jarvis:
                 add("repeated_rejection", "warning", f"The same rejection reason has come up {len(hits)} times "
                     f"({', '.join(numbers)}): “{r['findings'][:140]}”", t,
                     [f"{x['peer']} at {x['ts']}" for _, x in hits])
+        self._same_failure(add, out, live, now)
         working = sum(a["availability"] == "working" for a in agents)
         queued = [t for t in live if t["agent_task"] and "ready" in t["labels"] and t["phase"]["state"]
                   in ("not started",) and not set(t["labels"]) & set(HOLD_LABELS) and t["status"] != "blocked"]
@@ -806,6 +845,62 @@ class Jarvis:
         out.sort(key=lambda x: rank[x["level"]])
         return out
 
+    # Failures that say more about the task or the test environment than about
+    # a model: these kinds repeat whoever builds. (Running out of budget or
+    # giving up are consequences, not causes, so they are not grouped on.)
+    ENVIRONMENT_KINDS = ("tests failing", "protected test", "step limit", "safeguard refused")
+
+    def _same_failure(self, add, out, live, now, window=72 * 3600):
+        """Builders from two or more vendors failing the same way, on one task
+        or across tasks, within three days. Retrying with another model or a
+        bigger budget will not help; the task or its environment needs a look
+        first. Spend is the signed total, with unsigned attempts noted."""
+        def failures(t):
+            return [r for r in t["journal"] if r["action"] == "failed" and (r["ts"] or 0) >= now - window]
+
+        def spend(records):
+            known = [r["usd"] for r in records if r.get("usd") is not None]
+            text = f"${sum(known):.2f} signed"
+            missing = len(records) - len(known)
+            return text + (f", {missing} attempt(s) with no signed cost" if missing else "")
+
+        def still_failing(t):
+            outcome = next((r for r in reversed(t["journal"]) if r["action"] != "start"), None)
+            return bool(outcome) and outcome["action"] == "failed"
+
+        across = defaultdict(list)
+        for t in live:
+            if not still_failing(t):
+                continue          # it has recovered since: nothing to look at
+            by_kind = defaultdict(list)
+            for r in failures(t):
+                for kind in failure_kinds(r.get("reason")):
+                    if kind in self.ENVIRONMENT_KINDS:
+                        by_kind[kind].append(r)
+                        across[kind].append((t, r))
+            shared = [(kind, rs) for kind, rs in by_kind.items()
+                      if len(rs) >= 3 and len({r["vendor"] for r in rs if r.get("vendor")}) >= 2]
+            if shared:     # one signal per task: the kind seen most often
+                kind, records = max(shared, key=lambda item: len(item[1]))
+                vendors = sorted({r["vendor"] for r in records if r.get("vendor")})
+                add("same_failure", "critical",
+                    f"#{t['number']}: builders from {len(vendors)} vendors failed the same way "
+                    f"{len(records)} times ({kind}). That usually points at the task or the test "
+                    "environment rather than the model: look before retrying or raising its budget.", t,
+                    [", ".join(vendors), spend(records), f"last: {records[-1].get('reason') or kind}"])
+        for kind, hits in sorted(across.items()):
+            numbers = sorted({t["number"] for t, _ in hits})
+            vendors = sorted({r["vendor"] for _, r in hits if r.get("vendor")})
+            if len(numbers) >= 2 and len(vendors) >= 2 and len(hits) >= 4:
+                first = min((t for t, _ in hits), key=lambda t: (t["project"], t["number"]))
+                out.append({"id": f"same_failure_across_tasks:{kind}", "kind": "same_failure_across_tasks",
+                            "level": "critical",
+                            "text": f"{len(numbers)} tasks ({', '.join(f'#{n}' for n in numbers)}) failed the "
+                                    f"same way {len(hits)} times ({kind}) with builders from {len(vendors)} "
+                                    "vendors. Check the test environment before anything else runs.",
+                            "task": first["id"], "number": first["number"], "project": first["project"],
+                            "evidence": [", ".join(vendors), spend([r for _, r in hits])]})
+
     def _summary(self, tasks, agents, now):
         day = now - 86400
         recent = [r for t in tasks for r in t["journal"] if (r["ts"] or 0) >= day]
@@ -816,13 +911,14 @@ class Jarvis:
             "agents_known": len(agents),
             "tasks_in_flight": sum(t["phase"]["state"] == "working" for t in tasks),
             "tasks_open": sum(t["status"] not in ("merged", "closed") for t in tasks),
-            "blocked": sum(t["status"] == "blocked" or t["phase"]["state"] in ("rejected", "stalled")
+            "blocked": sum(t["status"] == "blocked" or t["phase"]["state"] in ("rejected", "stalled", "failed")
                            for t in tasks if t["status"] not in ("merged", "closed")),
             "needs_you": sum(1 for t in tasks if t["attention"] and t["attention"]["level"] != "info"),
             "stages_passed_24h": sum(r["action"] == "passed" for r in recent),
             "rejections_24h": sum(r["action"] == "rejected" for r in recent),
             "verified_24h": sum(r["action"] == "passed" and r["stage"] == "review:2" for r in recent),
             "merged_24h": len(merged),
+            "evidence": evidence.counts(tasks),
         }
 
     @staticmethod
@@ -837,8 +933,9 @@ class Jarvis:
         builds = defaultdict(lambda: defaultdict(Counter))   # vendor -> week -> outcome
         reasons = defaultdict(Counter)                        # week -> failure kind
         first = defaultdict(lambda: defaultdict(Counter))     # vendor -> week -> first-try outcome
+        told = {True: Counter(), False: Counter()}            # builder given lessons? -> outcome
         for task in tasks:
-            seen_build = False
+            seen_build = counted = False
             for r in sorted(task.get("journal") or [], key=lambda r: r.get("ts") or 0):
                 if r.get("function") != "build" or r.get("action") not in ("passed", "rejected", "failed"):
                     continue
@@ -847,6 +944,11 @@ class Jarvis:
                     continue
                 week = week_of(ts)
                 builds[vendor][week][r["action"]] += 1
+                if r.get("lessons") is not None and not counted:
+                    # Per task, its first build that says which lessons it got
+                    # (older records do not say and are left out, not guessed).
+                    told[bool(r["lessons"])][r["action"]] += 1
+                    counted = True
                 if not seen_build:
                     first[vendor][week]["passed" if r["action"] == "passed" else "not"] += 1
                     seen_build = True
@@ -865,7 +967,15 @@ class Jarvis:
                                "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None,
                                "first_try": f["passed"], "first_tries": tried})
             vendors.append({"vendor": vendor, "weeks": series})
+        def effect(c):
+            ended = c["passed"] + c["rejected"] + c["failed"]
+            return {"passed": c["passed"], "ended": ended,
+                    "pass_rate": round(c["passed"] / ended, 3) if ended >= MIN_RATE_SAMPLES else None}
         return {"weeks": labels, "vendors": vendors,
+                # Do lessons help? Builds whose builder was given confirmed lessons
+                # against builds without, over the same weeks. Only builds whose record says
+                # which lessons it was given (an empty list counts as none).
+                "lessons_effect": {"with": effect(told[True]), "without": effect(told[False])},
                 "failures": [{"week": w, **dict(reasons[w])} for w in labels],
                 "failure_kinds": list(FAILURE_KINDS),
                 "note": f"From the signed journals of the {len(tasks)} most recently active tasks this "
@@ -905,7 +1015,44 @@ class Jarvis:
             "writes": "enabled" if self.writer else "not configured",
             "controls": (self.centre.publication.get("status") if self.centre else "not configured"),
             "assistant": "language model" if self.assistant else "built-in commands only",
+            "why": self._source_reasons(snapshot),
         }
+
+    def _source_reasons(self, snapshot):
+        """What each degraded source is missing on this host, by setting name
+        only (never a value), so Settings says what to fix instead of a bare
+        status. Unknown stays unknown: nothing here invents a figure."""
+        why = {}
+        if snapshot.get("ledger", {}).get("status") != "connected":
+            why["ledger"] = ("This host has no readable run ledger, so spending is unknown (not zero). "
+                             "Usually no run has sent its records here: runs send them only to the address in "
+                             "LEDGERSLAB_TOWER_INGEST_URL, signed with LEDGERSLAB_TOWER_INGEST_SECRET "
+                             "(32+ characters), which this host must also hold. Otherwise the ledger file "
+                             "could not be read.")
+        if not self.key:
+            why["journal"] = ("Journal entries are shown but their signatures are not checked: this host "
+                              "has no journal key (LEDGERSLAB_PILOT_HANDOVER_KEY, 32+ characters).")
+        if not self.centre:
+            why["controls"] = "No Control Centre on this host (LEDGERSLAB_CONTROL_DB)."
+        else:
+            status = self.centre.publication.get("status")
+            if status == "not configured":
+                why["controls"] = ("Controls apply on this host only and are not published to the hosted runners "
+                                   "(needs LEDGERSLAB_CONTROL_ISSUE, LEDGERSLAB_CONTROL_KEY and "
+                                   "LEDGERSLAB_CONTROL_PUBLISH_TOKEN).")
+            elif status == "failed":
+                why["controls"] = ("The last control change could not be published to the control issue; "
+                                   "check LEDGERSLAB_CONTROL_PUBLISH_TOKEN can write to it, then save the change again.")
+            elif status != "confirmed":
+                why["controls"] = ("Not yet confirmed that the hosted runners have the current controls: "
+                                   "nothing has been published since this host started.")
+        if not self.writer:
+            why["writes"] = ("No GitHub writes on this host: needs LEDGERSLAB_JARVIS_TOKEN (or "
+                             "LEDGERSLAB_CONTROL_PUBLISH_TOKEN) and the Ledger's Lab repository configured.")
+        if not self.assistant:
+            why["assistant"] = ("Only built-in commands: no language model is set up on this host "
+                                "(JARVIS_OPENROUTER_KEY and JARVIS_MODEL, with spend controls).")
+        return why
 
     def capabilities(self):
         return {
@@ -1054,8 +1201,8 @@ class Jarvis:
             if self.centre is None:
                 raise PermissionError("The control centre is not configured on this host")
             view = self.centre.view()
-            result = self.centre.change({"master_stop": True}, reason or "JARVIS emergency stop",
-                                        view["control"]["version"], actor="administrator via JARVIS")
+            result = self.centre.change({"master_stop": True}, reason or "Quadrahelm emergency stop",
+                                        view["control"]["version"], actor="administrator via Quadrahelm")
             after = self.centre.view()["control"]["state"]
             if not after or not after.get("master_stop"):
                 raise RuntimeError("The kill switch did not read back as on")
@@ -1065,7 +1212,7 @@ class Jarvis:
             missions = ""
             if self.missions is not None:
                 try:
-                    n = self.missions.stop_all("administrator via JARVIS")
+                    n = self.missions.stop_all("administrator via Quadrahelm")
                     missions = f" {n} planned mission{'s' if n != 1 else ''} stopped."
                 except Exception as exc:
                     missions = f" Stopping missions failed ({type(exc).__name__}); check them."
@@ -1116,13 +1263,19 @@ class Jarvis:
                     "message": f"Posted your reply on #{number}. The runtime reads replies on its next wake."}
         if kind in ("add_label", "remove_label"):
             label = action["label"]
+            replaced = [old for old in action.get("replace", []) if old in AGENT_LABELS and old != label]
             if kind == "add_label":
+                # Choosing another agent replaces the earlier choice for that
+                # role, so only one preference label is ever on the issue. Add
+                # first: a failed add leaves the earlier choice in place.
                 self.writer.add_label(number, label)
+                for old in replaced:
+                    self.writer.remove_label(number, old)
             else:
                 self.writer.remove_label(number, label)
             check = self.writer.issue(number)
             labels = {l.get("name") for l in check.get("labels", [])}
-            if (label in labels) != (kind == "add_label"):
+            if (label in labels) != (kind == "add_label") or labels & set(replaced):
                 raise RuntimeError("GitHub did not show the label change")
             if action.get("note"):
                 self.writer.comment(number, action["note"])

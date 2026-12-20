@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import hmac
 import json
 import re
 
+from .policy import BUILD_BROKEN_ATTEMPTS, broken_model
 from .github_app import AppAuthError
 from .redteam import INCONCLUSIVE, valid_attack
 from .store import AWAITING_CI, READY, REDTEAM, REVIEW1, REVIEW2
@@ -35,7 +37,26 @@ RECRUIT_ROUNDS = 2
 # MAX_FAILOVERS times per task. Each failover is signed, budget-checked and
 # leaves the two other vendors as independent reviewers. Then a human.
 MAX_FAILOVERS = 2
+# A review, red-team or verification stage whose vendor used every attempt
+# without a signed result (empty or unreadable replies, the step limit, a
+# crash) is handed once per stage per round to another vendor that is still
+# independent of the change. The vendor that could not finish never takes that
+# stage back. Then a human, with the real reasons.
+MAX_REASSIGNS = 1
+# Plain names for the stages, in comments and pause reasons people read.
+STAGE_WORDS = {REVIEW1: "review", REDTEAM: "red team", REVIEW2: "final check"}
 MAX_FINDINGS = 2000
+# A builder's working notes, signed into its "passed" record and handed to the
+# builder of the next round only (never to reviewers, who stay independent).
+MAX_HANDOVER_NOTES = 12
+MAX_HANDOVER_NOTE = 400
+
+
+def handover_notes(raw) -> list[str]:
+    """Notes from a signed record, re-validated: strings only, bounded."""
+    if not isinstance(raw, list):
+        return []
+    return [n[:MAX_HANDOVER_NOTE] for n in raw if isinstance(n, str) and n.strip()][-MAX_HANDOVER_NOTES:]
 UNSETTLED_STAGE_USD = 0.5  # charged for a stage attempt with no signed cost
 PILOT_ENVIRONMENT = "ledgerslab-paid-dispatch"
 
@@ -50,6 +71,56 @@ def task_digest(repository: str, issue: dict) -> str:
                 "author": issue["user"]["id"], "title": issue["title"],
                 "body": issue.get("body") or ""}
     return hashlib.sha256(canonical(identity)).hexdigest()
+
+
+# A task's own budget line (``workforce.task_budget`` reads the same pattern).
+# Spaces and tabs only, never newlines, so the scope sets aside this one line
+# and nothing around it, and the match stays linear on any body. A carriage
+# return before the newline is allowed: issues written on GitHub's web form
+# end their lines with \r\n.
+BUDGET_LINE = re.compile(r"^[ \t]*budget:[ \t]*\$?[ \t]*(\d+(?:\.\d+)?)[ \t]*\r?$", re.I | re.M)
+# Stands in for a budget line in ``task_scope``. The NUL characters keep it
+# from colliding with anything a person can type into an issue.
+_SET_ASIDE = "\0budget set aside\0"
+
+
+def task_scope(repository: str, issue: dict) -> str:
+    """Which signed journal a task reads: the same identity as ``task_digest``
+    with every ``Budget: $N`` line set aside. Raising (or lowering) a paused
+    task's budget therefore keeps its journal: the signed head, the attempts
+    and the spend so far all still count. Any other edit to the title or body
+    is a new task, with a new journal, as before. Approval is unchanged: it
+    still binds the exact text, budget included (``task_digest``)."""
+    identity = {"repo": repository.lower(), "number": issue["number"], "id": issue["id"],
+                "author": issue["user"]["id"], "title": issue["title"],
+                "body": BUDGET_LINE.sub(_SET_ASIDE, issue.get("body") or ""),
+                "scope": "instructions-without-budget-v2"}
+    return hashlib.sha256(canonical(identity)).hexdigest()
+
+
+def _amounts():
+    """Budget amounts as people write them: whole dollars up to 1,000, and
+    amounts with one or two decimal places under 100."""
+    yield from (str(n) for n in range(1001))
+    yield from (f"{n}.{d}" for n in range(100) for d in range(10))
+    yield from (f"{n}.{d:02d}" for n in range(100) for d in range(100))
+
+
+@functools.lru_cache(maxsize=64)
+def _legacy_digests(repository: str, number: int, issue_id: int, author: int, title: str,
+                    body: str) -> frozenset:
+    """Records signed before ``task_scope`` existed carry only ``task_digest``
+    of the text at the time. They belong to this task's journal when that text
+    differs from today's only in the amount on its single budget line. The
+    amounts are searched within ``_amounts()``: anything else is not
+    recognised, and the task pauses for a person exactly as it did before."""
+    lines = list(BUDGET_LINE.finditer(body))
+    if len(lines) != 1:
+        return frozenset()
+    start, end = lines[0].span(1)
+    issue = {"number": number, "id": issue_id, "user": {"id": author}, "title": title}
+    return frozenset(task_digest(repository, {**issue, "body": body[:start] + amount + body[end:]})
+                     for amount in _amounts())
 
 
 def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
@@ -68,34 +139,68 @@ def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
 class Journal:
     """Signed records on the issue. ``lane`` separates the records of one
     competing entrant (see ``compete.py``) from the task's main cycle: each
-    journal reads only its own lane, and the main journal has none."""
+    journal reads only its own lane, and the main journal has none.
+
+    ``task`` (the issue as read now) scopes the journal by ``task_scope``:
+    records signed for the same instructions under another budget amount are
+    read too, and every record written carries the scope. Without it, only
+    records with this exact ``digest`` are read, as before (missions, whose
+    signed approval binds the exact text)."""
 
     def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes,
-                 lane: str | None = None):
+                 lane: str | None = None, task: dict | None = None):
         if len(secret) < 32:
             raise ValueError("pilot handover signing secret must be at least 32 bytes")
+        if task is not None and task.get("number") != issue:
+            raise ValueError("journal task does not match its issue")
         self.gh, self.login, self.secret, self.lane = gh, login, secret, lane
+        self.task = task
         self.context = {"repo": gh.repo.lower(), "issue": issue, "digest": digest}
         if lane is not None:
             self.context["lane"] = lane
+        self.scope = task_scope(gh.repo, task) if task is not None else None
         self.path = f"/issues/{issue}/comments"
+
+    def _belongs(self, data: dict) -> bool:
+        """This task, this lane, and either the exact approved text or the same
+        instructions under another budget amount."""
+        if (data.get("repo") != self.context["repo"] or data.get("issue") != self.context["issue"]
+                or data.get("lane") != self.lane):
+            return False
+        if data.get("digest") == self.context["digest"]:
+            return True
+        if self.scope is None:
+            return False
+        if "scope" in data:
+            return data["scope"] == self.scope
+        task = self.task
+        return data.get("digest") in _legacy_digests(
+            self.gh.repo.lower(), task["number"], task["id"], task["user"]["id"], task["title"],
+            task.get("body") or "")
 
     def _mac(self, payload: bytes) -> str:
         return hmac.new(self.secret, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
 
     def write(self, record: dict) -> None:
-        payload = canonical({**record, **self.context})
+        scope = {"scope": self.scope} if self.scope is not None else {}
+        payload = canonical({**record, **self.context, **scope})
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         marker = f"<!-- ll-pilot-v1 {encoded} {self._mac(payload)} -->"
         self.gh.write("POST", self.path, {"body": marker})
 
-    def read(self) -> list[dict]:
+    def read(self, since: float | None = None, timed: bool = False) -> list:
+        """Verified records, oldest first. ``since`` (a Unix time) keeps only
+        those posted at or after it; ``timed`` returns ``(record, posted_at)``
+        pairs. Both are for spend over a window, never for replay."""
         records = []
         for page in range(1, 11):
             comments = self.gh.get(f"{self.gh.base}{self.path}?per_page=100&page={page}")
             for comment in comments:
                 if (comment.get("user") or {}).get("login") != self.login:
                     continue
+                if since is not None and _posted(comment) < since:
+                    continue
+                at = _posted(comment)
                 body = comment.get("body") or ""
                 match = ENVELOPE.fullmatch(body)
                 if not match:
@@ -108,13 +213,21 @@ class Journal:
                 if not hmac.compare_digest(signature, self._mac(payload)):
                     continue
                 data = json.loads(payload)
-                if (any(data.get(key) != value for key, value in self.context.items())
-                        or data.get("lane") != self.lane):
+                if not isinstance(data, dict) or not self._belongs(data):
                     continue
-                records.append(data)
+                records.append((data, at) if timed else data)
             if len(comments) < 100:
                 return records
         raise AppAuthError("pilot journal exceeds safe pagination limit")
+
+
+def _posted(comment: dict) -> float:
+    """A comment's creation time; unreadable counts as now (never excluded)."""
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(comment["created_at"]).replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError):
+        return float("inf")
 
 
 def _usd(event: dict) -> float:
@@ -150,6 +263,12 @@ class Handover:
         self.round = 0
         self.findings: str | None = None  # None: first round, no review yet
         self.history: list[dict] = []  # rejections: stage, vendor, findings
+        self.builder_notes: list[str] = []  # the latest build's signed working notes
+        # Unfinished work of a failed build attempt, saved by the runtime on a
+        # separate branch: {"sha", "base", "vendor", "notes"}. Only the same
+        # vendor's next attempt in the same round may resume it; anything else
+        # (a pass, a rejection, a failover, a recruit) sets it aside.
+        self.checkpoint: dict | None = None
         self.interrupted = False  # the last record is a stage intent with no outcome
         self.round_limit = MAX_ROUNDS
         self.recruits: list[str] = []  # vendors recruited as builder, in order
@@ -162,6 +281,10 @@ class Handover:
         self.recruit_bases: list[str] = []  # signed fresh starts, oldest first
         self.failovers: list[str] = []  # vendors given the build after another failed
         self.failed_builders: list[str] = []  # vendors that used every build attempt
+        # Per stage, this round: vendors that used every attempt with no result
+        # and were replaced (see MAX_REASSIGNS).
+        self.reassigned: dict[str, list[str]] = {s: [] for s in STAGES}
+        self.reassigned_to: dict[str, str] = {}  # per stage, this round: who it was handed to
         self._builder: str | None = None
         self.failures: list[dict] = []  # attempts that ended without a result
         # Vendors whose signed builds make up the current head since the last
@@ -174,6 +297,8 @@ class Handover:
 
         for event in records:
             stage = event["stage"]
+            if event.get("action") not in ("start", "failed", "released"):
+                self.checkpoint = None
             if event.get("action") == "recruit":
                 self._recruit(event)
                 continue
@@ -182,6 +307,9 @@ class Handover:
                 continue
             if event.get("action") == "failover":
                 self._failover(event)
+                continue
+            if event.get("action") == "reassign":
+                self._reassign(event)
                 continue
             if (stage == REVIEW2 and self.stage == REDTEAM and not self.attempts[REDTEAM]
                     and not self.rejected):
@@ -197,6 +325,7 @@ class Handover:
                         or event["head"] != self.head
                         or not event["vendor"] or not event["peer"]
                         or (attempts and event["vendor"] != attempts[-1]["vendor"])
+                        or (not attempts and self.reassigned_to.get(stage) not in (None, event["vendor"]))
                         or event["vendor"] in self.excluded(stage)):
                     raise AppAuthError("pilot journal violates reviewer independence")
                 attempts.append(event)
@@ -212,6 +341,12 @@ class Handover:
                 self.failures.append({"stage": stage, "vendor": event["vendor"],
                                       "reason": str(event.get("reason") or "")[:200]})
                 self.interrupted = True  # no signed result: any push is unverified
+                saved = event.get("checkpoint")
+                if stage == READY and SHA.fullmatch(saved or "") and event.get("checkpoint_base") \
+                        and SHA.fullmatch(event["checkpoint_base"]):
+                    self.checkpoint = {"sha": saved, "base": event["checkpoint_base"],
+                                       "vendor": event["vendor"],
+                                       "notes": handover_notes(event.get("notes"))}
                 if event.get("budget") is True:
                     # A spending limit stopped it, not the model: its cost is
                     # kept, but the attempt is returned so a raised budget can
@@ -243,6 +378,8 @@ class Handover:
                     self.stage = READY
                     self.touches = []
                     self.attempts = {s: [] for s in STAGES}
+                    self.reassigned = {s: [] for s in STAGES}
+                    self.reassigned_to = {}
             elif event["action"] == "inconclusive":
                 # The red team's run was flaky or could not be collected (or an
                 # earlier break could not be re-checked). Neither a pass nor a
@@ -275,6 +412,7 @@ class Handover:
                     self.verified_head = result
                 if stage == READY:
                     self.builders.add(event["vendor"])
+                    self.builder_notes = handover_notes(event.get("notes"))
                 index = STAGES.index(stage) + 1
                 self.stage = STAGES[index] if index < len(STAGES) else AWAITING_CI
                 if self.stage == REVIEW2 and self.verified_head == self.head:
@@ -316,9 +454,22 @@ class Handover:
 
     @property
     def stalled(self) -> bool:
-        """The build stage used every attempt without a signed result."""
-        return (self.stage == READY and not self.rejected
-                and len(self.attempts[READY]) >= MAX_ATTEMPTS)
+        """The build stage used every attempt without a signed result, or its
+        model stopped working (runtime/policy.py): fail over now, rather than
+        pay for the same broken model again."""
+        if self.stage != READY or self.rejected:
+            return False
+        return (len(self.attempts[READY]) >= MAX_ATTEMPTS
+                or self.broken_attempts(READY) >= BUILD_BROKEN_ATTEMPTS)
+
+    def broken_attempts(self, stage: str) -> int:
+        """Of this stage's current attempts, those whose model stopped working."""
+        attempts = self.attempts[stage]
+        if not attempts:
+            return 0
+        vendor = attempts[-1]["vendor"]
+        recent = [f for f in self.failures if f["stage"] == stage][-len(attempts):]
+        return sum(1 for f in recent if f["vendor"] == vendor and broken_model(f["reason"]))
 
     @property
     def failed_vendor(self) -> str | None:
@@ -332,6 +483,52 @@ class Handover:
             if item["vendor"] == vendor and item["stage"] == READY and item["reason"] not in reasons:
                 reasons.append(item["reason"])
         return "; ".join(reasons) or "no signed result"
+
+    @property
+    def stage_stalled(self) -> bool:
+        """A review, red-team or verification stage used every attempt
+        without a signed result."""
+        return (self.stage not in (READY, AWAITING_CI) and self.stage in self.attempts
+                and not self.rejected and not self.inconclusive
+                and len(self.attempts[self.stage]) >= MAX_ATTEMPTS)
+
+    @property
+    def stage_failed_vendor(self) -> str | None:
+        attempts = self.attempts.get(self.stage) or []
+        return attempts[-1]["vendor"] if self.stage_stalled and attempts else None
+
+    def stage_failure_reasons(self, vendor: str | None, stage: str | None = None) -> str:
+        """The signed reasons a vendor's attempts at a stage failed, de-duplicated."""
+        stage = stage or self.stage
+        reasons = []
+        for item in self.failures:
+            if item["vendor"] == vendor and item["stage"] == stage and item["reason"] not in reasons:
+                reasons.append(item["reason"])
+        return "; ".join(reasons) or "no signed result"
+
+    def can_reassign(self) -> bool:
+        return self.stage_stalled and len(self.reassigned[self.stage]) < MAX_REASSIGNS
+
+    def reassign_intent(self, vendor: str) -> dict:
+        """Hand the stalled stage to ``vendor``, which must still be
+        independent of the change and must not have failed this stage."""
+        failed = self.stage_failed_vendor
+        if (not self.can_reassign() or not vendor or vendor == failed
+                or vendor in self.excluded(self.stage)):
+            raise AppAuthError("pilot cannot hand this stage to another vendor")
+        return {"action": "reassign", "stage": self.stage, "vendor": vendor, "from": failed,
+                "head": self.head, "round": self.round}
+
+    def _reassign(self, event: dict) -> None:
+        failed = self.stage_failed_vendor
+        if (not self.can_reassign() or event.get("stage") != self.stage
+                or event.get("head") != self.head or event.get("from") != failed
+                or event.get("round") != self.round or not event.get("vendor")
+                or event["vendor"] == failed or event["vendor"] in self.excluded(self.stage)):
+            raise AppAuthError("pilot journal contains an unexpected stage reassignment")
+        self.reassigned[self.stage].append(failed)
+        self.reassigned_to[self.stage] = event["vendor"]
+        self.attempts[self.stage] = []
 
     def can_failover(self) -> bool:
         return self.stalled and len(self.failovers) < MAX_FAILOVERS
@@ -415,6 +612,8 @@ class Handover:
         self.stage, self.rejected, self.exhausted, self.interrupted = READY, False, False, False
         self.touches = []
         self.attempts = {s: [] for s in STAGES}
+        self.reassigned = {s: [] for s in STAGES}
+        self.reassigned_to = {}
 
     def excluded(self, stage: str) -> set[str]:
         """Vendors that may not take ``stage``: anyone involved so far, and for
@@ -423,6 +622,7 @@ class Handover:
                     if stage != REDTEAM or st in AUTHOR_STAGES}
         if stage != READY:
             involved |= self.builders  # nobody reviews or attacks a head they built
+        involved |= set(self.reassigned.get(stage) or [])  # couldn't finish it: not again
         return involved
 
     def store_touches(self) -> list[tuple[str, str, str]]:
@@ -448,9 +648,14 @@ class Handover:
         attempts = self.attempts[self.stage]
         if self.inconclusive:
             raise AppAuthError("red-team evidence was inconclusive; a human must review it")
+        if self.stage_stalled:
+            failed = self.stage_failed_vendor
+            raise AppAuthError(f"no vendor could finish the {STAGE_WORDS.get(self.stage, self.stage)} "
+                               f"stage: `{failed}` {self.stage_failure_reasons(failed)} "
+                               "(not handed on in this run)")
         if self.rejected or len(attempts) >= MAX_ATTEMPTS:
             raise AppAuthError("pilot requires human intervention after rejection or retry limit")
-        assigned = attempts[-1]["vendor"] if attempts else None
+        assigned = attempts[-1]["vendor"] if attempts else self.reassigned_to.get(self.stage)
         if (assigned and vendor != assigned) or vendor in self.excluded(self.stage):
             raise AppAuthError("pilot cannot reassign a review to an involved vendor")
         return {"action": "start", "stage": self.stage, "head": self.head,

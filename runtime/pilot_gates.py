@@ -27,13 +27,20 @@ def verify_workflow_context(env, repository: str, autonomous: bool = False) -> N
                            + ("autonomous" if autonomous else "manual") + " workflow on main")
 
 
+# Read-only extras the App may hold. "Variables: read" lets the durable worker
+# confirm LEDGERSLAB_EXECUTOR=worker (one executor); it is never requested in
+# a write token and grants no write.
+OPTIONAL_READ = {"actions_variables": "read"}
+
+
 def verify_pilot_installation(app, installation: dict, repository: str) -> None:
     """Inspect the whole selected installation using a downscoped read token."""
     if installation.get("repository_selection") != "selected":
         raise AppAuthError("pilot App must be installed on selected repositories")
     permissions = installation.get("permissions") or {}
     if (any(permissions.get(scope) != level for scope, level in PILOT_PERMISSIONS.items())
-            or any(WRITE_SCOPES.get(scope) != level for scope, level in permissions.items())):
+            or any((WRITE_SCOPES.get(scope) or OPTIONAL_READ.get(scope)) != level
+                   for scope, level in permissions.items())):
         raise AppAuthError("pilot App permissions exceed or do not meet the pilot scope")
     repositories = app.readonly_token(installation).get("/installation/repositories?per_page=100")
     names = [repo.get("full_name", "").lower() for repo in repositories.get("repositories", [])]
@@ -83,6 +90,17 @@ def verify_github_gates(gh, project, per_run_approval: bool = True) -> None:
     """The human merge gate is always required. Per-run environment approval is
     required for the manual pilot only: autonomous runs replace it with the
     single switch, the provider's spending cap and the stop controls."""
+    verify_branch_rules(gh, project)
+    if per_run_approval:
+        verify_environment_approval(gh, PILOT_ENVIRONMENT)
+    else:
+        verify_unattended_environment(gh, PILOT_ENVIRONMENT, project.base_branch)
+
+
+def verify_branch_rules(gh, project) -> None:
+    """The base branch requires a person's approval of the latest push, stale
+    approvals dismissed, and the project's checks from GitHub Actions, with no
+    bypass. Used for Ledger's Lab and for every mission repository."""
     branch = quote(project.base_branch, safe="")
     rules = gh.get(f"{gh.base}/rules/branches/{branch}")
     review_rules = [rule for rule in rules if rule["type"] == "pull_request"]
@@ -109,8 +127,3 @@ def verify_github_gates(gh, project, per_run_approval: bool = True) -> None:
         # Maintainers verify the full list when provisioning branch protection.
         if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
             raise AppAuthError("required ruleset declares bypass actors")
-
-    if per_run_approval:
-        verify_environment_approval(gh, PILOT_ENVIRONMENT)
-    else:
-        verify_unattended_environment(gh, PILOT_ENVIRONMENT, project.base_branch)

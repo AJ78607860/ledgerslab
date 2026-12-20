@@ -1,11 +1,12 @@
+@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
 :root {
   color-scheme: light;
   font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --page: #f4f5fc; --surface: rgba(255, 255, 255, .82); --raised: #fff; --line: rgba(99, 102, 241, .16);
-  --text: #1d1f3a; --muted: #6a6d8c; --blue: #5b5bd6;
+  --page: #f4f5fc; --surface: rgba(255, 255, 255, .82); --raised: #fff; --line: rgba(99, 125, 241, .16);
+  --text: #1d1f3a; --muted: #6a6d8c; --blue: #455ED0;
   --good: #12a37a; --warning: #d58a12; --serious: #e06a2e; --critical: #e0435a;
-  --grad: linear-gradient(135deg, #3b6cf6, #6d5dfc 55%, #a855f7);
-  background: radial-gradient(900px 500px at 85% -10%, rgba(139, 92, 246, .14), transparent 60%),
+  --grad: linear-gradient(135deg, #2B4DF0, #3553F1 60%, #3D5BF2);
+  background: radial-gradient(900px 500px at 85% -10%, rgba(92, 120, 246, .14), transparent 60%),
               radial-gradient(800px 600px at 5% 110%, rgba(59, 108, 246, .12), transparent 60%), var(--page);
   background-attachment: fixed; color: var(--text);
 }
@@ -26,7 +27,7 @@ input, select { background: #fff; border: 1px solid var(--line); border-radius: 
 .bar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 24px; padding: 12px 28px; background: rgba(255, 255, 255, .72); backdrop-filter: blur(14px); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .brand { display: flex; gap: 10px; align-items: center; }
 .brand small { display: block; color: var(--muted); font: 10px/1.5 ui-monospace, monospace; letter-spacing: .14em; }
-.mark { width: 28px; height: 28px; border-radius: 8px; background: url(/jarvis-mark.svg) center / cover; box-shadow: 0 6px 16px -6px rgba(109, 93, 252, .7); }
+.mark { width: 28px; height: 28px; border-radius: 8px; background: url(/jarvis-mark.svg) center / cover; box-shadow: 0 6px 16px -6px rgba(93, 122, 252, .7); }
 .status { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line); font-weight: 600; }
 .status .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--muted); }
 .status.good .dot { background: var(--good); } .status.warning .dot { background: var(--warning); }
@@ -65,7 +66,7 @@ h1 { font-size: 24px; margin: 0 0 8px; } h2 { font-size: 16px; margin: 0; } h3 {
 .panel { backdrop-filter: blur(12px); box-shadow: 0 10px 30px -14px rgba(60, 64, 140, .25); background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
 .scroll { overflow: auto; max-height: 460px; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
-th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--line); padding: 6px 8px; position: sticky; top: 0; background: #fafaff; }
+th { text-align: left; color: var(--muted); font-weight: 600; font-size: 12px; border-bottom: 1px solid var(--line); padding: 6px 8px; position: sticky; top: 0; background: #fafbff; }
 td { border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: middle; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .pill { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 99px; font-size: 12px; border: 1px solid var(--line); white-space: nowrap; }
@@ -75,11 +76,11 @@ td { border-bottom: 1px solid var(--line); padding: 7px 8px; vertical-align: mid
 .unknown-value { color: var(--muted); font-style: italic; }
 .chart { display: flex; align-items: flex-end; gap: 2px; height: 150px; border-bottom: 1px solid var(--line); padding-top: 8px; }
 .chart .b { flex: 1; background: var(--grad); border-radius: 3px 3px 0 0; min-height: 1px; }
-.chart .b.zero { background: rgba(99, 102, 241, .12); }
+.chart .b.zero { background: rgba(99, 125, 241, .12); }
 .axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
 .budget { margin-bottom: 12px; }
 .budget .label { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
-.budget .track { position: relative; height: 10px; background: rgba(99, 102, 241, .12); border-radius: 99px; overflow: hidden; }
+.budget .track { position: relative; height: 10px; background: rgba(99, 125, 241, .12); border-radius: 99px; overflow: hidden; }
 .budget .fill { height: 100%; background: var(--grad); }
 .budget.warning .fill { background: var(--warning); } .budget.critical .fill { background: var(--critical); }
 .budget .tick { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; }
@@ -105,3 +106,45 @@ dialog .actions { display: flex; justify-content: flex-end; gap: 8px; }
   .bar-right { margin-left: 0; }
 }
 section.login { margin: 0 auto; padding-inline: 24px; }
+.ll-logo { display: block; margin-bottom: 3px; }
+
+/* Brand glow, Dec 2026: the logo's blue core glows and beats like a heart (double beat, then rest). */
+.ll-logo { overflow: visible; }
+.ll-logo .ll-core { transform-box: fill-box; transform-origin: center; animation: ll-heartbeat 2.4s ease-in-out infinite; }
+@keyframes ll-heartbeat {
+  0%, 40%, 100% { transform: scale(1); opacity: .85; }
+  12% { transform: scale(1.18); opacity: 1; }
+  24% { transform: scale(1); opacity: .85; }
+  32% { transform: scale(1.1); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* Quadrahelm logo wherever the name stands alone: the name, then the beating blue square as its full stop. */
+.qh-name { display: inline-flex; align-items: baseline; gap: .14em; }
+.qh-name .qh-dot { display: inline-block; flex: none; width: .3em; height: .3em; background: #7B93FF; box-shadow: 0 0 3px 1px #7B93FF, 0 0 8px 2px rgba(123, 147, 255, .5); animation: qh-namebeat 2.4s ease-in-out infinite; }
+@keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }
+.qh-name { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }
+
+/* Dark mode (AJ, 20 Dec): the Control Centre follows Quadrahelm's dark / light choice. */
+.theme-btn { display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 10px; color: var(--text); }
+.theme-btn .i-moon { display: none; }
+:root[data-theme="light"] .theme-btn .i-sun { display: none; }
+:root[data-theme="light"] .theme-btn .i-moon { display: block; }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #090B14; --surface: rgba(20, 24, 46, .72); --raised: #151935; --line: rgba(123, 147, 255, .18);
+  --text: #EEF0FA; --muted: #9AA1C8; --blue: #7B93FF;
+  background: radial-gradient(900px 500px at 85% -10%, rgba(43, 77, 240, .22), transparent 60%),
+              radial-gradient(800px 600px at 5% 110%, rgba(59, 108, 246, .14), transparent 60%), var(--page);
+}
+:root[data-theme="dark"] input, :root[data-theme="dark"] select, :root[data-theme="dark"] dialog { background: #10132A; color: var(--text); }
+:root[data-theme="dark"] .bar { background: rgba(9, 11, 20, .72); }
+:root[data-theme="dark"] .danger, :root[data-theme="dark"] .status.critical, :root[data-theme="dark"] .banner.critical,
+:root[data-theme="dark"] .kill.on .kill-button { background: rgba(224, 67, 90, .14); color: #FF9AA8; }
+:root[data-theme="dark"] .kill { background: linear-gradient(180deg, rgba(224, 67, 90, .10), rgba(21, 25, 53, .9)) !important; }
+:root[data-theme="dark"] .budget .tick { background: var(--page); }
+:root[data-theme="dark"] th { background: #10132A; }
+a[href^="https://github.com/"]::before { content: ""; display: inline-block; width: .95em; height: .95em; margin-right: .3em; vertical-align: -.12em; flex: none;
+  background: currentColor; -webkit-mask: url(/github-mark.svg) center / contain no-repeat; mask: url(/github-mark.svg) center / contain no-repeat; }
+@media (max-width: 700px) { table { display: block; overflow-x: auto; max-width: 100%; } }

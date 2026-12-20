@@ -230,6 +230,20 @@ def test_two_vendors_compete_the_scores_are_recorded_and_only_the_winner_merges(
     key = PROJECT.key(7)
     assert api.budget.spent(task=key) == pytest.approx(api.budget.spent())
     assert api.budget.spent(task=key + "~a") == api.budget.spent(task=key + "~b") == 0
+    # Both lanes are scoped like the main journal, so a budget raise keeps them
+    # too (independent QA of PR #168, finding 3).
+    from runtime.handover import task_scope
+    from runtime.jarvis import ENVELOPE
+    import base64
+    import json
+    lanes = set()
+    for comment in api.comments[7]:
+        match = ENVELOPE.fullmatch((comment.get("body") or "").strip())
+        if match:
+            data = json.loads(base64.urlsafe_b64decode(match.group(1) + "=" * (-len(match.group(1)) % 4)))
+            assert data.get("scope") == task_scope(REPO, api.issues[7]), data.get("lane")
+            lanes.add(data.get("lane"))
+    assert {"a", "b"} <= lanes
 
 
 def test_without_a_qualifying_entrant_nothing_goes_forward(remote, monkeypatch):  # noqa: F811

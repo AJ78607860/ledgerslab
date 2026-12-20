@@ -1,0 +1,3 @@
+{"id": "vat-rounding", "size": "small", "kind": "bug fix (accounting)",
+ "brief": "Bug: `books.vat.invoice_vat(lines, rate)` gives the wrong VAT on some invoices. The rule: VAT is worked out per line as net (in pence, an int) times the rate (a decimal string such as \"0.20\"), rounded to a whole penny, half away from zero (so 2.5p becomes 3p and -2.5p becomes -3p, for credit notes). The invoice VAT is the sum of the rounded line amounts. Floats must not be used for money. A rate outside 0 to 1, or a net that is not an int, raises ValueError. Keep the function's name and signature. Run the tests.",
+ "test": "python -m pytest -q tests", "accept": "python -m pytest -q accept"}

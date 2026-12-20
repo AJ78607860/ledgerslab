@@ -36,8 +36,11 @@ def test_concurrency_limit_respected():
     for i in range(10):
         store.upsert_task(f"t{i}")
     peers = [Peer(f"p{i}", f"v{i}", worker) for i in range(5)]
-    run(Dispatcher(store, peers, concurrency=2).run())
-    assert peak[0] == 2
+    metrics = run(Dispatcher(store, peers, concurrency=2).run())
+    assert peak[0] == metrics.peak_workers == 2
+    assert metrics.active_workers == 0
+    with pytest.raises(ValueError):
+        Dispatcher(store, peers, concurrency=0)
 
 
 def test_single_vendor_team_blocks_rather_than_self_reviews():

@@ -188,3 +188,24 @@ def test_http_only_serves_safe_read_routes(tmp_path):
                 response = client.getresponse()
                 assert response.status == code
                 response.read()
+
+
+def test_fonts_and_logos_are_served_only_as_listed_files(tmp_path):
+    # The approved typefaces and the provider marks: exact files, right types,
+    # font-src limited to this host, and nothing else reachable under them.
+    tower = make_tower(tmp_path / "missing.db", None)
+    with server_for(tower) as port:
+        def get(path):
+            with closing(HTTPConnection("localhost", port, timeout=5)) as client:
+                client.request("GET", path)
+                r = client.getresponse()
+                return r.status, r.getheader("Content-Type") or "", r.getheader("Content-Security-Policy") or "", r.read()
+        status, kind, csp, body = get("/fonts/inter-latin-400-normal.woff2")
+        assert status == 200 and kind == "font/woff2" and body[:4] == b"wOF2"
+        assert get("/")[2].count("font-src 'self'") == 1
+        for name in ("claude", "openai", "gemini"):
+            status, kind, _, body = get(f"/logos/{name}.svg")
+            assert status == 200 and kind == "image/svg+xml"
+            assert b"<script" not in body.lower() and b"href=\"http" not in body
+        for path in ("/fonts/../tower.py", "/logos/README.md", "/fonts/LICENSE-Inter.txt", "/logos/%2e%2e/tower.py"):
+            assert get(path)[0] == 404, path

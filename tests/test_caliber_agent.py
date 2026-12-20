@@ -424,16 +424,20 @@ def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
         model = Scripted(['{"action":"list","path":"."}', "not json at all"])
         agent = Agent(model, ws, "true", max_steps=5)
         o = agent.run("build", "task")
-        assert o.failure == "step limit reached" and o.edits == 0
+        # A model that only sends unreadable replies is stopped at the policy's
+        # total (runtime/policy.py), so the runtime can hand the work on.
+        from runtime.agent import MAX_FREE_RETRIES, UNREADABLE_FAILURE
+        from runtime.policy import MAX_UNREADABLE_REPLIES
+        assert o.failure == UNREADABLE_FAILURE and o.edits == 0
         assert "[Steps remaining: 4]" in model.prompts[1]
         assert "no JSON object was found" in model.prompts[2]
-        assert "Write the change now" in model.prompts[-1]
         # Unreadable replies are first retried without using a step (bounded),
-        # then each uses one: 1 list + MAX_FREE_RETRIES free + 4 counted.
-        from runtime.agent import MAX_FREE_RETRIES
-        assert o.free_retries == MAX_FREE_RETRIES and o.steps == 5
-        assert agent.action_counts(o) == {"list": 1, "invalid": 4 + MAX_FREE_RETRIES}
-        assert o.invalid == {"no_json": 4 + MAX_FREE_RETRIES}
+        # then each uses one, until the total stops the run.
+        assert o.free_retries == MAX_FREE_RETRIES
+        assert o.steps == 1 + (MAX_UNREADABLE_REPLIES - 1 - MAX_FREE_RETRIES)
+        assert agent.action_counts(o) == {"list": 1, "invalid": MAX_UNREADABLE_REPLIES}
+        assert o.invalid == {"no_json": MAX_UNREADABLE_REPLIES}
+        assert o.usage["calls"] == 1 + MAX_UNREADABLE_REPLIES
         assert "did not use a step" in model.prompts[2]
     finally:
         ws.remove()

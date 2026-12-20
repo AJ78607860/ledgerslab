@@ -76,6 +76,7 @@ jobs:
           LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
           LEDGERSLAB_REPOSITORY: ${{ github.repository }}
           LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_EXECUTOR: ${{ vars.LEDGERSLAB_EXECUTOR }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           code=0
@@ -92,21 +93,29 @@ jobs:
           python - <<'PY'
           import json, os
           q = json.load(open("queue.json"))
+          deferred = len(q.get("deferred_for_budget", [])) + len(q.get("deferred_for_capacity", []))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"tasks={json.dumps(q.get('tasks', []))}\nparallel={q['parallel']}\n"
-                        f"deferred={len(q.get('deferred_for_budget', []))}\n")
+                        f"deferred={deferred}\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
               s.write("## Ledger's Lab queue\n\n")
               s.write(f"Switched on: **{q['on']}** · stopped: **{q.get('stopped', False)}** · "
                       f"parallel: {q['parallel']}\n\n")
               w = q.get("workforce") or {}
               if w:
-                  s.write(f"Workforce: **{w['teams']} team(s), {w['agents']} agents** for "
-                          f"{w['queued']} queued task(s); ${w['reserved_usd']} reserved"
+                  s.write(f"Planned: **{w['teams']} task slot(s)** for "
+                          f"{w['queued']} queued task(s); ${w['reserved_usd']} estimated"
                           + (" (at most this many fit under the weekly ceiling)" if w.get("budget_limited") else "") + "\n\n")
+                  s.write(f"Waiting for capacity: {w['waiting_for_capacity']}; "
+                          f"deferred by queue order and budget: {w['deferred_in_order']}\n\n")
               if q.get("deferred_for_budget"):
-                  s.write("Deferred until budget frees up: " + ", ".join(f"#{n}" for n in q["deferred_for_budget"]) + "\n\n")
-              s.write("Next: " + (", ".join(f"#{n}" for n in q.get("tasks", [])) or "nothing eligible, idle") + "\n\n")
+                  s.write("Deferred by queue order and budget: " + ", ".join(f"#{n}" for n in q["deferred_for_budget"]) + "\n\n")
+              idle = "work deferred" if deferred else "nothing eligible, idle"
+              if q.get("stopped") or not q.get("on"):
+                  idle = "stopped or switched off"
+              elif q.get("executor") == "worker":
+                  idle = "durable worker owns discovery"
+              s.write("Next: " + (", ".join(f"#{n}" for n in q.get("tasks", [])) or idle) + "\n\n")
               for n, why in sorted(q.get("skipped", {}).items(), key=lambda kv: int(kv[0])):
                   s.write(f"- #{n}: {why}\n")
           PY

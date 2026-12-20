@@ -141,6 +141,9 @@ def test_hosted_pages_require_sign_in(server):
     base, _ = server
     assert _call(base, "/healthz")[0] == 200
     assert _call(base, "/login")[0] == 200
+    for script in ("/login.js", "/login-intro.js", "/login-sound.js"):   # the sign-in page's own scripts load before sign-in
+        status, headers, body = _call(base, script)
+        assert status == 200 and headers["Content-Type"].startswith("text/javascript") and body
     status, headers, _ = _call(base, "/")
     assert status == 303 and headers["Location"] == "/login"
     assert _call(base, "/admin")[0] == 303

@@ -296,6 +296,13 @@ def test_pilot_app_can_access_only_ledger_and_has_no_extra_permissions():
     with pytest.raises(AppAuthError, match="permissions exceed"):
         verify_pilot_installation(App(), {**install, "permissions": {
             **PILOT_PERMISSIONS, "administration": "write"}}, REPO)
+    # "Variables: read" is allowed (the durable worker's one-executor check);
+    # write on variables is not.
+    verify_pilot_installation(App(), {**install, "permissions": {
+        **PILOT_PERMISSIONS, "actions_variables": "read"}}, REPO)
+    with pytest.raises(AppAuthError, match="permissions exceed"):
+        verify_pilot_installation(App(), {**install, "permissions": {
+            **PILOT_PERMISSIONS, "actions_variables": "write"}}, REPO)
     data["total_count"] = 2
     with pytest.raises(AppAuthError, match="only the approved repository"):
         verify_pilot_installation(App(), install, REPO)
@@ -521,6 +528,9 @@ def test_caliber_paid_workflows_require_activation():
                 in text)
         assert "LEDGERSLAB_CALIBER_ENVIRONMENT: ledgerslab-caliber-dispatch" in text
         assert "actions: read" in text and "${{ github.token }}" in text
+        # Only code a human merged to main spends money.
+        assert "github.ref == 'refs/heads/main' && " in text
+        assert "@v5\n" not in text and "@v6\n" not in text  # actions pinned to commits
     agent = (root / "caliber-agent.yml").read_text()
     assert "push:" not in agent
 
@@ -630,3 +640,28 @@ def test_every_paid_workflow_job_receives_administrator_controls():
         for name in ("LEDGERSLAB_CONTROL_ISSUE:", "LEDGERSLAB_CONTROL_REQUIRED:",
                      "LEDGERSLAB_CONTROL_KEY:", "LEDGERSLAB_CONTROL_TRUSTED_IDS:"):
             assert text.count(name) >= paid, f"{wf.name} paid job lacks {name}"
+
+
+def test_benchmark_may_compare_more_vendors_but_the_work_team_stays_three():
+    """AJ, 20 Dec: bring in Kimi, DeepSeek, Qwen and Mistral for the benchmark first.
+    The work team is still exactly three distinct vendors."""
+    models = "openai/m,anthropic/m,moonshotai/kimi-k2,deepseek/deepseek-chat,qwen/qwen3,mistralai/m"
+    cap = {**SAFE_KEY, "limit": 5, "limit_remaining": 4, "usage_weekly": 0}
+
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/key"):
+            return 200, json.dumps({"data": cap}).encode()
+        return 200, json.dumps({"data": [{"id": m, "pricing": {"prompt": "0.000001", "completion": "0.000002"}}
+                                         for m in models.split(",")]}).encode()
+    budget = Budget(Store(), BudgetPolicy(weekly_usd=250), enabled=True)
+    env = {**pilot_env(), "LEDGERSLAB_PILOT_MODELS": models}
+    providers = pilot_providers(env, budget, transport, bench=True)
+    assert {p.vendor for p in providers} == {"openai", "anthropic", "moonshotai", "deepseek", "qwen", "mistralai"}
+    with pytest.raises(ProviderError, match="exactly three"):
+        pilot_providers(env, budget, transport)
+    for bad in ("openai/a,openai/b", "openai/a", "openai/a,unknown/b",
+                ",".join(f"openai/m{i}" for i in range(9))):
+        with pytest.raises(ProviderError, match="2 to 8"):
+            pilot_providers({**env, "LEDGERSLAB_PILOT_MODELS": bad}, budget, transport, bench=True)
+    team = {**env, "LEDGERSLAB_PILOT_MODELS": "moonshotai/kimi-k2,deepseek/deepseek-chat,anthropic/m"}
+    assert len(pilot_providers(team, budget, transport)) == 3

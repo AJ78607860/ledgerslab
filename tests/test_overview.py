@@ -154,3 +154,46 @@ def test_proposals_exclude_closed_tasks_and_require_both_unblock_labels():
     workers = [_run("builder", "m", "build", "o/r#2", availability="stale")]
     assert build_overview({"projects": [{"repository": "o/r", "tasks": tasks, "workers": workers}]})["proposals"] == []
     assert build_overview({})["proposals"] == []
+
+
+def test_queue_empty_queued_and_in_progress():
+    assert build_overview({})["queue"] == {
+        "queued": 0, "in_progress": 0, "idle": True, "last_agent_activity_at": None}
+    queued = build_overview({"projects": [{"tasks": [{"status": "queued"}]}]})
+    assert queued["queue"] == {"queued": 1, "in_progress": 0, "idle": False, "last_agent_activity_at": None}
+    in_prog = build_overview({"projects": [{"tasks": [{"status": "in progress"}]}]})
+    assert in_prog["queue"] == {"queued": 0, "in_progress": 1, "idle": False, "last_agent_activity_at": None}
+
+
+def test_queue_last_agent_activity_across_projects_and_ignores_non_numeric():
+    out = build_overview({"projects": [
+        {"workers": [{"heartbeat_at": NOW - 300, "finished_at": "not-a-number"},
+                     {"heartbeat_at": True, "finished_at": NOW - 100}]},
+        {"workers": [{"heartbeat_at": NOW - 50, "finished_at": None},
+                     {"heartbeat_at": None, "finished_at": NOW - 200}]},
+    ]})
+    assert out["queue"]["last_agent_activity_at"] == NOW - 50
+    latest_finished = build_overview({"projects": [
+        {"workers": [{"heartbeat_at": NOW - 50}]},
+        {"workers": [{"heartbeat_at": NOW - 300, "finished_at": NOW - 25}]},
+    ]})
+    assert latest_finished["queue"]["last_agent_activity_at"] == NOW - 25
+
+
+def test_queue_distinguishes_unknown_activity_from_zero():
+    workers = [{"heartbeat_at": True, "finished_at": "1734550000.0"}]
+    snapshot = {"projects": [{"workers": workers}]}
+    assert build_overview(snapshot)["queue"]["last_agent_activity_at"] is None
+    workers.append({"finished_at": 0.0})
+    assert build_overview(snapshot)["queue"]["last_agent_activity_at"] == 0.0
+
+
+def test_queue_ignores_nan_and_inf():
+    nan = float("nan")
+    inf = float("inf")
+    for field in ("heartbeat_at", "finished_at"):
+        for timestamps in ([nan, 5.0], [5.0, nan], [inf, 5.0], [-inf, 5.0]):
+            workers = [{field: value} for value in timestamps]
+            out = build_overview({"projects": [{"workers": workers}]})
+            assert out["queue"]["last_agent_activity_at"] == 5.0
+    assert build_overview({"projects": [{"workers": [{"heartbeat_at": nan, "finished_at": inf}]}]})["queue"]["last_agent_activity_at"] is None

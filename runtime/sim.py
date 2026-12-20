@@ -74,7 +74,8 @@ async def simulate(tasks: int = 200, peers: int = 5, duplicates: int = 2,
     lat = metrics.latencies
     done = sum(1 for t in store.tasks() if t.stage == MERGE_READY)
     independent = all(len({v for _, v, _ in store.touches(t.key)}) == 3 for t in store.tasks())
-    return {"tasks": tasks, "peers": peers, "deliveries_accepted": accepted,
+    return {"tasks": tasks, "peers": peers, "peak_workers": metrics.peak_workers,
+            "deliveries_accepted": accepted,
             "duplicates_rejected": rejected, "stages_completed": metrics.completed,
             "merge_ready": done, "independent_vendors_per_task": independent,
             "dispatch_latency_ms_median": round(statistics.median(lat) * 1000, 2) if lat else None,

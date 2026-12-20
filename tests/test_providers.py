@@ -60,7 +60,11 @@ def test_anthropic_request_shape():
         "sys", "hi", 64)
     _, _, headers, payload = t.calls[0]
     assert headers["anthropic-version"] == "2026-10-21"
-    assert payload["system"] == "sys" and "temperature" not in payload
+    # The system prompt and the newest turn are marked for the prompt cache.
+    assert payload["system"] == [{"type": "text", "text": "sys",
+                                  "cache_control": {"type": "ephemeral"}}]
+    assert payload["messages"] == [{"role": "user", "content": "hi"}]  # one turn: unmarked
+    assert "temperature" not in payload
 
 
 def test_openrouter_vendor_is_underlying_model_vendor():

@@ -3,9 +3,8 @@ team is stuck.
 
 A *team* is the three-vendor cycle for one task (a builder, an independent
 improver and an independent verifier). The workforce grows and shrinks with
-the queue: one task runs 3 agents, ten tasks 30, up to ``MAX_TEAMS`` teams
-(300 agents). Nothing runs permanently; with an empty queue nothing runs.
-
+the queue. A role assignment is not a running process. The offline planner
+accepts any queue length. Live callers supply their approved execution window.
 Spending is task-based. Every task gets its own budget, sized to the task
 (``task_budget``): small, medium or large by its ``size:`` label or by how
 much the issue asks for, or an explicit ``Budget: $N`` line. Every model call
@@ -30,12 +29,11 @@ import math
 import random
 import re
 
-from .handover import MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
+from .handover import BUDGET_LINE, MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
 from .store import AWAITING_CI, READY, REDTEAM
 
 AGENTS_PER_TEAM = 3
-MAX_TEAMS = 100           # 300 agents. GitHub queues jobs beyond the account's concurrent-job
-                          # limit, so a high ceiling only waits, it never fails.
+MAX_TEAMS = 100  # Existing live executor window, independent of logical demand.
 # Spending is per task. Each task's budget follows its size: enough for every
 # review round and one recruited builder. Live reference: a small docs task
 # cost about $0.30; a three-round API task about $5.40.
@@ -44,7 +42,7 @@ MAX_TASK_USD = 1000.0     # an explicit "Budget: $N" line in the issue is capped
 RECRUIT_SHARE = 0.4       # a recruit needs this share of the task budget still unspent
 TASK_RESERVE_USD = TASK_BUDGETS["medium"]  # simulation default
 RECRUIT_RESERVE_USD = TASK_RESERVE_USD * RECRUIT_SHARE
-_BUDGET_LINE = re.compile(r"^\s*budget:\s*\$?\s*(\d+(?:\.\d+)?)\s*$", re.I | re.M)
+_BUDGET_LINE = BUDGET_LINE  # one pattern: the journal scope sets aside what this reads
 _ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+", re.M)
 
 
@@ -74,22 +72,60 @@ def task_budget(issue: dict) -> float:
     return TASK_BUDGETS[task_size(issue)]
 
 
-def plan(budgets: list[float] | int, weekly_usd: float | None, ceiling: int = MAX_TEAMS,
+def plan(budgets: list[float] | int, weekly_usd: float | None, ceiling: int | None = None,
          spent_usd: float = 0.0) -> dict:
-    """Teams to start now, in queue order: no more than the ceiling, and only
-    while every started task's own budget fits under the weekly ceiling."""
-    if isinstance(budgets, int):
-        budgets = [TASK_RESERVE_USD] * budgets
-    ceiling = max(1, min(int(ceiling), MAX_TEAMS))
+    """Price queue demand in order. Live callers must supply their execution window.
+
+    This is an estimate only. Admission still requires a real spend reservation.
+    The legacy agents field counts planned roles, never observed workers.
+    """
+    queued = budgets if type(budgets) is int else len(budgets)
+    if queued < 0 or (ceiling is not None and (type(ceiling) is not int or ceiling < 0)):
+        raise ValueError("invalid queue size or capacity")
+    if not math.isfinite(spent_usd) or spent_usd < 0 or (
+            weekly_usd is not None and (not math.isfinite(weekly_usd) or weekly_usd < 0)):
+        raise ValueError("invalid spend or weekly budget")
+    window = queued if ceiling is None else min(ceiling, queued)
     room = None if weekly_usd is None else weekly_usd - spent_usd
-    teams, reserved = 0, 0.0
-    for usd in budgets[:ceiling]:
-        if room is not None and reserved + usd > room:
+    demand = reserved = total = 0
+    for i in range(queued):
+        usd = TASK_RESERVE_USD if type(budgets) is int else budgets[i]
+        if not math.isfinite(usd) or usd < 0:
+            raise ValueError("invalid task budget")
+        if room is not None and total + usd > room:
             break
-        teams, reserved = teams + 1, reserved + usd
+        total += usd
+        demand += 1
+        if demand <= window:
+            reserved = total
+    teams = min(demand, window)
     return {"teams": teams, "agents": teams * AGENTS_PER_TEAM,
-            "reserved_usd": round(reserved, 2), "queued": len(budgets),
-            "budget_limited": teams < min(len(budgets), ceiling)}
+            "reserved_usd": round(reserved, 2), "queued": queued,
+            "budget_limited": demand < window, "affordable_tasks": demand,
+            "waiting_for_capacity": demand - teams, "deferred_in_order": queued - demand}
+
+
+def execution_window(found: dict, weekly_usd: float | None, capacity: int) -> dict:
+    """Offer one ordered batch to either executor. Re-discover before the next.
+
+    Only task ids leave discovery. Never use a saved tail as authority to run.
+    Zero cost finalisation uses a slot too. The live spend gate remains mandatory.
+    """
+    if found.get("stopped") or not found.get("on", True):
+        return {**found, "tasks": [], "teams": 0}
+    if type(capacity) is not int or not 0 <= capacity <= MAX_TEAMS:
+        raise ValueError("invalid executor window")
+    tasks = list(dict.fromkeys(found["tasks"]))
+    # Discovery assigns zero only to already merged work. Finalising these
+    # issues can unblock dependencies even if no further builds fit.
+    tasks.sort(key=lambda n: found["budgets"][str(n)] != 0)
+    costs = [found["budgets"][str(n)] for n in tasks]
+    sizing = plan(costs, weekly_usd, capacity)
+    count = sizing["teams"]
+    boundary = sizing["affordable_tasks"]
+    return {**found, "tasks": tasks[:count], "teams": count, "workforce": sizing,
+            "deferred_for_capacity": tasks[count:boundary],
+            "deferred_for_budget": tasks[boundary:]}
 
 
 def choose_recruit(history: list[dict], builder: str | None, scores: dict | None = None) -> str | None:
@@ -219,10 +255,14 @@ def simulate(tasks: int = 60, *, elastic: bool = True, ceiling: int = MAX_TEAMS,
     cost = {"openai": 0.45, "anthropic": 0.40, "google": 0.30}
     budget = _Budget(weekly_usd)
     queue = synthetic_tasks(tasks, seed)
-    width = max(1, plan([t["budget"] for t in queue], weekly_usd, ceiling)["teams"]) if elastic else 1
-    lanes = [0] * max(1, width)  # minutes of work per concurrently running team
+    capacity = ceiling if elastic else min(1, ceiling)
+    width = plan([t["budget"] for t in queue], weekly_usd, capacity)["teams"]
+    lanes = [0] * width
     outcomes, deferred, peak, over = [], 0, 0, 0
     for task in queue:
+        if not lanes:
+            deferred = len(queue) if capacity else 0
+            break
         if not budget.reserve(task["budget"]):
             deferred += 1
             continue
@@ -242,11 +282,12 @@ def simulate(tasks: int = 60, *, elastic: bool = True, ceiling: int = MAX_TEAMS,
         "tasks": tasks, "teams": len(lanes), "peak_agents": peak,
         "merged": len(merged), "needs_human": len(outcomes) - len(merged),
         "deferred_for_budget": deferred,
+        "deferred_for_capacity": 0 if capacity else len(queue),
         "recruitments": sum(o["recruited"] for o in outcomes),
         "rescued_by_recruit": sum(1 for o in merged if o["recruited"]),
         "max_rounds_used": max((o["rounds"] for o in outcomes), default=0),
         "round_bound": MAX_ROUNDS + MAX_RECRUITS * RECRUIT_ROUNDS,
-        "hours_to_drain": round(max(lanes) / 60, 1),
+        "hours_to_drain": round(max(lanes, default=0) / 60, 1),
         "usd": round(spent, 2),
         "usd_per_merged_task": round(spent / len(merged), 2) if merged else None,
         "within_budget": weekly_usd is None or budget.spent <= weekly_usd + 1e-9,

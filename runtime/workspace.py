@@ -19,7 +19,7 @@ PROTECTED_PREFIXES = (".git/", ".github/")
 # Ledger's Lab's own safeguards. In this repository autonomous agents may
 # write only what is listed here; every other path, including anything new or
 # unlisted, is a safeguard that only humans change. That covers all code that
-# runs with privileges: the runtime, the JARVIS and Tower servers and every
+# runs with privileges: the runtime, the Quadrahelm and Tower servers and every
 # script or page served to the admin session (HTML can carry inline scripts),
 # test configuration, dependency lists and any Python file outside runtime/
 # and tests/, which could shadow a standard-library module such as hmac.
@@ -30,7 +30,7 @@ AGENT_WRITABLE = (
     # Control Tower dashboard work on issue #8 needs
     # these. They run in the Tower server process (overview.py) or in the
     # signed-in /tower page (tower.js, index.html), so every agent change to them
-    # is reviewed by a human before it reaches main. JARVIS, admin and login
+    # is reviewed by a human before it reaches main. Quadrahelm, admin and login
     # files stay safeguards.
     re.compile(r"runtime/overview\.py"),
     re.compile(r"runtime/tower_assets/(tower\.js|index\.html)"),
@@ -220,7 +220,10 @@ class Workspace:
                 if not path.is_symlink():
                     mode = path.stat().st_mode
                     path.chmod(0o755 if path.is_dir() or mode & 0o111 else 0o644)
-            args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile),
+            label = os.environ.get("LEDGERSLAB_CONTAINER_LABEL", "")
+            labels = (["--label", label] if re.fullmatch(r"ledgerslab\.worker-issue=[0-9]{1,9}", label)
+                      else [])   # lets the worker remove it if the task is killed
+            args = ["docker", "run", "--pull=never", "--cidfile", str(cidfile), *labels,
                     "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
                     "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,size=512m",

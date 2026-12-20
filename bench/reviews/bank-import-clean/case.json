@@ -1,0 +1,2 @@
+{"id": "bank-import-clean", "task": "bank-import", "expect": "pass",
+ "note": "A correct change."}

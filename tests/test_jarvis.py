@@ -1,4 +1,4 @@
-"""JARVIS: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
+"""Quadrahelm: journal telemetry, world model, events, commands, verified actions, voice, HTTP."""
 import base64
 import hashlib
 import hmac
@@ -200,7 +200,7 @@ def test_create_task_and_unverified_writes_are_not_reported_done(tmp_path):
     writer = Writer()
     j, _ = make_jarvis(tmp_path, writer=writer)
     j.poll()
-    r = respond(j, "Jarvis, create a task: document the JARVIS voice commands", can_write=True)
+    r = respond(j, "Jarvis, create a task: document the Quadrahelm voice commands", can_write=True)
     done = j.execute(r["proposal"]["token"])
     assert writer.calls[0][0] == "create" and writer.calls[0][2] == ("agent-task", "ready")
     assert done["number"] == 50
@@ -305,7 +305,7 @@ def test_http_requires_session_and_origin(server):
     assert _call(base, "/api/jarvis/state")[0] == 401
     status, raw = _call(base, "/api/jarvis/state", headers=cookie)
     assert status == 200 and json.loads(raw)["operator"] is True
-    assert b"JARVIS" in _call(base, "/", headers=cookie)[1]
+    assert b"Quadrahelm" in _call(base, "/", headers=cookie)[1]
     body = json.dumps({"text": "pause #34"}).encode()
     json_h = {"Content-Type": "application/json"}
     assert _call(base, "/api/jarvis/command", "POST", body, {**cookie, **json_h})[0] == 403
@@ -468,7 +468,7 @@ def test_mission_planned_only_for_authorised_repository(tmp_path):
         m.plan(7, "acme/other", "clear the backlog", "op")      # not authorised by the customer
     out = m.plan(None, "acme/app", "clear the backlog", "op")
     assert out["installation"] == 7 and out["plan"]["tasks"][0]["ref"] == 12
-    assert "does not yet run missions" in out["execution"]
+    assert "a person always merges" in out["execution"]
     assert m.app.tokens == ["acme/app"]
     s = m.status()
     assert s["tenants"][0]["repositories"] == ["acme/app"] and s["missions"][0]["id"] == out["mission"]
@@ -870,3 +870,91 @@ def test_learning_trends_are_weekly_per_vendor_and_classify_failures():
                 totals[k] = totals.get(k, 0) + n
     assert totals == {"empty replies": 1, "step limit": 1, "protected test": 1}
     assert failure_kinds("something odd") == ["other"] and failure_kinds(None) == ["other"]
+
+
+def test_operator_display_name_only_for_the_signed_in_administrator(server, monkeypatch):
+    base, cookie = server
+    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
+    state = json.loads(_call(base, "/api/jarvis/state", headers=cookie)[1])
+    assert state["operator"] is True and state["operator_name"] == "Operator Example"
+    assert _call(base, "/api/jarvis/state")[0] == 401          # no session: nothing at all
+
+
+def test_operator_display_name_is_withheld_when_not_the_administrator(tmp_path, monkeypatch):
+    monkeypatch.setenv("JARVIS_OPERATOR_NAME", "Operator Example")
+    j, _ = make_jarvis(tmp_path, writer=Writer())          # local mode, no control centre: read-only
+    j.poll()
+    handler = make_handler(j.tower, {"127.0.0.1", HOST}, None, None, j, Voice(lambda *a: (500, b""), env={}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        status, raw = _call(f"http://127.0.0.1:{httpd.server_address[1]}", "/api/jarvis/state")
+        state = json.loads(raw)
+        assert status == 200 and state["operator"] is False and state["operator_name"] is None
+    finally:
+        httpd.shutdown(); httpd.server_close()
+
+
+def test_settings_says_what_each_degraded_source_needs_by_name_only(tmp_path, monkeypatch):
+    # A degraded host says which setting is missing, by name, never by value,
+    # and spending stays unknown, not zero.
+    names = ("LEDGERSLAB_PILOT_HANDOVER_KEY", "LEDGERSLAB_TOWER_INGEST_SECRET", "LEDGERSLAB_TOWER_INGEST_URL",
+             "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "LEDGERSLAB_JARVIS_TOKEN",
+             "JARVIS_OPENROUTER_KEY", "LEDGERSLAB_CONTROL_ISSUE", "LEDGERSLAB_CONTROL_DB", "JARVIS_MODEL")
+    for i, name in enumerate(names):
+        monkeypatch.setenv(name, f"leakcheck-{i}-value-that-must-never-appear")
+    j, _ = make_jarvis(tmp_path, key=None)
+    why = j.state()["sources"]["why"]
+    assert set(why) >= {"ledger", "journal", "controls", "writes", "assistant"}
+    assert "LEDGERSLAB_TOWER_INGEST_URL" in why["ledger"] and "not zero" in why["ledger"]
+    assert "LEDGERSLAB_PILOT_HANDOVER_KEY" in why["journal"]
+    assert "leakcheck" not in repr(j.state())
+    (tmp_path / "k").mkdir()
+    full, _ = make_jarvis(tmp_path / "k", writer=Writer())
+    assert "journal" not in full.state()["sources"]["why"] and "writes" not in full.state()["sources"]["why"]
+
+
+@pytest.mark.parametrize("status,expected", [("not configured", "LEDGERSLAB_CONTROL_ISSUE"),
+                                             ("failed", "could not be published"),
+                                             ("unknown", "Not yet confirmed"), ("confirmed", None)])
+def test_settings_explains_each_control_publication_state(tmp_path, status, expected):
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), None,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    centre.publication = {"status": status}
+    j, _ = make_jarvis(tmp_path, centre=centre)
+    why = j.state()["sources"]["why"]
+    if expected is None:
+        assert "controls" not in why
+    else:
+        assert expected in why["controls"]
+
+
+def test_learning_compares_builds_given_lessons_with_builds_without():
+    # Do lessons help? Builds that record the lessons they were given are
+    # counted apart from builds that were given none; a rate needs 5 builds.
+    now = NOW
+    def rec(action, lessons=None):
+        return {"function": "build", "action": action, "ts": now - 3600, "vendor": "openai",
+                "lessons": lessons}
+    tasks = [{"journal": [rec("passed", ["#55"]) for _ in range(4)] + [rec("failed", ["#55"])]
+                         + [rec("failed", []), rec("passed", [])]
+                         + [rec("passed"), rec("passed")]}]   # older records: not counted either way
+    # Counted per task (its first build that says), so one task cannot fill a side.
+    tasks = [{"journal": [rec("passed")] + [rec(a, ["#55"]), rec("failed", [])]} for a in ["passed"] * 4 + ["failed"]]
+    tasks += [{"journal": [rec(a, [])]} for a in ("failed", "passed")]
+    effect = Jarvis._learning(tasks, now)["lessons_effect"]
+    assert effect["with"] == {"passed": 4, "ended": 5, "pass_rate": 0.8}
+    assert effect["without"] == {"passed": 1, "ended": 2, "pass_rate": None}
+
+
+def test_journal_keeps_only_lesson_references_and_none_when_unsaid():
+    from runtime.jarvis import _lesson_refs
+    assert _lesson_refs(["#55", "", 0, None, "drop table", "#12345678", {"x": 1}, "#7"]) == ["#55", "#7"]
+    assert _lesson_refs([]) == [] and _lesson_refs(None) is None and _lesson_refs("#5") is None
+    assert len(_lesson_refs([f"#{i}" for i in range(50)])) == 20
+
+
+def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
+    from runtime.jarvis_commands import WAKE
+    for said in ("Quadrahelm, brief me", "hey quadra helm brief me", "Jarvis: brief me"):
+        assert WAKE.sub("", said).strip() == "brief me"
