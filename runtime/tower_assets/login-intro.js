@@ -12,6 +12,8 @@
   const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const S = window.QHSound;
 
+  // The intro runs at 0.756x the video's first cut, so it lasts about 20 s with the page (AJ, 20 Dec).
+  const SPEED = .756;
   const BEAT = 60 / 125, BAR = 4 * BEAT;
   const T = { snakes: BAR, name: 3 * BAR, shatter: 5 * BAR, end: 6 * BAR };   // scene starts on the intro's clock
   const LAND = 2 * BEAT, BREAK = T.shatter + BEAT / 2;
@@ -49,7 +51,7 @@
 
   // ---- layout and colours
   let W = 0, H = 0, dpr = 1, k = 1, cx = 0, cy = 0, coreFrom = [0, 0], INK = "#F1F2FA", MAIN = "#7B93FF", GLOW = "#A8B8FF";
-  const title = film && film.querySelector(".intro-title"), words = title ? [...title.querySelectorAll(".iw")] : [], dot = title && title.querySelector(".qh-dot");
+  const title = film && film.querySelector(".intro-title"), words = title ? [...title.querySelectorAll(".iw")] : [], dot = null;
   function layout() {
     dpr = Math.min(2, window.devicePixelRatio || 1); W = window.innerWidth; H = window.innerHeight;
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
@@ -124,7 +126,7 @@
 
   // ---- running it
   let raf = 0, start = 0, playing = false, revealed = false;
-  const now = () => (performance.now() - start) / 1000;
+  const now = () => (performance.now() - start) / 1000 * SPEED;   // the intro's own clock
   function reveal() { if (revealed) return; revealed = true; document.body.classList.remove("intro-on"); }
   function finish(fadeSound) {
     if (!playing) return; playing = false; cancelAnimationFrame(raf);
@@ -134,7 +136,7 @@
   }
   function tick() { if (!playing) return; const t = now(); if (t >= T.shatter + .8) reveal(); if (t >= T.end) { finish(false); return; } frame(t); raf = requestAnimationFrame(tick); }
   function play(withSound) {
-    if (reduce || !ctx || !title) { if (withSound && S) S.start(T.end); return; }
+    if (reduce || !ctx || !title) { if (withSound && S) S.start(T.end / SPEED); return; }
     layout(); revealed = false; playing = true; film.hidden = false; document.body.classList.add("intro-on");
     start = performance.now(); if (withSound && S) S.start(0);
     raf = requestAnimationFrame(tick);
@@ -155,12 +157,12 @@
     soundBtn.addEventListener("click", (ev) => {
       ev.stopPropagation(); soundOn = !soundOn; savePref(soundOn); label();
       if (!soundOn) { S.stop(.3); return; }
-      S.unlock().then(() => { if (playing) S.start(now()); else play(true); });   // on: join the intro, or play it again with sound
+      S.unlock().then(() => { if (playing) S.start(now() / SPEED); else play(true); });   // on: join the intro, or play it again with sound
     });
   }
   label();
   play(false);
   // Sound was left on: browsers allow it only after a gesture, so it plays by itself only where the
   // browser already allows it for this site; otherwise the speaker button starts it.
-  if (soundOn && S) S.unlock().then(() => { if (S.running() && playing) S.start(now()); });
+  if (soundOn && S) S.unlock().then(() => { if (S.running() && playing) S.start(now() / SPEED); });
 })();

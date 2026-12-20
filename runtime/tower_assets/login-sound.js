@@ -5,7 +5,8 @@
 // Browsers only allow sound after a click or key press, so login-intro.js starts it from the
 // speaker button (or the first key press once sound is switched on).
 window.QHSound = (() => {
-  const BEAT = 60 / 125, SIX = BEAT / 4, BAR = BEAT * 4;
+  const SPEED = .756;   // the same slower pace as the intro: about 94.5 bpm
+  const BEAT = 60 / 125 / SPEED, SIX = BEAT / 4, BAR = BEAT * 4, sec = (x) => x / SPEED;
   let ctx = null, out = null, verb = null, noise = null, voices = [];
 
   const hz = (m) => 440 * Math.pow(2, (m - 69) / 12);
@@ -98,9 +99,9 @@ window.QHSound = (() => {
     note(6, 0, strings, HOMEs, 28 * SIX, .4); note(6, 0, brass, HOMEb, 10 * SIX, .5); note(6, 0, sub, 42, 26 * SIX, .5); note(6, 0, drums.big, .7);
     // effects, on the same clock (scene starts: core 0, name 5 BARS... in seconds)
     ev.push([0, fx.hum, [7.5 * BAR]]);
-    ev.push([.02, fx.whoosh, [BEAT]], [.96, fx.impact, []]);
-    ev.push([3 * BAR + 1.6, fx.riser, [4.3 * BEAT]]);
-    const sh = 5 * BAR; ev.push([sh + .24, fx.impact, []], [sh + .24, fx.boom, [2 * BEAT]], [sh + .3, fx.fall, [2 * BEAT]], [sh + .24, fx.glass, []]);
+    ev.push([sec(.02), fx.whoosh, [BEAT]], [sec(.96), fx.impact, []]);
+    ev.push([3 * BAR + sec(1.6), fx.riser, [4.3 * BEAT]]);
+    const sh = 5 * BAR; ev.push([sh + sec(.24), fx.impact, []], [sh + sec(.24), fx.boom, [2 * BEAT]], [sh + sec(.3), fx.fall, [2 * BEAT]], [sh + sec(.24), fx.glass, []]);
     return ev.sort((x, y) => x[0] - y[0]);
   }
   const EVENTS = [];

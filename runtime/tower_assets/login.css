@@ -171,10 +171,15 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
 .signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
 
-/* The approved Quadrahelm logo (Living core, option C): Inter Tight 600, tracked -0.04em, the blue square as its full stop. */
-@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
-.qh-word { font-family: "Inter Tight", Inter, ui-sans-serif, sans-serif !important; font-weight: 600 !important; letter-spacing: -.04em !important; gap: .146em !important; }
-.qh-word .qh-dot { width: .229em !important; height: .229em !important; }
+/* The Quadrahelm logo, as in the Tower (logos/quadrahelm.svg): the name with its blue square full stop, which beats. */
+h1 .qh-logo { display: block; height: 62px; width: auto; max-width: 100%; margin: 4px auto 0; overflow: visible; color: var(--crisp, var(--ink)); }
+.qh-logo .qh-core { transform-box: fill-box; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite; }
+@media (max-width: 420px) { h1 .qh-logo { height: 50px; } }
+/* The Ledgers Lab core: the blue square of small blocks at the centre of the Quadrant, above the logo. It beats. */
+.core-grid-wrap { display: flex; justify-content: center; margin-bottom: 22px; animation: ll-drop .8s cubic-bezier(.3, 1.4, .5, 1) .2s both; }
+.ll-core-grid { width: 56px; height: 56px; overflow: visible; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite;
+  filter: drop-shadow(0 0 5px rgba(123, 147, 255, .75)) drop-shadow(0 0 18px rgba(123, 147, 255, .45)); }
+@media (prefers-reduced-motion: reduce) { .qh-logo .qh-core, .ll-core-grid, .core-grid-wrap { animation: none; } }
 
 /* Sound, beside the dark / light switch. */
 .sound-btn { position: fixed; top: 20px; right: 68px; z-index: 5; display: inline-grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; cursor: pointer;
@@ -198,5 +203,5 @@ h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px
 body.intro-on .signin { opacity: 0; }
 body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) { .intro-film { display: none; } }
-.intro-title .qh-word { display: inline-flex; align-items: baseline; }
-.intro-title .qh-dot { display: block; flex: none; background: #8EA4FF; box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); }
+.intro-title { align-items: center; }
+.intro-title .iw-logo svg { display: block; height: 1.22em; width: auto; overflow: visible; color: inherit; }
