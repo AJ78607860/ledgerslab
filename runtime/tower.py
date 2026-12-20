@@ -514,7 +514,7 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
     administrator counts as one, and a member reaches only ``MEMBER_PATHS``."""
     from .team import MEMBER_PATHS, STATE_COOKIE, TEAM_COOKIE, TeamError
     team = (hosting or {}).get("team")
-    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/jarvis-mark.svg", "/healthz",
+    public = {"/login", "/login.js", "/login-intro.js", "/login-sound.js", "/login.css", "/admin.css", "/theme.js", "/jarvis-mark.svg", "/healthz",
               "/auth/github/status"}
     assets = {
         "/login": ("text/html; charset=utf-8", "login.html"),
