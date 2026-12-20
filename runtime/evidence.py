@@ -44,6 +44,18 @@ def _state(state: str, why: str, checks: dict) -> dict:
     return {"state": state, "label": LABELS[state], "why": why, "checks": checks}
 
 
+def _head_check(final: dict | None, prs: list) -> str:
+    """Whether the verified commit is the merged pull request's head commit."""
+    if not final:
+        return "not yet"
+    verified = (final.get("result") or final.get("head") or "").lower()
+    merged = {(p.get("head") or "").lower() for p in prs if p.get("state") == "merged" or p.get("merged")}
+    merged.discard("")
+    if not verified or not merged:
+        return "unknown"
+    return "yes" if verified in merged else "no"
+
+
 def classify(task: dict) -> dict | None:
     """The evidence state of one Quadrahelm task node (see ``Jarvis._build``)."""
     records = task.get("journal") or []
@@ -73,6 +85,9 @@ def classify(task: dict) -> dict | None:
             else "builder unknown" if not builds or None in builders or "" in builders
             else "yes" if final.get("vendor") and final.get("vendor") not in builders else "no"),
         "merged": "yes" if merged else "no",
+        # The verifier's signed head must be exactly the commit that was merged
+        # (Codex review of #177): otherwise the verdict is about other code.
+        "verified_head_merged": _head_check(final, task.get("prs") or []) if merged else "not yet",
         "exact_head_ci": "enforced by the runtime's merge gate; not re-checked here",
     }
 
@@ -85,7 +100,7 @@ def classify(task: dict) -> dict | None:
         return _state("unknown", "A stage started and has no outcome, and its run has ended.", checks)
     if merged:
         missing = [k for k in ("final_verification", "nothing_after_verification",
-                               "independent_verifier") if checks[k] not in ("yes", "passed")]
+                               "independent_verifier", "verified_head_merged") if checks[k] not in ("yes", "passed")]
         if not records:
             return _state("unknown", "Merged, but there is no signed journal to verify.", checks)
         if missing:

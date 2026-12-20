@@ -24,10 +24,10 @@ ACCEPTED = [
 
 
 def node(records, *, status="open", labels=("agent-task", "ready"), merged=False, phase=None,
-         agent_task=True):
+         agent_task=True, merged_head=HEAD):
     from runtime.jarvis import task_phase
     return {"journal": records, "labels": list(labels), "status": status,
-            "prs": [{"state": "merged" if merged else "open", "merged": merged or None}],
+            "prs": [{"state": "merged" if merged else "open", "merged": merged or None, "head": merged_head}],
             "phase": phase or task_phase(records), "agent_task": agent_task}
 
 
@@ -242,3 +242,18 @@ def test_two_failure_kinds_on_one_task_give_one_signal(tmp_path):
     reader.journal = rs
     hits = [x for x in j.poll()["signals"] if x["kind"] == "same_failure"]
     assert len(hits) == 1 and len({x["id"] for x in hits}) == 1
+
+
+def test_accepted_only_when_the_verified_commit_is_the_merged_commit():
+    """Codex review of #177: a verifier passed one commit and another was merged.
+    That is not acceptance: the merged head must match the signed verification."""
+    good = recs(*ACCEPTED)
+    other = "b" * 40
+    n = node(good, status="merged", merged=True, merged_head=other)
+    assert state(n) == "unknown"
+    assert evidence.classify(n)["checks"]["verified_head_merged"] == "no"
+    for missing in (None, ""):
+        n = node(good, status="merged", merged=True, merged_head=missing)
+        assert state(n) == "unknown"
+        assert evidence.classify(n)["checks"]["verified_head_merged"] == "unknown"
+    assert state(node(good, status="merged", merged=True, merged_head=HEAD.upper())) == "verified_accepted"

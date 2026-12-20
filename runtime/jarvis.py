@@ -583,7 +583,7 @@ class Jarvis:
                     "blockers": t["blockers"], "dependencies": t["dependencies"],
                     "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
                     "phase": phase, "job": job, "journal": records[-30:],
-                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged")}
+                    "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
                             for p in t["prs"]],
                     "agent_task": "agent-task" in t["labels"],
                 }
