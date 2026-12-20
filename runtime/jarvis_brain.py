@@ -35,6 +35,7 @@ log = logging.getLogger("ledgerslab.jarvis.brain")
 MAX_STEPS = 5
 MAX_TOKENS = 600
 MAX_OBSERVATION = 6000
+MAX_PROMPT = 24000
 NOT_UNDERSTOOD = "I didn't recognise an instruction I can carry out."
 
 COMMANDS = (
@@ -62,8 +63,9 @@ Tools (all read-only):
   state                      live summary: projects, tasks, agents, spend and signals
   task      {"number": N}    one task in full: status, stage, blockers, labels, pull requests
   github    {"repo": "owner/name", "kind": "issue"|"pull"|"comments"|"checks", "number": N}
-                             an issue, a pull request, its comments, or its CI checks. Only these
-                             repositories: REPOS
+                             an issue, a pull request, its comments, or its CI checks. Only:
+                             REPOS. Client repositories such as Caliber are private: say you
+                             can't read them from here
   now                        the current date and time (UTC)
   weather   {"place": "town or city"}   current weather and today's forecast
 
@@ -127,8 +129,11 @@ class Brain:
 
     # -- tools -------------------------------------------------------------
     def repos(self, jarvis) -> list[str]:
+        """Ledger's Lab only. Client repositories (Caliber) are never sent to a
+        third-party model: their code and data stay private."""
         projects = getattr(getattr(jarvis, "tower", None), "projects", {}) or {}
-        return sorted({r for r in projects.values() if isinstance(r, str) and "/" in r})
+        own = projects.get("Ledger’s Lab")
+        return [own] if isinstance(own, str) and "/" in own else []
 
     def tool(self, jarvis, state, name, args) -> str:
         args = args if isinstance(args, dict) else {}
@@ -228,9 +233,17 @@ class Brain:
             transcript.append(f"On screen: selected={context.get('selected')}, "
                               f"last subject={context.get('last_subject')}")
         transcript.append("ADMINISTRATOR: " + text[:2000])
+        from .budget import CALL_ATTRIBUTION
+        head = len(transcript)  # the time, the screen and the request are always kept
         for step in range(self.max_steps):
-            done = assistant.provider.complete(system, "\n\n".join(transcript)[-24000:],
-                                               max_tokens=MAX_TOKENS)
+            while len("\n\n".join(transcript)) > MAX_PROMPT and len(transcript) > head + 1:
+                del transcript[head]  # drop the oldest reads first
+            token = CALL_ATTRIBUTION.set((getattr(assistant, "AGENT", "jarvis-assistant"), None))
+            try:
+                done = assistant.provider.complete(system, "\n\n".join(transcript)[:MAX_PROMPT],
+                                                   max_tokens=MAX_TOKENS)
+            finally:
+                CALL_ATTRIBUTION.reset(token)
             assistant._count(done)
             move = _parse(done.text)
             if move is None:

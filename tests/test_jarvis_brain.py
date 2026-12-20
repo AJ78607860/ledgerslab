@@ -162,3 +162,77 @@ def test_parse_finds_the_json_object():
     assert _parse('```json\n{"answer": "x"}\n```') == {"answer": "x"}
     assert _parse('Sure: {"tool": "now"} thanks') == {"tool": "now"}
     assert _parse("no json") is None
+
+
+def test_titles_starting_with_a_number_still_create_tasks(tmp_path):
+    writer = Writer()
+    j, _ = make_jarvis(tmp_path, writer=writer)
+    j.poll()
+    for text in ("create a task: 404 page for website", "create a task 3 new dashboards",
+                 "open a task: 2 factor sign-in"):
+        r = respond(j, text, can_write=True)
+        assert r["proposal"] and "already exists" not in r["reply"], text
+    for text in ("start task 172", "start task #172 with five dollars", "open issue 172 now"):
+        r = respond(j, text, can_write=True)
+        assert r.get("proposal") is None and "mark #172 ready" in r["reply"], text
+
+
+def test_ready_needs_a_plain_instruction(tmp_path):
+    writer = Writer()
+    j, reader = make_jarvis(tmp_path, writer=writer)
+    reader.issue["labels"] = [{"name": "agent-task"}]
+    writer.labels = {"agent-task"}
+    j.poll()
+    for text in ("make sure #34 is ready", "set a reminder for when #34 is ready",
+                 "#34 isn't ready", "is it ready?", "#34 is never ready"):
+        r = respond(j, text, can_write=True)
+        assert not (r.get("proposal") and r["proposal"].get("summary", "").find("ready") >= 0
+                    and "make ready" in r["reply"]), text
+        assert "`ready` label" not in r["reply"], text
+    r = respond(j, "pause #34 I will mark it ready later", can_write=True)
+    assert "`hold` label" in r["reply"]
+    for text in ("mark #34 ready", "make task 34 ready", "set #34 as ready now"):
+        assert "`ready` label" in respond(j, text, can_write=True)["reply"], text
+
+
+def test_client_repositories_are_never_read_by_the_model(tmp_path):
+    j, model, _ = brainy(tmp_path,
+                         {"tool": "github", "args": {"repo": "acme/caliber", "kind": "pull", "number": 580}},
+                         {"answer": "I can't read Caliber from here."})
+    j.tower.projects["Caliber"] = "acme/caliber"
+    assert j.brain.repos(j) == [REPO]
+    respond(j, "fix PR 580 in Caliber")
+    assert "Not available" in model.prompts[1][1]
+
+
+def test_long_runs_keep_the_request(tmp_path):
+    from runtime import jarvis_brain
+    j, model, _ = brainy(tmp_path, *[{"tool": "state"}] * 4, {"answer": "ok"})
+    jarvis_brain.MAX_PROMPT, old = 1500, jarvis_brain.MAX_PROMPT
+    try:
+        respond(j, "the original request")
+    finally:
+        jarvis_brain.MAX_PROMPT = old
+    assert all("ADMINISTRATOR: the original request" in p for _, p in model.prompts)
+
+
+def test_brain_calls_are_attributed(tmp_path):
+    from runtime.budget import CALL_ATTRIBUTION
+    seen = []
+
+    class Watch(Scripted):
+        def complete(self, *a, **k):
+            seen.append(CALL_ATTRIBUTION.get())
+            return super().complete(*a, **k)
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    j.assistant = Assistant(Watch({"answer": "hi"}))
+    j.brain = Brain()
+    respond(j, "hello")
+    assert seen and seen[0][0] == "jarvis-assistant"
+
+
+def test_a_failing_model_is_not_called_twice(tmp_path):
+    j, model, _ = brainy(tmp_path, RuntimeError("down"), {"answer": "should not be used"})
+    respond(j, "what's the meaning of life?")
+    assert len(model.prompts) == 1

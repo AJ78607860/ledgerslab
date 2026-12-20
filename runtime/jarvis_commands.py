@@ -408,6 +408,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             return res
         except Exception as exc:
             log.warning("brain failed: %s", type(exc).__name__)
+            return respond(jarvis, text, context, can_write, name, owner, _brain=False)
 
     # -- navigation ---------------------------------------------------------
     for pattern, view in ((r"dependenc", "dependencies"), (r"collaborat", "collaboration"),
@@ -467,7 +468,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
     if m or m2:
         investigation = bool(m2) or (m and m[1].lower() in ("investigation", "research mission", "mission"))
         what = (m[2] if m else m2[1]).strip().rstrip(".")
-        existing = re.match(r"#?([1-9][0-9]{0,6})\b", what) if m else None
+        existing = re.fullmatch(r"(?:please\s+)?(?:start|run|open|kick off)\s+(?:the\s+)?(?:task|issue)\s+"
+                                r"#?([1-9][0-9]{0,6})(?:\s+(?:with|at|for|on|now)\b.*)?[.!?]?", text.strip(),
+                                re.I)
         if existing:
             out["reply"] = (f"#{existing[1]} already exists. To let the queue start it, say “mark "
                             f"#{existing[1]} ready”; its Budget line in the issue decides what it may spend, "
@@ -541,9 +544,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
 
     # -- task controls -----------------------------------------------------------
     control = None
-    if re.search(r"\b(mark|make|set|label)\b.{0,30}\bready\b", low) and "not ready" not in low:
-        control = ("add_label", "ready", "make ready")
-    elif re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
+    if re.search(r"\b(pause|hold|put .* on hold|stop working on)\b", low):
         control = ("add_label", "hold", "pause")
     elif re.search(r"\b(resume|unpause|release the hold|take .* off hold|continue)\b", low):
         control = ("remove_label", "hold", "resume")
@@ -551,6 +552,9 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         control = ("remove_label", "priority", "deprioritise")
     elif re.search(r"\b(prioriti[sz]e|raise (the )?priority|make .* (a )?priority|urgent|increase priority)\b", low):
         control = ("add_label", "priority", "prioritise")
+    elif re.fullmatch(r"(?:please\s+)?(?:mark|make|set|label)\s+(?:task\s+|issue\s+)?(?:#?[1-9][0-9]{0,6}|it|this|that)"
+                      r"\s+(?:as\s+)?ready(?:\s+(?:now|please))?[.!]?", low.strip()):
+        control = ("add_label", "ready", "make ready")
     if control:
         if kind != "task":
             out["reply"] = "Which task? Select it on the map or say its number."
