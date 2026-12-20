@@ -30,7 +30,7 @@ import math
 import random
 import re
 
-from .handover import MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
+from .handover import BUDGET_LINE, MAX_ROUNDS, MAX_RECRUITS, RECRUIT_ROUNDS, Handover
 from .store import AWAITING_CI, READY, REDTEAM
 
 AGENTS_PER_TEAM = 3
@@ -44,7 +44,7 @@ MAX_TASK_USD = 1000.0     # an explicit "Budget: $N" line in the issue is capped
 RECRUIT_SHARE = 0.4       # a recruit needs this share of the task budget still unspent
 TASK_RESERVE_USD = TASK_BUDGETS["medium"]  # simulation default
 RECRUIT_RESERVE_USD = TASK_RESERVE_USD * RECRUIT_SHARE
-_BUDGET_LINE = re.compile(r"^\s*budget:\s*\$?\s*(\d+(?:\.\d+)?)\s*$", re.I | re.M)
+_BUDGET_LINE = BUDGET_LINE  # one pattern: the journal scope sets aside what this reads
 _ITEM = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+", re.M)
 
 

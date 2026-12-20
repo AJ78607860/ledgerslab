@@ -586,7 +586,8 @@ def resume_if_recoverable(gh, issue: dict, digest: str, login: str, secret: byte
             or PAUSE_MARK in (last_pause(gh, issue["number"], login) or PAUSE_MARK)):
         # Pauses since this recovery existed already tried every bounded path.
         return None
-    path = recovery_path(Handover(Journal(gh, issue["number"], digest, login, secret).read()))
+    path = recovery_path(Handover(Journal(gh, issue["number"], digest, login, secret,
+                                                   task=issue).read()))
     if not path:
         gh.write("POST", f"/issues/{issue['number']}/comments", {"body": (
             "Ledger's Lab checked this paused task against its signed journal: no bounded "
@@ -792,7 +793,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
     if store.stopped() or open_flag(gh, "team:stop"):
         return {"stopped": True}
     issue = approved_issue(gh, number, digest, authors)
-    signed = Handover(Journal(gh, number, digest, login, secret).read())
+    signed = Handover(Journal(gh, number, digest, login, secret, task=issue).read())
     task = task_ref(gh, issue, project.base_branch, stop_after_closure=True,
                     superseded=lambda pr: retired_pr(pr, signed, login))
     key = project.key(number)
@@ -846,7 +847,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         if runner.staging or lessons:
             from .memory import Memory
             runner.memory = Memory(gh, login, secret, trusted=authors)
-    runner.journal = Journal(gh, number, digest, login, secret)
+    runner.journal = Journal(gh, number, digest, login, secret, task=issue)
     providers = []
     out = {"dispatched": 0, "agent_events": runner.events}
     task_usd = None
