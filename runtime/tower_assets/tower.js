@@ -466,6 +466,18 @@ function renderStalled(stalled, message = "No stalled tasks observed") {
   byId("stalled-tasks").replaceChildren(...rows);
 }
 
+function renderQueue(overview) {
+  const {queued, in_progress: inProgress, last_agent_activity_at: activity} = overview?.queue ?? {};
+  const blocked = overview?.tasks?.blocked;
+  const isCount = value => Number.isInteger(value) && value >= 0;
+  const count = value => integer(isCount(value) ? value : null);
+  const hasWork = value => isCount(value) && value > 0;
+  const state = hasWork(blocked) ? "Blocked" : hasWork(queued) || hasWork(inProgress) ? "Active"
+    : queued === 0 && inProgress === 0 && blocked === 0 ? "Idle" : "Unknown";
+  queueSummary.textContent = `Queue: ${state} · Queued: ${count(queued)} · In progress: ${count(inProgress)} · ` +
+    `Blocked: ${count(blocked)} · Last observed agent activity: ${localTime(Number.isFinite(activity) ? activity : null)}`;
+}
+
 async function refreshStalled() {
   try {
     const response = await fetch("/api/overview", {cache: "no-store"});
@@ -536,9 +548,11 @@ async function refreshCohorts() {
     const response = await fetch("/api/overview", {cache: "no-store"});
     if (!response.ok) throw new Error("overview unavailable");
     const overview = await response.json();
+    renderQueue(overview);
     renderProposals(overview.proposals ?? []);
     renderCohorts(overview.cohorts);
   } catch {
+    renderQueue();
     byId("cohort-rows").replaceChildren(cohortNotice("Cohort data unavailable."));
     renderProposals([], "Proposal data unavailable.");
   }
@@ -571,6 +585,10 @@ async function refresh(manual) {
     timer = setTimeout(() => refresh(false), Math.max(30, data?.refresh_seconds ?? 45) * 1000);
   }
 }
+
+const queueSummary = elem("small");
+byId("stat-tasks-note").parentElement.append(queueSummary);
+renderQueue();
 
 byId("refresh").addEventListener("click", () => refresh(true));
 byId("search").addEventListener("input", () => { if (data) { limit = 8; renderTasks(); } });
