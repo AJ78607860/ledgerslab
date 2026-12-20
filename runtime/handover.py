@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import hmac
 import json
@@ -72,6 +73,49 @@ def task_digest(repository: str, issue: dict) -> str:
     return hashlib.sha256(canonical(identity)).hexdigest()
 
 
+# A task's own budget line (``workforce.task_budget`` reads the same pattern).
+BUDGET_LINE = re.compile(r"^\s*budget:\s*\$?\s*(\d+(?:\.\d+)?)\s*$", re.I | re.M)
+
+
+def task_scope(repository: str, issue: dict) -> str:
+    """Which signed journal a task reads: the same identity as ``task_digest``
+    with every ``Budget: $N`` line set aside. Raising (or lowering) a paused
+    task's budget therefore keeps its journal: the signed head, the attempts
+    and the spend so far all still count. Any other edit to the title or body
+    is a new task, with a new journal, as before. Approval is unchanged: it
+    still binds the exact text, budget included (``task_digest``)."""
+    identity = {"repo": repository.lower(), "number": issue["number"], "id": issue["id"],
+                "author": issue["user"]["id"], "title": issue["title"],
+                "body": BUDGET_LINE.sub("Budget: (set aside)", issue.get("body") or ""),
+                "scope": "instructions-without-budget-v1"}
+    return hashlib.sha256(canonical(identity)).hexdigest()
+
+
+def _amounts():
+    """Budget amounts as people write them: whole dollars up to 1,000, and
+    amounts with one or two decimal places under 100."""
+    yield from (str(n) for n in range(1001))
+    yield from (f"{n}.{d}" for n in range(100) for d in range(10))
+    yield from (f"{n}.{d:02d}" for n in range(100) for d in range(100))
+
+
+@functools.lru_cache(maxsize=64)
+def _legacy_digests(repository: str, number: int, issue_id: int, author: int, title: str,
+                    body: str) -> frozenset:
+    """Records signed before ``task_scope`` existed carry only ``task_digest``
+    of the text at the time. They belong to this task's journal when that text
+    differs from today's only in the amount on its single budget line. The
+    amounts are searched within ``_amounts()``: anything else is not
+    recognised, and the task pauses for a person exactly as it did before."""
+    lines = list(BUDGET_LINE.finditer(body))
+    if len(lines) != 1:
+        return frozenset()
+    start, end = lines[0].span(1)
+    issue = {"number": number, "id": issue_id, "user": {"id": author}, "title": title}
+    return frozenset(task_digest(repository, {**issue, "body": body[:start] + amount + body[end:]})
+                     for amount in _amounts())
+
+
 def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
     issue = gh.get(f"{gh.base}/issues/{number}")
     user = issue.get("user") or {}
@@ -88,23 +132,51 @@ def approved_issue(gh, number: int, digest: str, authors: set[int]) -> dict:
 class Journal:
     """Signed records on the issue. ``lane`` separates the records of one
     competing entrant (see ``compete.py``) from the task's main cycle: each
-    journal reads only its own lane, and the main journal has none."""
+    journal reads only its own lane, and the main journal has none.
+
+    ``task`` (the issue as read now) scopes the journal by ``task_scope``:
+    records signed for the same instructions under another budget amount are
+    read too, and every record written carries the scope. Without it, only
+    records with this exact ``digest`` are read, as before (missions, whose
+    signed approval binds the exact text)."""
 
     def __init__(self, gh, issue: int, digest: str, login: str, secret: bytes,
-                 lane: str | None = None):
+                 lane: str | None = None, task: dict | None = None):
         if len(secret) < 32:
             raise ValueError("pilot handover signing secret must be at least 32 bytes")
+        if task is not None and task.get("number") != issue:
+            raise ValueError("journal task does not match its issue")
         self.gh, self.login, self.secret, self.lane = gh, login, secret, lane
+        self.task = task
         self.context = {"repo": gh.repo.lower(), "issue": issue, "digest": digest}
         if lane is not None:
             self.context["lane"] = lane
+        self.scope = task_scope(gh.repo, task) if task is not None else None
         self.path = f"/issues/{issue}/comments"
+
+    def _belongs(self, data: dict) -> bool:
+        """This task, this lane, and either the exact approved text or the same
+        instructions under another budget amount."""
+        if (data.get("repo") != self.context["repo"] or data.get("issue") != self.context["issue"]
+                or data.get("lane") != self.lane):
+            return False
+        if data.get("digest") == self.context["digest"]:
+            return True
+        if self.scope is None:
+            return False
+        if "scope" in data:
+            return data["scope"] == self.scope
+        task = self.task
+        return data.get("digest") in _legacy_digests(
+            self.gh.repo.lower(), task["number"], task["id"], task["user"]["id"], task["title"],
+            task.get("body") or "")
 
     def _mac(self, payload: bytes) -> str:
         return hmac.new(self.secret, b"ledgerslab-pilot-v1\0" + payload, "sha256").hexdigest()
 
     def write(self, record: dict) -> None:
-        payload = canonical({**record, **self.context})
+        scope = {"scope": self.scope} if self.scope is not None else {}
+        payload = canonical({**record, **self.context, **scope})
         encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
         marker = f"<!-- ll-pilot-v1 {encoded} {self._mac(payload)} -->"
         self.gh.write("POST", self.path, {"body": marker})
@@ -134,8 +206,7 @@ class Journal:
                 if not hmac.compare_digest(signature, self._mac(payload)):
                     continue
                 data = json.loads(payload)
-                if (any(data.get(key) != value for key, value in self.context.items())
-                        or data.get("lane") != self.lane):
+                if not isinstance(data, dict) or not self._belongs(data):
                     continue
                 records.append((data, at) if timed else data)
             if len(comments) < 100:
