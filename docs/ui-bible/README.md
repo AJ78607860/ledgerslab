@@ -4,12 +4,16 @@
 
 The design system for everything Ledger's Lab builds: ledgerslab.ai, Quadrahelm (the command centre, formerly JARVIS), decks, videos and every product to come. Its values come from the live website's code (December 2026). Use it as the default for any new Ledger's Lab interface, and hold every new screen to the principles below.
 
-**Where it is implemented (19 December 2026).** The ledgerslab.ai website uses it in full. Quadrahelm does **not** use it yet. Quadrahelm took on this system's colours and fonts in #157, and AJ had them taken out again in #160. It keeps its own look:
+**Where it is implemented (20 December 2026).** The ledgerslab.ai website uses it in full. Quadrahelm uses only two parts of it. Quadrahelm took on this system's colours and fonts in #157, and AJ had them taken out again in #160. Since #169 (20 December) it has two parts of this system:
+- the website blue (#2B4DF0, `signal` in light) on its buttons and live states;
+- Inter Tight 600 for the Quadrahelm wordmark.
+
+Otherwise it keeps its own look:
 - a navy glass palette (`--bg-solid` `#191D41` in dark, `#F1F3FD` in light);
 - Inter, Space Grotesk and JetBrains Mono, self-hosted in `runtime/tower_assets/fonts/`;
 - glass panels with soft shadows, and its own status colours (`--good`, `--warn`, `--bad`).
 
-Everything here is therefore proposed for Quadrahelm, not implemented. Only the glowing Ledgers Lab logo (#150) is shared. Update this paragraph if Quadrahelm adopts the system.
+Everything else here is proposed for Quadrahelm, not implemented. Besides the blue and the wordmark font, only the glowing Ledgers Lab logo (#150) is shared. Update this paragraph if Quadrahelm adopts the system.
 
 ## The idea in one line
 
