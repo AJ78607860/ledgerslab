@@ -55,7 +55,7 @@
   function layout() {
     dpr = Math.min(2, window.devicePixelRatio || 1); W = window.innerWidth; H = window.innerHeight;
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
-    const size = Math.max(180, Math.min(W * .6, H * .46, 520)); k = size / BOX; cx = W / 2; cy = H * .41;
+    const size = Math.max(180, Math.min(W * .6, H * .52, 560)); k = size / BOX; cx = W / 2; cy = H * .389;   // as framed in the approved video
     title.style.top = Math.round(cy + size / 2 + size * .1) + "px";
     const css = getComputedStyle(document.documentElement);
     INK = toHex(css.getPropertyValue("--crisp"), toHex(css.getPropertyValue("--ink"), INK)); GLOW = toHex(css.getPropertyValue("--indigo"), GLOW);
@@ -127,7 +127,7 @@
   // ---- running it
   let raf = 0, start = 0, playing = false, revealed = false;
   const now = () => (performance.now() - start) / 1000 * SPEED;   // the intro's own clock
-  function reveal() { if (revealed) return; revealed = true; document.body.classList.remove("intro-on"); }
+  function reveal() { if (revealed) return; revealed = true; document.body.classList.add("from-intro"); document.body.classList.remove("intro-on"); }
   function finish(fadeSound) {
     if (!playing) return; playing = false; cancelAnimationFrame(raf);
     film.hidden = true; reveal();
@@ -146,6 +146,11 @@
     window.addEventListener("keydown", (ev) => { if (!playing || ev.key === "Tab" || (ev.target.closest && ev.target.closest("button"))) return; finish(true); }, true);
     window.addEventListener("resize", () => { if (playing) layout(); });
   }
+
+  // ---- the sign-in at the video's scale: 1.55x on a 1920 x 1080 window, in proportion below that, never under 1x
+  const fit = () => { const z = Math.max(1, Math.min(1.55, Math.min(window.innerWidth / 1920, window.innerHeight / 1080) * 1.55));
+    document.documentElement.style.setProperty("--si-zoom", z.toFixed(3)); };
+  fit(); window.addEventListener("resize", fit);
 
   // ---- the speaker button: off by default; remembered in the same preferences as the theme
   const prefs = () => { try { return JSON.parse(localStorage.getItem("jarvis.prefs") || "{}") || {}; } catch (_) { return {}; } };

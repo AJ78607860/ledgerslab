@@ -195,7 +195,7 @@ h1 .qh-logo { display: block; height: 76px; width: auto; max-width: 100%; margin
 .intro-film { position: fixed; inset: 0; z-index: 4; cursor: pointer; }
 .intro-film canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .intro-title { position: absolute; left: 0; right: 0; margin: 0; display: flex; justify-content: center; align-items: baseline; gap: .24em; white-space: nowrap;
-  font: 600 clamp(30px, 5.2vw, 76px)/1.05 "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; color: var(--crisp, var(--ink)); pointer-events: none; }
+  font: 600 clamp(30px, 4.6vw, 88px)/1.05 "Space Grotesk", Inter, sans-serif; letter-spacing: -.01em; color: var(--crisp, var(--ink)); pointer-events: none; }
 .intro-title .iw { display: inline-block; opacity: 0; }
 .intro-skip { position: absolute; right: 20px; bottom: 20px; font: 500 13px Inter, sans-serif; color: var(--muted); background: none; cursor: pointer;
   border: 1px solid var(--line-strong); border-radius: 12px; padding: 10px 14px; min-height: 44px; }
@@ -236,3 +236,25 @@ body.intro-on .signin, body.intro-on .signin * { animation-play-state: paused !i
     linear-gradient(90deg, rgba(60, 70, 160, .08) 1px, transparent 1px) 0 0 / 44px 44px,
     var(--bg-solid); }
   :root:not([data-theme=dark]) .backdrop .fx { opacity: .7; } }
+
+/* The closing screen exactly as in the approved video (sizes in page pixels): the blue block core 60 px with
+   no box, the Ledgers Lab logo 36 px tall, "Welcome to" 34 px, the Quadrahelm logo 1.9x that, the card. */
+.ll-core-grid { width: 60px !important; height: 60px !important; }
+.core-grid-wrap { margin-bottom: 22px; }
+.eyebrow.intro { margin-bottom: 2px !important; }
+.eyebrow.intro .ll-logo { width: auto !important; height: 36px !important; }
+h1 { margin: 6px 0 26px !important; }
+h1 .welcome { font: 600 34px/1.2 "Space Grotesk", Inter, sans-serif !important; letter-spacing: -.01em !important; color: var(--ink) !important; margin: 0 !important; }
+h1 .qh-logo { height: 65px !important; margin: 6px auto 0 !important; }
+@media (max-width: 420px) { h1 .welcome { font-size: 28px !important; } h1 .qh-logo { height: 54px !important; } }
+/* After the intro the parts rise into place 80 ms apart, as in the video (700 ms, 12 px). */
+@keyframes si-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+.from-intro .signin > * { animation: si-rise .7s cubic-bezier(.2, .7, .2, 1) both !important; }
+.from-intro .signin > :nth-child(2) { animation-delay: .08s !important; }
+.from-intro .signin > :nth-child(3) { animation-delay: .16s !important; }
+.from-intro .signin > :nth-child(4) { animation-delay: .24s !important; }
+.from-intro .intro .bar, .from-intro .intro .word { animation: none !important; }
+.from-intro .intro .ll-core { animation: ll-heartbeat 2.4s ease-in-out infinite !important; }
+.from-intro .ll-core-grid { animation: qh-beat 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .from-intro .signin > *, .from-intro .intro .ll-core, .from-intro .ll-core-grid { animation: none !important; } }
+.signin { zoom: var(--si-zoom, 1); }
