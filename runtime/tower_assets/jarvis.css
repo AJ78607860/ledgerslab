@@ -1035,3 +1035,7 @@ a[href^="https://github.com/"]::before { content: ""; display: inline-block; wid
 a.doing { display: block; color: var(--ink); text-decoration: none; } a.doing:hover { color: #7B93FF; text-decoration: underline; }
 .agent-card footer { flex-wrap: wrap; justify-content: flex-end; }
 @media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .map-shell:fullscreen::backdrop { background: #F1F3FD; } }
+body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter: drop-shadow(0 0 3px #A9B9FF) drop-shadow(0 0 12px #7B93FF); }
+/* The profile menu opens beside the profile, so it never covers "Stop all agents" (QA #174). */
+.who-menu { left: calc(100% + 10px); right: auto; bottom: 0; width: 180px; }
+@media (max-width: 760px) { .who-menu { left: 0; right: 0; bottom: calc(100% + 6px); width: auto; } }

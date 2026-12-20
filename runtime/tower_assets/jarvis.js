@@ -70,7 +70,7 @@
     if (extra.raw) { if (!r.ok) throw Object.assign(new Error((await r.json().catch(() => ({}))).error || "HTTP " + r.status), {status: r.status}); return r; }
     const data = await r.json().catch(() => ({error: "unreadable response"}));
     if (!r.ok) throw Object.assign(new Error(data.error || "HTTP " + r.status), {status: r.status, data});
-    return renamed(data);
+    return body === undefined ? renamed(data) : data;
   }
 
   // ------------------------------------------------------------------ data
@@ -199,7 +199,7 @@
   function renamed(v) {
     if (typeof v === "string") return /^https?:|^[\w.-]+\/[\w./-]+$/.test(v) ? v : v.replace(OLD_NAME, "Quadrahelm");
     if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = renamed(v[i]); return v; }
-    if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/^(?:url|href|path|sha|branch|repo|repository|.+_(?:url|path|sha|branch|repo))$/i.test(k)) v[k] = renamed(v[k]); return v; }
+    if (v && typeof v === "object") { for (const k of Object.keys(v)) if (!/^(?:url|href|path|sha|branch|repo|repository|.+_(?:url|path|sha|branch|repo)|.*command.*|.*token.*|.*secret.*|.*key|value|default|model|.+_model|subject|.+_subject)$/i.test(k)) v[k] = renamed(v[k]); return v; }
     return v;
   }
   async function refresh() {
@@ -228,6 +228,7 @@
     document.addEventListener("click", (e) => { if (!menu.hidden && !menu.contains(e.target)) close(); });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu.hidden) { close(); btn.focus(); } });
     menu.querySelector("a").addEventListener("click", close);
+    menu.addEventListener("focusout", (e) => { if (!menu.contains(e.relatedTarget) && e.relatedTarget !== btn) close(); });
     document.getElementById("sign-out").addEventListener("click", async () => { try { await api("/logout", {}); } catch (_) { /* local mode has no session */ } window.location.assign("/login"); });
   })();
   // ------------------------------------------------------------------ chrome
@@ -518,11 +519,11 @@
           const busy = tasks().filter((t) => isOpen(t) && (t.phase || {}).state === "working").sort((a, b) => ((b.phase || {}).since || 0) - ((a.phase || {}).since || 0));
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
           // Waiting: open tasks nobody is working on and that don't need you, so a queued task is never invisible (AJ, 20 Dec).
-          const WAIT_WORD = {"not started": "Waiting to start", stalled: "Stalled, will retry", passed: "Between stages", halted: "Paused"};
+          const WAIT_WORD = {"not started": "Waiting to start", passed: "Between stages", released: "Queued for the next stage"};
           const waiting = tasks().filter((t) => isOpen(t) && !needsYou(t) && (t.phase || {}).state !== "working" && (t.phase || {}).state !== "verified");
           wait.replaceChildren(...(waiting.length ? waiting.slice(0, 6).map((t) => h("a", {class: "wait-row", href: taskHref(t)},
             h("span", {class: "num", text: "#" + t.number}), h("b", {text: t.title}), h("span", {class: "muted", text: t.project || ""}), h("span", {class: "spacer"}),
-            h("span", {class: "pill", text: WAIT_WORD[(t.phase || {}).state] || "Waiting"}))) : [h("p", {class: "muted", text: "Nothing is waiting."})]));
+            h("span", {class: "pill", text: t.attention ? "Not ready yet" : WAIT_WORD[(t.phase || {}).state] || "Waiting"}))) : [h("p", {class: "muted", text: "Nothing is waiting."})]));
           waitPanel.hidden = !waiting.length;
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
@@ -2417,7 +2418,7 @@
     if (speaking) speakGen++;       // the reply now playing becomes stale
     if (audio) { const a = audio; audio = null; a.pause(); }
     if (window.speechSynthesis) window.speechSynthesis.cancel();
-    if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); }
+    if (speaking) { speaking = false; voiceLabel("Ready"); orbWake(); document.body.classList.remove("qh-speaking"); }
   }
   // Resolves when the reply has finished playing (or at once when muted).
   // Speech costs ElevenLabs credits, so Quadrahelm speaks only to answer a
@@ -2432,8 +2433,8 @@
     let finished;
     const ended = new Promise((resolve) => { finished = (how) => {
       if (gen !== speakGen) { resolve({interrupted: true}); return; }
-      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); resolve({interrupted: how === "cut"}); }; });
-    speaking = true; voiceLabel("Answering"); orbWake();
+      speaking = false; voiceLabel("Ready"); pauseWake(false); orbWake(); document.body.classList.remove("qh-speaking"); resolve({interrupted: how === "cut"}); }; });
+    speaking = true; voiceLabel("Answering"); orbWake(); document.body.classList.add("qh-speaking");
     if (state && state.voice.provider === "elevenlabs" && state.operator) {
       try {
         const r = await api("/api/jarvis/voice/speak", {text}, {raw: true});
@@ -2621,6 +2622,7 @@
   const orbData = new Uint8Array(128); let orbT = 0;
   function orbDraw() {
     orbFrame = null;
+    if (!$("orb") || !$("orb").offsetParent) return;   // hidden: the block mark shows the state instead
     const c = $("orb"), g = c.getContext("2d"), dpr = window.devicePixelRatio || 1;
     if (c.width !== 120 * dpr) { c.width = 120 * dpr; c.height = 120 * dpr; }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
