@@ -691,13 +691,19 @@ def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on():
     for vendor in ("a", "b", "c"):
         with pytest.raises(AppAuthError):
             stuck.reassign_intent(vendor)
-    # Only once per stage per round, even with a fourth vendor.
+    # Only fresh independent vendors can take the second handoff.
     records.append(stuck.reassign_intent("d"))
     records += _failed_stage("redteam", "d", head)
+    retry = Handover(records)
+    for vendor in "abcd":
+        with pytest.raises(AppAuthError):
+            retry.reassign_intent(vendor)
+    records.append(retry.reassign_intent("e"))
+    records += _failed_stage("redteam", "e", head)
     final = Handover(records)
     assert final.stage_stalled and not final.can_reassign()
     with pytest.raises(AppAuthError):
-        final.reassign_intent("e")
+        final.reassign_intent("f")
 
 
 def test_a_stalled_stage_pauses_with_its_real_reason():
@@ -708,6 +714,7 @@ def test_a_stalled_stage_pauses_with_its_real_reason():
     advice = pause_advice(report)
     assert "Nothing was rejected" in advice and "every review round" not in advice.lower()
     assert "no other vendor is still independent" in advice
+    assert "reassignment limit" in pause_advice({"error": base + " (the stage reached its reassignment limit)"})
     once = pause_advice({"error": base + " (it was already handed on once)"})
     assert "already handed on once in this round" in once
     money = pause_advice({"error": base + " (the task's budget is spent)"})
@@ -783,3 +790,66 @@ def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # n
     assert out["merged_to_staging"] is True, out
     assert any("could not finish the review stage" in c["body"] for c in api.comments[7])
     assert not scripts["openai"]                 # openai reviewed in google's place
+
+
+@pytest.mark.parametrize("two_outages", [False, True])
+def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_outages):  # noqa: F811
+    api, gh = _staging(remote)
+    store = Store()
+    providers = team(Budget(store, None, enabled=True, env={}))
+    from runtime.providers import OpenRouterProvider
+    providers[0].budget.prices[("openrouter", "qwen/test")] = (1.0, 2.0)
+    providers.append(OpenRouterProvider("qwen/test", providers[0].budget, api_key="k" * 20))
+    if two_outages:
+        providers[0].budget.prices[("openrouter", "deepseek/test")] = (1.0, 2.0)
+        reserve = OpenRouterProvider("deepseek/test", providers[0].budget, api_key="k" * 20)
+        # Issue 7 rotates a five-vendor team by two.
+        providers[:] = [providers[3], reserve, providers[1], providers[2], providers[0]]
+    else:
+        providers[:] = [providers[2], providers[0], providers[3], providers[1]]
+    tests, passed = {"action": "run_tests"}, {"action": "verdict", "verdict": "pass",
+                                               "summary": "Checked"}
+    build = [{"action": "write", "path": "docs/notes.md", "content": "X = 5\n"},
+             tests, {"action": "finish", "summary": "Done"}]
+
+    class Broken(list):
+        """While broken, every reply is unreadable, like a model sending nothing."""
+        broken = True
+
+        def pop(self, i=-1):
+            return {"nothing": "here"} if self.broken else super().pop(i)
+
+    # anthropic builds; google, the first reviewer, can't produce a readable reply.
+    scripts = {"anthropic": build, "google": Broken([tests, passed]),
+               "openai": [tests, passed], "qwen": [tests, passed]}
+    if two_outages:
+        scripts.update(openai=Broken(), qwen=[tests, passed], deepseek=[tests, passed])
+    seen = []
+    for provider in providers:
+        provider.transport = Scripted(provider.vendor, provider.vendor != "anthropic",
+                                      scripts[provider.vendor], seen)
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+
+    def advance():
+        return advance_pilot(gh, lambda: providers, store, LOGIN,
+                             replace(PROJECT, base_branch=STAGING), 7,
+                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                             allow_local=True, clone_url=str(remote), autonomous=True,
+                             sleep=lambda _: None, reserve=lambda usd: True)
+    moves = []
+    for _ in range(MAX_ATTEMPTS * (2 if two_outages else 1)):
+        got = advance()
+        moves.extend(got.get("reassigned", []))
+        assert got.get("stage_failed") == "review:1"
+    out = advance()
+    moves.extend(out["reassigned"])
+    expected = [{"stage": "review:1", "from": "google", "to": "openai"}]
+    if two_outages:
+        expected.append({"stage": "review:1", "from": "openai", "to": "qwen"})
+        assert not scripts["deepseek"]
+    assert moves == expected
+    assert out["merged_to_staging"] is True, out
+    assert not scripts["qwen"]
+    assert not scripts["openai"]
+    assert scripts["google"].broken

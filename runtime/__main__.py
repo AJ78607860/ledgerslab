@@ -422,7 +422,8 @@ def cmd_dispatch(args) -> int:
             if open_flag(gh, "team:stop"):
                 raise AppAuthError("pilot task stopped, held or lease expired")
             store = Store()
-            checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False),
+                                      workforce=autonomous)
             weekly_remaining_usd = round(checked[0].verify_cap(), 4)
             _emit({"verified_repository_gates": True, "verified_pilot_installation": True,
                    "verified_billing_cap": True,
@@ -447,7 +448,7 @@ def cmd_dispatch(args) -> int:
         def load_providers():
             if budget.spent(since=store.clock() - WEEK_SECONDS) >= policy.weekly_cap:
                 raise ValueError("weekly budget exhausted")
-            loaded[:] = pilot_providers(os.environ, budget)
+            loaded[:] = pilot_providers(os.environ, budget, workforce=autonomous)
             billing["provider_weekly_usage_before_usd"] = weekly_usage()
             return loaded
 
@@ -564,7 +565,8 @@ def pause_advice(report: dict) -> str:
                     "handed to another independent vendor. Nothing was rejected. A maintainer can "
                     "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
                     "stage is then handed on.")
-        why = ("it was already handed on once in this round" if "handed on once" in error else
+        why = ("the stage reached its reassignment limit" if "reassignment limit" in error else
+               "it was already handed on once in this round" if "handed on once" in error else
                "no other vendor is still independent of this change")
         return ("The vendor at this stage sent no usable answer in any of its attempts (the "
                 f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "

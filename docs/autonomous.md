@@ -341,12 +341,16 @@ task's journal on the issue:
   `needs-human` with the exact reason and a fixed class in a hidden marker
   (`builders-exhausted`, `stage-stalled`, `reviews-exhausted`, `pr-mismatch`,
   `budget`, `runtime-error`), so people and the Control Tower see why.
-- **A stalled review stage is handed on once.** When a reviewer, the red team
+- **A stalled review stage can change vendors twice.** When a reviewer, the red team
   or the final verifier uses every attempt without a signed result (empty or
-  unreadable replies, the step limit, a crash), the stage goes once per round
+  unreadable replies, the step limit, a crash), the stage can move up to twice per round
   to another vendor that is still independent of the change, with a signed
   `reassign` record and a comment saying why. The vendor that could not finish
-  never takes that stage again in that round. With three vendors this is
+  never takes that stage again in that round. To provide reserves, set
+  `LEDGERSLAB_WORKFORCE_MODELS` on the autonomous dispatcher to a comma-separated
+  list of approved model IDs from distinct vendors. Five vendors allow two
+  reviewers to fail while leaving a builder, reviewer and independent verifier.
+  Manual pilots and missions retain their three-model configuration. With three vendors this is
   usually possible for the first review only: the red team and the final check
   must be done by a vendor that wrote none of the change, and often only one is
   left. Then the task pauses as `stage-stalled`, naming the vendor and its real

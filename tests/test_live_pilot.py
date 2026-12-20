@@ -659,9 +659,17 @@ def test_benchmark_may_compare_more_vendors_but_the_work_team_stays_three():
     assert {p.vendor for p in providers} == {"openai", "anthropic", "moonshotai", "deepseek", "qwen", "mistralai"}
     with pytest.raises(ProviderError, match="exactly three"):
         pilot_providers(env, budget, transport)
+    assert len(pilot_providers(env, budget, transport, workforce=True)) == 6
+    for invalid in ("openai/a,google/b", "openai/a,google/b,openai/c",
+                    "openai/a,google/b,unknown/c", "openai/a,google/b,qwen/"):
+        with pytest.raises(ProviderError, match="at least three"):
+            pilot_providers({**env, "LEDGERSLAB_PILOT_MODELS": invalid}, budget, transport, workforce=True)
     for bad in ("openai/a,openai/b", "openai/a", "openai/a,unknown/b",
                 ",".join(f"openai/m{i}" for i in range(9))):
         with pytest.raises(ProviderError, match="2 to 8"):
             pilot_providers({**env, "LEDGERSLAB_PILOT_MODELS": bad}, budget, transport, bench=True)
     team = {**env, "LEDGERSLAB_PILOT_MODELS": "moonshotai/kimi-k2,deepseek/deepseek-chat,anthropic/m"}
     assert len(pilot_providers(team, budget, transport)) == 3
+    separate = {**team, "LEDGERSLAB_WORKFORCE_MODELS": models}
+    assert len(pilot_providers(separate, budget, transport)) == 3
+    assert len(pilot_providers(separate, budget, transport, workforce=True)) == 6
