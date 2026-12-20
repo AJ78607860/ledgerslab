@@ -114,12 +114,21 @@
   const TASK_FILTERS = {
     open: ["Open", isOpen],
     "in-flight": ["In flight", (t) => t.phase.state === "working"],
-    blocked: ["Blocked", (t) => isOpen(t) && (t.status === "blocked" || ["rejected", "stalled"].includes(t.phase.state))],
+    blocked: ["Blocked", (t) => isOpen(t) && (t.status === "blocked" || ["rejected", "stalled", "failed"].includes(t.phase.state))],
     "needs-you": ["Needs you", needsYou],
     "merged-24h": ["Merged · 24 h", (t) => t.prs.some((p) => p.state === "merged" && (isoTs(p.merged) || 0) >= nowS() - 86400)],
     done: ["Completed", (t) => !isOpen(t)],
+    accepted: ["Verified and accepted", (t) => !!t.evidence && t.evidence.state === "verified_accepted"],
+    prepared: ["Prepared, not accepted", (t) => !!t.evidence && t.evidence.state === "prepared"],
+    "evidence-unknown": ["Evidence unknown", (t) => !!t.evidence && t.evidence.state === "unknown"],
     all: ["All", () => true],
   };
+  // Evidence states (runtime/evidence.py): only "verified and accepted" counts as accepted.
+  const EVIDENCE_TONE = {verified_accepted: "good", running: "live", failed: "bad", unknown: "warn", pending_authorisation: "warn"};
+  function evidenceBadge(t) {
+    const e = t.evidence;
+    return e ? badge("Evidence: " + e.label, EVIDENCE_TONE[e.state] || "") : null;
+  }
   function journal() {
     const out = [];
     for (const t of tasks()) for (const r of t.journal) out.push({...r, project: t.project, number: t.number, title: t.title});
@@ -681,6 +690,8 @@
         "failed runs · recent", "Active or finished in the last 3 h", link("runs", {f: "failed"}), "alert"],
       [j.filter((r) => JOURNAL_FILTERS.verified[1](r) && within(r.ts, "24h")).length, "verified · 24 h", "Independent verification passes", link("journal", {f: "verified", w: "24h"})],
       [ts.filter(TASK_FILTERS["merged-24h"][1]).length, "merged · 24 h", "Tasks with a merged PR", link("tasks", {f: "merged-24h"})],
+      [ts.filter(TASK_FILTERS.accepted[1]).length, "verified and accepted", "Merged after independent verification, every record signature-checked", link("tasks", {f: "accepted"}), "live"],
+      [ts.filter(TASK_FILTERS["evidence-unknown"][1]).length, "evidence unknown", "Records that prove nothing yet: never counted as accepted", link("tasks", {f: "evidence-unknown"}), "alert"],
       [j.filter((r) => JOURNAL_FILTERS.rejected[1](r) && within(r.ts, "24h")).length, "rejections · 24 h", "Reviewer rejections", link("journal", {f: "rejected", w: "24h"}), "alert"],
       [week ? usd(week.committed_usd) : null, "spend · this week", week ? `${week.calls} model calls` : (controlError ? "not available here" : "runtime ledger not received"), link("ledger")],
     ];
@@ -969,8 +980,8 @@
           h("div", {class: "glass panel"}, h("div", {class: "detail-head"}, h("div", {},
             h("div", {class: "muted", text: `${t.project} · #${t.number}`}), h("h2", {class: "detail-title", text: t.title}), steps(t),
             h("div", {class: "badges"}, badge(t.status, DONE.includes(t.status) ? "good" : t.status === "blocked" ? "bad" : "live"),
-              badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
-              t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null))),
+              badge(t.phase.function ? `${t.phase.function}: ${t.phase.state}` : t.phase.state, ["rejected", "stalled", "halted", "failed"].includes(t.phase.state) ? "bad" : t.phase.state === "working" ? "live" : ""),
+              t.attention ? badge(t.attention.reason, t.attention.level === "critical" ? "bad" : "warn") : null, evidenceBadge(t)))),
             h("div", {style: "margin-top:12px"}, acts), writesNote() && isOpen(t) ? h("p", {class: "muted", text: writesNote()}) : null),
           h("div", {class: "grid-2"},
             panel("Facts", {}, dl([
@@ -981,6 +992,8 @@
               ["Labels", t.labels.join(", ") || "none"],
               ["Run", t.job ? ext(t.job.name, t.job.url) : "no active run observed"],
               ["Created", t.created_at ? stamp(isoTs(t.created_at)) : "unknown"], ["Updated", t.updated_at ? stamp(isoTs(t.updated_at)) : "unknown"],
+              ["Evidence", t.evidence ? h("span", {}, h("b", {text: t.evidence.label}), " · " + t.evidence.why) : "outside the evidence contract (not an agent task)"],
+              ...(t.evidence ? Object.entries(t.evidence.checks).map(([k, v]) => ["  " + k.replace(/_/g, " "), String(v)]) : []),
             ])),
             panel("Blockers and pull requests", {},
               t.blockers.length ? h("ul", {class: "items"}, t.blockers.map((b) => h("li", {}, h("div", {class: "item lvl-warning", text: b})))) : h("p", {class: "muted", text: "No blockers recorded."}),
@@ -1837,7 +1850,7 @@
     ts.forEach((t) => d(t));
     for (const t of ts) {
       const working = t.phase.state === "working";
-      const blocked = t.status === "blocked" || ["rejected", "stalled"].includes(t.phase.state);
+      const blocked = t.status === "blocked" || ["rejected", "stalled", "failed"].includes(t.phase.state);
       nodes.push({id: t.id, kind: "task", project: t.project, label: "#" + t.number, sub: t.title.slice(0, 26),
                   title: `#${t.number} ${t.title}\n${t.status}${t.phase.function ? " · " + t.phase.function + " " + t.phase.state : ""}\nClick to open`,
                   aria: `Task ${t.number}, ${t.title}, ${t.status}`, depth: depth[t.id], check: DONE.includes(t.status),
