@@ -177,7 +177,7 @@ h1 .qh-logo { display: block; height: 76px; width: auto; max-width: 100%; margin
 @media (max-width: 420px) { h1 .qh-logo { height: 58px; } h1 .welcome { font-size: 20px !important; } }
 /* The Ledgers Lab core: the blue square of small blocks at the centre of the Quadrant, above the logo. It beats. */
 .core-grid-wrap { display: flex; justify-content: center; margin-bottom: 22px; animation: ll-drop .8s cubic-bezier(.3, 1.4, .5, 1) .2s both; }
-.ll-core-grid { width: 56px; height: 56px; overflow: visible; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite;
+.ll-core-grid { width: 76px; height: 76px; overflow: visible; transform-origin: center; animation: qh-beat 2.4s ease-in-out infinite;
   filter: drop-shadow(0 0 5px rgba(123, 147, 255, .75)) drop-shadow(0 0 18px rgba(123, 147, 255, .45)); }
 @media (prefers-reduced-motion: reduce) { .qh-logo .qh-core, .ll-core-grid, .core-grid-wrap { animation: none; } }
 
