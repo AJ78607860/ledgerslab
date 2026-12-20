@@ -65,7 +65,7 @@
 
   // ---- drawing (in box units, around the mark's centre)
   function drawCore(x, y, s, g) {
-    if (g > 0) { const r = 260 * s, q = ctx.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, rgba(MAIN, .55 * g)); q.addColorStop(.35, rgba(MAIN, .2 * g)); q.addColorStop(1, rgba(MAIN, 0)); ctx.fillStyle = q; ctx.fillRect(x - r, y - r, r * 2, r * 2); }
+    if (g > 0) { const r = 260 * s, q = ctx.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, rgba(MAIN, .85 * g)); q.addColorStop(.35, rgba(MAIN, .38 * g)); q.addColorStop(1, rgba(MAIN, 0)); ctx.fillStyle = q; ctx.fillRect(x - r, y - r, r * 2, r * 2); }
     const z = SQ * s; ctx.fillStyle = MAIN; for (const p of Q.core) ctx.fillRect(x + (p.x + SQ / 2) * s - z / 2, y + (p.y + SQ / 2) * s - z / 2, z, z);
   }
   // The white squares pour out of the blue core, nearest first, turning from blue to white,
