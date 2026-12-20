@@ -1,5 +1,6 @@
 # Autonomous execution (Phase 1)
 [Glossary of autonomous cycle terms](glossary.md)
+[Proposed automated independent PR review design](automated-qa.md)
 
 Give Ledger's Lab a task as a GitHub issue. When it is switched on, it does
 the work without anyone dispatching that task.
