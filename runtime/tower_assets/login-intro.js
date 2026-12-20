@@ -51,7 +51,7 @@
 
   // ---- layout and colours
   let W = 0, H = 0, dpr = 1, k = 1, cx = 0, cy = 0, coreFrom = [0, 0], INK = "#F1F2FA", MAIN = "#7B93FF", GLOW = "#A8B8FF";
-  const title = film && film.querySelector(".intro-title"), words = title ? [...title.querySelectorAll(".iw")] : [], dot = null;
+  const title = film && film.querySelector(".intro-title"), words = title ? [...title.querySelectorAll(".iw")] : [];
   function layout() {
     dpr = Math.min(2, window.devicePixelRatio || 1); W = window.innerWidth; H = window.innerHeight;
     canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
@@ -121,29 +121,33 @@
     words.forEach((w, i) => { const p = oC(seg(n, .3 + i * .1, 1 + i * .1)), F = [[-1, -.12, -14], [.08, .3, 9], [1, -.2, 12]][i] || [0, 0, 0];
       w.style.opacity = t < BREAK ? p : Math.max(0, 1 - e / .5);
       w.style.transform = t < BREAK ? "translateY(" + (34 * (1 - p)) + "px)" : "translate(" + (F[0] * W * .28 * fly) + "px," + (F[1] * H * .4 * fly + 260 * fly * fly) + "px) rotate(" + (F[2] * fly) + "deg) scale(" + (1 + .25 * fly) + ")"; });
-    if (dot) { const d = seg(n, 1.6, 1.95); dot.style.opacity = d > 0 ? 1 : 0; dot.style.transform = "scale(" + (d > 0 ? (1 + 2.2 * Math.pow(d - 1, 3) + 1.2 * Math.pow(d - 1, 2)) * heart(n - 1.6) : 0) + ")"; }
   }
 
   // ---- running it
   let raf = 0, start = 0, playing = false, revealed = false;
   const now = () => (performance.now() - start) / 1000 * SPEED;   // the intro's own clock
-  function reveal() { if (revealed) return; revealed = true; document.body.classList.add("from-intro"); document.body.classList.remove("intro-on"); }
+  const form = document.querySelector(".signin"), skip = document.getElementById("intro-skip");
+  function reveal() {   // the form appears: it is usable at once, and the last cubes fall through to it
+    if (revealed) return; revealed = true; document.body.classList.add("from-intro"); document.body.classList.remove("intro-on");
+    if (form) form.inert = false; film.style.pointerEvents = "none"; if (skip) skip.hidden = true;
+    const f = document.getElementById("token"); if (f) f.focus({ preventScroll: true });
+  }
   function finish(fadeSound) {
     if (!playing) return; playing = false; cancelAnimationFrame(raf);
-    film.hidden = true; reveal();
+    film.hidden = true; film.style.pointerEvents = ""; if (skip) skip.hidden = false; reveal();
     if (fadeSound && S) S.stop(.5);
-    const f = document.getElementById("token"); if (f) f.focus({ preventScroll: true });
   }
   function tick() { if (!playing) return; const t = now(); if (t >= T.shatter + .8) reveal(); if (t >= T.end) { finish(false); return; } frame(t); raf = requestAnimationFrame(tick); }
   function play(withSound) {
     if (reduce || !ctx || !title) { if (withSound && S) S.start(T.end / SPEED); return; }
     layout(); revealed = false; playing = true; film.hidden = false; document.body.classList.add("intro-on");
+    if (form) { form.inert = true; if (document.activeElement && form.contains(document.activeElement)) document.activeElement.blur(); }   // nothing in the hidden form can be reached or typed into
     start = performance.now(); if (withSound && S) S.start(0);
     raf = requestAnimationFrame(tick);
   }
   if (film && ctx) {
     film.addEventListener("click", (ev) => { if (ev.target.closest("button") && ev.target.id !== "intro-skip") return; finish(true); });
-    window.addEventListener("keydown", (ev) => { if (!playing || ev.key === "Tab" || (ev.target.closest && ev.target.closest("button"))) return; finish(true); }, true);
+    window.addEventListener("keydown", (ev) => { if (!playing || revealed || ev.key === "Tab" || (ev.target.closest && ev.target.closest("button"))) return; ev.preventDefault(); ev.stopPropagation(); finish(true); }, true);
     window.addEventListener("resize", () => { if (playing) layout(); });
   }
 
@@ -162,7 +166,7 @@
     soundBtn.addEventListener("click", (ev) => {
       ev.stopPropagation(); soundOn = !soundOn; savePref(soundOn); label();
       if (!soundOn) { S.stop(.3); return; }
-      S.unlock().then(() => { if (playing) S.start(now() / SPEED); else play(true); });   // on: join the intro, or play it again with sound
+      S.unlock().then(() => { S.start(playing ? now() / SPEED : 0); });   // on: join the intro, or play the music on its own
     });
   }
   label();

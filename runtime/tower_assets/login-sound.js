@@ -108,7 +108,7 @@ window.QHSound = (() => {
 
   return {
     LENGTH: 7.9 * BAR,
-    ready() { return !!setup(); },
+    ready() { return !!(window.AudioContext || window.webkitAudioContext); },   // nothing is built until the first click
     unlock() { if (setup() && ctx.state === "suspended") return ctx.resume(); return Promise.resolve(); },
     running() { return !!ctx && ctx.state === "running"; },
     // Play from `offset` seconds into the intro's clock.
