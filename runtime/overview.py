@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
 
 BLOCKING = {"needs-human", "hold"}
 
@@ -131,9 +132,19 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
             issue = None
         _add_proposal(stalled_proposals, "stalled", issue, "Investigate stalled",
                       {"agent": entry["agent"], "last_heartbeat_at": entry["last_heartbeat_at"]})
+    activity = (
+        value
+        for worker in workers_seen
+        for field in ("heartbeat_at", "finished_at")
+        for value in (_num(worker.get(field)),)
+        if value is not None and (not isinstance(value, float) or math.isfinite(value))
+    )
+    queue = {"queued": counts["queued"], "in_progress": counts["in_progress"],
+             "idle": counts["queued"] == 0 and counts["in_progress"] == 0,
+             "last_agent_activity_at": max(activity, default=None)}
     week_usd = round(sum(week), 8) if week else None
     per_task = round(week_usd / completed, 8) if week_usd is not None and completed else None
-    return {"active_agents": agents, "tasks": counts, "blockers": blockers,
+    return {"active_agents": agents, "tasks": counts, "queue": queue, "blockers": blockers,
             "spend": {"week_usd": week_usd, "weekly_cap_usd": _num(weekly_cap_usd),
                       "per_completed_task_usd": per_task},
             "cohorts": _cohorts(workers_seen), "stalled": stalled,
