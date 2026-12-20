@@ -1,3 +1,4 @@
+@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
 :root {
   font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: #262B40;
@@ -40,7 +41,7 @@ main { margin-left: 204px; padding: 0 34px; max-width: 1720px; }
 .controls { display: flex; gap: 12px; align-items: center; color: var(--muted); font-size: 12px; }
 .controls button, .table-footer button { border: 1px solid #dcddec; background: white; border-radius: 8px; padding: 6px 12px; font-weight: 650; }
 .controls button span { color: var(--purple); font-size: 15px; margin-right: 3px; }
-.hero { color: white; padding: 27px 33px 30px; min-height: 178px; border-radius: 16px; background: radial-gradient(ellipse at 90% -35%, #4666F6 4%, transparent 67%), linear-gradient(108deg, #3668F6, #4465FC); display: flex; align-items: end; justify-content: space-between; gap: 20px; overflow: hidden; position: relative; }
+.hero { color: white; padding: 27px 33px 30px; min-height: 178px; border-radius: 16px; background: radial-gradient(ellipse at 90% -35%, #5873F6 4%, transparent 67%), linear-gradient(108deg, #2B4DF0, #3D5BF2); display: flex; align-items: end; justify-content: space-between; gap: 20px; overflow: hidden; position: relative; }
 .hero::after { position: absolute; inset: -120px -40px -100px auto; width: 60%; opacity: .23; content: ""; background: repeating-radial-gradient(ellipse at 77% 0%, transparent 0 24px, #95a5ef 25px, transparent 26px 42px); pointer-events: none; }
 .hero > div { position: relative; z-index: 1; }
 .kicker, .eyebrow { color: #FFFFFF; font: 10px/1.5 ui-monospace, monospace; font-weight: 650; letter-spacing: .13em; margin: 0 0 7px; }
@@ -181,3 +182,10 @@ footer span { margin: 0 4px; }
   32% { transform: scale(1.1); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .ll-logo .ll-core { animation: none; } }
+
+/* Quadrahelm logo wherever the name stands alone: the name, then the beating blue square as its full stop. */
+.qh-name { display: inline-flex; align-items: baseline; gap: .14em; }
+.qh-name .qh-dot { display: inline-block; flex: none; width: .3em; height: .3em; background: #7B93FF; box-shadow: 0 0 3px 1px #7B93FF, 0 0 8px 2px rgba(123, 147, 255, .5); animation: qh-namebeat 2.4s ease-in-out infinite; }
+@keyframes qh-namebeat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .qh-name .qh-dot { animation: none; } }
+.qh-name { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }

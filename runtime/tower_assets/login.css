@@ -1,5 +1,6 @@
 /* Quadrahelm sign-in: the same glass, gradient and tokens as jarvis.css. */
 /* The approved typefaces, served by Quadrahelm itself (SIL Open Font Licence). */
+@font-face { font-family: "Inter Tight"; font-weight: 600; font-display: swap; src: url(/fonts/inter-tight-latin-600-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 400; font-display: swap; src: url(/fonts/inter-latin-400-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 500; font-display: swap; src: url(/fonts/inter-latin-500-normal.woff2) format("woff2"); }
 @font-face { font-family: Inter; font-weight: 600; font-display: swap; src: url(/fonts/inter-latin-600-normal.woff2) format("woff2"); }
@@ -16,7 +17,7 @@
   --line: rgba(255, 255, 255, .09); --line-strong: rgba(255, 255, 255, .17);
   --glass: rgba(255, 255, 255, .055); --field: rgba(10, 14, 36, .35);
   --indigo: #A8B8FF; --bad: #F49AAA; --bad-bg: rgba(244, 154, 170, .1); --warn: #EBC57E;
-  --grad: linear-gradient(135deg, #6F7FF0, #7C91F2 60%, #8B9DF0);
+  --grad: linear-gradient(135deg, #2B4DF0, #3553F1 60%, #3D5BF2);
   --grid: rgba(170, 180, 255, .045);
   --shadow: inset 0 1px 0 rgba(255, 255, 255, .07), 0 24px 60px -30px rgba(5, 8, 30, .8);
   background: var(--bg-solid);
@@ -124,3 +125,53 @@ input { flex: 1; min-width: 0; font: inherit; color: var(--ink); background: non
 .orb::after { content: ""; width: 30px; height: 30px; background: #7B93FF; box-shadow: 0 0 8px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .55); animation: qh-beat 2.4s ease-in-out infinite; }
 @keyframes qh-beat { 0%, 40%, 100% { transform: scale(1); opacity: .85; } 12% { transform: scale(1.18); opacity: 1; } 24% { transform: scale(1); opacity: .85; } 32% { transform: scale(1.1); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .orb::after { animation: none; } }
+
+/* The Quadrahelm logo: the name with the beating blue square as its full stop (approved option C). */
+h1 .welcome { display: block; font: 500 16px/1.4 Inter, sans-serif; letter-spacing: 0; color: var(--muted); margin-bottom: 2px; }
+h1 .qh-word { display: inline-flex; align-items: baseline; gap: 7px; font: 700 52px/1.05 "Space Grotesk", Inter, sans-serif; letter-spacing: -.03em; color: var(--ink); }
+h1 .qh-dot { display: inline-block; width: 11px; height: 11px; flex: none; background: #7B93FF; box-shadow: 0 0 5px 2px #7B93FF, 0 0 14px 4px rgba(123, 147, 255, .55); animation: qh-beat 2.4s ease-in-out infinite; }
+@media (max-width: 420px) { h1 .qh-word { font-size: 42px; } h1 .qh-dot { width: 9px; height: 9px; } }
+@media (prefers-reduced-motion: reduce) { h1 .qh-dot { animation: none; } }
+h1 { margin-bottom: 26px; }
+
+/* Sign-in intro: the Ledgers Lab logo, big. The four bars slide in, the blue full stop drops into the centre
+   and starts to beat, then the wordmark appears, then the sign-in. */
+.eyebrow.intro { margin-bottom: 30px; }
+.eyebrow.intro .ll-logo { width: min(420px, 86vw); height: auto; }
+.intro .bar { transform-box: fill-box; animation: ll-bar .7s cubic-bezier(.2, .8, .2, 1) both; }
+.intro .b1 { --dx: -60px; --dy: 0; animation-delay: 0s; }
+.intro .b2 { --dx: 0; --dy: -60px; animation-delay: .1s; }
+.intro .b3 { --dx: 60px; --dy: 0; animation-delay: .2s; }
+.intro .b4 { --dx: 0; --dy: 60px; animation-delay: .3s; }
+@keyframes ll-bar { from { opacity: 0; transform: translate(var(--dx), var(--dy)); } to { opacity: 1; transform: none; } }
+.intro .ll-core { animation: ll-drop .8s cubic-bezier(.3, 1.4, .5, 1) .6s both, ll-heartbeat 2.4s ease-in-out 1.4s infinite; }
+@keyframes ll-drop { from { opacity: 0; transform: scale(4); } to { opacity: 1; transform: scale(1); } }
+.intro .word { animation: ll-fade .6s ease-out 1s both; }
+.signin > h1, .signin > form { animation: ll-fade .5s ease-out 1.2s both; }
+@keyframes ll-fade { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .intro .bar, .intro .ll-core, .intro .word, .signin > h1, .signin > form { animation: none; } }
+
+/* Crisper sign-in (AJ, 19 Dec): pure white logo and name with a fine blue edge glow, a brighter, bigger full stop. */
+.signin { --crisp: #FFFFFF; --edge: rgba(123, 147, 255, .55); }
+:root[data-theme="light"] .signin { --crisp: #0E1130; --edge: rgba(71, 97, 212, .25); }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .signin { --crisp: #0E1130; --edge: rgba(71, 97, 212, .25); } }
+.eyebrow.intro { color: var(--crisp); }
+.eyebrow.intro .ll-logo { filter: drop-shadow(0 0 1px var(--edge)) drop-shadow(0 0 10px var(--edge)); shape-rendering: geometricPrecision; }
+h1 .qh-word { color: var(--crisp); text-shadow: 0 0 1px var(--edge), 0 0 18px var(--edge); -webkit-font-smoothing: antialiased; text-rendering: geometricPrecision; }
+h1 .welcome { color: var(--ink); font-size: 17px; }
+h1 .qh-dot { width: 13px; height: 13px; background: #8EA4FF; box-shadow: 0 0 2px 1px #B4C2FF, 0 0 10px 3px #7B93FF, 0 0 26px 6px rgba(123, 147, 255, .6); }
+
+/* Dark / light switch, top right (AJ, 19 Dec). Dark shows the sun, light shows the moon. */
+.theme-btn { display: inline-grid; place-items: center; width: 40px; height: 40px; flex: none; border-radius: 12px; cursor: pointer; color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 7%, transparent); border: 1px solid color-mix(in srgb, var(--ink) 16%, transparent); }
+.theme-btn:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+.theme-btn:focus-visible { outline: 2px solid #2B4DF0; outline-offset: 2px; }
+.theme-btn .i-moon { display: none; }
+:root[data-theme="light"] .theme-btn .i-sun { display: none; }
+:root[data-theme="light"] .theme-btn .i-moon { display: block; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .theme-btn .i-sun { display: none; } :root:not([data-theme="dark"]) .theme-btn .i-moon { display: block; } }
+.signin ~ .theme-btn, body > .theme-btn { position: fixed; top: 20px; right: 20px; z-index: 5; }
+
+/* Ledgers Lab brand (AJ, 20 Dec): website blue on buttons; Quadrahelm logo in Inter Tight 600, as on the approved board. */
+.primary { box-shadow: 0 8px 22px -10px rgba(43, 77, 240, .9); }
+h1 .qh-word { font-family: "Inter Tight", Inter, sans-serif; font-weight: 600; letter-spacing: -.04em; }

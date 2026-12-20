@@ -247,7 +247,7 @@ def run(gh, runner, store, project, task, key: str, providers: list, task_usd: f
     builders, judge = providers[:2], providers[2]
     peers = {p.vendor: p for p in runner.peers}
     lanes = {lane: Journal(gh, number, journal.context["digest"], journal.login, journal.secret,
-                           lane=lane) for lane in LANES}
+                           lane=lane, task=getattr(journal, "task", None)) for lane in LANES}
     cap = round(COMPETE_SHARE * task_usd, 2)
     out: dict = {"competition_budget_usd": cap}
     main_journal = runner.journal
