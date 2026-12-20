@@ -750,11 +750,12 @@ def preferred_vendor(issue: dict, stage: str) -> str | None:
     for label in issue.get("labels") or []:
         name = (label or {}).get("name", "") if isinstance(label, dict) else str(label)
         if name.startswith(prefix) and name[len(prefix):] in VENDOR_LABELS:
-            return name[len(prefix):]
+            # Labels say `xai`; OpenRouter's vendor prefix is `x-ai`.
+            return {"xai": "x-ai"}.get(name[len(prefix):], name[len(prefix):])
     return None
 
 
-VENDOR_LABELS = ("anthropic", "openai", "google", "xai")
+VENDOR_LABELS = ("anthropic", "openai", "google", "xai", "moonshotai", "deepseek", "qwen", "mistralai")
 
 
 def _team(load_providers, runner, task, rotate: int | None):
