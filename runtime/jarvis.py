@@ -495,7 +495,8 @@ class Jarvis:
             if replay.stage_stalled:
                 if not replay.can_reassign():
                     return "This stage already used its handoff. Inspect the failed checks before retrying. Hold kept."
-                excluded = replay.excluded(replay.stage) | {replay.stage_failed_vendor}
+                excluded = (replay.excluded(replay.stage) | replay.unresponsive()
+                            | {replay.stage_failed_vendor})
                 from .pilot_spend import VENDORS
                 configured = {m.split("/")[0] for m in self.configured.values()}
                 if not (configured.intersection(VENDORS) - excluded):

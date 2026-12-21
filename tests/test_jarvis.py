@@ -1055,6 +1055,26 @@ def test_spoken_activity_windows(tmp_path):
     assert r["reply"].count("1 failed attempt") == 1
 
 
+def test_silent_reviewer_cannot_replace_a_stalled_red_team(tmp_path):
+    from runtime.handover import Handover, task_digest
+    from tests.test_recovery import _passed_stage, _failed_stage
+    j, reader, writer = held_task(tmp_path)
+    head = "1" * 40
+    events = _passed_stage("ready", "openai", None)
+    events[1]["result"] = head
+    events += _failed_stage("review:1", "qwen", head)[:2]
+    events.append(dict(Handover(events).reassign_intent("anthropic"), peer="peer-anthropic"))
+    events += _passed_stage("review:1", "anthropic", head)
+    events += _failed_stage("redteam", "google", head)[:2]
+    reader.journal = [record(**event, n=n, digest=task_digest(REPO, reader.issue))
+                      for n, event in enumerate(events)]
+    j.poll()
+    j.configured = {v: f"{v}/model" for v in ("openai", "anthropic", "google", "qwen")}
+    denied = respond(j, "let #34 continue", can_write=True)
+    assert denied["proposal"] is None and "No independent replacement" in denied["reply"]
+    assert not writer.calls
+
+
 def test_check_stall_requires_an_independent_replacement(tmp_path):
     from runtime.handover import task_digest
     from tests.test_recovery import _passed_stage, _failed_stage

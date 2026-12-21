@@ -869,8 +869,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             failures = [r for r in records if r.get("action") == "failed"
                         and r.get("stage") == handoff.stage and r.get("head") == handoff.head
                         and r.get("vendor") == handoff.stage_failed_vendor]
-            runner.learn_failure(task, failures[-len(handoff.attempts[handoff.stage]):],
-                                 "checks-exhausted")
+            count = len(handoff.attempts[handoff.stage])
+            if count:
+                runner.learn_failure(task, failures[-count:], "checks-exhausted")
         if autonomous and runner.staging and compete.pending(handoff) and compete.requested(issue):
             # Two vendors build separately; only the scored winner enters the cycle.
             if not providers:

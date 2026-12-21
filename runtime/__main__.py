@@ -343,6 +343,8 @@ def cmd_dispatch(args) -> int:
             raise ValueError("issue #8 is excluded from paid dispatch")
         if not 1 <= args.max_steps <= 40 or not 1 <= args.ci_timeout <= 1200:
             raise ValueError("pilot step or CI wait limit out of range")
+        # This repository check scopes both workforce=autonomous calls below.
+        # Never apply LEDGERSLAB_WORKFORCE_MODELS to a client project.
         project = dispatch_project("ledgerslab")
         if project.repository.lower() != "aj78607860/ledgerslab":
             raise ValueError("the paid pilot is restricted to Ledger’s Lab")

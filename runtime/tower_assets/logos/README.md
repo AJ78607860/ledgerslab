@@ -1,12 +1,12 @@
 # Provider marks
 
-Used only to show which company's model an agent runs on. Supplied by AJ on 18 Dec 2026.
+Used only to show which company's model an agent runs on. The first three marks were supplied by AJ on 18 Dec 2026.
 
 - claude.svg: Claude logo (Anthropic).
 - openai.svg: OpenAI Blossom, black, cropped to the mark from OAI_OpenAI-Blossom_Black.svg (OpenAI brand files).
 - gemini.svg: the Gemini spark, taken from Google_Gemini_logo_2025.svg (Wikimedia Commons, extracted from Google's About Gemini page) with the wordmark removed.
 
-These are trademarks of their owners. Ledger's Lab's Apache 2.0 licence does not cover them.
+The Claude, OpenAI, Gemini, Grok, Kimi, DeepSeek, Qwen and Mistral marks are trademarks of their owners. Ledger's Lab's Apache 2.0 licence does not cover them.
 Grok, Kimi, DeepSeek, Qwen and Mistral marks are from [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons). The following licence applies to those five SVG files.
 
 MIT License
