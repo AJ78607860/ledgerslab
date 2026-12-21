@@ -195,12 +195,18 @@ class Provider:
                                duration=time.monotonic() - started, status="error", usage=usage)
             raise
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
-                                   duration=time.monotonic() - started, usage=usage)
+                                   duration=time.monotonic() - started, usage=usage,
+                                   actual_usd=self._actual_cost())
         return Completion(self.name, self.vendor, exact_model or self.model, text, tin, tout,
                           spent, truncated, usage)
 
     def _truncated(self, data) -> bool:
         return False
+
+    def _actual_cost(self) -> float | None:
+        """The cost the service reported for the last call, if it reports one;
+        otherwise the spend controls price the tokens themselves."""
+        return None
 
     def _request(self, system, messages, max_tokens) -> dict:
         raise NotImplementedError
@@ -274,6 +280,85 @@ class OpenRouterProvider(OpenAIProvider):
         return self._post("/api/v1/chat/completions",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"}, payload)
+
+
+class AJLayerProvider(Provider):
+    """AJ's own LLM Layer (github.com/AJ78607860/AJ-LLM-Layer), ``POST /v1/complete``.
+
+    The Layer holds the provider keys and picks the model for each call from
+    evidence of correct answers and price; this side sends only its own app key
+    for the Layer. ``model`` here is the tier asked for (``fast``, ``standard``
+    or ``smart``). The Layer may escalate to a stronger tier, so the spend
+    controls reserve at the Layer's most expensive model (see
+    ``budget.DEFAULT_PRICES``) and then record the cost the Layer reports.
+    """
+    name, key_env = "ajllm", "AJ_LLM_LAYER_KEY"
+    TIERS = ("fast", "standard", "smart")
+
+    def __init__(self, base_url: str, budget: Budget, tier: str = "standard",
+                 data_class: str = "personal", purpose: str = "quadrahelm", **kw):
+        parts = urlsplit((base_url or "").strip())
+        if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
+            raise ValueError("AJ_LLM_LAYER_URL must be an https:// address")
+        if tier not in self.TIERS:
+            raise ValueError(f"tier must be one of {', '.join(self.TIERS)}")
+        if data_class not in ("personal", "non_personal"):
+            raise ValueError("data_class must be personal or non_personal")
+        self.host = parts.hostname if parts.port is None else f"{parts.hostname}:{parts.port}"
+        self.base_path = parts.path.rstrip("/")
+        if self.base_path.endswith("/v1"):
+            self.base_path = self.base_path[:-3]
+        self.data_class, self.purpose = data_class, purpose
+        self.reported_cost: float | None = None
+        self.served_vendor: str | None = None
+        super().__init__(tier, budget, **kw)
+
+    @property
+    def vendor(self) -> str:
+        # Unknown until the Layer answers; then the provider it actually used.
+        return self.served_vendor or "ajllm"
+
+    def _post(self, path, headers, payload):
+        url = f"https://{self.host}{self.base_path}{path}"
+        if urlsplit(url).netloc != self.host:
+            raise ProviderError("refusing to send credentials to an unexpected host")
+        status, body = self.transport("POST", url, headers, json.dumps(payload).encode(),
+                                      self.timeout)
+        if status >= 400:
+            kind = "error"
+            try:
+                err = json.loads(body)
+                kind = err.get("error") if isinstance(err.get("error"), str) else (
+                    (err.get("error") or {}).get("code") or kind)
+            except (ValueError, AttributeError):
+                pass
+            raise ProviderError(f"ajllm HTTP {status} ({str(kind)[:60]})")
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise ProviderError("ajllm returned non-JSON") from None
+
+    def _request(self, system, messages, max_tokens):
+        self.reported_cost, self.served_vendor = None, None
+        return self._post("/v1/complete",
+                          {"Authorization": f"Bearer {self._key}",
+                           "Content-Type": "application/json"},
+                          {"system": system, "messages": messages, "tier": self.model,
+                           "data_class": self.data_class, "purpose": self.purpose,
+                           "max_tokens": max_tokens,
+                           "timeout_seconds": max(1.0, min(self.timeout - 2.0, 600.0))})
+
+    def _parse(self, data):
+        usage = data.get("usage") or {}
+        cost = data.get("cost_usd")
+        self.reported_cost = float(cost) if isinstance(cost, (int, float)) and cost >= 0 else None
+        vendor = data.get("provider")
+        if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
+            self.served_vendor = vendor
+        return (data.get("text") or ""), usage.get("input_tokens"), usage.get("output_tokens")
+
+    def _actual_cost(self):
+        return self.reported_cost
 
 
 class AnthropicProvider(Provider):

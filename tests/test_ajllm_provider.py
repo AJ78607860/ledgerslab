@@ -1,0 +1,133 @@
+"""Quadrahelm on AJ's own LLM Layer: the Layer picks the model, Ledger's Lab's spend controls still apply."""
+import json
+
+import pytest
+
+from runtime.budget import Budget, BudgetPolicy, BudgetRefused
+from runtime.jarvis_commands import Assistant
+from runtime.providers import AJLayerProvider, ProviderError
+from runtime.store import Store
+
+KEY = "ajllm-app-key-0123456789abcdef0123456789"
+URL = "https://aj-llm-layer-prod.onrender.com"
+LAYER_OK = {"text": "Hello AJ.", "provider": "anthropic", "model": "claude-haiku-5-5",
+            "usage": {"input_tokens": 120, "output_tokens": 8}, "cost_usd": 0.000016,
+            "call_id": "c1", "selection": "untested", "fallback_used": False}
+
+
+class FakeTransport:
+    def __init__(self, status=200, body=None):
+        self.calls, self.status, self.body = [], status, body if body is not None else LAYER_OK
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append((method, url, headers, json.loads(body) if body else None, timeout))
+        return self.status, json.dumps(self.body).encode()
+
+
+def budget(policy=None):
+    return Budget(Store(), policy or BudgetPolicy(total_usd=1.0, per_task_usd=0.2,
+                                                  max_output_tokens=1024),
+                  enabled=True, env={})
+
+
+def layer(transport, url=URL, **kw):
+    return AJLayerProvider(url, kw.pop("budget", None) or budget(), api_key=KEY,
+                           transport=transport, timeout=45.0, **kw)
+
+
+def test_calls_the_layer_with_only_its_app_key():
+    t = FakeTransport()
+    done = layer(t).complete("You are Quadrahelm.", "hi", max_tokens=200)
+    method, url, headers, body, timeout = t.calls[0]
+    assert (method, url) == ("POST", URL + "/v1/complete")
+    assert headers["Authorization"] == f"Bearer {KEY}"
+    assert body["tier"] == "standard" and body["data_class"] == "personal"
+    assert body["system"] == "You are Quadrahelm." and body["messages"] == [{"role": "user", "content": "hi"}]
+    assert body["max_tokens"] == 200 and body["purpose"] == "quadrahelm"
+    assert done.text == "Hello AJ." and done.model == "claude-haiku-5-5" and done.vendor == "anthropic"
+
+
+def test_records_the_cost_the_layer_reports():
+    b = budget()
+    done = layer(FakeTransport(), budget=b).complete("s", "hi")
+    assert done.cost_usd == pytest.approx(0.000016)
+    assert b.spent() == pytest.approx(0.000016)
+
+
+def test_unknown_cost_is_priced_from_tokens_at_the_ceiling_not_zero():
+    body = dict(LAYER_OK, cost_usd=None)
+    done = layer(FakeTransport(body=body)).complete("s", "hi")
+    assert done.cost_usd == pytest.approx((120 * 4.0 + 8 * 20.0) / 1e6)
+
+
+def test_spend_controls_still_apply():
+    b = Budget(Store(), BudgetPolicy(total_usd=1.0), enabled=False, env={})
+    t = FakeTransport()
+    with pytest.raises(BudgetRefused):
+        layer(t, budget=b).complete("s", "hi")
+    assert t.calls == []
+
+
+def test_layer_errors_do_not_leak_the_key():
+    t = FakeTransport(status=429, body={"error": "quota", "attempts": []})
+    with pytest.raises(ProviderError) as e:
+        layer(t).complete("s", "hi")
+    assert "429" in str(e.value) and "quota" in str(e.value) and KEY not in str(e.value)
+
+
+@pytest.mark.parametrize("url", ["http://aj-llm-layer-prod.onrender.com", "ftp://x.example",
+                                 "https://", "https://evil.example?x=https://ok", "not a url"])
+def test_only_https_layer_addresses(url):
+    with pytest.raises(ValueError):
+        layer(FakeTransport(), url=url)
+
+
+def test_a_v1_suffix_and_a_path_prefix_are_accepted():
+    t = FakeTransport()
+    layer(t, url=URL + "/v1/").complete("s", "hi")
+    layer(t, url="https://gateway.example/llm").complete("s", "hi")
+    assert [c[1] for c in t.calls] == [URL + "/v1/complete", "https://gateway.example/llm/v1/complete"]
+
+
+def test_tier_and_data_class_are_checked():
+    with pytest.raises(ValueError):
+        layer(FakeTransport(), tier="huge")
+    with pytest.raises(ValueError):
+        layer(FakeTransport(), data_class="public")
+
+
+def test_quadrahelm_prefers_the_layer_when_configured():
+    env = {"AJ_LLM_LAYER_URL": URL, "AJ_LLM_LAYER_KEY": KEY,
+           "JARVIS_OPENROUTER_KEY": "or-key-0123456789", "JARVIS_MODEL": "google/x"}
+    a = Assistant.from_env(FakeTransport(), budget(), env=env)
+    assert isinstance(a.provider, AJLayerProvider) and a.provider.model == "standard"
+    a = Assistant.from_env(FakeTransport(), budget(), env=dict(env, JARVIS_LLM_LAYER_TIER="fast"))
+    assert a.provider.model == "fast"
+
+
+def test_without_the_layer_the_openrouter_setting_is_unchanged():
+    env = {"JARVIS_OPENROUTER_KEY": "or-key-0123456789", "JARVIS_MODEL": "google/x"}
+    a = Assistant.from_env(FakeTransport(), budget(), env=env)
+    assert type(a.provider).__name__ == "OpenRouterProvider"
+    assert Assistant.from_env(FakeTransport(), budget(), env={}) is None
+    assert Assistant.from_env(FakeTransport(), None, env={"AJ_LLM_LAYER_URL": URL,
+                                                          "AJ_LLM_LAYER_KEY": KEY}) is None
+
+
+def test_a_bad_layer_address_switches_the_brain_off_rather_than_falling_back():
+    env = {"AJ_LLM_LAYER_URL": "http://insecure.example", "AJ_LLM_LAYER_KEY": KEY,
+           "JARVIS_OPENROUTER_KEY": "or-key-0123456789", "JARVIS_MODEL": "google/x"}
+    assert Assistant.from_env(FakeTransport(), budget(), env=env) is None
+
+
+def test_the_brain_runs_on_the_layer(tmp_path):
+    from runtime.jarvis_brain import Brain
+    from runtime.jarvis_commands import respond
+    from tests.test_jarvis import make_jarvis
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    t = FakeTransport(body=dict(LAYER_OK, text='{"answer": "All quiet."}'))
+    j.assistant = Assistant(layer(t))
+    j.brain = Brain()
+    assert respond(j, "what's up?")["reply"] == "All quiet."
+    assert t.calls[0][1] == URL + "/v1/complete"

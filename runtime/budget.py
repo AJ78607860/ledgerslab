@@ -29,6 +29,12 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-sonnet-5-5"): (2.00, 10.00),
     ("anthropic", "claude-haiku-5-5"): (0.10, 0.50),
     ("openrouter", "google/gemini-3.6-flash"): (1.35, 6.75),
+    # AJ's LLM Layer picks the model and may escalate to a stronger tier, so a
+    # reservation assumes its dearest catalogue model (Claude Opus 5.5, checked
+    # 2026-11-25). The cost the Layer reports is what gets recorded.
+    ("ajllm", "fast"): (4.00, 20.00),
+    ("ajllm", "standard"): (4.00, 20.00),
+    ("ajllm", "smart"): (4.00, 20.00),
 }
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
@@ -225,11 +231,14 @@ class Budget:
     def settle(self, res: Reservation, input_tokens: int | None,
                output_tokens: int | None, *, response_model: str | None = None,
                duration: float | None = None, status: str = "success",
-               usage: dict | None = None) -> float | None:
-        """Record usage and estimated cost. Missing usage is charged at the
+               usage: dict | None = None, actual_usd: float | None = None) -> float | None:
+        """Record usage and estimated cost. A cost the service itself reported
+        (``actual_usd``) wins; otherwise missing usage is charged at the
         reservation estimate (or left unpriced)."""
         prices = self.price(res.provider, res.model)
-        if input_tokens is None or output_tokens is None:
+        if actual_usd is not None and status == "success":
+            actual = float(actual_usd)
+        elif input_tokens is None or output_tokens is None:
             actual = res.reserved_usd
         elif prices is None:
             actual = None
