@@ -1102,8 +1102,13 @@ def cmd_qa(args) -> int:
         _emit({"stopped": True})
         return 0
     try:
+        from .autonomous import SettingsError, apply, settings
         project = dispatch_project("ledgerslab")
         verify_workflow_context(os.environ, project.repository, autonomous=True)
+        try:
+            apply(settings())   # the single LEDGERSLAB control, as the agent pipeline reads it
+        except SettingsError as exc:
+            raise ValueError(str(exc)) from None
         policy = BudgetPolicy.from_env()
         if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
             raise ValueError("QA requires a positive weekly_usd budget")
@@ -1137,6 +1142,11 @@ def cmd_qa(args) -> int:
             if not ws.test_image:
                 ws.remove()
                 raise ValueError("the fixer runs tests only in the isolated test container")
+            from .workspace import GOVERNANCE_FILES
+            # On a pull request a person merges, the fixer may change runtime code (the
+            # person's review and merge gate it), never the governance files or dotfiles.
+            ws.governance = lambda path: (path.strip("/") in GOVERNANCE_FILES
+                                          or path.startswith(".") or "/." in path)
             return ws
 
         def make_agent(provider, ws):
@@ -1149,7 +1159,9 @@ def cmd_qa(args) -> int:
         ctx = qa.Context(gh, login, secret, providers, trusted, make_ws=make_ws,
                          make_agent=make_agent, memory=Memory(gh, login, secret, trusted=trusted),
                          stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
-                         per_pr_usd=args.per_pr_usd)
+                         gate=budget.control, per_pr_usd=args.per_pr_usd,
+                         ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")
+                                  if v.strip()])
         report = qa.run(ctx, only=args.pr or None)
     except (ValueError, AppAuthError, ProviderError, OSError) as exc:
         _emit({"error": str(exc)[:200]})

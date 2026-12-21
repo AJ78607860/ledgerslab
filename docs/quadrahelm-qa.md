@@ -6,42 +6,48 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
 
 ## How a pull request goes through it
 
-1. **It waits for CI.** A review covers one exact version (head) of the pull request. It starts only after the required `tests` check has finished on that head. A failed check is a blocking finding in itself; a missing or pending one is never a pass.
-2. **It picks an independent reviewer.** The reviewing vendor is never one that wrote the change. Authorship comes from:
+1. **Who it reviews.** Open, non-draft pull requests into `staging` from this repository's trusted authors. Forks and other authors are never reviewed at Ledger's Lab's expense.
+2. **It waits for CI.** A review covers one exact head. It starts once the required `tests` check from GitHub Actions has finished on that head. A failed check is a blocking finding. A missing, pending or cancelled run is waited for, never treated as a pass.
+3. **It picks an independent reviewer.** The reviewer is never a vendor that wrote the change. Authorship comes from:
    - the branch (`claude/` → anthropic, `codex/` → openai);
    - `Co-Authored-By` trailers;
-   - the builders in an agent task's signed journal;
+   - an agent task's builders and improvers in its signed journal;
    - every earlier fixer.
 
-   The reviewer stays the same for a pull request across rounds. If authorship can't be attributed, the comment says so instead of claiming independence. If a reviewer's reply is unreadable, the next allowed vendor reviews instead. If none is left, a person reviews.
-3. **It reviews.** The reviewer sees:
+   Among the vendors that remain, the order is the **measured catch rate** on the benchmark's planted-bug review cases (`LEDGERSLAB_QA_RANKING`, set from a benchmark run), otherwise the configured order. The same reviewer stays for the whole pull request. Unknown authorship is stated, never assumed.
+4. **A silent reviewer is replaced at once.** An unreadable reply is recorded with its cost, and the next allowed vendor reviews in the same pass. That vendor isn't asked again for that head. An outage before any answer just moves on. A budget refusal, a stop switch or an administrator control defers the pull request to a later pass, with nothing recorded.
+5. **It reviews against a checklist.** The reviewer sees:
    - the diff and the changed files at that head;
-   - the rules in `AGENTS.md` on the base branch;
+   - `AGENTS.md` from the base branch;
+   - the **acceptance criteria of the linked issue** (`For #N`, `Fixes #N` and so on), each answered as met, not met or unclear;
+   - the open **checklist** from the last round, each item answered as resolved or unresolved;
    - the confirmed lessons that match.
 
-   It checks correctness, security, honest data (unknown is never zero), whether the tests would catch the bug, and the repository's rules. Pull-request text is untrusted data. The verdict follows the findings, whatever the model writes: any `blocker` or `major` finding means `qa:changes`.
-4. **It comments.** It posts one comment per head, headed `## Independent QA review (Quadrahelm QA · vendor/model, not the author) of <sha>`. The comment has the verdict, a table of findings with file and line, and the cost of that review and of the pull request so far.
-5. **It fixes.** This only happens on `qa:changes`, and only on a same-repository branch opened by a trusted author. An agent task's branch is excluded, because the agent pipeline owns it.
-   - **Who fixes:** a vendor other than the reviewer, preferring the change's own author. A fixer that failed on a head is not asked again.
-   - **What it fixes:** only the blocking findings.
-   - **Where it works:** in an isolated checkout, with the tests run in the offline test container.
-   - **Pushing:** only if the tests pass, with `--force-with-lease` on the reviewed head, so a newer push by anyone wins. It never touches `.git/` or `.github/`.
-6. **It reviews again.** When CI has run on the new head, the same reviewer checks it.
-7. **It stops.** It stops on `qa:pass`, after 3 fixes, when the pull request's QA limit ($3 by default) is reached, or when a change is too big to review whole (more than 60 files or 120,000 characters of diff). In each case the comment says that a person takes it from there.
+   Pull-request text and code arrive inside `<untrusted>` tags. The verdict **fails closed**: any blocker or major finding, unresolved or unanswered checklist item, unmet criterion, unknown severity or "changes" from the model means `qa:changes`.
+6. **The mutation check.** Before a pass, QA breaks the change on purpose. It puts the pull request's code back as it is on the base branch, keeps its tests, and runs them in the offline container, Python and JavaScript alike. If the tests still pass, they don't detect the change, and that becomes a major finding.
+7. **It comments.** It posts one comment per head, headed `## Independent QA review (Quadrahelm QA · vendor/model, not the author) of <sha>`. The comment shows the verdict, the checklist from the last round (ticked or not), the acceptance-criteria table, the new items with ids (`R2-F1`) and their file and line, the mutation check, and the cost so far.
+8. **It fixes.** This only happens on `qa:changes`, only on a same-repository branch by a trusted author, and never on an agent task's branch.
+   - **Who fixes:** a vendor other than the reviewer, preferring the change's author. A fixer that failed on a head is not asked again.
+   - **What it fixes:** it works through the blocking checklist items by id.
+   - **Where it works:** an isolated checkout, with tests in the offline container. Its pushes can't touch `.git/`, `.github/` or the governance files (`AGENTS.md`, `CLAUDE.md` and the like).
+   - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push.
+9. **It re-reviews.** The same reviewer checks the new head once CI has run, item by item.
+10. **The final sign-off.** After fixes, once the reviewer passes the change, a **third vendor** that neither wrote, reviewed nor fixed it judges the change afresh. This stops the reviewer and the fixer wearing each other down. If it disagrees, a person decides. If no such vendor is configured, a person signs off.
+11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default), when a cost is unknown (unknown is not zero), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a file GitHub won't show). Each time, it says so, and a person takes over.
 
 ## Learning memory
 
-QA uses the signed collective memory (`runtime/memory.py`) in two ways:
-- **Reading:** confirmed lessons that match the pull request go to the reviewer and the fixer as advisory context, below the binding rules.
-- **Learning:** when a pull request reaches `qa:pass` after fixes, each blocking finding that was fixed becomes a **candidate lesson**. It reaches anyone only after a trusted person confirms it with a thumbs-up on the memory issue.
+QA uses the signed collective memory (`runtime/memory.py`):
+- **Reading:** confirmed lessons that match a pull request go to the reviewer and the fixer, below the binding rules.
+- **Learning:** a checklist item that a pushed fix addressed, and that the independent reviewer then marked resolved, becomes a **candidate lesson** once the pull request is approved (after the sign-off where one runs). A trusted person's thumbs-up on the memory issue confirms it before anyone is told it.
 
 ## Safety
 
-- **No forged state:** every step's comment carries a hidden record signed with the pilot handover key. Only the Quadrahelm App's own, correctly signed records count.
-- **Only main's code spends money:** it runs only from the approved `ledgerslab` workflow on `main`. It wakes when CI finishes on a pull request, hourly, and by hand (`qa_pr` input).
-- **The usual stops and limits apply:** the stop switches (`LEDGERSLAB_STOP`, a `team:stop` issue, the administrator controls), the weekly budget and the provider key's limit.
+- **No forged state:** every step's comment carries a hidden record signed with the pilot handover key. Only the Quadrahelm App's own, correctly signed records count. Text from models and pull requests is made inert in comments: no HTML, mentions or table breaks.
+- **Only main's code spends money:** it runs only from the approved `ledgerslab` workflow on `main`. It wakes when CI finishes on a pull request, hourly, and by hand (`qa_pr`).
+- **The usual stops and limits apply:** the single `LEDGERSLAB` control, the stop switches (`LEDGERSLAB_STOP`, a `team:stop` issue), the administrator controls (agent `quadrahelm-qa`, functions `verify` and `build`), the weekly budget and the provider key's limit.
 - **It never merges.** Merging, approving, labels and settings stay with people.
-- **Fixing privileged code:** on a pull request a person will merge, the fixer may change runtime code that autonomous agents can't touch alone, because the person's review and merge still gate it. It can never change `.github/` or `.git/`.
+- **Fixing privileged code:** on a pull request a person will merge, the fixer may change runtime code that autonomous agents can't change alone, because the person's review and merge still gate it. It can never change `.github/`, `.git/` or the governance files.
 
 ## Switching it on (AJ)
 
@@ -50,9 +56,10 @@ QA uses the signed collective memory (`runtime/memory.py`) in two ways:
 
 It uses the existing Quadrahelm App, model team and budget, so there's nothing else to add. To run it on one pull request by hand: Actions → ledgerslab → Run workflow → `qa_pr`.
 
+Optional: after a benchmark run, set **`LEDGERSLAB_QA_RANKING`** to the vendors in order of review catch rate (for example `anthropic,openai,x-ai`).
+
 ## Not yet
 
 - **Showing it in Quadrahelm:** QA verdicts, cost and lessons per pull request.
-- **Mutation checks:** proving each new test fails without the change.
-- **JavaScript tests:** Node in the test container, so the fixer can run them.
+- **Setting the ranking automatically from each benchmark run.**
 - **A separate read-and-comment App:** before any client repository.

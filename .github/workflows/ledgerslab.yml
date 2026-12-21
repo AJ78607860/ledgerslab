@@ -232,17 +232,24 @@ jobs:
           python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
           cp .github/pilot-requirements.txt "$context/requirements.txt"
           python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          # JavaScript tests run for real: the runner's own Node binary goes into the
+          # offline image (no network during the build).
+          cp "$(command -v node)" "$context/node"
           docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
           FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
           COPY requirements.txt /tmp/requirements.txt
           COPY wheels /tmp/wheels/
           RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
+          COPY node /usr/local/bin/node
+          RUN node --version
           EOF
           printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
       - name: Review, fix and re-review pull requests
         env:
           QA_PR: ${{ github.event.inputs.qa_pr }}
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
+          LEDGERSLAB_QA_RANKING: ${{ vars.LEDGERSLAB_QA_RANKING }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
           LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
