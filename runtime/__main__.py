@@ -1145,7 +1145,8 @@ def cmd_qa(args) -> int:
             from .workspace import GOVERNANCE_FILES
             # On a pull request a person merges, the fixer may change runtime code (the
             # person's review and merge gate it), never the governance files or dotfiles.
-            ws.governance = lambda path: (path.strip("/") in GOVERNANCE_FILES
+            instructions = GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
+            ws.governance = lambda path: (path.strip("/") in instructions
                                           or path.startswith(".") or "/." in path)
             return ws
 

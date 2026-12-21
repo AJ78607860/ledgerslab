@@ -15,25 +15,31 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
    - every earlier fixer.
 
    Among the vendors that remain, the order is the **measured catch rate** on the benchmark's planted-bug review cases (`LEDGERSLAB_QA_RANKING`, set from a benchmark run), otherwise the configured order. The same reviewer stays for the whole pull request. Unknown authorship is stated, never assumed.
-4. **A silent reviewer is replaced at once.** An unreadable reply is recorded with its cost, and the next allowed vendor reviews in the same pass. That vendor isn't asked again for that head. An outage before any answer just moves on. A budget refusal, a stop switch or an administrator control defers the pull request to a later pass, with nothing recorded.
+4. **A silent reviewer is replaced at once.** An unreadable reply is recorded with its cost, and the next allowed vendor reviews in the same pass. That vendor isn't asked again for that head. An outage before any answer moves to the next vendor. If every vendor is unreachable, or there's a budget refusal, a stop switch or an administrator control, the pull request is deferred to a later pass with nothing recorded, never parked for good.
 5. **It reviews against a checklist.** The reviewer sees:
    - the diff and the changed files at that head;
    - `AGENTS.md` from the base branch;
-   - the **acceptance criteria of the linked issue** (`For #N`, `Fixes #N` and so on), each answered as met, not met or unclear;
+   - the **acceptance criteria of the linked issue** (`For #N`, `Fixes #N` and so on), each answered as met, not met or unclear. Only issues written by a trusted author are used, because anyone may open an issue. A reply that leaves a criterion unanswered is not accepted, and the next vendor reviews;
    - the open **checklist** from the last round, each item answered as resolved or unresolved;
    - the confirmed lessons that match.
 
-   Pull-request text and code arrive inside `<untrusted>` tags. The verdict **fails closed**: any blocker or major finding, unresolved or unanswered checklist item, unmet criterion, unknown severity or "changes" from the model means `qa:changes`.
-6. **The mutation check.** Before a pass, QA breaks the change on purpose. It puts the pull request's code back as it is on the base branch, keeps its tests, and runs them in the offline container, Python and JavaScript alike. If the tests still pass, they don't detect the change, and that becomes a major finding.
+   Pull-request text and code arrive inside `<untrusted>` tags. The verdict **fails closed**: any blocker or major finding, unresolved or unanswered checklist item, unmet criterion, unknown severity or "changes" from the model means `qa:changes`. A reply with two answers that disagree, or a malformed one, counts as unreadable.
+6. **The mutation check.** Before a pass, QA breaks the change on purpose, in the offline container, Python and JavaScript alike.
+   - **Baseline:** the pull request's tests must first pass at its head.
+   - **Break:** QA puts the code back as it is on the base branch, keeps the tests, and runs them again. They must now fail with a real test failure (exit code 1).
+   - **Results:** if the tests still pass, they don't detect the change, and that becomes a major finding for the fixer. If the check can't run at all (no baseline, a collection error, a timeout or a container failure), it is **not a pass**: a person checks the tests.
 7. **It comments.** It posts one comment per head, headed `## Independent QA review (Quadrahelm QA · vendor/model, not the author) of <sha>`. The comment shows the verdict, the checklist from the last round (ticked or not), the acceptance-criteria table, the new items with ids (`R2-F1`) and their file and line, the mutation check, and the cost so far.
 8. **It fixes.** This only happens on `qa:changes`, only on a same-repository branch by a trusted author, and never on an agent task's branch.
    - **Who fixes:** a vendor other than the reviewer, preferring the change's author. A fixer that failed on a head is not asked again.
    - **What it fixes:** it works through the blocking checklist items by id.
    - **Where it works:** an isolated checkout, with tests in the offline container. Its pushes can't touch `.git/`, `.github/` or the governance files (`AGENTS.md`, `CLAUDE.md` and the like).
-   - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push.
+   - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push. If someone pushed meanwhile, their push wins and QA reviews the new head.
+   - **When it can't start:** if the fixer's checkout can't be prepared, nothing was spent, so it's deferred.
+   - **Unknown cost:** a fix that stops with an unknown cost counts as $1.00 against the pull request's limit, so unknown is never zero, and another vendor may try.
 9. **It re-reviews.** The same reviewer checks the new head once CI has run, item by item.
 10. **The final sign-off.** After fixes, once the reviewer passes the change, a **third vendor** that neither wrote, reviewed nor fixed it judges the change afresh. This stops the reviewer and the fixer wearing each other down. If it disagrees, a person decides. If no such vendor is configured, a person signs off.
-11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default), when a cost is unknown (unknown is not zero), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a file GitHub won't show). Each time, it says so, and a person takes over.
+11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default, with unknown costs counted as $1.00 each), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a text file GitHub won't show). Each time, it says so, and a person takes over. If the third vendor disagrees at sign-off, its findings go into the checklist for any later push.
+12. **Comment size.** Comments always fit GitHub's limit, and always keep their signed record.
 
 ## Learning memory
 
@@ -45,9 +51,15 @@ QA uses the signed collective memory (`runtime/memory.py`):
 
 - **No forged state:** every step's comment carries a hidden record signed with the pilot handover key. Only the Quadrahelm App's own, correctly signed records count. Text from models and pull requests is made inert in comments: no HTML, mentions or table breaks.
 - **Only main's code spends money:** it runs only from the approved `ledgerslab` workflow on `main`. It wakes when CI finishes on a pull request, hourly, and by hand (`qa_pr`).
-- **The usual stops and limits apply:** the single `LEDGERSLAB` control, the stop switches (`LEDGERSLAB_STOP`, a `team:stop` issue), the administrator controls (agent `quadrahelm-qa`, functions `verify` and `build`), the weekly budget and the provider key's limit.
+- **The usual stops and limits apply:**
+  - the stop switches (`LEDGERSLAB_STOP`, a `team:stop` issue);
+  - the administrator controls, with spend attributed to agent `quadrahelm-qa` and functions `verify` and `build`, so agent and function budgets apply;
+  - the weekly budget from the single `LEDGERSLAB` control;
+  - the provider key's limit.
+
+  Its own switch is `LEDGERSLAB_QA`: `"on"` in `LEDGERSLAB` governs the agents' task work, not QA.
 - **It never merges.** Merging, approving, labels and settings stay with people.
-- **Fixing privileged code:** on a pull request a person will merge, the fixer may change runtime code that autonomous agents can't change alone, because the person's review and merge still gate it. It can never change `.github/`, `.git/` or the governance files.
+- **Fixing privileged code:** on a pull request a person will merge, the fixer may change runtime code that autonomous agents can't change alone, because the person's review and merge still gate it. It can never change `.github/`, `.git/`, the governance and instruction files (`AGENTS.md`, `CLAUDE.md`, `docs/collaborators.md`, `README.md` and the like) or dotfiles.
 
 ## Switching it on (AJ)
 
