@@ -18,7 +18,7 @@ import pytest
 
 from runtime.budget import Budget
 from runtime.github_app import AppAuthError
-from runtime.handover import Handover, Journal, task_digest
+from runtime.handover import MAX_REASSIGNS, Handover, Journal, task_digest
 from runtime.live_pilot import STAGING, PilotRunner, advance_pilot
 from runtime.store import Store
 from tests.test_autonomous import Scripted
@@ -143,7 +143,7 @@ class Silent(Scripted):
         return 200, json.dumps(data).encode()
 
 
-def _incident(remote, monkeypatch, budget_line=None):  # noqa: F811
+def _incident(remote, monkeypatch, budget_line=None, *, silent=("google",)):  # noqa: F811
     api, gh = _staging(remote)
     if budget_line is not None:
         api.issues[7]["body"] += f"\n\nBudget: ${budget_line}"
@@ -158,7 +158,7 @@ def _incident(remote, monkeypatch, budget_line=None):  # noqa: F811
     scripts = {"anthropic": build, "google": [], "openai": [tests, passed] * 2}
     seen = []
     for provider in providers:
-        kind = Silent if provider.vendor == "google" else Scripted
+        kind = Silent if provider.vendor in silent else Scripted
         provider.transport = kind(provider.vendor, provider.vendor != "anthropic",
                                   scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
@@ -275,3 +275,56 @@ def test_unknown_cost_stays_unknown():
     with pytest.raises(AppAuthError) as err:
         h.next_intent("b", "peer-b")
     assert "$" not in str(err.value)                      # no amount is invented
+
+
+def test_three_vendors_refuse_second_handoff_before_another_call(remote, monkeypatch):
+    _, _, seen, advance, journal = _incident(remote, monkeypatch, silent=("google", "openai"))
+    assert advance()["stage_failed"] == "review:1"
+    assert advance()["stage_failed"] == "review:1"
+    records = journal()
+    assert [(r["from"], r["vendor"]) for r in records if r["action"] == "reassign"] == [
+        ("google", "openai")]
+    stalled = Handover(records)
+    assert stalled.can_reassign()  # capacity remains, but no independent candidate
+    for vendor in ("anthropic", "google", "openai"):
+        with pytest.raises(AppAuthError, match="cannot hand"):
+            stalled.reassign_intent(vendor)
+    calls = len(seen)
+    with pytest.raises(AppAuthError, match="no other independent vendor"):
+        advance()
+    assert len(seen) == calls
+    assert journal() == records
+
+
+def test_silent_reviewer_is_ineligible_for_either_red_team_handoff():
+    assert MAX_REASSIGNS == 2
+    records = _built() + _attempt("review:1", "b", H1, 1, reason=EMPTY)
+    records.append(Handover(records).reassign_intent("c"))
+    records += _passed_stage("review:1", "c", H1)
+    for failed, replacement in (("d", "e"), ("e", "f")):
+        records += _attempt("redteam", failed, H1, 1, reason=EMPTY)
+        h = Handover(records)
+        assert "b" not in h.excluded("redteam")  # only silence disqualifies b
+        with pytest.raises(AppAuthError, match="cannot hand"):
+            h.reassign_intent("b")
+        records.append(h.reassign_intent(replacement))
+    h = Handover(records)
+    assert h.unresponsive() == {"b", "d", "e"}
+    assert h.next_intent("f", "peer-f")["stage"] == "redteam"
+
+
+def test_new_head_restores_both_silent_reviewers_and_handoff_allowance():
+    records = _built()
+    for failed, replacement in (("b", "c"), ("c", "d")):
+        records += _attempt("review:1", failed, H1, 1, reason=EMPTY)
+        records.append(Handover(records).reassign_intent(replacement))
+    assert Handover(records).unresponsive() == {"b", "c"}
+    records += _attempt("review:1", "d", H1, 1, outcome="rejected", findings="Fix X")
+    records += _attempt("ready", "a", H1, 1, outcome="passed", result=H2, tests_passed=True)
+    h = Handover(records)
+    assert h.head == H2 and h.unresponsive() == set()
+    assert h.reassigned["review:1"] == []
+    for vendor in ("b", "c"):
+        assert h.next_intent(vendor, f"peer-{vendor}")["head"] == H2
+    records += _attempt("review:1", "b", H2, 1, reason=EMPTY)
+    assert Handover(records).reassign_intent("c")["head"] == H2
