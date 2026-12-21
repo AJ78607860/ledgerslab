@@ -39,6 +39,10 @@ on:
         description: "Requeue count (set by the runtime; leave 0)"
         required: false
         default: "0"
+      qa_pr:
+        description: "Quadrahelm QA: only this pull request number (leave empty for all)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -195,6 +199,74 @@ jobs:
           LEDGERSLAB_TOWER_INGEST_URL: ${{ vars.LEDGERSLAB_TOWER_INGEST_URL }}
           LEDGERSLAB_TOWER_INGEST_SECRET: ${{ secrets.LEDGERSLAB_TOWER_INGEST_SECRET }}
         run: python -m runtime --state "$RUNNER_TEMP/ledger.db" ledger-push
+
+  # Quadrahelm QA (#220): an independent reviewer for every open pull request
+  # into staging, whoever wrote it. Blocking findings go to a fixer from a
+  # different vendor (never the reviewer), then the same independent reviewer
+  # checks the new head, until qa:pass or 3 rounds. Wakes when CI finishes on
+  # a pull request, hourly, and by hand. Off unless the repository variable
+  # LEDGERSLAB_QA is "on". It never merges anything.
+  qa:
+    if: >-
+      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    environment: ledgerslab-paid-dispatch
+    concurrency:
+      group: ledgerslab-qa
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Prepare reviewed test dependencies
+        id: test-image
+        run: |
+          context="$RUNNER_TEMP/test-image-context"
+          mkdir -p "$context/wheels"
+          python -m pip download --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt -d "$context/wheels"
+          cp .github/pilot-requirements.txt "$context/requirements.txt"
+          python -m pip install --require-hashes --no-index --find-links="$context/wheels" -r "$context/requirements.txt"
+          docker build --network=none --iidfile "$RUNNER_TEMP/test-image" -f - "$context" <<'EOF'
+          FROM python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
+          COPY requirements.txt /tmp/requirements.txt
+          COPY wheels /tmp/wheels/
+          RUN python -m pip install --require-hashes --no-index --find-links=/tmp/wheels -r /tmp/requirements.txt
+          EOF
+          printf 'id=%s\n' "$(cat "$RUNNER_TEMP/test-image")" >> "$GITHUB_OUTPUT"
+      - name: Review, fix and re-review pull requests
+        env:
+          QA_PR: ${{ github.event.inputs.qa_pr }}
+          LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
+          LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
+          LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
+          LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
+          LEDGERSLAB_PILOT_KEY_LABEL: ${{ vars.LEDGERSLAB_PILOT_KEY_LABEL }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_TEST_IMAGE: ${{ steps.test-image.outputs.id }}
+          LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
+          LEDGERSLAB_PILOT_INSTALLATION_ID: ${{ vars.LEDGERSLAB_PILOT_INSTALLATION_ID }}
+          LEDGERSLAB_PILOT_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_PILOT_APP_PRIVATE_KEY }}
+          LEDGERSLAB_PILOT_HANDOVER_KEY: ${{ secrets.LEDGERSLAB_PILOT_HANDOVER_KEY }}
+          LEDGERSLAB_PILOT_OPENROUTER_KEY: ${{ secrets.LEDGERSLAB_PILOT_OPENROUTER_KEY || secrets.OPENROUTER_API_KEY }}
+          LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          LEDGERSLAB_CONTROL_REQUIRED: ${{ vars.LEDGERSLAB_CONTROL_REQUIRED }}
+          LEDGERSLAB_CONTROL_KEY: ${{ secrets.LEDGERSLAB_CONTROL_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          LEDGERSLAB_PAID_CALLS: enabled
+        run: |
+          [[ -z "$QA_PR" || "$QA_PR" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "qa_pr must be a pull request number"; exit 2; }
+          rc=0
+          python -m runtime --state "$RUNNER_TEMP/qa.db" qa ${QA_PR:+--pr "$QA_PR"} > qa.json || rc=$?
+          { echo "## Quadrahelm QA"; echo; echo '```json'; cat qa.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
 
   # Retry without waiting for GitHub's best-effort schedule: when work did not
   # all succeed (a gate refused, a stage failed within its bound, a timeout),
