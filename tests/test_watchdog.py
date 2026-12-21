@@ -311,3 +311,129 @@ class RunTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FakeSMTP:
+    """Records what the watchdog does with the mail server."""
+    sent, logins, tls, instances = [], [], [], []
+
+    def __init__(self, host, port, timeout=None, context=None, starttls=True, refuse=None):
+        self.host, self.port, self.offer_tls, self.refuse = host, port, starttls, refuse
+        FakeSMTP.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def ehlo(self):
+        pass
+
+    def has_extn(self, name):
+        return self.offer_tls
+
+    def starttls(self, context=None):
+        FakeSMTP.tls.append(self.host)
+
+    def login(self, user, password):
+        if self.refuse:
+            raise self.refuse
+        FakeSMTP.logins.append((user, password))
+
+    def send_message(self, msg, from_addr=None, to_addrs=None):
+        FakeSMTP.sent.append((msg, from_addr, to_addrs))
+
+
+MAIL = {"LEDGERSLAB_ALERT_EMAIL": "hello@caliberai.work", "LEDGERSLAB_SMTP_HOST": "smtp.example.com",
+        "LEDGERSLAB_SMTP_USER": "hello@caliberai.work", "LEDGERSLAB_SMTP_PASSWORD": "app-pass-123"}
+FAILING = lambda: FakeTransport(routes([], [run("failure", NOW - 60, created=NOW - 60),
+                                            run("failure", NOW - 90, created=NOW - 90)],
+                                       closed=[{"closed_at": iso(NOW - 600)}]))
+
+
+class EmailTest(unittest.TestCase):
+    def setUp(self):
+        FakeSMTP.sent, FakeSMTP.logins, FakeSMTP.tls, FakeSMTP.instances = [], [], [], []
+        self.env = {k: v for k, v in ENV.items() if k != "LEDGERSLAB_ALERT_WEBHOOK"}
+        self.env.update(MAIL)
+
+    def test_alert_is_emailed_over_starttls(self):
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", self.env, FAILING(), now=NOW, out=out, smtp=FakeSMTP), 0)
+        self.assertEqual(FakeSMTP.tls, ["smtp.example.com"])
+        self.assertEqual(FakeSMTP.logins, [("hello@caliberai.work", "app-pass-123")])
+        msg, sender, to = FakeSMTP.sent[0]
+        self.assertEqual(to, ["hello@caliberai.work"])
+        self.assertIn("Critical", msg["Subject"])
+        self.assertIn("runs in a row have failed", msg.get_content())
+        self.assertNotIn("app-pass-123", out.getvalue())
+
+    def test_email_alone_is_enough_without_a_webhook(self):
+        t = FakeTransport(routes([issue(1)], [run()]))
+        self.assertEqual(wd.run("o/r", self.env, t, now=NOW, out=io.StringIO(), smtp=FakeSMTP), 0)
+        self.assertEqual(FakeSMTP.sent, [])  # quiet: nothing to send
+
+    def test_no_channel_at_all_fails_the_run(self):
+        env = {k: v for k, v in self.env.items() if k not in MAIL}
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", env, FAILING(), now=NOW, out=out, smtp=FakeSMTP), 1)
+        self.assertIn("no alert channel is set", out.getvalue())
+
+    def test_half_configured_email_is_reported_not_ignored(self):
+        env = dict(self.env)
+        del env["LEDGERSLAB_SMTP_PASSWORD"]
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", env, FAILING(), now=NOW, out=out, smtp=FakeSMTP), 1)
+        self.assertIn("missing LEDGERSLAB_SMTP_PASSWORD", out.getvalue())
+
+    def test_both_channels_get_the_alert(self):
+        t = FAILING()
+        env = dict(self.env, LEDGERSLAB_ALERT_WEBHOOK="https://hooks.example/x")
+        self.assertEqual(wd.run("o/r", env, t, now=NOW, out=io.StringIO(), smtp=FakeSMTP), 0)
+        self.assertEqual(len([c for c in t.calls if c[0] == "POST"]), 1)
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+    def test_one_channel_failing_fails_the_run_but_the_other_still_sends(self):
+        t = FAILING()
+        t.webhook_status = 500
+        env = dict(self.env, LEDGERSLAB_ALERT_WEBHOOK="https://hooks.example/x")
+        self.assertEqual(wd.run("o/r", env, t, now=NOW, out=io.StringIO(), smtp=FakeSMTP), 1)
+        self.assertEqual(len(FakeSMTP.sent), 1)
+
+    def test_refuses_a_server_without_starttls(self):
+        out = io.StringIO()
+        smtp = lambda *a, **k: FakeSMTP(*a, starttls=False, **k)
+        self.assertEqual(wd.run("o/r", self.env, FAILING(), now=NOW, out=out, smtp=smtp), 1)
+        self.assertEqual(FakeSMTP.logins, [])  # the password never went over plain text
+        self.assertIn("does not offer STARTTLS", out.getvalue())
+
+    def test_wrong_password_is_named_without_the_password(self):
+        import smtplib
+        out = io.StringIO()
+        smtp = lambda *a, **k: FakeSMTP(*a, refuse=smtplib.SMTPAuthenticationError(535, b"bad app-pass-123"), **k)
+        self.assertEqual(wd.run("o/r", self.env, FAILING(), now=NOW, out=out, smtp=smtp), 1)
+        self.assertIn("refused the sign-in", out.getvalue())
+        self.assertNotIn("app-pass-123", out.getvalue())
+
+    def test_port_465_uses_implicit_tls(self):
+        env = dict(self.env, LEDGERSLAB_SMTP_PORT="465")
+        self.assertEqual(wd.run("o/r", env, FAILING(), now=NOW, out=io.StringIO(), smtp=FakeSMTP), 0)
+        self.assertEqual(FakeSMTP.instances[0].port, 465)
+        self.assertEqual(FakeSMTP.tls, [])  # no STARTTLS on an already-encrypted connection
+
+    def test_unsafe_settings_are_refused(self):
+        for key, value in (("LEDGERSLAB_SMTP_PORT", "25"), ("LEDGERSLAB_ALERT_EMAIL", "a@b.co\nBcc: x@y.co"),
+                           ("LEDGERSLAB_SMTP_HOST", "smtp.example.com/evil"), ("LEDGERSLAB_ALERT_FROM", "not an address")):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                wd.EmailConfig.from_env(dict(MAIL, **{key: value}))
+
+    def test_issue_titles_cannot_add_headers(self):
+        cfg = wd.EmailConfig.from_env(MAIL)
+        msg = wd.email_message("o/r", [wd.Alert("needs-human:1", "decision",
+                                                "#1 title\r\nBcc: attacker@evil.example", None)], cfg)
+        self.assertNotIn("\n", msg["Subject"])
+        self.assertIsNone(msg["Bcc"])
+
+    def test_password_not_in_repr(self):
+        self.assertNotIn("app-pass-123", repr(wd.EmailConfig.from_env(MAIL)))
