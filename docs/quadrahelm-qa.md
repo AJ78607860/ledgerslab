@@ -26,7 +26,7 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
    Pull-request text and code arrive inside `<untrusted>` tags. The verdict **fails closed**: any blocker or major finding, unresolved or unanswered checklist item, unmet criterion, unknown severity or "changes" from the model means `qa:changes`. A reply with two answers that disagree, or a malformed one, counts as unreadable.
 6. **The mutation check.** Before a pass, QA breaks the change on purpose, in the offline container, Python and JavaScript alike.
    - **Baseline:** the pull request's tests must first pass at its head.
-   - **Break:** QA puts the code back as it is on the base branch, keeps the tests, and runs them again. They must now fail with a real test failure (exit code 1).
+   - **Break:** QA puts the code back as it is on the base branch, keeps the tests, and runs them again. They must now fail: a test failure, or for pytest an import error because the new code is gone. Pull requests that only change test helpers or `conftest.py` have nothing to break, so they skip this check.
    - **Results:** if the tests still pass, they don't detect the change, and that becomes a major finding for the fixer. If the check can't run at all (no baseline, a collection error, a timeout or a container failure), it is **not a pass**: a person checks the tests.
 7. **It comments.** It posts one comment per head, headed `## Independent QA review (Quadrahelm QA · vendor/model, not the author) of <sha>`. The comment shows the verdict, the checklist from the last round (ticked or not), the acceptance-criteria table, the new items with ids (`R2-F1`) and their file and line, the mutation check, and the cost so far.
 8. **It fixes.** This only happens on `qa:changes`, only on a same-repository branch by a trusted author, and never on an agent task's branch.
@@ -35,10 +35,10 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
    - **Where it works:** an isolated checkout, with tests in the offline container. Its pushes can't touch `.git/`, `.github/` or the governance files (`AGENTS.md`, `CLAUDE.md` and the like).
    - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push. If someone pushed meanwhile, their push wins and QA reviews the new head.
    - **When it can't start:** if the fixer's checkout can't be prepared, nothing was spent, so it's deferred.
-   - **Unknown cost:** a fix that stops with an unknown cost counts as $1.00 against the pull request's limit, so unknown is never zero, and another vendor may try.
+   - **Unknown cost:** a fix that stops with an unknown cost counts as $1.50 against the pull request's limit (an unknown review counts as $1.00), so unknown is never zero, and another vendor may try.
 9. **It re-reviews.** The same reviewer checks the new head once CI has run, item by item.
 10. **The final sign-off.** After fixes, once the reviewer passes the change, a **third vendor** that neither wrote, reviewed nor fixed it judges the change afresh. This stops the reviewer and the fixer wearing each other down. If it disagrees, a person decides. If no such vendor is configured, a person signs off.
-11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default, with unknown costs counted as $1.00 each), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a text file GitHub won't show). Each time, it says so, and a person takes over. If the third vendor disagrees at sign-off, its findings go into the checklist for any later push.
+11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default, with unknown costs counted as $1.00 per review and $1.50 per fix), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a source file GitHub won't show as text). Each time, it says so, and a person takes over. If the third vendor disagrees at sign-off, its findings go into the checklist for any later push.
 12. **Comment size.** Comments always fit GitHub's limit, and always keep their signed record.
 
 ## Learning memory

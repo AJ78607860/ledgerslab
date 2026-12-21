@@ -68,7 +68,9 @@ MAX_PATCH_CHARS = 120_000
 MAX_CONTEXT_CHARS = 60_000
 MAX_FINDINGS = 25
 REFIX_AFTER_S = 3600        # a pushed fix that vanished (force-push) may be redone after this
-UNKNOWN_USD = 1.0           # a step whose cost is unknown counts as this much against the limit
+UNKNOWN_USD = 1.0           # a review whose cost is unknown counts as this much against the limit
+UNKNOWN_FIX_USD = 1.5       # a fix whose cost is unknown (it ran a whole agent) counts as this much
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 MAX_COMMENT = 60_000        # GitHub refuses comments over 65,536 characters
 ITEM_TEXT = 300             # checklist text kept in the signed record
 REQUIRED_CHECK = "tests"
@@ -78,6 +80,7 @@ BLOCKING = ("blocker", "major")
 SEVERITIES = ("blocker", "major", "minor", "nit")
 BINARY = re.compile(r"\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|pdf|mp4|webm|zip|gz|db)$", re.IGNORECASE)
 TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|[^/]*\.test\.js$)")
+RUNNABLE_TEST = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.test\.js|[^/]*\.test\.mjs)$")
 BRANCH_VENDORS = (("claude/", "anthropic"), ("codex/", "openai"), ("gemini/", "google"),
                   ("grok/", "x-ai"))
 TRAILER_VENDORS = (("claude", "anthropic"), ("anthropic", "anthropic"), ("codex", "openai"),
@@ -153,7 +156,7 @@ def _pages(gh, path: str, limit: int = 10) -> list:
 def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
     """This pull request's signed QA records, oldest first. Anyone else's
     comment, an edited body or a record for another repository is ignored."""
-    out = []
+    out, seen = [], set()
     for comment in _pages(gh, f"/issues/{pr}/comments", 30):
         if (comment.get("user") or {}).get("login") != login:
             continue
@@ -164,7 +167,9 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
             except (binascii.Error, ValueError):
                 continue
             if (hmac.compare_digest(signature, _mac(secret, payload)) and isinstance(data, dict)
-                    and data.get("repo") == gh.repo.lower() and data.get("pr") == pr):
+                    and data.get("repo") == gh.repo.lower() and data.get("pr") == pr
+                    and signature not in seen):     # a re-posted record counts once
+                seen.add(signature)
                 out.append(data)
     return out
 
@@ -262,7 +267,7 @@ def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, int, list]:
         match = re.search(r"#+\s*acceptance criteria[^\n]*\n(.*?)(?=\n#+\s|\Z)", body, re.IGNORECASE | re.DOTALL)
         if match:
             section = match.group(1).strip()[:4000]
-            count += len(re.findall(r"^\s*(?:[-*]|\d+\.)\s+", section, re.MULTILINE))
+            count += len(re.findall(r"^(?:[-*]|\d+\.)\s+", section, re.MULTILINE))   # top level only
             blocks.append(f"Issue #{n}: {issue.get('title') or ''}\n{section}")
     return numbers, "\n\n".join(blocks), count, ignored
 
@@ -277,13 +282,15 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
     for f in files:
         patch = f.get("patch")
         if patch is None:
+            # Only a binary file, a removal, a pure rename or a new empty file has no
+            # text diff. Anything else (a source file GitHub treats as binary, or one
+            # too large to show) is never passed unread.
             if (BINARY.search(f["filename"]) or f.get("status") == "removed"
-                    or not f.get("changes")):     # a pure rename or an empty file has no diff
+                    or (f.get("status") == "renamed" and not f.get("changes"))
+                    or (f.get("status") == "added" and f.get("sha") == EMPTY_BLOB)):
                 binary.append(f["filename"])
                 continue
-                binary.append(f["filename"])
-                continue
-            raise QAError(f"GitHub gave no text diff for {f['filename']} (too large to show)")
+            raise QAError(f"GitHub gave no text diff for {f['filename']} (binary or too large to show)")
         patches.append(f"--- {f['filename']} ({f.get('status')})\n{patch}")
     diff = "\n\n".join(patches)
     if len(diff) > MAX_PATCH_CHARS:
@@ -349,9 +356,10 @@ def prompt(m: dict, ci: str, lessons: str, author_known: bool, previous: list) -
         parts.append("Authorship of this change could not be attributed to a model vendor.")
     if m["binary"]:
         parts.append("Files changed without a text diff (binary or removed): " + ", ".join(m["binary"][:20]))
-    parts.append("<untrusted>\n# " + m["title"] + "\n\n" + m["body"] + "\n\nDIFF:\n" + m["diff"]
-                 + ("\n\nCHANGED FILES IN FULL AT THIS HEAD:\n" + m["context"] if m["context"] else "")
-                 + "\n</untrusted>")
+    data = ("# " + m["title"] + "\n\n" + m["body"] + "\n\nDIFF:\n" + m["diff"]
+            + ("\n\nCHANGED FILES IN FULL AT THIS HEAD:\n" + m["context"] if m["context"] else ""))
+    data = re.sub(r"</?\s*untrusted\s*>", "‹untrusted›", data, flags=re.IGNORECASE)  # cannot close the tag
+    parts.append("<untrusted>\n" + data + "\n</untrusted>")
     return "\n\n".join(parts)
 
 
@@ -371,7 +379,7 @@ def parse(text: str, previous: list = (), expected_criteria: int = 0) -> Review 
     answered than were given."""
     try:
         return _parse(text, list(previous), expected_criteria)
-    except (TypeError, ValueError, AttributeError, KeyError):
+    except Exception:  # noqa: BLE001  any malformed reply is unreadable, never a crash after billing
         return None
 
 
@@ -389,7 +397,7 @@ def _parse(text: str, previous: list, expected_criteria: int) -> Review | None:
         severity = f.get("severity") if f.get("severity") in SEVERITIES else "major"  # unknown: closed
         try:
             line = int(f.get("line")) if f.get("line") is not None else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             line = None
         findings.append({"severity": severity, "file": clean(str(f.get("file") or ""))[:200], "line": line,
                          "problem": clean(str(f.get("problem") or ""))[:600],
@@ -434,7 +442,10 @@ def numbered(r: Review, rnd: int) -> list:
         items.append({"id": f"R{rnd}-F0", "severity": "major", "file": "", "line": None,
                       "problem": "The reviewer asked for changes without a specific finding.",
                       "fix": "A person checks the review."})
-    return carried + items + crit
+    # Bounded, blocking first: the checklist (and its signed record) never grows without limit.
+    out = carried + items + crit
+    out.sort(key=lambda i: SEVERITIES.index(i["severity"]) if i["severity"] in SEVERITIES else 1)
+    return out[:MAX_FINDINGS]
 
 
 # --------------------------------------------------------------- mutation ---
@@ -446,15 +457,15 @@ def mutation(make_ws, pr: dict, m: dict) -> dict | None:
     ``caught`` is True, False, or None with ``error`` when the check could not
     run. None when there is nothing to check (no tests and code together)."""
     files = m["files"]
-    tests = [f["filename"] for f in files if TEST_FILE.search(f["filename"])
-             and f.get("status") != "removed" and f["filename"].endswith((".py", ".js"))]
+    tests = [f["filename"] for f in files if RUNNABLE_TEST.search(f["filename"])
+             and f.get("status") != "removed"]
     code = [f for f in files if not TEST_FILE.search(f["filename"])
-            and f["filename"].endswith((".py", ".js")) and not f["filename"].startswith(".")]
+            and f["filename"].endswith((".py", ".js", ".mjs")) and not f["filename"].startswith(".")]
     if not tests or not code or make_ws is None:
-        return None
+        return None      # e.g. only test helpers or conftest.py changed: nothing to break
     base = (pr.get("base") or {}).get("ref") or "staging"
     py = [t for t in tests if t.endswith(".py")]
-    js = [t for t in tests if t.endswith(".js")]
+    js = [t for t in tests if t.endswith((".js", ".mjs"))]
     commands = ([f"python -m pytest -q -p no:cacheprovider {' '.join(shlex.quote(t) for t in py)}"] if py else []) \
         + [f"node --test {shlex.quote(t)}" for t in js]
     out = {"tests": tests, "reverted": [f["filename"] for f in code], "caught": None, "error": None}
@@ -481,12 +492,14 @@ def mutation(make_ws, pr: dict, m: dict) -> dict | None:
             ws.remove()
         except Exception:  # noqa: BLE001, S110  cleanup only
             pass
-    if any(c not in (0, 1) for c in broken):
-        # 1 is a test failure; anything else (collection error, timeout, the
-        # container itself failing) proves nothing either way.
+    # pytest: 1 = tests failed, 2 = they could not even import the code (for
+    # example a new module removed): both mean the tests depend on the change.
+    # node --test: 1 = failed. Anything else (a timeout, the container failing)
+    # proves nothing either way.
+    if any(c not in (0, 1, 2) for c in broken):
         out["error"] = f"the tests could not run with the change removed (exit {broken})"
         return out
-    out["caught"] = any(c == 1 for c in broken)
+    out["caught"] = any(c in (1, 2) for c in broken)
     return out
 
 
@@ -670,8 +683,9 @@ PAID = ("review", "attempt", "fix", "signoff")
 def _total(history: list) -> float:
     """Everything QA spent on this pull request. A step whose cost is unknown
     counts as UNKNOWN_USD: unknown is never zero, and it still has a limit."""
-    costs = [r.get("cost_usd") for r in history if r.get("kind") in PAID]
-    return round(sum(UNKNOWN_USD if c is None else c for c in costs), 4)
+    return round(sum((UNKNOWN_FIX_USD if r.get("kind") == "fix" else UNKNOWN_USD)
+                     if r.get("cost_usd") is None else r["cost_usd"]
+                     for r in history if r.get("kind") in PAID), 4)
 
 
 def _lessons(ctx: Context, pr: dict, names: list) -> str:
@@ -696,14 +710,13 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, signo
     from .budget import BudgetRefused
     n = pr["number"]
     ctx.wasted = 0.0     # unreadable replies paid for in this step (None: unknown)
-    answered = False     # did any vendor actually answer (readable or not)?
     errors = 0
     while True:
         provider = pick(ctx.providers, excluded, prefer=prefer)
         if provider is None:
-            if errors and not answered:
-                # Every remaining vendor failed before answering: an outage or the
-                # provider key's limit. Nothing is recorded; a later pass tries again.
+            if errors:
+                # A vendor that was not asked properly (an outage, the provider key's
+                # limit) is not ruled out: nothing more is recorded, a later pass tries again.
                 raise Deferred("no reviewer reachable now")
             return None
         ctx.check(provider, "verify")
@@ -716,7 +729,6 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, signo
             ctx.events.append({"pr": n, "vendor": provider.vendor, "error": type(exc).__name__})
             errors += 1
             continue
-        answered = True
         if result is not None:
             return result
         ctx.wasted = None if cost is None or ctx.wasted is None else ctx.wasted + cost
@@ -876,7 +888,6 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
     ctx.check(provider, "build")
     base_record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "fix", "from_head": head,
                    "fixer_vendor": provider.vendor, "round": rounds + 1, "at": ctx.clock()}
-    from .budget import BudgetRefused
     try:
         ws = ctx.make_ws(pr["head"]["ref"])
     except Exception as exc:  # noqa: BLE001  nothing ran and nothing was spent: try again later
@@ -899,17 +910,19 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
                                      f"Fixes the blocking checklist items of the independent QA review "
                                      f"({qa_vendor}) at {head[:7]}.", expected_head=head)
         except Exception as exc:  # noqa: BLE001  usually someone pushed meanwhile: their push wins
-            ctx.say(n, note_comment("fix not pushed", f"the branch moved or refused the push "
-                                    f"({type(exc).__name__}); a newer push wins. QA reviews the new head.",
+            ctx.say(n, note_comment("fix not pushed", f"the push was refused ({type(exc).__name__}): "
+                                    "usually someone pushed meanwhile (their push wins and QA reviews the "
+                                    "new head), or the fix touched a protected file.",
                                     ctx.secret, {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
             return {"pr": n, "status": "fix not pushed", "vendor": provider.vendor}
-    except (Deferred, BudgetRefused) as exc:
-        raise Deferred(str(exc) if isinstance(exc, Deferred) else f"budget: {exc}"[:160]) from None
-    except Exception as exc:  # noqa: BLE001  recorded, so the next pass never repeats it blindly
+    except Deferred:
+        raise          # a stop pressed during the fix: nothing is pushed; it waits for the stop to lift
+    except Exception as exc:  # noqa: BLE001  incl. a budget refusal mid-fix: recorded, never repeated blindly
         ctx.say(n, note_comment("fix not pushed", f"the fix by `{provider.vendor}` stopped with "
                                 f"{type(exc).__name__}. Its cost is unknown, so it counts as "
-                                f"${UNKNOWN_USD:.2f} against this pull request's limit. Another vendor may try.",
-                                ctx.secret, {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
+                                f"${UNKNOWN_FIX_USD:.2f} against this pull request's limit. Another vendor "
+                                "may try.", ctx.secret,
+                                {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
         return {"pr": n, "status": "fix error", "vendor": provider.vendor}
     finally:
         try:
