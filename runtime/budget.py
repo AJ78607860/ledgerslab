@@ -29,12 +29,14 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-sonnet-5-5"): (2.00, 10.00),
     ("anthropic", "claude-haiku-5-5"): (0.10, 0.50),
     ("openrouter", "google/gemini-3.6-flash"): (1.35, 6.75),
-    # AJ's LLM Layer picks the model and may escalate to a stronger tier, so a
-    # reservation assumes its dearest catalogue model (Claude Opus 5.5, checked
-    # 2026-11-25). The cost the Layer reports is what gets recorded.
-    ("ajllm", "fast"): (4.00, 20.00),
-    ("ajllm", "standard"): (4.00, 20.00),
-    ("ajllm", "smart"): (4.00, 20.00),
+    # AJ's LLM Layer picks the model, and within one call may retry, fall back
+    # or escalate to a stronger tier, billing each attempt. A reservation
+    # therefore assumes three attempts on its dearest catalogue model (Claude
+    # Opus 5.5 at $4/$20, checked 2026-11-25). The cost the Layer reports is
+    # what gets recorded.
+    ("ajllm", "fast"): (12.00, 60.00),
+    ("ajllm", "standard"): (12.00, 60.00),
+    ("ajllm", "smart"): (12.00, 60.00),
 }
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"

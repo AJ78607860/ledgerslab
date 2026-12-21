@@ -57,7 +57,7 @@ def test_records_the_cost_the_layer_reports():
 def test_unknown_cost_is_priced_from_tokens_at_the_ceiling_not_zero():
     body = dict(LAYER_OK, cost_usd=None)
     done = layer(FakeTransport(body=body)).complete("s", "hi")
-    assert done.cost_usd == pytest.approx((120 * 4.0 + 8 * 20.0) / 1e6)
+    assert done.cost_usd == pytest.approx((120 * 12.0 + 8 * 60.0) / 1e6)
 
 
 def test_spend_controls_still_apply():
@@ -131,3 +131,77 @@ def test_the_brain_runs_on_the_layer(tmp_path):
     j.brain = Brain()
     assert respond(j, "what's up?")["reply"] == "All quiet."
     assert t.calls[0][1] == URL + "/v1/complete"
+
+
+@pytest.mark.parametrize("cost", [0, 0.0, True, float("inf"), float("nan"), 1e30, -1, "0.01"])
+def test_implausible_reported_costs_are_not_believed(cost):
+    done = layer(FakeTransport(body=dict(LAYER_OK, cost_usd=cost))).complete("s", "hi")
+    assert done.cost_usd == pytest.approx((120 * 12.0 + 8 * 60.0) / 1e6)
+
+
+def test_zero_cost_is_believed_only_when_no_tokens_were_used():
+    body = dict(LAYER_OK, cost_usd=0, usage={"input_tokens": 0, "output_tokens": 0})
+    assert layer(FakeTransport(body=body)).complete("s", "hi").cost_usd == 0
+
+
+def test_reservation_covers_several_billed_attempts():
+    b = budget()
+    assert b.price("ajllm", "standard") == (12.0, 60.0)  # three attempts on Opus 5.5 at $4/$20
+
+
+def test_concurrent_calls_keep_their_own_cost_and_vendor():
+    import threading
+    gate = threading.Barrier(2)
+
+    class Slow(FakeTransport):
+        def __call__(self, method, url, headers, body, timeout):
+            gate.wait()
+            prompt = json.loads(body)["messages"][0]["content"]
+            reply = (dict(LAYER_OK, provider="anthropic", cost_usd=1.0) if prompt == "dear"
+                     else dict(LAYER_OK, provider="openai", cost_usd=0.001))
+            return 200, json.dumps(reply).encode()
+    p = layer(Slow(), budget=budget(BudgetPolicy(total_usd=10.0, max_output_tokens=1024)))
+    out = {}
+
+    def run(prompt):
+        done = p.complete("s", prompt)
+        out[prompt] = (done.cost_usd, done.vendor)
+    ts = [threading.Thread(target=run, args=(x,)) for x in ("dear", "cheap")]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert out == {"dear": (1.0, "anthropic"), "cheap": (0.001, "openai")}
+
+
+def test_network_failures_are_provider_errors():
+    import urllib.error
+
+    def down(*a):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+    with pytest.raises(ProviderError) as e:
+        layer(down).complete("s", "hi")
+    assert "unreachable" in str(e.value) and KEY not in str(e.value)
+
+
+def test_the_key_never_follows_a_redirect():
+    from runtime.providers import urllib_transport, no_redirect_transport
+    p = AJLayerProvider(URL, budget(), api_key=KEY, transport=urllib_transport)
+    assert p.transport is no_redirect_transport
+    t = FakeTransport(status=302, body={})
+    with pytest.raises(ProviderError):
+        layer(t).complete("s", "hi")
+    assert len(t.calls) == 1
+
+
+def test_no_redirect_transport_refuses_redirects(monkeypatch):
+    import urllib.request
+    from runtime.providers import _NoRedirect
+    req = urllib.request.Request("https://a.example/x", headers={"Authorization": "Bearer k"})
+    assert _NoRedirect().redirect_request(req, None, 302, "Found", {}, "https://evil.example/") is None
+
+
+def test_ipv6_and_port_addresses():
+    t = FakeTransport()
+    layer(t, url="https://[2001:db8::1]:8443/").complete("s", "hi")
+    assert t.calls[0][1] == "https://[2001:db8::1]:8443/v1/complete"
+    with pytest.raises(ValueError):
+        layer(FakeTransport(), url="https://host.example:99999")

@@ -7,6 +7,8 @@ inject a fake ``Transport`` so no network or paid call is made.
 from __future__ import annotations
 
 import json
+import threading
+import math
 import logging
 import os
 import random
@@ -34,6 +36,24 @@ def urllib_transport(method, url, headers, body, timeout):
     ctx = ssl.create_default_context()
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # a redirect comes back as its own status; credentials never follow it
+
+
+def no_redirect_transport(method, url, headers, body, timeout):
+    """``urllib_transport`` that never follows a redirect, for services whose
+    address is configured rather than fixed (the key must not go anywhere else)."""
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    opener = urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
@@ -131,8 +151,8 @@ class Provider:
         return self.name
 
     def _post(self, path: str, headers: dict, payload: dict) -> dict:
-        url = f"https://{self.host}{path}"
-        if urlsplit(url).hostname != self.host:
+        url = self._url(path)
+        if urlsplit(url).netloc != self.host:
             raise ProviderError("refusing to send credentials to an unexpected host")
         data = json.dumps(payload).encode()
         for delay in (*RETRY_DELAYS, None):
@@ -153,11 +173,11 @@ class Provider:
             self.sleep(delay + random.uniform(0, delay / 4))   # jitter: do not retry in step
         if status == 0:
             raise ProviderError(f"{self.name} unreachable")
-        if status >= 400:
+        if status >= 300:  # includes a redirect that was not followed
             kind = "error"
             try:
                 err = json.loads(body).get("error", {})
-                kind = err.get("type") or err.get("code") or kind
+                kind = err if isinstance(err, str) else (err.get("type") or err.get("code") or kind)
             except (ValueError, AttributeError):
                 pass
             raise ProviderError(f"{self.name} HTTP {status} ({str(kind)[:60]})")
@@ -165,6 +185,9 @@ class Provider:
             return json.loads(body)
         except ValueError:
             raise ProviderError(f"{self.name} returned non-JSON") from None
+
+    def _url(self, path: str) -> str:
+        return f"https://{self.host}{path}"
 
     def complete(self, system: str, prompt: str, max_tokens: int = 256,
                  task: str | None = None) -> Completion:
@@ -304,42 +327,32 @@ class AJLayerProvider(Provider):
             raise ValueError(f"tier must be one of {', '.join(self.TIERS)}")
         if data_class not in ("personal", "non_personal"):
             raise ValueError("data_class must be personal or non_personal")
-        self.host = parts.hostname if parts.port is None else f"{parts.hostname}:{parts.port}"
+        try:
+            port = parts.port
+        except ValueError:
+            raise ValueError("AJ_LLM_LAYER_URL has an invalid port") from None
+        name = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+        self.host = name if port is None else f"{name}:{port}"
         self.base_path = parts.path.rstrip("/")
         if self.base_path.endswith("/v1"):
             self.base_path = self.base_path[:-3]
         self.data_class, self.purpose = data_class, purpose
-        self.reported_cost: float | None = None
-        self.served_vendor: str | None = None
+        # Per-thread: the Tower answers several people at once with one provider.
+        self._last = threading.local()
+        if kw.get("transport", urllib_transport) is urllib_transport:
+            kw["transport"] = no_redirect_transport
         super().__init__(tier, budget, **kw)
 
     @property
     def vendor(self) -> str:
-        # Unknown until the Layer answers; then the provider it actually used.
-        return self.served_vendor or "ajllm"
+        # Unknown until the Layer answers; then the provider it actually used, for this thread.
+        return getattr(self._last, "vendor", None) or "ajllm"
 
-    def _post(self, path, headers, payload):
-        url = f"https://{self.host}{self.base_path}{path}"
-        if urlsplit(url).netloc != self.host:
-            raise ProviderError("refusing to send credentials to an unexpected host")
-        status, body = self.transport("POST", url, headers, json.dumps(payload).encode(),
-                                      self.timeout)
-        if status >= 400:
-            kind = "error"
-            try:
-                err = json.loads(body)
-                kind = err.get("error") if isinstance(err.get("error"), str) else (
-                    (err.get("error") or {}).get("code") or kind)
-            except (ValueError, AttributeError):
-                pass
-            raise ProviderError(f"ajllm HTTP {status} ({str(kind)[:60]})")
-        try:
-            return json.loads(body)
-        except ValueError:
-            raise ProviderError("ajllm returned non-JSON") from None
+    def _url(self, path):
+        return f"https://{self.host}{self.base_path}{path}"
 
     def _request(self, system, messages, max_tokens):
-        self.reported_cost, self.served_vendor = None, None
+        self._last.cost, self._last.vendor = None, None
         return self._post("/v1/complete",
                           {"Authorization": f"Bearer {self._key}",
                            "Content-Type": "application/json"},
@@ -350,15 +363,32 @@ class AJLayerProvider(Provider):
 
     def _parse(self, data):
         usage = data.get("usage") or {}
-        cost = data.get("cost_usd")
-        self.reported_cost = float(cost) if isinstance(cost, (int, float)) and cost >= 0 else None
+        tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+        self._last.cost = _plausible_cost(data.get("cost_usd"), tin, tout)
         vendor = data.get("provider")
         if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
-            self.served_vendor = vendor
-        return (data.get("text") or ""), usage.get("input_tokens"), usage.get("output_tokens")
+            self._last.vendor = vendor
+        return (data.get("text") or ""), tin, tout
 
     def _actual_cost(self):
-        return self.reported_cost
+        return getattr(self._last, "cost", None)
+
+
+MAX_REPORTED_USD = 50.0  # one chat call never costs this; anything above is not believed
+
+
+def _plausible_cost(cost, input_tokens, output_tokens) -> float | None:
+    """A cost the Layer reported, or None (then the tokens are priced at the
+    ceiling). A boolean, non-finite, negative or absurd value is not believed,
+    and neither is $0 for a call that used tokens."""
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    cost = float(cost)
+    if not math.isfinite(cost) or cost < 0 or cost > MAX_REPORTED_USD:
+        return None
+    if cost == 0 and ((input_tokens or 0) > 0 or (output_tokens or 0) > 0):
+        return None
+    return cost
 
 
 class AnthropicProvider(Provider):
