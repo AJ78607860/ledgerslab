@@ -782,9 +782,23 @@ class Assistant:
     def from_env(cls, transport, budget, env=os.environ):
         """None unless a key and model are configured. ``budget`` is required:
         without the shared controls the assistant is not built at all."""
+        if budget is None:
+            return None
+        layer_url = (env.get("AJ_LLM_LAYER_URL") or "").strip()
+        layer_key = (env.get("AJ_LLM_LAYER_KEY") or "").strip()
+        if layer_url and layer_key:
+            # AJ's own LLM Layer first: it holds the provider keys and picks the model.
+            from .providers import AJLayerProvider
+            tier = (env.get("JARVIS_LLM_LAYER_TIER") or "standard").strip()
+            try:
+                return cls(AJLayerProvider(layer_url, budget, tier=tier, api_key=layer_key,
+                                           transport=transport, timeout=45.0))
+            except ValueError as exc:
+                log.warning("AJ LLM Layer not used: %s", exc)
+                return None
         key = (env.get("JARVIS_OPENROUTER_KEY") or "").strip()
         model = (env.get("JARVIS_MODEL") or "").strip()
-        if not (key and model) or budget is None:
+        if not (key and model):
             return None
         from .providers import OpenRouterProvider
         cheap = (env.get("JARVIS_MODEL_CHEAP") or "").strip()
