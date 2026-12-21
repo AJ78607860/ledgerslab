@@ -71,6 +71,9 @@ REFIX_AFTER_S = 3600        # a pushed fix that vanished (force-push) may be red
 UNKNOWN_USD = 1.0           # a review whose cost is unknown counts as this much against the limit
 UNKNOWN_FIX_USD = 1.5       # a fix whose cost is unknown (it ran a whole agent) counts as this much
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+# Renamed with no diff: a pure rename, or a modified file GitHub shows as binary.
+# For code the second is possible, so the file is refused rather than passed unread.
+SOURCE = re.compile(r"\.(py|pyi|js|mjs|cjs|ts|tsx|jsx|css|html|json|ya?ml|toml|sh|sql|cfg|ini)$", re.IGNORECASE)
 MAX_COMMENT = 60_000        # GitHub refuses comments over 65,536 characters
 ITEM_TEXT = 300             # checklist text kept in the signed record
 REQUIRED_CHECK = "tests"
@@ -286,7 +289,8 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
             # text diff. Anything else (a source file GitHub treats as binary, or one
             # too large to show) is never passed unread.
             if (BINARY.search(f["filename"]) or f.get("status") == "removed"
-                    or (f.get("status") == "renamed" and not f.get("changes"))
+                    or (f.get("status") == "renamed" and not f.get("changes")
+                        and not SOURCE.search(f["filename"]))
                     or (f.get("status") == "added" and f.get("sha") == EMPTY_BLOB)):
                 binary.append(f["filename"])
                 continue
@@ -893,8 +897,9 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
     except Exception as exc:  # noqa: BLE001  nothing ran and nothing was spent: try again later
         raise Deferred(f"could not prepare the fixer's checkout ({type(exc).__name__})") from None
     cost = None
+    counted = _Counted(provider)
     try:
-        agent = ctx.make_agent(provider, ws)
+        agent = ctx.make_agent(counted, ws)
         with attributed("build"):
             outcome = agent.run("build", fix_brief(pr, last.get("items") or [], _lessons(ctx, pr, [])))
         cost = outcome.cost_usd
@@ -918,6 +923,12 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
     except Deferred:
         raise          # a stop pressed during the fix: nothing is pushed; it waits for the stop to lift
     except Exception as exc:  # noqa: BLE001  incl. a budget refusal mid-fix: recorded, never repeated blindly
+        from .budget import BudgetRefused
+        from .providers import ProviderError
+        if isinstance(exc, (BudgetRefused, ProviderError)) and counted.completed == 0:
+            # Refused or unreachable before any model call completed: nothing was
+            # spent and nothing was tried, so nothing is charged. A later pass tries again.
+            raise Deferred(f"the fixer could not start ({type(exc).__name__})") from None
         ctx.say(n, note_comment("fix not pushed", f"the fix by `{provider.vendor}` stopped with "
                                 f"{type(exc).__name__}. Its cost is unknown, so it counts as "
                                 f"${UNKNOWN_FIX_USD:.2f} against this pull request's limit. Another vendor "
@@ -935,6 +946,21 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
                             "against the checklist once CI has run.", ctx.secret,
                             {**base_record, "pushed": sha, "cost_usd": cost, "ok": True}))
     return {"pr": n, "status": "fix pushed", "vendor": provider.vendor, "sha": sha}
+
+
+class _Counted:
+    """The fixer's provider, counting the model calls that completed."""
+
+    def __init__(self, provider):
+        self._p, self.completed = provider, 0
+
+    def __getattr__(self, name):
+        return getattr(self._p, name)
+
+    def chat(self, *args, **kwargs):
+        result = self._p.chat(*args, **kwargs)
+        self.completed += 1
+        return result
 
 
 def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:

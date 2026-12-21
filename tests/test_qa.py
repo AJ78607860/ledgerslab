@@ -129,12 +129,15 @@ class WS:
 
 
 class Fixer:
-    def __init__(self, provider, ws, status="finished", tests=True, boom=None):
+    def __init__(self, provider, ws, status="finished", tests=True, boom=None, call_first=False):
         self.provider, self.ws, self.status, self.tests, self.boom, self.briefs = (
             provider, ws, status, tests, boom, [])
+        self.call_first = call_first
 
     def run(self, mode, brief):
         self.briefs.append(brief)
+        if self.call_first:
+            self.provider.chat("s", [{"role": "user", "content": brief}], 10, "t")
         if self.boom:
             raise self.boom
         return SimpleNamespace(status=self.status, tests_passed=self.tests, cost_usd=0.5, failure=None)
@@ -591,7 +594,7 @@ def test_round_four_edge_cases():
     assert qa.run(c)[0]["status"] == "reviewed: qa:pass" and c.made["ws"] == []
     # A budget refusal inside the fixer is recorded (never repeated blindly).
     gh = GH([pr()])
-    c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": BudgetRefused("cap")})
+    c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": BudgetRefused("cap"), "call_first": True})
     qa.run(c)
     assert qa.run(c)[0]["status"] == "fix error"
     assert qa.records(gh, 7, LOGIN, SECRET)[-1]["kind"] == "fix"
@@ -623,3 +626,31 @@ def test_round_four_edge_cases():
     seal = qa.seal(SECRET, {"repo": REPO.lower(), "pr": 7, "head": HEAD1, "kind": "fix", "cost_usd": 1.0})
     gh.comments[7] = [{"user": {"login": LOGIN}, "body": seal}] * 2
     assert len(qa.records(gh, 7, LOGIN, SECRET)) == 1
+
+
+def test_a_fixer_refused_before_any_call_is_deferred_and_recovers():
+    """QA #221 review of 6752d9d: a refusal or outage on the fixer's first call
+    charges nothing and never uses up the pull request's limit."""
+    from runtime.providers import ProviderError
+
+    class Refusing(Fixer):
+        def run(self, mode, brief):
+            self.provider.chat("s", [{"role": "user", "content": brief}], 10, "t")
+            return super().run(mode, brief)
+    for error in (BudgetRefused("weekly credit"), ProviderError("openrouter HTTP 402")):
+        gh = GH([pr()])
+        anthropic = Model("anthropic", error=error)
+        c = ctx(gh, [anthropic, Model("openai", [CHANGES])])
+        c.make_agent = lambda provider, ws: Refusing(provider, ws)
+        qa.run(c)
+        for _ in range(3):
+            assert qa.run(c)[0]["status"].startswith("deferred: the fixer could not start")
+        assert [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)] == ["review"]
+        anthropic.error = None                        # credit is topped up
+        assert qa.run(c)[0]["status"] == "fix pushed"
+
+
+def test_a_renamed_source_file_without_a_diff_is_not_passed_unread():
+    gh = GH([pr()], files=[{"filename": "runtime/tower_assets/app.js", "status": "renamed", "changes": 0}])
+    m = Model("openai", [PASS])
+    assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "too large" and m.calls == []
