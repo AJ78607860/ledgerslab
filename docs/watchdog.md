@@ -57,8 +57,10 @@ invalid value falls back to 15) so each alert is sent once per window.
 Accepted limit of having no state: if a watchdog run is skipped or more than
 one interval late, that window's alert is missed until the next repeat
 (12 hours) or, for anything still wrong, the daily message stays silent,
-which itself says something is wrong. Slack messages are escaped and emails are plain text with no line breaks in headers, so an issue
-title cannot ping a channel or disguise a link. `watchdog-error` (GitHub
+which itself says something is wrong. Slack messages are escaped, and emails
+are plain text whose alert lines have every control character and line
+separator turned into a space, so an issue title cannot ping a channel,
+disguise a link, add an email header or stop the email being built. `watchdog-error` (GitHub
 unreadable) is sent at most hourly.
 
 ## Where to run it
@@ -78,7 +80,7 @@ too. The recommended host is a Render cron job:
 |---|---|---|
 | `LEDGERSLAB_ALERT_EMAIL` | setting | Where alerts are emailed: one address, or up to 10 separated by commas. Email needs the four SMTP settings below; a half-finished set-up is reported on every run, never ignored |
 | `LEDGERSLAB_SMTP_HOST` | setting | The mail server's host name, for example `smtp.gmail.com` for a Google Workspace mailbox |
-| `LEDGERSLAB_SMTP_PORT` | setting | `587` (STARTTLS, the default) or `465` (TLS). Plain-text ports are refused, and a server that will not upgrade to TLS never receives the password |
+| `LEDGERSLAB_SMTP_PORT` | setting | `587` (STARTTLS, the default) or `465` (TLS). Plain-text ports are refused, and a server that will not upgrade to TLS never receives the password. Each step with the mail server times out after 30 seconds; a recipient the server refuses fails the run |
 | `LEDGERSLAB_SMTP_USER` | setting | The mailbox that sends, for example `hello@caliberai.work` |
 | `LEDGERSLAB_SMTP_PASSWORD` | secret | An app password for that mailbox (for Google: Account → Security → App passwords). Never printed, even when sign-in fails |
 | `LEDGERSLAB_ALERT_FROM` | setting | Optional sender address; defaults to `LEDGERSLAB_SMTP_USER` |

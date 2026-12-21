@@ -43,6 +43,7 @@ import re
 import smtplib
 import ssl
 import sys
+import unicodedata
 from email.message import EmailMessage
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -358,7 +359,18 @@ def send(webhook: str, text: str, transport=urllib_transport) -> None:
 
 # -- email ---------------------------------------------------------------
 
-EMAIL = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}")
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@(?:" + _LABEL + r"\.){1,10}[A-Za-z]{2,63}")
+
+
+def _one_line(text: str) -> str:
+    """Untrusted text made safe for one line of an email: every control or
+    format character and every line or paragraph separator becomes a space,
+    so a crafted issue title can neither add a header nor make the message
+    impossible to build (which would silence the alert)."""
+    out = "".join(" " if unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+                  else c for c in str(text))
+    return re.sub(r" {2,}", " ", out).strip()
 SEVERITY_WORD = {"critical": "Critical", "warning": "Warning", "decision": "Needs you", "ok": "All clear"}
 
 
@@ -380,6 +392,8 @@ class EmailConfig:
         names = ("LEDGERSLAB_ALERT_EMAIL", "LEDGERSLAB_SMTP_HOST", "LEDGERSLAB_SMTP_USER",
                  "LEDGERSLAB_SMTP_PASSWORD")
         values = {n: (env.get(n) or "").strip() for n in names}
+        # The password keeps inner and outer spaces (only a pasted line break is dropped).
+        values["LEDGERSLAB_SMTP_PASSWORD"] = (env.get("LEDGERSLAB_SMTP_PASSWORD") or "").strip("\r\n")
         if not any(values.values()):
             return None
         missing = [n for n, v in values.items() if not v]
@@ -406,15 +420,15 @@ def email_message(repo: str, alerts: list[Alert], cfg: EmailConfig) -> EmailMess
     """Plain text: no markup to escape, and header values cannot carry a
     line break, so an issue title cannot add a header or a recipient."""
     worst = alerts[0].severity if alerts else "ok"
-    first = re.sub(r"[\r\n\t]+", " ", alerts[0].text if alerts else "nothing to report")
+    first = _one_line(alerts[0].text if alerts else "nothing to report")
     msg = EmailMessage()
     msg["Subject"] = f"Ledger's Lab watchdog: {SEVERITY_WORD.get(worst, worst)}: {first[:90]}"
     msg["From"] = cfg.sender
     msg["To"] = ", ".join(cfg.to)
-    lines = [f"Ledger's Lab watchdog ({repo})", ""]
+    lines = [f"Ledger's Lab watchdog ({_one_line(repo)})", ""]
     for a in alerts:
         url = a.url if isinstance(a.url, str) and re.fullmatch(r"https://[^\s<>|]+", a.url) else None
-        lines.append(f"- {SEVERITY_WORD.get(a.severity, a.severity)}: {a.text}")
+        lines.append(f"- {SEVERITY_WORD.get(a.severity, a.severity)}: {_one_line(a.text)}")
         if url:
             lines.append(f"  {url}")
     lines += ["", "This message comes from the watchdog cron job on Render. It reads GitHub only."]
@@ -439,7 +453,9 @@ def send_email(cfg: EmailConfig, msg: EmailMessage, smtp=None, timeout: float = 
                 server.starttls(context=context)
                 server.ehlo()
             server.login(cfg.user, cfg.password)
-            server.send_message(msg, from_addr=cfg.sender, to_addrs=list(cfg.to))
+            refused = server.send_message(msg, from_addr=cfg.sender, to_addrs=list(cfg.to))
+        if refused:
+            raise RuntimeError(f"the mail server refused {len(refused)} of {len(cfg.to)} recipient(s)")
     except RuntimeError:
         raise
     except smtplib.SMTPAuthenticationError:
@@ -499,7 +515,7 @@ def run(repo: str, env=os.environ, transport=urllib_transport, now: float | None
     text = message(repo, alerts)
     print(text, file=out)
     if dry_run:
-        return 0
+        return 1 if email_error else 0
     failed = bool(email_error)
     if webhook:
         try:

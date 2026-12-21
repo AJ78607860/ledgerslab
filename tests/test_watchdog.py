@@ -437,3 +437,46 @@ class EmailTest(unittest.TestCase):
 
     def test_password_not_in_repr(self):
         self.assertNotIn("app-pass-123", repr(wd.EmailConfig.from_env(MAIL)))
+
+
+class EmailHardeningTest(unittest.TestCase):
+    """QA #219 findings."""
+
+    def test_odd_line_breaks_in_titles_cannot_silence_email(self):
+        cfg = wd.EmailConfig.from_env(MAIL)
+        for bad in ("\x0b", "\x1c", "\x85", "\u2028", "\u2029", "\x00", "\x1b[31m"):
+            with self.subTest(char=repr(bad)):
+                msg = wd.email_message("o/r", [wd.Alert("k", "critical", f"title{bad}Bcc: x@evil.example")], cfg)
+                self.assertNotIn(bad, msg["Subject"])
+                self.assertIsNone(msg["Bcc"])
+                self.assertIn("title", msg.as_string())
+
+    def test_refused_recipient_fails_the_run(self):
+        class Refusing(FakeSMTP):
+            def send_message(self, msg, from_addr=None, to_addrs=None):
+                return {to_addrs[0]: (550, b"no such user")}
+        FakeSMTP.sent, FakeSMTP.logins, FakeSMTP.tls, FakeSMTP.instances = [], [], [], []
+        env = {k: v for k, v in ENV.items() if k != "LEDGERSLAB_ALERT_WEBHOOK"}
+        env.update(MAIL)
+        out = io.StringIO()
+        self.assertEqual(wd.run("o/r", env, FAILING(), now=NOW, out=out, smtp=Refusing), 1)
+        self.assertIn("refused 1 of 1 recipient", out.getvalue())
+
+    def test_malformed_domains_are_refused(self):
+        for addr in ("a@.x.com", "a@-x.com", "a@x..com", "a@x-.com", "a@x.c"):
+            with self.subTest(addr=addr), self.assertRaises(ValueError):
+                wd.EmailConfig.from_env(dict(MAIL, LEDGERSLAB_ALERT_EMAIL=addr))
+        for addr in ("first.last+alerts@mail.example.co.uk", "a@b.io"):
+            with self.subTest(addr=addr):
+                self.assertEqual(wd.EmailConfig.from_env(dict(MAIL, LEDGERSLAB_ALERT_EMAIL=addr)).to, (addr,))
+
+    def test_dry_run_with_bad_email_settings_always_exits_1(self):
+        env = {k: v for k, v in ENV.items() if k != "LEDGERSLAB_ALERT_WEBHOOK"}
+        env.update(MAIL, LEDGERSLAB_SMTP_PORT="25")
+        quiet = FakeTransport(routes([issue(1)], [run()]))
+        self.assertEqual(wd.run("o/r", env, quiet, now=NOW, dry_run=True, out=io.StringIO()), 1)
+        self.assertEqual(wd.run("o/r", env, FAILING(), now=NOW, dry_run=True, out=io.StringIO()), 1)
+
+    def test_password_spaces_are_kept(self):
+        cfg = wd.EmailConfig.from_env(dict(MAIL, LEDGERSLAB_SMTP_PASSWORD="abcd efgh ijkl mnop\n"))
+        self.assertEqual(cfg.password, "abcd efgh ijkl mnop")
