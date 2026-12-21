@@ -28,9 +28,17 @@ BROKEN_MODEL = (SILENT_FAILURE, UNREADABLE_FAILURE)
 
 # How many build attempts a model gets once it has stopped for one of those
 # reasons: the build then fails over to another vendor at once, instead of
-# retrying the same model three times. (Review stages keep their attempts: the
-# independence rules fix their vendor, so there is no one to fail over to.)
+# retrying the same model three times.
 BUILD_BROKEN_ATTEMPTS = 1
+# The same for a review, the red team or the final check (#193, from #182: one
+# vendor sent nothing usable to six paid attempts at one head, $1.43, and no
+# red-team verdict). After one such signed failure the vendor is not paid again
+# for the same head in that round, at that stage or any later one: the stage is
+# handed on once to a vendor still independent of the change (MAX_REASSIGNS), or
+# the task pauses, before any spend, saying why. A new head clears it. One
+# unreadable reply is never enough: only a run that stopped for one of the
+# reasons above counts.
+STAGE_BROKEN_ATTEMPTS = 1
 
 
 def broken_model(reason: str | None) -> bool:

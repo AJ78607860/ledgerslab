@@ -37,7 +37,8 @@ state and changes no settings.
 | Empty replies in a row | 4 | A model returning nothing is not working the task. |
 | Empty replies in one run | 6 | #128's model mixed 17–21 empty replies with real ones, so the in-a-row limit never fired. |
 | Unreadable replies in one run (empty, cut off, malformed) | 10 | Every one is billed. |
-| Build attempts for a model that stopped for those reasons | 1 | The build fails over to another vendor at once, instead of paying for the same model three times. Review stages keep their attempts, because the independence rules fix their vendor. |
+| Build attempts for a model that stopped for those reasons | 1 | The build fails over to another vendor at once, instead of paying for the same model three times. |
+| Review, red-team or final-check attempts for a model that stopped for those reasons | 1 | #182 (#193): one vendor sent nothing usable to three review and three red-team attempts at one head, $1.43 and no red-team verdict. The vendor is not paid again for that head in that round, at that stage or a later one. The stage is handed on once to a vendor still independent of the change; if none is left, or the task's budget is spent, the task pauses before any spend. A new head clears it. One unreadable reply never counts. |
 | Share kept back for each later stage | 10% each for review, red team and verify | A costly build cannot starve the stages after it. Unused money rolls forward. A build that would need the later stages' share stops with a budget pause, before the reviews are starved. |
 | Hidden reasoning cap | 50% of the reply allowance, for `google` by default | A reasoning model can spend its whole allowance thinking and return nothing, which is still billed. Set `LEDGERSLAB_REASONING_CAP_VENDORS` (comma-separated, or `none`). |
 | Explicit prompt caching | `anthropic` | Anthropic caches only marked prompts. The others cache stable prefixes on their own. |
