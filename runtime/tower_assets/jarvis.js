@@ -195,7 +195,8 @@
     const same = state ? state.agents.filter((a) => vendorOf(a) === v).length : 1; return same > 1 ? `${vendorName(v)} · ${peer}` : vendorName(v); };
   const vendorColour = (v) => (VENDOR[v] || [null, "var(--indigo)"])[1];
   // The company's own mark where we have it (supplied by AJ); a letter otherwise.
-  const LOGO = {anthropic: "/logos/claude.svg", openai: "/logos/openai.svg", google: "/logos/gemini.svg"};
+  const LOGO = {anthropic: "/logos/claude.svg", openai: "/logos/openai.svg", google: "/logos/gemini.svg",
+    xai: "/logos/grok.svg"};
   function vav(v, size) {
     if (LOGO[v]) { const e = h("span", {class: "vav logo", "aria-hidden": "true"}, h("img", {src: LOGO[v], alt: ""}));
       e.style.setProperty("--vc", vendorColour(v)); if (size) e.style.width = e.style.height = size + "px"; return e; }
