@@ -957,14 +957,16 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
                 providers = _team(load_providers, runner, task, number)
             failed, stage = handoff.stage_failed_vendor, handoff.stage
             reasons = handoff.stage_failure_reasons(failed)
-            blocked = handoff.excluded(stage) | {failed}
+            tries = len(handoff.attempts[stage])
+            # Never a vendor that sent no usable answer on this head (#193).
+            blocked = handoff.excluded(stage) | {failed} | handoff.unresponsive()
             vendor = next((p.vendor for p in providers if p.vendor not in blocked), None)
             left = round(task_usd - handoff.charged_usd, 2) if task_usd is not None else None
             if handoff.can_reassign() and vendor and (left is None or left > 0):
                 runner.journal.write(handoff.reassign_intent(vendor))
                 gh.write("POST", f"/issues/{number}/comments", {"body": (
                     f"`{failed}` could not finish the {STAGE_WORDS.get(stage, stage)} stage in "
-                    f"{MAX_ATTEMPTS} attempts ({reasons}), so Ledger's Lab handed it to "
+                    f"{tries} attempt{'s' if tries != 1 else ''} ({reasons}), so Ledger's Lab handed it to "
                     f"`{vendor}`, which did not build or review this change. `{failed}` won't "
                     "take this stage again in this round. Nothing it started was used.")})
                 out.setdefault("reassigned", []).append({"stage": stage, "from": failed,
@@ -1083,8 +1085,21 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             # round. Existing assignments and independence checks still apply.
             exhausted = {v for prior in handoff.reassigned.values() for v in prior}
             team.sort(key=lambda pair: pair[0].vendor in exhausted)
+        # A vendor whose model sent no usable answer on this head is not paid
+        # again for it, at this stage or a later one (#193). Its place goes to a
+        # vendor still independent of the change; if none is left, the task
+        # pauses here, before any spend, with the signed reason.
+        silent = handoff.unresponsive() if handoff.stage != READY else set()
         pair = next(((p, model) for p, model in team
-                     if p.vendor not in used and (assigned is None or p.vendor == assigned)), None)
+                     if p.vendor not in used and p.vendor not in silent
+                     and (assigned is None or p.vendor == assigned)), None)
+        if pair is None and silent and assigned is None:
+            skipped = [p.vendor for p, _ in team if p.vendor in silent and p.vendor not in used]
+            if skipped:
+                raise AppAuthError(
+                    f"no vendor could finish the {STAGE_WORDS.get(handoff.stage, handoff.stage)} "
+                    f"stage: `{skipped[0]}` {handoff.unresponsive_reason(skipped[0])} "
+                    "(no other independent vendor is available)")
         if pair is None:
             raise AppAuthError("the assigned independent vendor is unavailable")
         peer, provider = pair

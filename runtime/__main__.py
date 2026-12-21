@@ -41,7 +41,8 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
-               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET")
+               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET",
+               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY")
 
 
 def _setup_logging():
@@ -971,8 +972,9 @@ def _assistant_budget(state_path):
     """The shared spend controls for Quadrahelm's optional language model: the
     Tower's ledger plus the configured control gate (kill switches, model
     registry, budgets). None, and so no assistant, if they cannot be opened."""
-    if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
-            and (os.environ.get("JARVIS_MODEL") or "").strip()):
+    configured = lambda *names: all((os.environ.get(n) or "").strip() for n in names)
+    if not (configured("AJ_LLM_LAYER_URL", "AJ_LLM_LAYER_KEY")
+            or configured("JARVIS_OPENROUTER_KEY", "JARVIS_MODEL")):
         return None
     from .store import Store
     try:

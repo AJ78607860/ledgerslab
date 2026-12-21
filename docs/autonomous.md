@@ -355,6 +355,14 @@ task's journal on the issue:
   must be done by a vendor that wrote none of the change, and often only one is
   left. Then the task pauses as `stage-stalled`, naming the vendor and its real
   reasons, instead of claiming that every review round was used.
+- **A model that sends nothing usable is not paid again for the same change**
+  (#193). One signed failure for empty or unreadable replies (the run's own
+  limits, `runtime/policy.py`) ends that stage for the vendor, and the vendor is
+  skipped by every later stage at the same head in that round. The stage goes to
+  another independent vendor if one is left and the budget allows; otherwise the
+  task pauses as `stage-stalled` before any further attempt. A failure for any
+  other reason (tests, steps, a crash) keeps its attempts, and a new head clears
+  the route.
 - **Earlier pauses.** A task the runtime paused before this recovery existed
   is checked once against its signed journal. If a bounded path exists
   (failover, or a recruit's fresh start), the runtime removes its own

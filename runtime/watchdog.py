@@ -4,8 +4,8 @@ The 13 December 2026 outage showed the gap: GitHub Actions was locked for a
 billing problem, every run failed before starting, and nothing reached a
 person for days. On 18 December every run refused to start again (the `main`
 ruleset had lost its required check) and again nobody heard. The watchdog
-closes that gap. It reads GitHub (read-only) and posts alerts to a webhook
-outside GitHub (a Slack incoming webhook).
+closes that gap. It reads GitHub (read-only) and sends alerts outside GitHub:
+by email (SMTP over TLS), to a Slack incoming webhook, or both.
 
 It is meant to run *outside* GitHub Actions, for example as a Render cron job
 every 15 minutes, so a locked or broken Actions account cannot silence it:
@@ -40,7 +40,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import smtplib
+import ssl
 import sys
+import unicodedata
+from email.message import EmailMessage
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -353,6 +357,113 @@ def send(webhook: str, text: str, transport=urllib_transport) -> None:
         raise RuntimeError(f"alert webhook returned {status}")
 
 
+# -- email ---------------------------------------------------------------
+
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@(?:" + _LABEL + r"\.){1,10}[A-Za-z]{2,63}")
+
+
+def _one_line(text: str) -> str:
+    """Untrusted text made safe for one line of an email: every control or
+    format character and every line or paragraph separator becomes a space,
+    so a crafted issue title can neither add a header nor make the message
+    impossible to build (which would silence the alert)."""
+    out = "".join(" " if unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp")
+                  else c for c in str(text))
+    return re.sub(r" {2,}", " ", out).strip()
+SEVERITY_WORD = {"critical": "Critical", "warning": "Warning", "decision": "Needs you", "ok": "All clear"}
+
+
+@dataclass(frozen=True)
+class EmailConfig:
+    """Where and how to email alerts. Every field comes from the environment;
+    the password is a credential and is never printed."""
+    to: tuple[str, ...]
+    host: str
+    port: int
+    user: str
+    password: str = field(repr=False)
+    sender: str
+
+    @classmethod
+    def from_env(cls, env) -> "EmailConfig | None":
+        """None when email is not configured at all; ValueError when it is
+        configured but incomplete or unsafe, so a typo is reported, not ignored."""
+        names = ("LEDGERSLAB_ALERT_EMAIL", "LEDGERSLAB_SMTP_HOST", "LEDGERSLAB_SMTP_USER",
+                 "LEDGERSLAB_SMTP_PASSWORD")
+        values = {n: (env.get(n) or "").strip() for n in names}
+        # The password keeps inner and outer spaces (only a pasted line break is dropped).
+        values["LEDGERSLAB_SMTP_PASSWORD"] = (env.get("LEDGERSLAB_SMTP_PASSWORD") or "").strip("\r\n")
+        if not any(values.values()):
+            return None
+        missing = [n for n, v in values.items() if not v]
+        if missing:
+            raise ValueError("email alerts are half set up; missing " + ", ".join(missing))
+        to = tuple(a.strip() for a in values["LEDGERSLAB_ALERT_EMAIL"].split(",") if a.strip())
+        sender = (env.get("LEDGERSLAB_ALERT_FROM") or values["LEDGERSLAB_SMTP_USER"]).strip()
+        if not to or len(to) > 10 or not all(EMAIL.fullmatch(a) for a in (*to, sender)):
+            raise ValueError("LEDGERSLAB_ALERT_EMAIL and the sender must be plain email addresses")
+        host = values["LEDGERSLAB_SMTP_HOST"]
+        if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", host):
+            raise ValueError("LEDGERSLAB_SMTP_HOST must be a host name")
+        try:
+            port = int(env.get("LEDGERSLAB_SMTP_PORT") or 587)
+        except ValueError:
+            raise ValueError("LEDGERSLAB_SMTP_PORT must be a number") from None
+        if port not in (465, 587):
+            raise ValueError("LEDGERSLAB_SMTP_PORT must be 465 (TLS) or 587 (STARTTLS)")
+        return cls(to, host, port, values["LEDGERSLAB_SMTP_USER"],
+                   values["LEDGERSLAB_SMTP_PASSWORD"], sender)
+
+
+def email_message(repo: str, alerts: list[Alert], cfg: EmailConfig) -> EmailMessage:
+    """Plain text: no markup to escape, and header values cannot carry a
+    line break, so an issue title cannot add a header or a recipient."""
+    worst = alerts[0].severity if alerts else "ok"
+    first = _one_line(alerts[0].text if alerts else "nothing to report")
+    msg = EmailMessage()
+    msg["Subject"] = f"Ledger's Lab watchdog: {SEVERITY_WORD.get(worst, worst)}: {first[:90]}"
+    msg["From"] = cfg.sender
+    msg["To"] = ", ".join(cfg.to)
+    lines = [f"Ledger's Lab watchdog ({_one_line(repo)})", ""]
+    for a in alerts:
+        url = a.url if isinstance(a.url, str) and re.fullmatch(r"https://[^\s<>|]+", a.url) else None
+        lines.append(f"- {SEVERITY_WORD.get(a.severity, a.severity)}: {_one_line(a.text)}")
+        if url:
+            lines.append(f"  {url}")
+    lines += ["", "This message comes from the watchdog cron job on Render. It reads GitHub only."]
+    msg.set_content("\n".join(lines))
+    return msg
+
+
+def send_email(cfg: EmailConfig, msg: EmailMessage, smtp=None, timeout: float = 30) -> None:
+    """Send over TLS only: implicit TLS on 465, STARTTLS on 587 (refused if the
+    server will not upgrade). Errors name the failure, never the password."""
+    context = ssl.create_default_context()
+    try:
+        if cfg.port == 465:
+            server = (smtp or smtplib.SMTP_SSL)(cfg.host, cfg.port, timeout=timeout, context=context)
+        else:
+            server = (smtp or smtplib.SMTP)(cfg.host, cfg.port, timeout=timeout)
+        with server:
+            if cfg.port == 587:
+                server.ehlo()
+                if not server.has_extn("starttls"):
+                    raise RuntimeError("the mail server does not offer STARTTLS")
+                server.starttls(context=context)
+                server.ehlo()
+            server.login(cfg.user, cfg.password)
+            refused = server.send_message(msg, from_addr=cfg.sender, to_addrs=list(cfg.to))
+        if refused:
+            raise RuntimeError(f"the mail server refused {len(refused)} of {len(cfg.to)} recipient(s)")
+    except RuntimeError:
+        raise
+    except smtplib.SMTPAuthenticationError:
+        raise RuntimeError("the mail server refused the sign-in (check the app password)") from None
+    except Exception as exc:
+        raise RuntimeError(f"email could not be sent ({type(exc).__name__})") from None
+
+
 def _ids(raw: str) -> set[int]:
     return {int(x) for x in re.findall(r"\d+", raw or "")}
 
@@ -366,15 +477,21 @@ def _interval(raw) -> float:
 
 
 def run(repo: str, env=os.environ, transport=urllib_transport, now: float | None = None,
-        dry_run: bool = False, out=sys.stdout) -> int:
-    """One watchdog pass. Exit 0 when all is well or alerts were delivered;
-    1 when alerts could not be delivered or no webhook is set."""
+        dry_run: bool = False, out=sys.stdout, smtp=None) -> int:
+    """One watchdog pass. Exit 0 when all is well or alerts were delivered to
+    every configured channel; 1 when no channel is set, a channel is set up
+    wrongly, or any delivery failed."""
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
     t = Thresholds(interval_minutes=_interval(env.get("LEDGERSLAB_WATCHDOG_INTERVAL_MIN") or 15))
     trusted = _ids(env.get("LEDGERSLAB_WATCHDOG_TRUSTED_IDS")
                    or env.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS") or "")
     token = env.get("LEDGERSLAB_WATCHDOG_TOKEN") or env.get("LEDGERSLAB_TOWER_TOKEN")
     webhook = (env.get("LEDGERSLAB_ALERT_WEBHOOK") or "").strip()
+    try:
+        email = EmailConfig.from_env(env)
+        email_error = None
+    except ValueError as exc:
+        email, email_error = None, str(exc)
     try:
         facts = GitHubReader(repo, token, transport).facts(now, trusted)
         alerts = evaluate(facts, t)
@@ -384,21 +501,33 @@ def run(repo: str, env=os.environ, transport=urllib_transport, now: float | None
             alerts = [Alert("watchdog-error", "critical",
                             f"The watchdog could not read GitHub: {type(exc).__name__}: {exc}")]
         print(f"watchdog: could not read GitHub: {type(exc).__name__}", file=out)
-    if not webhook and not dry_run:
-        print("watchdog: LEDGERSLAB_ALERT_WEBHOOK is not set; no alert can reach a person", file=out)
+    if email_error:
+        print(f"watchdog: {email_error}", file=out)
+    if not webhook and not email and not dry_run:
+        print("watchdog: no alert channel is set (LEDGERSLAB_ALERT_EMAIL with SMTP settings, or "
+              "LEDGERSLAB_ALERT_WEBHOOK); no alert can reach a person", file=out)
         if alerts:
             print(message(repo, alerts), file=out)
         return 1
     if not alerts:
         print("watchdog: nothing to report", file=out)
-        return 0
+        return 1 if email_error else 0
     text = message(repo, alerts)
     print(text, file=out)
     if dry_run:
-        return 0
-    try:
-        send(webhook, text, transport)
-    except Exception as exc:
-        print(f"watchdog: delivery failed: {exc}", file=out)
-        return 1
-    return 0
+        return 1 if email_error else 0
+    failed = bool(email_error)
+    if webhook:
+        try:
+            send(webhook, text, transport)
+        except Exception as exc:
+            print(f"watchdog: delivery failed: {exc}", file=out)
+            failed = True
+    if email:
+        try:
+            send_email(email, email_message(repo, alerts, email), smtp)
+            print(f"watchdog: emailed {len(email.to)} recipient(s)", file=out)
+        except Exception as exc:
+            print(f"watchdog: email delivery failed: {exc}", file=out)
+            failed = True
+    return 1 if failed else 0
