@@ -426,6 +426,7 @@ class Jarvis:
         self.reader_kind = reader_kind
         self.bot = bot_login
         self.missions = None  # jarvis_missions.Missions, set by the host when available
+        self.brain = None  # jarvis_brain.Brain, set by the host; a default one is used if missing
         self._pending_lock = threading.Lock()
         self.configured = {}
         for model in configured_models:
