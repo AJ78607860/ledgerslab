@@ -163,7 +163,7 @@ Actions → Variables), holds JSON:
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
 | `weekly_usd` | Outer weekly safety ceiling; set once (spending is per task, see below) | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
-| `parallel` | Most agent teams (three agents each) at once, 1–16 | 3 |
+| `parallel` | Live task slots, 1–100 or `"auto"` | `"auto"` |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
 
@@ -212,15 +212,23 @@ cycle. Consider a larger `size:` label or `Budget: $N` for compete tasks.
 
 ## Elastic workforce
 
-There are no standing bots. Each eligible task gets a team of three agents
-(builder, independent improver, independent verifier) for as long as the task
-runs, so the workforce follows the queue: one task runs 3 agents, ten run 30,
-up to the `parallel` ceiling. Since 12 December 2026 the default is `"auto"`
-(the founder's decision): as many teams as the queue needs, at most 100 (300
-agents), limited only by the weekly budget. A number from 1 to 100 caps it.
-With nothing to do, nothing runs. GitHub's concurrent-job limit for the
-account (20 jobs on the free plan) still applies: jobs beyond it wait their
-turn rather than fail.
+Each eligible task has three vendor roles. Roles may run at different times.
+The queue summary estimates affordable tasks, the current window of task slots
+and the remaining demand. These are planning figures. Only execution records
+show activity. A job closing an already merged issue can use no models at all.
+
+The offline planner has no fixed team count. Live dispatch and the worker
+supply a window of 1 to 100 tasks (automatic selects 100). Account capacity,
+the queue, budget reservations and the provider key can further restrict work.
+The source discovery page limit still applies. Increasing the window cannot
+split an individual task into parallel work.
+
+Both executors put zero-cost closures first, preserving the priority order
+within closures and within builds. They admit the same prefix on each sweep. A task that
+does not fit defers the remaining queue, including any cheaper items behind
+it. Capacity and budget deferrals are counted separately. The existing bounded
+requeue and worker poll rediscover current eligibility, dependencies and stops.
+Deferred ids are diagnostics only. Each task still passes the live spend gate.
 
 **Spending is per task.** Each task gets its own budget, sized to the task:
 
@@ -343,6 +351,14 @@ task's journal on the issue:
   must be done by a vendor that wrote none of the change, and often only one is
   left. Then the task pauses as `stage-stalled`, naming the vendor and its real
   reasons, instead of claiming that every review round was used.
+- **A model that sends nothing usable is not paid again for the same change**
+  (#193). One signed failure for empty or unreadable replies (the run's own
+  limits, `runtime/policy.py`) ends that stage for the vendor, and the vendor is
+  skipped by every later stage at the same head in that round. The stage goes to
+  another independent vendor if one is left and the budget allows; otherwise the
+  task pauses as `stage-stalled` before any further attempt. A failure for any
+  other reason (tests, steps, a crash) keeps its attempts, and a new head clears
+  the route.
 - **Earlier pauses.** A task the runtime paused before this recovery existed
   is checked once against its signed journal. If a bounded path exists
   (failover, or a recruit's fresh start), the runtime removes its own

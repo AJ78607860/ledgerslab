@@ -41,7 +41,8 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
-               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET")
+               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET",
+               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY")
 
 
 def _setup_logging():
@@ -663,14 +664,10 @@ def cmd_run(args) -> int:
             try:
                 out.update(discover_with_retry(
                     lambda: discover(reader, set(control["trusted_ids"]), stopped=_env_stop())))
-                # Elastic: as many teams as the queue needs, within the ceiling
-                # and what the weekly budget can reserve. Nothing runs when idle.
-                from .workforce import plan
-                out["workforce"] = plan([out["budgets"][str(n)] for n in out["tasks"]],
-                                        control["weekly_usd"], control["parallel"])
-                out["parallel"] = max(1, out["workforce"]["teams"])
-                if out["tasks"] and not out["workforce"]["teams"]:
-                    out["deferred_for_budget"], out["tasks"] = out["tasks"], []
+                from .workforce import execution_window
+                out = execution_window(out, control["weekly_usd"], control["parallel"])
+                # Actions requires a positive matrix width even when work is skipped.
+                out["parallel"] = max(1, out["teams"])
             except AppAuthError as exc:  # "GitHub GET returned HTTP <status>"
                 if transient(exc):
                     # Still failing after the in-run retries: say so, so the
@@ -956,6 +953,8 @@ def _jarvis(state_path, tower, reader, reader_kind, centre, has_token):
                     poll_seconds=20 if has_token else 75,
                     assistant=Assistant.from_env(urllib_transport, _assistant_budget(state_path)),
                     bot_login=os.environ.get("LEDGERSLAB_PILOT_BOT_LOGIN") or None)
+    from .jarvis_brain import Brain
+    jarvis.brain = Brain(urllib_transport)  # used only when a language model is configured
     from .jarvis_missions import from_env as missions_from_env
     try:
         jarvis.missions = missions_from_env(jarvis.events)
@@ -971,8 +970,9 @@ def _assistant_budget(state_path):
     """The shared spend controls for Quadrahelm's optional language model: the
     Tower's ledger plus the configured control gate (kill switches, model
     registry, budgets). None, and so no assistant, if they cannot be opened."""
-    if not ((os.environ.get("JARVIS_OPENROUTER_KEY") or "").strip()
-            and (os.environ.get("JARVIS_MODEL") or "").strip()):
+    configured = lambda *names: all((os.environ.get(n) or "").strip() for n in names)
+    if not (configured("AJ_LLM_LAYER_URL", "AJ_LLM_LAYER_KEY")
+            or configured("JARVIS_OPENROUTER_KEY", "JARVIS_MODEL")):
         return None
     from .store import Store
     try:
