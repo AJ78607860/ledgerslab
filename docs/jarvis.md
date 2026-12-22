@@ -23,6 +23,82 @@ Unknown values stay unknown. An agent exists on the map only because a journal
 record or ledger row names it; an animation plays only because an event was
 recorded. Replays are marked HISTORICAL REPLAY.
 
+**The Time Machine's map (December 2026).** A replay plays on its own dark
+"Neon grid" stage in either theme, with an arc on the outer ring showing how
+far it has run. It draws the workforce as an
+orbit: Quadrahelm's square core in the middle, each agent as an orb in its
+company's colour on an inner ring, and the tasks it touched on an outer ring
+with their labels pointing outwards. An agent's hoops turn slowly at rest and
+fast, with a brighter glow, while the record shows it working; each thread
+takes its agent's colour. The map frames itself and keeps doing so when the
+panel changes size (entering and leaving full screen), until you pan or zoom;
+**Fit** hands the camera back. Labels never sit on top of each other; a small
+panel shows task numbers only, and full screen shows titles. The timeline
+keeps step with the replay (the latest event is marked and kept in view, and
+each day is named once). In full screen the replay has its own Play button
+and timeline, a clock, one panel per agent (the stage it has open at that
+moment, how its recorded events fall across the window, its last three events
+and its passed, rejected and failed stages so far) and four counts (agents
+with a stage open, tasks with a stage open, stages passed so far, rejected so
+far), all taken from the same recorded events. Reduced motion turns the movement
+off.
+
+What the replay does and does not claim:
+
+- **It is read-only.** Nothing in the Time Machine opens a record or sends a
+  command. Dragging a recorded task onto an agent does nothing there; on the
+  live map the same gesture still asks Quadrahelm to assign the task.
+- **A stage is open from its recorded start to the same agent's next recorded
+  outcome on that task** (passed, rejected, failed or released). An agent with
+  two tasks started and one finished still has a stage open. If the record
+  holds no outcome, the stage stays open: the replay does not guess that it
+  ended. "Open" is what the record holds, not proof that work is going on, and
+  the counts are worded that way.
+- **An open stage the record has moved past is "unconfirmed".** Once another
+  agent has a later event on the same task, the earlier start still counts as
+  open, but its agent is no longer drawn as working and its panel says "no
+  outcome recorded".
+- **Hand-off lines** follow each task's own order of events, one line per pair
+  of agents whichever way the work went.
+- **The bars in an agent's panel count recorded events**, not time worked.
+- **Task titles are today's.** The record holds task numbers only, and the
+  tooltip says so.
+- **The clock is the replay position**, not the time of the last recorded
+  event.
+- **Unknown is shown as a dash.** Until the history has loaded, and if it
+  cannot be loaded, the counts show "–", the map is empty and the HISTORICAL
+  REPLAY marker stays up. A window that is still loading, or that fails,
+  leaves nothing from the previous window on screen, and an answer that
+  arrives after you leave the page is dropped.
+- **A window returns at most 2,000 events, the earliest first.** When a
+  window is cut, the timeline says so, and the replay stops at the last event
+  it has instead of running on to now with incomplete totals. Choose a
+  shorter window to see the rest. If a project is selected and none of the
+  returned events belong to it, the page says its history in that window is
+  not known and shows dashes, because its events may lie in the part that was
+  not returned; it does not say "no events". Events that belong to no
+  project (an operator's audit entry) are shown with every project, but they
+  do not count as that project's own history.
+- **When one ring cannot hold every task's label**, tasks show their number
+  only and take turns on several rings, so no two labels touch. The orbit is
+  always shown whole, however small the panel, and it never hides its own
+  numbers as it zooms out. Leaving the replay gives the live map its titles
+  back.
+- **The room kept round the map follows the panel**, also while the replay
+  is paused. Room for the two agent panels is kept only while they are
+  actually on screen, which the page reads from the panels themselves: on a
+  laptop the page is scaled to fit, and a measured width would then disagree
+  with the style sheet that shows or hides them.
+- **Zooming out never zooms in.** Fit and your own zoom share the orbit's
+  floor, so a map that Fit has drawn very small stays that small when you
+  press minus or scroll out. The live map keeps its own limits.
+- **A fit that is about to happen yields to you.** Entering full screen and
+  changing the view fit the map a moment later; if you pan or zoom first,
+  that fit is dropped. On the live
+  map, labels are kept clear of each other up to 300 nodes; beyond that it
+  relies on thinning labels as it zooms out.
+- **A project collapsed on the live map** hides nothing in the replay.
+
 ## Pages
 
 Every page has its own address, so links, bookmarks and the browser’s back

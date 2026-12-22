@@ -300,6 +300,36 @@ def _call(base, path, method="GET", body=None, headers=None, timeout=10):
         return e.code, e.read()
 
 
+def test_a_replay_window_that_was_cut_says_so(tmp_path, monkeypatch):
+    """QA on #240: more events than one window returns looked like a complete history."""
+    from runtime import tower
+    monkeypatch.setattr(tower, "REPLAY_WINDOW", 3)
+    state = str(tmp_path / "dash.db")
+    Store(state).db.close()
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), state,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    session = SessionAuth()
+    hosting = {"session": session, "auth": centre.auth, "secure": False, "importer": None, "ingest_secret": b""}
+    j, _ = make_jarvis(tmp_path, writer=Writer(), centre=centre)
+    for i in range(5):
+        j.events.add(f"cut-{i}", 100 + i, "stage.started", {"function": "build"}, project=PROJECT, task=i, agent="agent:peer-x")
+    handler = make_handler(j.tower, {"127.0.0.1", HOST}, centre, hosting, j, Voice(lambda *a: (500, b""), env={}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base, cookie = f"http://127.0.0.1:{httpd.server_address[1]}", {"Cookie": "ll_session=" + session.issue()}
+        cut = json.loads(_call(base, "/api/jarvis/replay?since=100&until=104", headers=cookie)[1])
+        assert cut["truncated"] is True and [e["task"] for e in cut["events"]] == [0, 1, 2]   # the earliest, and it says so
+        whole = json.loads(_call(base, "/api/jarvis/replay?since=100&until=102", headers=cookie)[1])
+        assert whole["truncated"] is False and len(whole["events"]) == 3                      # exactly full is not cut
+        assert _call(base, "/api/jarvis/replay?since=100&until=104")[0] == 401                # still needs a session
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    script = (tower.ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    assert f"const REPLAY_WINDOW_LIMIT = {2000};" in script and tower.REPLAY_WINDOW == 3    # the page knows the real limit
+
+
 def test_http_requires_session_and_origin(server):
     base, cookie = server
     assert _call(base, "/api/jarvis/state")[0] == 401
