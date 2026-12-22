@@ -349,7 +349,9 @@ task's journal on the issue:
   `reassign` record and a comment saying why. The vendor that could not finish
   never takes that stage again in that round. To provide reserves, set
   `LEDGERSLAB_WORKFORCE_MODELS` on the autonomous dispatcher to a comma-separated
-  list of approved model IDs from distinct vendors. The limit applies separately
+  list of approved model IDs from distinct vendors. When set, it replaces the
+  admin `models` setting (`LEDGERSLAB_PILOT_MODELS`) for autonomous dispatch, so
+  it must list the whole workforce. The limit applies separately
   to each stage in each round. A second handoff is only simulated in tests pending separate approval.
   In that simulation, five vendors and two silent first reviewers
   leave a builder, a replacement reviewer and one independent vendor for
