@@ -13,6 +13,8 @@ the work without anyone dispatching that task.
 - Write `depends on #N` in the issue to order work; the task waits until #N is closed as completed.
 - Add `hold` to pause it.
 
+See [Writing agent tasks](writing-agent-tasks.md) for how to write one the agents can finish.
+
 ## What happens
 
 1. **Discover.** The `ledgerslab` workflow lists open issues labelled
@@ -342,12 +344,22 @@ task's journal on the issue:
   `needs-human` with the exact reason and a fixed class in a hidden marker
   (`builders-exhausted`, `stage-stalled`, `reviews-exhausted`, `pr-mismatch`,
   `budget`, `runtime-error`), so people and the Control Tower see why.
-- **A stalled review stage is handed on once.** When a reviewer, the red team
-  or the final verifier uses every attempt without a signed result (empty or
-  unreadable replies, the step limit, a crash), the stage goes once per round
+- **A stalled review stage can change vendors once per round.** When a reviewer, the red team
+  or the final verifier reports one signed failure for empty or unreadable replies,
+  or exhausts its attempts for other reasons, that stage can move once per round
   to another vendor that is still independent of the change, with a signed
   `reassign` record and a comment saying why. The vendor that could not finish
-  never takes that stage again in that round. With three vendors this is
+  never takes that stage again in that round. To provide reserves, set
+  `LEDGERSLAB_WORKFORCE_MODELS` on the autonomous dispatcher to a comma-separated
+  list of approved model IDs from distinct vendors. When set, it replaces the
+  admin `models` setting (`LEDGERSLAB_PILOT_MODELS`) for autonomous dispatch, so
+  it must list the whole workforce. The limit applies separately
+  to each stage in each round. A second handoff is only simulated in tests pending separate approval.
+  In that simulation, five vendors and two silent first reviewers
+  leave a builder, a replacement reviewer and one independent vendor for
+  the red team and final check. No spare remains for a red-team handoff
+  on that same head.
+  Manual pilots and missions retain their three-model configuration. With three vendors this is
   usually possible for the first review only: the red team and the final check
   must be done by a vendor that wrote none of the change, and often only one is
   left. Then the task pauses as `stage-stalled`, naming the vendor and its real

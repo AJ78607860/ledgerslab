@@ -165,6 +165,7 @@ jobs:
       - name: Advance the task
         env:
           ISSUE: ${{ matrix.issue }}
+          LEDGERSLAB_WORKFORCE_MODELS: ${{ vars.LEDGERSLAB_WORKFORCE_MODELS }}
           LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}

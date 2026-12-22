@@ -1,5 +1,5 @@
 """The administrator's weekly budget and the OpenRouter key's own limit,
-shared by all three pilot models.
+shared by all configured pilot models.
 
 The key's own limit (weekly-resetting or non-resetting, at most the
 configured weekly budget) stays the provider-side source of truth and is
@@ -19,7 +19,7 @@ from .budget import cost
 from .providers import OpenRouterProvider, ProviderError, urllib_transport
 
 # OpenRouter vendor prefixes a model may come from. The work team is still
-# exactly three distinct vendors; the benchmark may compare more (AJ, 20 Dec).
+# at least three distinct vendors for autonomous work. Manual pilots retain three.
 VENDORS = ("openai", "anthropic", "x-ai", "google", "moonshotai", "deepseek", "qwen", "mistralai")
 BENCH_MAX_MODELS = 8
 
@@ -143,13 +143,16 @@ class PilotOpenRouter(OpenRouterProvider):
         return response
 
 
-def pilot_providers(env, budget, transport=urllib_transport, bench=False):
+def pilot_providers(env, budget, transport=urllib_transport, bench=False, *, workforce=False):
     """No fallback to credentials whose project caps cannot be verified.
     ``bench``: the benchmark compares 2 to BENCH_MAX_MODELS models from distinct
-    known vendors; the work team is always exactly three."""
+    known vendors. Only the autonomous workforce may use extra vendors."""
     key = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY")
     label = env.get("LEDGERSLAB_PILOT_KEY_LABEL")
-    models = [model.strip() for model in env.get("LEDGERSLAB_PILOT_MODELS", "").split(",")]
+    configured = env.get("LEDGERSLAB_PILOT_MODELS", "")
+    if workforce and not bench:
+        configured = env.get("LEDGERSLAB_WORKFORCE_MODELS") or configured
+    models = [model.strip() for model in configured.split(",")]
     cap = budget.policy.weekly_cap if budget.policy else None
     vendors = {model.split("/", 1)[0] for model in models if "/" in model}
     if not key or not label:
@@ -159,6 +162,10 @@ def pilot_providers(env, budget, transport=urllib_transport, bench=False):
     if bench:
         if not (2 <= len(models) <= BENCH_MAX_MODELS) or len(vendors) != len(models) or not vendors <= set(VENDORS):
             raise ProviderError(f"the benchmark compares 2 to {BENCH_MAX_MODELS} explicit model IDs from distinct known vendors")
+    elif workforce:
+        if (len(models) < 3 or len(vendors) != len(models) or not vendors <= set(VENDORS)
+                or any(not m.partition("/")[2].strip() for m in models)):
+            raise ProviderError("configure at least three explicit models from distinct known vendors")
     elif len(models) != 3 or len(vendors) != 3 or not vendors <= set(VENDORS):
         raise ProviderError("configure exactly three explicit model IDs from distinct pilot vendors")
     providers = [PilotOpenRouter(model, budget, key, label, cap, transport) for model in models]

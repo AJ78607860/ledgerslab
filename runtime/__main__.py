@@ -41,7 +41,7 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_REPOSITORY", "ARENA_REPOSITORY", "LEDGERSLAB_PILOT_APP_PRIVATE_KEY",
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
-               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET",
+               "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_ADMIN_TOKEN_SHA256", "LEDGERSLAB_TOWER_INGEST_SECRET",
                "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET")
 
 
@@ -423,7 +423,8 @@ def cmd_dispatch(args) -> int:
             if open_flag(gh, "team:stop"):
                 raise AppAuthError("pilot task stopped, held or lease expired")
             store = Store()
-            checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False))
+            checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False),
+                                      workforce=autonomous and project.base_branch == STAGING)
             weekly_remaining_usd = round(checked[0].verify_cap(), 4)
             _emit({"verified_repository_gates": True, "verified_pilot_installation": True,
                    "verified_billing_cap": True,
@@ -445,10 +446,10 @@ def cmd_dispatch(args) -> int:
         def weekly_usage():
             return round(float(weekly_aggregate(loaded[0].metadata("/api/v1/key"))), 6)
 
-        def load_providers():
+        def load_providers(*, workforce):
             if budget.spent(since=store.clock() - WEEK_SECONDS) >= policy.weekly_cap:
                 raise ValueError("weekly budget exhausted")
-            loaded[:] = pilot_providers(os.environ, budget)
+            loaded[:] = pilot_providers(os.environ, budget, workforce=workforce)
             billing["provider_weekly_usage_before_usd"] = weekly_usage()
             return loaded
 
@@ -560,15 +561,16 @@ def pause_advice(report: dict) -> str:
     if kind == "stage-stalled":
         error = str(report.get("error") or "")
         if "budget is spent" in error:
-            return ("The vendor at this stage sent no usable answer in any of its attempts (the "
-                    "reason is above), and the task's budget was spent before the stage could be "
+            return ("The vendor at this stage stopped on one signed empty or unreadable reply, or "
+                    "used its attempts for another reason (the real reason is above), and the task's budget was spent before the stage could be "
                     "handed to another independent vendor. Nothing was rejected. A maintainer can "
                     "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
                     "stage is then handed on.")
-        why = ("it was already handed on once in this round" if "handed on once" in error else
+        why = ("the stage reached its reassignment limit" if "reassignment limit" in error else
+               "it was already handed on once in this round" if "handed on once" in error else
                "no other vendor is still independent of this change")
-        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
-                f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "
+        return ("The vendor at this stage stopped on one signed empty or unreadable reply, or "
+                f"used its attempts for another reason (the real reason is above), and {why}, so it was not handed on. Nothing was rejected: "
                 "the built change is intact. Removing `needs-human` alone will not restart it. "
                 "A maintainer can close the PR to start afresh (the agents rebuild it, and the "
                 "stages fall to vendors in a new order), or narrow the issue.")
@@ -800,10 +802,12 @@ def cmd_missions(args) -> int:
         def week_total() -> float:
             return earlier + budget.spent(since=started - 1)
 
-        def load_providers():
+        def load_providers(*, workforce):
+            if workforce:
+                raise AppAuthError("missions require the three pilot models")
             if week_total() >= cap:
                 raise ValueError("weekly budget exhausted")
-            loaded[:] = pilot_providers(os.environ, budget)
+            loaded[:] = pilot_providers(os.environ, budget, workforce=False)
             return loaded
 
         def reserve(usd):
