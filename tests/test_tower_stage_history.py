@@ -128,3 +128,13 @@ def test_unknown_vendors_and_roles_are_never_grouped_or_counted():
     joined = "".join(out["items"])
     assert "same-vendor workers: 2 agents from openai" in joined
     assert "retry: attempt 2 of this role" in joined
+
+
+def test_missing_identities_do_not_create_groups_or_retries():
+    rows = _run([{"agent_id": "a"}, {"agent_id": "b"},
+                 {"agent_id": "c", "vendor": "Unknown", "function": " "},
+                 {"agent_id": "d", "vendor": "Unknown", "function": " "},
+                 {"vendor": "v"}, {"vendor": "v", "agent_id": "a"}])["items"]
+    assert len(rows) == 6
+    assert "vendor Unknown" in rows[0]
+    assert all("same-vendor workers" not in row and "retry:" not in row for row in rows)

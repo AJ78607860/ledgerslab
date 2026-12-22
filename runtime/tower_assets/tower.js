@@ -371,28 +371,32 @@ function stageHistory(runs) {
   // Unobserved values are shown as "Unknown" but never grouped or counted:
   // two runs with unknown vendors are not "the same vendor" (QA on #209).
   const agentsByVendor = new Map();
+  const identity = value => {
+    const id = typeof value === "string" ? value.trim() : "";
+    return id.toLowerCase() === "unknown" ? "" : id;
+  };
   for (const run of ordered) {
-    if (run.vendor == null || run.vendor === "") continue;
-    const vendor = text(run.vendor);
+    const vendor = identity(run.vendor);
+    const agent = identity(run.agent_id);
+    if (!vendor || !agent) continue;
     if (!agentsByVendor.has(vendor)) agentsByVendor.set(vendor, new Set());
-    agentsByVendor.get(vendor).add(text(run.agent_id));
+    agentsByVendor.get(vendor).add(agent);
   }
   const list = elem("ol", "", "stage-history");
   list.setAttribute("aria-label", `All ${ordered.length} observed execution stages`);
   for (const run of ordered) {
-    const role = text(run.function);
-    const known = run.function != null && run.function !== "";
-    const attempt = known ? (attempts.get(role) || 0) + 1 : 1;
-    if (known) attempts.set(role, attempt);
-    const vendor = text(run.vendor);
+    const role = identity(run.function);
+    const attempt = (attempts.get(role) || 0) + 1;
+    if (role) attempts.set(role, attempt);
+    const vendor = identity(run.vendor);
     const models = Array.isArray(run.response_models) && run.response_models.length ?
       run.response_models.map(model => text(model)).join(", ") : "Exact response model unknown";
     const notes = [];
     if (attempt > 1) notes.push(`retry: attempt ${attempt} of this role`);
-    if ((agentsByVendor.get(vendor)?.size ?? 0) > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
+    if (identity(run.agent_id) && agentsByVendor.get(vendor)?.size > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
     const entry = elem("li");
     entry.append(
-      `${role} · agent ${text(run.agent_id)} · vendor ${vendor} · response models ${models}`,
+      `${text(role)} · agent ${text(identity(run.agent_id))} · vendor ${text(vendor)} · response models ${models}`,
       ` · configured model ${text(run.model)} · outcome ${text(run.outcome)}`,
       ` · started ${run.started_at == null ? "Unknown" : localTime(run.started_at)} · ${seconds(run.active_seconds)} active`,
       notes.length ? ` · ${notes.join(" · ")}` : "");
