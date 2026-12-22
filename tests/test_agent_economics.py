@@ -73,6 +73,41 @@ def test_scattered_empty_replies_stop_the_run():
     assert model.calls == 2 * policy.MAX_EMPTY_REPLIES - 1
 
 
+def test_prose_only_replies_stop_after_three_in_a_row():
+    """#222: a model answering in prose (no JSON at all) burned the budget for
+    up to ten billed replies. Three in a row now stop the run so another
+    vendor takes over."""
+    model = Raw(["I'll start by looking at the repository layout."])
+    out = Agent(model, FakeWS(), "pytest", max_steps=40).run("build", "TASK")
+    assert out.failure == UNREADABLE_FAILURE and out.status == "failed"
+    assert out.invalid["no_json"] == policy.MAX_PROSE_IN_A_ROW == 3
+    assert model.calls == 3
+
+
+class Spy(Raw):
+    def chat(self, system, messages, max_tokens, task):
+        self.seen = messages
+        return super().chat(system, messages, max_tokens, task)
+
+
+def test_a_prose_reply_is_not_sent_back_and_the_ask_is_explicit():
+    secret_prose = "Let me think about this carefully before acting."
+    finish = json.dumps({"action": "finish", "summary": "x"})
+    model = Spy([secret_prose, finish])
+    Agent(model, FakeWS(), "pytest", max_steps=40).run("build", "TASK")
+    sent = json.dumps(model.seen)
+    assert secret_prose not in sent
+    assert "prose with no JSON object" in sent and "starting with {" in sent
+
+
+def test_prose_mixed_with_actions_does_not_stop_the_run():
+    look = json.dumps({"action": "list", "path": "."})
+    model = Raw(["thinking...", "still thinking", look] * 4
+                + [json.dumps({"action": "finish", "summary": "x"})])
+    out = Agent(model, FakeWS(), "pytest", max_steps=40).run("build", "TASK")
+    assert out.failure != UNREADABLE_FAILURE
+
+
 def test_a_run_adds_up_its_tokens_and_models():
     model = Raw([json.dumps({"action": "finish", "summary": "x"})],
                 usage={"prompt_tokens_details": {"cached_tokens": 60},

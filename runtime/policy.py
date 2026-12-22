@@ -22,6 +22,10 @@ STAGE_ORDER = (READY, REVIEW1, REDTEAM, REVIEW2)
 MAX_EMPTY_IN_A_ROW = 4
 MAX_EMPTY_REPLIES = 6
 MAX_UNREADABLE_REPLIES = 10
+# Replies that are prose with no JSON at all, in a row. A model that answers
+# in prose three times running is not following the reply format, and every
+# such reply is billed: stop and hand the task to another vendor sooner.
+MAX_PROSE_IN_A_ROW = 3
 SILENT_FAILURE = "the model kept sending empty replies"
 UNREADABLE_FAILURE = "the model kept sending unreadable replies"
 BROKEN_MODEL = (SILENT_FAILURE, UNREADABLE_FAILURE)
