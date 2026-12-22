@@ -368,8 +368,11 @@ function stageHistory(runs) {
   const ordered = [...runs].sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
   if (!ordered.length) return elem("p", "No runtime stages recorded for this issue.", "detail-meta");
   const attempts = new Map();
+  // Unobserved values are shown as "Unknown" but never grouped or counted:
+  // two runs with unknown vendors are not "the same vendor" (QA on #209).
   const agentsByVendor = new Map();
   for (const run of ordered) {
+    if (run.vendor == null || run.vendor === "") continue;
     const vendor = text(run.vendor);
     if (!agentsByVendor.has(vendor)) agentsByVendor.set(vendor, new Set());
     agentsByVendor.get(vendor).add(text(run.agent_id));
@@ -378,14 +381,15 @@ function stageHistory(runs) {
   list.setAttribute("aria-label", `All ${ordered.length} observed execution stages`);
   for (const run of ordered) {
     const role = text(run.function);
-    const attempt = (attempts.get(role) || 0) + 1;
-    attempts.set(role, attempt);
+    const known = run.function != null && run.function !== "";
+    const attempt = known ? (attempts.get(role) || 0) + 1 : 1;
+    if (known) attempts.set(role, attempt);
     const vendor = text(run.vendor);
     const models = Array.isArray(run.response_models) && run.response_models.length ?
       run.response_models.map(model => text(model)).join(", ") : "Exact response model unknown";
     const notes = [];
     if (attempt > 1) notes.push(`retry: attempt ${attempt} of this role`);
-    if (agentsByVendor.get(vendor).size > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
+    if ((agentsByVendor.get(vendor)?.size ?? 0) > 1) notes.push(`same-vendor workers: ${agentsByVendor.get(vendor).size} agents from ${vendor}`);
     const entry = elem("li");
     entry.append(
       `${role} · agent ${text(run.agent_id)} · vendor ${vendor} · response models ${models}`,

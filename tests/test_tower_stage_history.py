@@ -110,3 +110,21 @@ const reply = agent_id => ({ok:true, json:async () => ({runs:[{agent_id}]})});
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
     subprocess.run([node, "-e", script], check=True, timeout=10)
+
+
+def test_unknown_vendors_and_roles_are_never_grouped_or_counted():
+    """QA on #209: "Unknown" is a display fallback, not a grouping key. Two runs
+    with unknown vendors are not "same-vendor workers", and two runs with
+    unknown roles are not retries of one role."""
+    out = _run([_stage(1, function=None, vendor=None, agent_id="a"),
+                _stage(2, function=None, vendor=None, agent_id="b")])
+    joined = "".join(out["items"])
+    assert "same-vendor workers" not in joined
+    assert "retry: attempt" not in joined
+    assert "vendor Unknown" in out["items"][0]
+    # Observed duplicates are still grouped and counted.
+    out = _run([_stage(1, function="review", vendor="openai", agent_id="a"),
+                _stage(2, function="review", vendor="openai", agent_id="b")])
+    joined = "".join(out["items"])
+    assert "same-vendor workers: 2 agents from openai" in joined
+    assert "retry: attempt 2 of this role" in joined
