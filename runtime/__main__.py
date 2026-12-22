@@ -42,7 +42,7 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
                "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_TOWER_INGEST_SECRET",
-               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY")
+               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET")
 
 
 def _setup_logging():
@@ -895,7 +895,9 @@ def cmd_tower(args) -> int:
             secret = os.environ.get("LEDGERSLAB_TOWER_INGEST_SECRET", "").encode()
             from .providers import urllib_transport as _transport
             from .team import team_from_env
-            hosting = {"session": SessionAuth(), "auth": centre.auth, "secure": True,
+            from .hosting import session_secret_from_env
+            hosting = {"session": SessionAuth(secret=session_secret_from_env(os.environ)),
+                       "auth": centre.auth, "secure": True,
                        "importer": LedgerImporter(args.state) if len(secret) >= 32 else None,
                        "ingest_secret": secret,
                        # Invite-only GitHub sign-in (#166): off unless switched on.

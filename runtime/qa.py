@@ -1146,7 +1146,10 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
             spend.add(None)
         measured = None if spend.unknown else round(max(spend.known, agent_cost), 4)
         return {"cost_usd": measured,
-                "counted_usd": round(max(spend.counted, agent_cost + (UNKNOWN_FIX_USD if spend.unknown else 0.0)), 4)}
+                # The agent's own total is a floor for the known part; each unknown call
+                # adds what it counted as (its price-list worst case, or the allowance)
+                # once, never a flat $1.50 on top (Codex QA on #231).
+                "counted_usd": round(max(spend.counted, agent_cost + spend.unknown_counted), 4)}
 
     def incurred() -> bool:
         return counted.completed > 0 or agent_cost > 0
