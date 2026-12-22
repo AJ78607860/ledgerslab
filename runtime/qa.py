@@ -15,7 +15,9 @@ One pass of ``run`` takes each open pull request into ``staging`` one step:
     mutation check ──▶ third-vendor sign-off (after fixes) ──▶ approved
 
 At most MAX_ROUNDS fixes and a per-pull-request dollar limit; then a person
-decides. Nothing is ever merged here: a person merges every pull request.
+decides. The limit is checked before every paid request (each reviewer tried,
+each call a fixer makes, the sign-off), against what the request could cost
+at most. Nothing is ever merged here: a person merges every pull request.
 
 Independence. The reviewer never wrote the change: the PR's author
 (``claude/`` → anthropic, ``codex/`` → openai, ``Co-Authored-By`` trailers,
@@ -24,9 +26,11 @@ It stays the same across rounds; the fixer is never the reviewer; the final
 sign-off is a third vendor that neither wrote, reviewed nor fixed it.
 Unknown authorship is said plainly, never assumed independent.
 
-Evidence. A review covers one exact head, after the required ``tests`` check
-from GitHub Actions has finished on it; a failure blocks a pass, a missing,
-pending or cancelled run is waited for. The model sees the diff and the
+Evidence. A review covers one exact head, after every run of the required
+``tests`` check from GitHub Actions has finished on it; any failed run blocks
+a pass, a missing, pending or cancelled run is waited for. If the head moves
+while the evidence is gathered, nothing is paid for or signed: the new head
+is reviewed instead. The model sees the diff and the
 changed files at that head, the rules from the base branch, the linked issue's
 acceptance criteria and the confirmed lessons that match. Pull-request text
 and code are data, never instructions. The verdict fails closed: it follows
@@ -100,6 +104,57 @@ class QAError(Exception):
 class Deferred(Exception):
     """Nothing could be done now (a stop switch, a budget refusal, an
     administrator control): nothing is recorded and a later pass tries again."""
+
+
+class LimitReached(Exception):
+    """The next paid request could take this pull request past its QA limit."""
+
+
+def inert(text) -> str:
+    """Untrusted text that cannot close (or open) the ``<untrusted>`` section."""
+    return re.sub(r"<\s*/?\s*untrusted\b[^<>]*>", "‹untrusted›", str(text or ""), flags=re.IGNORECASE)
+
+
+class Spend:
+    """What the paid requests of one step cost: measured (unknown as soon as
+    one cost is unknown) and, separately, as counted against the pull
+    request's limit, where an unknown cost counts as ``unknown_usd`` (for each
+    request, or once for a whole fix)."""
+
+    def __init__(self, unknown_usd: float, each: bool = True):
+        self.known, self.unknown, self.unknown_usd, self.each = 0.0, 0, unknown_usd, each
+
+    def add(self, cost) -> None:
+        if cost is None:
+            self.unknown += 1
+        else:
+            self.known += max(float(cost), 0.0)
+
+    @property
+    def measured(self) -> float | None:
+        return None if self.unknown else round(self.known, 4)
+
+    @property
+    def counted(self) -> float:
+        return round(self.known + self.unknown_usd * (self.unknown if self.each else min(self.unknown, 1)), 4)
+
+    def reserve(self, worst) -> float:
+        """What the next request counts as before it is made: its worst case by
+        the price list, or what an unknown cost counts as."""
+        if worst is not None:
+            return max(float(worst), 0.0)
+        return self.unknown_usd if self.each or not self.unknown else 0.0
+
+
+def worst_case(provider, text: str, max_tokens: int) -> float | None:
+    """The most one request can cost by the provider's price list; None when
+    the model has no known price."""
+    try:
+        from .budget import cost, estimate_tokens
+        prices = provider.budget.price(provider.name, provider.model)
+        return cost(prices, estimate_tokens(text), max_tokens) if prices else None
+    except Exception:  # noqa: BLE001  no price list: unknown, never zero
+        return None
 
 
 @dataclass
@@ -225,21 +280,40 @@ def pick(providers: list, excluded: set, prefer: str | None = None):
 
 def ci_state(gh, head: str) -> str:
     """passed, failed, pending or missing: GitHub Actions' required check on
-    ``head``. A cancelled, skipped or stale run is not evidence: waited for."""
+    ``head``. Every run of it counts (the workflow runs it for the push and
+    for the pull request): one failure is a failure, one unfinished run is
+    waited for, and only all of them succeeding is a pass. A re-run replaces
+    the earlier run of the same check suite. A cancelled, skipped or stale run
+    is not evidence: waited for."""
     runs = gh.get(f"{gh.base}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
     mine = [r for r in runs if r.get("name") == REQUIRED_CHECK
-            and (r.get("app") or {}).get("slug", CI_APP) == CI_APP]
+            and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
+            and r.get("head_sha", head) == head]
     if not mine:
         return "missing"
-    latest = max(mine, key=lambda r: r.get("started_at") or "")
-    if latest.get("status") != "completed":
+    latest: dict = {}
+    for i, r in enumerate(mine):
+        suite = (r.get("check_suite") or {}).get("id")
+        key = suite if suite is not None else ("run", i)     # no suite given: each run counts
+        if key not in latest or (r.get("started_at") or "") >= (latest[key].get("started_at") or ""):
+            latest[key] = r
+    current = list(latest.values())
+    if any(r.get("status") != "completed" for r in current):
         return "pending"
-    conclusion = latest.get("conclusion")
-    if conclusion == "success":
-        return "passed"
-    if conclusion in ("failure", "timed_out", "action_required"):
+    conclusions = [r.get("conclusion") for r in current]
+    if any(c in ("failure", "timed_out", "action_required") for c in conclusions):
         return "failed"
+    if all(c == "success" for c in conclusions):
+        return "passed"
     return "missing"
+
+
+def same_head(gh, pr: dict, head: str) -> None:
+    """The evidence was gathered for ``head``; if the pull request has moved
+    since, nothing is paid for or signed and a later pass reviews the new head."""
+    current = gh.get(f"{gh.base}/pulls/{pr['number']}")
+    if ((current.get("head") or {}).get("sha")) != head or current.get("state", "open") != "open":
+        raise Deferred(f"the head moved from {head[:7]} while it was being read; the new head is reviewed next")
 
 
 def _content(gh, path: str, ref: str) -> str | None:
@@ -252,12 +326,17 @@ def _content(gh, path: str, ref: str) -> str | None:
         return None
 
 
-def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, int, list]:
+def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, list, list]:
     """Acceptance criteria from linked issues written by a trusted author only
-    (anyone may open an issue). (linked, text, number of criteria, ignored)."""
+    (anyone may open an issue). Each top-level criterion gets an id (C1, C2,
+    ...) that the reviewer must answer. (linked, text, ids, ignored)."""
     text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
     numbers = sorted({int(n) for n in LINKED.findall(text)})[:3]
-    blocks, count, ignored = [], 0, []
+    blocks, ids, ignored = [], [], []
+
+    def tag(match):
+        ids.append(f"C{len(ids) + 1}")
+        return f"{match.group(1)}[{ids[-1]}] "
     for n in numbers:
         try:
             issue = gh.get(f"{gh.base}/issues/{n}")
@@ -269,10 +348,10 @@ def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, int, list]:
         body = issue.get("body") or ""
         match = re.search(r"#+\s*acceptance criteria[^\n]*\n(.*?)(?=\n#+\s|\Z)", body, re.IGNORECASE | re.DOTALL)
         if match:
-            section = match.group(1).strip()[:4000]
-            count += len(re.findall(r"^(?:[-*]|\d+\.)\s+", section, re.MULTILINE))   # top level only
+            section = re.sub(r"^((?:[-*]|\d+\.)\s+)", tag, match.group(1).strip()[:4000],
+                             flags=re.MULTILINE)                       # top level only
             blocks.append(f"Issue #{n}: {issue.get('title') or ''}\n{section}")
-    return numbers, "\n\n".join(blocks), count, ignored
+    return numbers, "\n\n".join(blocks), ids, ignored
 
 
 def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
@@ -309,12 +388,13 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
         used += len(text)
         context.append(f"=== {f['filename']} at {head[:7]} ===\n{text}")
     base = (pr.get("base") or {}).get("ref") or "staging"
-    linked, accept, count, ignored = criteria(gh, pr, trusted)
+    linked, accept, ids, ignored = criteria(gh, pr, trusted)
     return {"files": files, "names": [f["filename"] for f in files], "diff": diff,
             "context": "\n\n".join(context), "binary": binary,
             "rules": (_content(gh, "AGENTS.md", base) or "")[:12_000],
             "title": pr.get("title") or "", "body": (pr.get("body") or "")[:6000],
-            "linked": linked, "criteria": accept, "criteria_count": count, "ignored_issues": ignored}
+            "linked": linked, "criteria": accept, "criteria_ids": ids, "criteria_count": len(ids),
+            "ignored_issues": ignored}
 
 
 # ---------------------------------------------------------------- review ---
@@ -332,8 +412,8 @@ Review the exact diff for real, specific, verifiable defects:
 Report only what you can point to in the diff, with the file and the line number in the new version. Severities: "blocker" (wrong behaviour, security, data loss, broken tests or rules), "major" (a likely bug, a missing test for something the change claims, or an unmet acceptance criterion), "minor", "nit".
 
 Reply with ONE JSON object and nothing else:
-{"verdict":"pass"|"changes","summary":"two or three sentences","findings":[{"severity":"blocker|major|minor|nit","file":"path","line":123,"problem":"what is wrong and why","fix":"the specific correction"}],"previous":[{"id":"R1-F1","status":"resolved|unresolved","note":"evidence"}],"criteria":[{"criterion":"text","status":"met|not met|unclear","evidence":"where in the diff"}]}
-"previous" answers every checklist item listed under PREVIOUS FINDINGS (empty when there are none). "criteria" answers every acceptance criterion given (empty when none). Use "changes" if there is any blocker or major finding, unresolved item or unmet criterion."""
+{"verdict":"pass"|"changes","summary":"two or three sentences","findings":[{"severity":"blocker|major|minor|nit","file":"path","line":123,"problem":"what is wrong and why","fix":"the specific correction"}],"previous":[{"id":"R1-F1","status":"resolved|unresolved","note":"evidence"}],"criteria":[{"id":"C1","criterion":"text","status":"met|not met|unclear","evidence":"where in the diff"}]}
+"previous" answers every checklist item listed under PREVIOUS FINDINGS (empty when there are none). "criteria" answers every acceptance criterion given, each once, by the id in square brackets before it (C1, C2, ...); it is empty when none are given. Use "changes" if there is any blocker or major finding, unresolved item or unmet criterion."""
 
 SIGNOFF = ("\n\nThis is the FINAL SIGN-OFF. Earlier rounds were reviewed and fixed by other models "
            "that may have worn each other down. Judge the change afresh as it is now; pass only if "
@@ -344,8 +424,8 @@ def prompt(m: dict, ci: str, lessons: str, author_known: bool, previous: list) -
     parts = [f"REQUIRED CI CHECK `{REQUIRED_CHECK}` ON THIS HEAD: {ci}.",
              "REPOSITORY RULES (AGENTS.md on the base branch, trusted):\n" + m["rules"]]
     if m["criteria"]:
-        parts.append("ACCEPTANCE CRITERIA OF THE LINKED ISSUE (written by a trusted maintainer):\n"
-                     + m["criteria"])
+        parts.append("ACCEPTANCE CRITERIA OF THE LINKED ISSUE (written by a trusted maintainer; answer "
+                     "each by its id in square brackets):\n" + m["criteria"])
     if previous:
         parts.append("PREVIOUS FINDINGS (checklist: say for each id whether it is resolved now):\n"
                      + "\n".join(f"- {f['id']} [{f['severity']}] {f['file']}"
@@ -362,7 +442,7 @@ def prompt(m: dict, ci: str, lessons: str, author_known: bool, previous: list) -
         parts.append("Files changed without a text diff (binary or removed): " + ", ".join(m["binary"][:20]))
     data = ("# " + m["title"] + "\n\n" + m["body"] + "\n\nDIFF:\n" + m["diff"]
             + ("\n\nCHANGED FILES IN FULL AT THIS HEAD:\n" + m["context"] if m["context"] else ""))
-    data = re.sub(r"</?\s*untrusted\s*>", "‹untrusted›", data, flags=re.IGNORECASE)  # cannot close the tag
+    data = inert(data)                                           # cannot close the tag
     parts.append("<untrusted>\n" + data + "\n</untrusted>")
     return "\n\n".join(parts)
 
@@ -377,17 +457,23 @@ def _objects(text: str):
             yield data
 
 
-def parse(text: str, previous: list = (), expected_criteria: int = 0) -> Review | None:
+def parse(text: str, previous: list = (), expected_criteria=0) -> Review | None:
     """The reviewer's answer, checked; it fails closed. None when unreadable:
-    no answer, answers that disagree, a malformed field, or fewer criteria
-    answered than were given."""
+    no answer, answers that disagree, a malformed field, or an acceptance
+    criterion left without its own answer. ``expected_criteria`` is the list
+    of criterion ids given (or how many: C1..Cn)."""
+    if isinstance(expected_criteria, int):
+        expected_criteria = [f"C{i}" for i in range(1, expected_criteria + 1)]
     try:
-        return _parse(text, list(previous), expected_criteria)
+        return _parse(text, list(previous), list(expected_criteria))
     except Exception:  # noqa: BLE001  any malformed reply is unreadable, never a crash after billing
         return None
 
 
-def _parse(text: str, previous: list, expected_criteria: int) -> Review | None:
+WORST = ("not met", "unclear", "met")     # two answers for one criterion: the worse one stands
+
+
+def _parse(text: str, previous: list, expected_criteria: list) -> Review | None:
     objects = list(_objects(text))
     if not objects or len({str(o.get("verdict")) for o in objects}) > 1:
         return None
@@ -416,14 +502,31 @@ def _parse(text: str, previous: list, expected_criteria: int) -> Review | None:
         checklist.append({**item, "status": status, "note": clean(str(answer.get("note") or ""))[:300]})
     if not isinstance(data.get("previous") or [], list) or not isinstance(data.get("criteria") or [], list):
         return None
-    crits = []
+    crits, by_id = [], {}
     for c in data.get("criteria") or []:
-        if isinstance(c, dict) and c.get("criterion"):
-            status = c.get("status") if c.get("status") in ("met", "not met", "unclear") else "unclear"
+        if not isinstance(c, dict):
+            continue
+        status = c.get("status") if c.get("status") in ("met", "not met", "unclear") else "unclear"
+        cid = clean(str(c.get("id") or "")).strip().strip("[]").upper()
+        if expected_criteria:
+            # Each given criterion needs its own answer, matched by id: an answer
+            # with no id, an unknown id or a second answer never stands in for another.
+            if cid not in expected_criteria:
+                continue
+            entry = {"id": cid, "criterion": clean(str(c.get("criterion") or cid))[:300], "status": status,
+                     "evidence": clean(str(c.get("evidence") or ""))[:300]}
+            if cid in by_id:
+                if WORST.index(status) < WORST.index(by_id[cid]["status"]):
+                    by_id[cid].update(entry)
+                continue
+            by_id[cid] = entry
+            crits.append(entry)
+        elif c.get("criterion"):
             crits.append({"criterion": clean(str(c["criterion"]))[:300], "status": status,
                           "evidence": clean(str(c.get("evidence") or ""))[:300]})
-    if len(crits) < expected_criteria:
+    if any(cid not in by_id for cid in expected_criteria):
         return None          # an acceptance criterion left unanswered is not a pass
+    crits.sort(key=lambda c: expected_criteria.index(c["id"]) if c.get("id") in expected_criteria else 0)
     blocking = (any(f["severity"] in BLOCKING for f in findings)
                 or any(i["status"] == "unresolved" and i["severity"] in BLOCKING for i in checklist)
                 or any(c["status"] == "not met" for c in crits)
@@ -475,6 +578,10 @@ def mutation(make_ws, pr: dict, m: dict) -> dict | None:
     out = {"tests": tests, "reverted": [f["filename"] for f in code], "caught": None, "error": None}
     ws = make_ws(pr["head"]["ref"])
     try:
+        if ws.head() != pr["head"]["sha"]:
+            # The branch moved after the review: this checkout is not the reviewed commit.
+            out["error"] = "the branch moved to another commit, so the reviewed head could not be checked"
+            return out
         baseline = [ws.run(c)[0] for c in commands]
         if any(code_ != 0 for code_ in baseline):
             out["error"] = f"the pull request's tests do not pass at its head in the test container (exit {baseline})"
@@ -509,13 +616,16 @@ def mutation(make_ws, pr: dict, m: dict) -> dict | None:
 
 # ---------------------------------------------------------------- review ---
 
+REVIEW_TOKENS = 6000
+
+
 def review(provider, m: dict, ci: str, lessons: str, author_known: bool, previous: list,
            signoff: bool = False) -> tuple[Review | None, float | None]:
     with attributed("verify"):
         c = provider.chat(SYSTEM + (SIGNOFF if signoff else ""),
                           [{"role": "user", "content": prompt(m, ci, lessons, author_known, previous)}],
-                          6000, f"qa:{m['title'][:40]}")
-    result = parse(c.text, previous, m.get("criteria_count", 0))
+                          REVIEW_TOKENS, f"qa:{m['title'][:40]}")
+    result = parse(c.text, previous, m.get("criteria_ids") or m.get("criteria_count", 0))
     if result is None:
         return None, c.cost_usd
     result.vendor, result.model, result.cost_usd = c.vendor, c.model, c.cost_usd
@@ -533,9 +643,20 @@ def money(usd: float | None) -> str:
     return "unknown" if usd is None else f"${usd:.2f}"
 
 
-def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, cost_total: float | None,
+def costs(measured: float | None, counted: float, limit: float) -> str:
+    """Measured spend (unknown as soon as one cost is unknown) and, apart from
+    it, what counts against the limit: an allowance is never shown as spend."""
+    text = (f"measured on this pull request: {money(measured)} · counted against its limit: "
+            f"${counted:.2f} of ${limit:.2f}")
+    if measured is None:
+        text += (f" (an unknown cost counts as ${UNKNOWN_USD:.2f} for a review and "
+                 f"${UNKNOWN_FIX_USD:.2f} for a fix; that is an allowance, not a measurement)")
+    return text
+
+
+def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measured: float | None,
                    secret: bytes, record: dict, limit: float = PER_PR_USD, signoff: bool = False,
-                   mut: dict | None = None, chosen_by: str = "") -> str:
+                   mut: dict | None = None, chosen_by: str = "", counted: float | None = None) -> str:
     model = r.model.split("/")[-1]
     verdict = "pass" if r.verdict == "pass" else "changes"
     kind = "Final sign-off by a third vendor" if signoff else "Independent QA review"
@@ -577,8 +698,10 @@ def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, cost_to
         nxt = "Next: a final sign-off by a third vendor that neither wrote, reviewed nor fixed this."
     else:
         nxt = "Approved by Quadrahelm QA. A person merges; nothing is merged by QA."
-    tail = ["", nxt, "", (f"QA cost: {money(r.cost_usd)} this review · {money(cost_total)} on this "
-                          f"pull request (limit ${limit:.2f})"), "", seal(secret, record)]
+    if counted is None:
+        counted = UNKNOWN_USD if measured is None else measured
+    tail = ["", nxt, "", f"QA cost: {money(r.cost_usd)} this review · {costs(measured, counted, limit)}",
+            "", seal(secret, record)]
     return fit(lines, tail)
 
 
@@ -623,8 +746,10 @@ CHECKLIST (from an independent reviewer; still check each one against the code):
 def fix_brief(pr: dict, items: list, lessons: str) -> str:
     rows = "\n".join(f"- {f['id']} [{f['severity']}] {f['file']}{':' + str(f['line']) if f.get('line') else ''}: "
                      f"{f['problem']} Fix: {f['fix']}" for f in items if f["severity"] in BLOCKING)
-    return FIX_BRIEF.format(title=pr.get("title") or "", body=(pr.get("body") or "")[:4000],
-                            findings=rows, lessons=("\n" + lessons) if lessons else "")
+    # The same handling as the reviewer's prompt: pull-request text cannot close
+    # the untrusted section, and a checklist item cannot open one.
+    return FIX_BRIEF.format(title=inert(pr.get("title") or ""), body=inert((pr.get("body") or "")[:4000]),
+                            findings=inert(rows), lessons=("\n" + lessons) if lessons else "")
 
 
 def trusted_pr(pr: dict, repo: str, trusted: set) -> bool:
@@ -659,7 +784,6 @@ class Context:
     max_rounds: int = MAX_ROUNDS
     clock: object = time.time
     events: list = field(default_factory=list)
-    wasted: float | None = 0.0
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -680,16 +804,41 @@ class Context:
             if reason:
                 raise Deferred(f"administrator control: {reason}")
 
+    def afford(self, counted: float, reserve: float) -> None:
+        """Before every paid request: what already counts against this pull
+        request's limit, plus the most this request could add, must fit."""
+        if counted >= self.per_pr_usd or counted + reserve > self.per_pr_usd + 1e-9:
+            raise LimitReached(f"${counted:.2f} already counts against the limit of ${self.per_pr_usd:.2f}, "
+                               f"and the next request could add up to ${reserve:.2f}")
+
 
 PAID = ("review", "attempt", "fix", "signoff")
 
 
-def _total(history: list) -> float:
-    """Everything QA spent on this pull request. A step whose cost is unknown
-    counts as UNKNOWN_USD: unknown is never zero, and it still has a limit."""
-    return round(sum((UNKNOWN_FIX_USD if r.get("kind") == "fix" else UNKNOWN_USD)
-                     if r.get("cost_usd") is None else r["cost_usd"]
-                     for r in history if r.get("kind") in PAID), 4)
+def _counted(history: list) -> float:
+    """What counts against this pull request's limit. A step whose cost is
+    unknown counts as UNKNOWN_USD (a fix: UNKNOWN_FIX_USD, on top of the calls
+    whose cost is known): unknown is never zero, and it still has a limit.
+    This is an allowance, not a measurement: see ``_measured``."""
+    total = 0.0
+    for r in history:
+        if r.get("kind") not in PAID:
+            continue
+        counted = r.get("counted_usd")
+        if isinstance(counted, (int, float)) and not isinstance(counted, bool) and counted >= 0:
+            total += counted
+        elif r.get("cost_usd") is None:
+            total += UNKNOWN_FIX_USD if r.get("kind") == "fix" else UNKNOWN_USD
+        else:
+            total += r["cost_usd"]
+    return round(total, 4)
+
+
+def _measured(history: list, *more) -> float | None:
+    """What QA measurably spent on this pull request, with ``more`` costs from
+    the step in hand. Unknown as soon as any one cost is unknown."""
+    values = [r.get("cost_usd") for r in history if r.get("kind") in PAID] + list(more)
+    return None if any(v is None for v in values) else round(sum(values), 4)
 
 
 def _lessons(ctx: Context, pr: dict, names: list) -> str:
@@ -707,14 +856,17 @@ def _stop(ctx: Context, n: int, head: str, title: str, text: str, reason: str) -
     return {"pr": n, "status": f"a person decides ({reason})"}
 
 
-def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, signoff=False):
+def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, counted, spend, signoff=False):
     """A readable review from an allowed vendor. A vendor whose reply is
     unreadable is recorded (it was paid for) and passed over at once; an
-    outage before any answer moves to the next vendor."""
+    outage before any answer moves to the next vendor. Before every request
+    the stop switches, the administrator controls and this pull request's
+    remaining allowance are checked (``counted`` from earlier steps plus
+    ``spend`` in this one): LimitReached when the request might not fit."""
     from .budget import BudgetRefused
     n = pr["number"]
-    ctx.wasted = 0.0     # unreadable replies paid for in this step (None: unknown)
     errors = 0
+    text = SYSTEM + (SIGNOFF if signoff else "") + prompt(m, ci, lessons, known, previous)
     while True:
         provider = pick(ctx.providers, excluded, prefer=prefer)
         if provider is None:
@@ -724,6 +876,7 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, signo
                 raise Deferred("no reviewer reachable now")
             return None
         ctx.check(provider, "verify")
+        ctx.afford(counted + spend.counted, spend.reserve(worst_case(provider, text, REVIEW_TOKENS)))
         excluded = excluded | {provider.vendor}
         try:
             result, cost = review(provider, m, ci, lessons, known, previous, signoff)
@@ -733,14 +886,24 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, signo
             ctx.events.append({"pr": n, "vendor": provider.vendor, "error": type(exc).__name__})
             errors += 1
             continue
+        spend.add(cost)
         if result is not None:
             return result
-        ctx.wasted = None if cost is None or ctx.wasted is None else ctx.wasted + cost
         ctx.say(n, note_comment(f"`{provider.vendor}` gave no readable review",
                                 "it is passed over for this head; the next independent vendor reviews.",
                                 ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
                                              "kind": "attempt", "vendor": provider.vendor,
                                              "signoff": signoff, "cost_usd": cost}))
+
+
+def _limit(ctx: Context, n: int, head: str, history: list, spend: Spend | None, why: str = "") -> dict:
+    """The pull request's QA limit is reached (or the next request might pass it)."""
+    step_costs = [None] * spend.unknown + ([spend.known] if spend and spend.known else []) if spend else []
+    counted = _counted(history) + (spend.counted if spend else 0.0)
+    return _stop(ctx, n, head, "limit reached",
+                 f"QA will not make another paid request on this pull request: "
+                 f"{costs(_measured(history, *step_costs), counted, ctx.per_pr_usd)}."
+                 + (f" {safe(why)}." if why else "") + " A person takes it from here.", "limit")
 
 
 def step(ctx: Context, pr: dict) -> dict:
@@ -759,10 +922,9 @@ def step(ctx: Context, pr: dict) -> dict:
     done = [r for r in here if r.get("kind") == "review"]
     if done and done[-1].get("verdict") == "pass" and not done[-1].get("needs_signoff"):
         return {"pr": n, "status": "approved"}
-    total = _total(history)
+    total = _counted(history)
     if total >= ctx.per_pr_usd:
-        return _stop(ctx, n, head, "limit reached", f"QA has spent {money(total)} on this pull request; "
-                     f"its limit is ${ctx.per_pr_usd:.2f}. A person takes it from here.", "limit")
+        return _limit(ctx, n, head, history, None)
     if done and done[-1].get("verdict") == "pass":
         return _signoff(ctx, pr, done[-1], history)
     if done:
@@ -776,8 +938,9 @@ def step(ctx: Context, pr: dict) -> dict:
         if len(fixes) >= ctx.max_rounds:
             return _stop(ctx, n, head, "a person decides", f"{len(fixes)} rounds of fixes did not reach "
                          "`qa:pass`. The checklist above stands.", "rounds")
-        failed = {f.get("fixer_vendor") for f in tried if not f.get("ok")}
-        return _fix(ctx, pr, last, len(fixes), failed)
+        # A fix cut short by a stop switch says nothing against its vendor.
+        failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
+        return _fix(ctx, pr, last, len(fixes), failed, history)
     ci = ci_state(ctx.gh, head)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
@@ -788,6 +951,7 @@ def step(ctx: Context, pr: dict) -> dict:
                                 "change is never reviewed in part.", ctx.secret,
                                 {**rec, "kind": "skip", "reason": str(exc)[:200]}))
         return {"pr": n, "status": "too large"}
+    same_head(ctx.gh, pr, head)      # the files just read belong to this head, or nothing is paid for
     authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
@@ -796,7 +960,12 @@ def step(ctx: Context, pr: dict) -> dict:
     previous = checked[-1].get("items") or [] if checked else []   # a sign-off's objections carry over
     lessons = _lessons(ctx, pr, m["names"])
     ctx.providers = ranked(ctx.providers, ctx.ranking)
-    result = _ask(ctx, pr, m, ci, lessons, known, previous, authors | fixers | silent, sticky, head)
+    spend = Spend(UNKNOWN_USD)
+    try:
+        result = _ask(ctx, pr, m, ci, lessons, known, previous, authors | fixers | silent, sticky, head,
+                      total, spend)
+    except LimitReached as exc:
+        return _limit(ctx, n, head, history, spend, str(exc))
     if result is None:
         return _stop(ctx, n, head, f"no independent reviewer for {head[:7]}", "every configured vendor "
                      "either wrote or fixed this change, or gave no readable review. A person reviews it.",
@@ -827,11 +996,10 @@ def step(ctx: Context, pr: dict) -> dict:
               "resolved": [i["id"] for i in result.previous if i["status"] == "resolved"],
               "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
               "mutation": None if mut is None else mut["caught"], "at": ctx.clock()}
-    spent = total + (UNKNOWN_USD if ctx.wasted is None else ctx.wasted) \
-        + (UNKNOWN_USD if result.cost_usd is None else result.cost_usd)
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
-    ctx.say(n, review_comment(result, head, rnd, ci, author, spent, ctx.secret, record, ctx.per_pr_usd,
-                              mut=mut, chosen_by="benchmark catch rate" if ctx.ranking else ""))
+    ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
+                              record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
+                              chosen_by="benchmark catch rate" if ctx.ranking else ""))
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
         _learn(ctx, pr, [*reviews, record], fixes)
     return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor}
@@ -853,8 +1021,13 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
         m = material(ctx.gh, pr, head, ctx.trusted)
     except QAError as exc:
         return _stop(ctx, n, head, "sign-off by a person", f"{safe(exc)}.", "too large")
-    result = _ask(ctx, pr, m, ci, _lessons(ctx, pr, m["names"]), True, [],
-                  excluded, None, head, signoff=True)
+    same_head(ctx.gh, pr, head)
+    total, spend = _counted(history), Spend(UNKNOWN_USD)
+    try:
+        result = _ask(ctx, pr, m, ci, _lessons(ctx, pr, m["names"]), True, [],
+                      excluded, None, head, total, spend, signoff=True)
+    except LimitReached as exc:
+        return _limit(ctx, n, head, history, spend, str(exc))
     if result is None:
         return _stop(ctx, n, head, "sign-off by a person", "no third vendor that neither wrote, reviewed "
                      "nor fixed this change could sign off. The independent review passed; a person gives "
@@ -864,11 +1037,9 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
               "verdict": result.verdict, "qa_vendor": result.vendor, "qa_model": result.model,
               "cost_usd": result.cost_usd, "at": ctx.clock(),
               "items": numbered(result, rnd) if result.verdict == "changes" else []}
-    spent = _total(history) + (UNKNOWN_USD if ctx.wasted is None else ctx.wasted) \
-        + (UNKNOWN_USD if result.cost_usd is None else result.cost_usd)
-    ctx.say(n, review_comment(result, head, rnd, ci,
-                              ", ".join(last.get("authors") or []) or "unknown", spent, ctx.secret, record,
-                              ctx.per_pr_usd, signoff=True))
+    ctx.say(n, review_comment(result, head, rnd, ci, ", ".join(last.get("authors") or []) or "unknown",
+                              _measured(history, spend.measured), ctx.secret, record, ctx.per_pr_usd,
+                              signoff=True, counted=round(total + spend.counted, 4)))
     if result.verdict == "pass":
         _learn(ctx, pr, [r for r in history if r.get("kind") == "review"],
                [r for r in history if r.get("kind") == "fix"])
@@ -880,8 +1051,9 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     return {"pr": n, "status": "signed off: qa:changes", "vendor": result.vendor}
 
 
-def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
+def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: list = ()) -> dict:
     n, head = pr["number"], pr["head"]["sha"]
+    history = list(history)
     qa_vendor = last.get("qa_vendor")
     authors = sorted(last.get("authors") or [])
     # The fixer is never the reviewer. Prefer the change's own author: it knows the change.
@@ -892,22 +1064,52 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
     ctx.check(provider, "build")
     base_record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "fix", "from_head": head,
                    "fixer_vendor": provider.vendor, "round": rounds + 1, "at": ctx.clock()}
+    items = last.get("items") or []
+    try:
+        names = [f["filename"] for f in _pages(ctx.gh, f"/pulls/{n}/files", 4)]
+    except Exception:  # noqa: BLE001  lessons are advisory: the checklist's own files still match
+        names = []
+    lessons = _lessons(ctx, pr, sorted({*names, *(i["file"] for i in items if i.get("file"))}))
     try:
         ws = ctx.make_ws(pr["head"]["ref"])
     except Exception as exc:  # noqa: BLE001  nothing ran and nothing was spent: try again later
         raise Deferred(f"could not prepare the fixer's checkout ({type(exc).__name__})") from None
-    cost = None
-    counted = _Counted(provider)
+    spend = Spend(UNKNOWN_FIX_USD, each=False)
+
+    def before(text: str, max_tokens: int) -> None:
+        """Before every model call the fixer makes: a stop switch or an
+        administrator control wins, and the call must fit this pull request's limit."""
+        ctx.check(provider, "build")
+        ctx.afford(_counted(history) + spend.counted, spend.reserve(worst_case(provider, text, max_tokens)))
+    counted = _Counted(provider, before, spend)
+    agent_cost = 0.0      # the agent's own total: it adds a missing cost as zero, so it is only a floor
+
+    def charged(unknown: bool = False) -> dict:
+        """What this fix cost so far, for its signed record: measured (unknown
+        as soon as one call's cost is unknown) and as counted against the limit."""
+        if unknown:
+            spend.add(None)
+        measured = None if spend.unknown else round(max(spend.known, agent_cost), 4)
+        return {"cost_usd": measured,
+                "counted_usd": round(max(spend.counted, agent_cost + (UNKNOWN_FIX_USD if spend.unknown else 0.0)), 4)}
+
+    def incurred() -> bool:
+        return counted.completed > 0 or agent_cost > 0
+
     try:
+        if ws.head() != head:
+            # The branch moved after the review: nothing is spent on a head nobody reviewed.
+            raise Deferred(f"the branch moved from {head[:7]}; the new head is reviewed first")
         agent = ctx.make_agent(counted, ws)
         with attributed("build"):
-            outcome = agent.run("build", fix_brief(pr, last.get("items") or [], _lessons(ctx, pr, [])))
-        cost = outcome.cost_usd
+            outcome = agent.run("build", fix_brief(pr, items, lessons))
+        agent_cost = float(outcome.cost_usd or 0.0)
+        cost = charged()["cost_usd"]
         if outcome.status != "finished" or not outcome.tests_passed or not ws.changed():
             ctx.say(n, note_comment("fix not pushed", f"the fixer (`{provider.vendor}`) did not finish with "
                                     f"passing tests ({safe(outcome.failure or outcome.status)}). Another "
                                     "vendor may try; the checklist above stands.", ctx.secret,
-                                    {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
+                                    {**base_record, "pushed": None, **charged(), "ok": False}))
             return {"pr": n, "status": "fix failed", "vendor": provider.vendor}
         ctx.check(provider, "build")       # a stop pressed during the fix wins over the push
         try:
@@ -918,22 +1120,41 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
             ctx.say(n, note_comment("fix not pushed", f"the push was refused ({type(exc).__name__}): "
                                     "usually someone pushed meanwhile (their push wins and QA reviews the "
                                     "new head), or the fix touched a protected file.",
-                                    ctx.secret, {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
+                                    ctx.secret, {**base_record, "pushed": None, **charged(), "ok": False}))
             return {"pr": n, "status": "fix not pushed", "vendor": provider.vendor}
-    except Deferred:
-        raise          # a stop pressed during the fix: nothing is pushed; it waits for the stop to lift
+    except Deferred as exc:
+        # A stop switch or an administrator control during the fix: nothing is pushed.
+        # What was already paid for stays in the signed history, with the attempted
+        # round; the vendor is not blamed, and the fix waits for the stop to lift.
+        if incurred():
+            ctx.say(n, note_comment("fix stopped, not pushed", f"the fix by `{provider.vendor}` was cut short "
+                                    f"({safe(exc)}) after {counted.completed} model call(s). Nothing was pushed. "
+                                    f"Its cost so far is {money(charged()['cost_usd'])}, and it stays on this "
+                                    "pull request's record.", ctx.secret,
+                                    {**base_record, "pushed": None, **charged(), "ok": False, "stopped": True,
+                                     "reason": str(exc)[:120]}))
+        raise
+    except LimitReached as exc:
+        # The fixer's next call might not fit this pull request's limit: it stops here.
+        if incurred():
+            ctx.say(n, note_comment("fix not pushed", f"the fix by `{provider.vendor}` stopped at this pull "
+                                    f"request's QA limit after {counted.completed} model call(s) "
+                                    f"(cost {money(charged()['cost_usd'])}). Nothing was pushed.", ctx.secret,
+                                    {**base_record, "pushed": None, **charged(), "ok": False, "limit": True}))
+            history.append({**base_record, **charged(), "ok": False})
+        return _limit(ctx, n, head, history, None, str(exc))
     except Exception as exc:  # noqa: BLE001  incl. a budget refusal mid-fix: recorded, never repeated blindly
         from .budget import BudgetRefused
         from .providers import ProviderError
-        if isinstance(exc, (BudgetRefused, ProviderError)) and counted.completed == 0:
+        if isinstance(exc, (BudgetRefused, ProviderError)) and not incurred():
             # Refused or unreachable before any model call completed: nothing was
             # spent and nothing was tried, so nothing is charged. A later pass tries again.
             raise Deferred(f"the fixer could not start ({type(exc).__name__})") from None
         ctx.say(n, note_comment("fix not pushed", f"the fix by `{provider.vendor}` stopped with "
                                 f"{type(exc).__name__}. Its cost is unknown, so it counts as "
-                                f"${UNKNOWN_FIX_USD:.2f} against this pull request's limit. Another vendor "
-                                "may try.", ctx.secret,
-                                {**base_record, "pushed": None, "cost_usd": cost, "ok": False}))
+                                f"${UNKNOWN_FIX_USD:.2f} against this pull request's limit (an allowance, "
+                                "on top of any call whose cost is known). Another vendor may try.", ctx.secret,
+                                {**base_record, "pushed": None, **charged(unknown=True), "ok": False}))
         return {"pr": n, "status": "fix error", "vendor": provider.vendor}
     finally:
         try:
@@ -944,22 +1165,28 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set) -> dict:
                             f"items of the review at {head[:7]}, with the tests passing in the isolated "
                             f"container (cost {money(cost)}). QA (`{qa_vendor}`) re-checks the new head "
                             "against the checklist once CI has run.", ctx.secret,
-                            {**base_record, "pushed": sha, "cost_usd": cost, "ok": True}))
+                            {**base_record, "pushed": sha, **charged(), "ok": True}))
     return {"pr": n, "status": "fix pushed", "vendor": provider.vendor, "sha": sha}
 
 
 class _Counted:
-    """The fixer's provider, counting the model calls that completed."""
+    """The fixer's provider. Before every model call it runs ``before`` (stop
+    switches, administrator controls, the pull request's remaining allowance);
+    after it, the call's cost is added to ``spend`` and the call is counted."""
 
-    def __init__(self, provider):
-        self._p, self.completed = provider, 0
+    def __init__(self, provider, before=None, spend: Spend | None = None):
+        self._p, self.completed, self._before, self._spend = provider, 0, before, spend
 
     def __getattr__(self, name):
         return getattr(self._p, name)
 
-    def chat(self, *args, **kwargs):
-        result = self._p.chat(*args, **kwargs)
+    def chat(self, system, messages, max_tokens=1024, task=None):
+        if self._before is not None:
+            self._before(str(system) + "".join(str(m.get("content") or "") for m in messages), max_tokens)
+        result = self._p.chat(system, messages, max_tokens, task)
         self.completed += 1
+        if self._spend is not None:
+            self._spend.add(getattr(result, "cost_usd", None))
         return result
 
 

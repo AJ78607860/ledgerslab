@@ -7,7 +7,8 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
 ## How a pull request goes through it
 
 1. **Who it reviews.** Open, non-draft pull requests into `staging` from this repository's trusted authors. Forks and other authors are never reviewed at Ledger's Lab's expense.
-2. **It waits for CI.** A review covers one exact head. It starts once the required `tests` check from GitHub Actions has finished on that head. A failed check is a blocking finding. A missing, pending or cancelled run is waited for, never treated as a pass.
+2. **It waits for CI.** A review covers one exact head. It starts once every run of the required `tests` check from GitHub Actions has finished on that head (the workflow runs it for the push and for the pull request). One failed run is a blocking finding, even if another run passed; a re-run replaces the earlier run of the same check suite. A missing, pending or cancelled run is waited for, never treated as a pass.
+   - **The head must not move.** After reading the changed files and before paying for anything, QA checks that the pull request is still at that head. If it moved, nothing is paid for or signed, and the new head is reviewed on a later pass. The mutation check and the fixer also refuse a checkout that is at any other commit.
 3. **It picks an independent reviewer.** The reviewer is never a vendor that wrote the change. Authorship comes from:
    - the branch (`claude/` → anthropic, `codex/` → openai);
    - `Co-Authored-By` trailers;
@@ -19,7 +20,7 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
 5. **It reviews against a checklist.** The reviewer sees:
    - the diff and the changed files at that head;
    - `AGENTS.md` from the base branch;
-   - the **acceptance criteria of the linked issue** (`For #N`, `Fixes #N` and so on), each answered as met, not met or unclear. Only issues written by a trusted author are used, because anyone may open an issue. A reply that leaves a criterion unanswered is not accepted, and the next vendor reviews;
+   - the **acceptance criteria of the linked issue** (`For #N`, `Fixes #N` and so on). Each top-level criterion gets an id (`C1`, `C2` and so on), and the reviewer answers each id as met, not met or unclear. Only issues written by a trusted author are used, because anyone may open an issue. Answers are matched by id: an answer with no id, or a second answer for the same id, never stands in for another criterion, and where two answers for one id disagree the worse one stands. A reply that leaves a criterion without its own answer is not accepted, and the next vendor reviews;
    - the open **checklist** from the last round, each item answered as resolved or unresolved;
    - the confirmed lessons that match.
 
@@ -33,13 +34,16 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
    - **Who fixes:** a vendor other than the reviewer, preferring the change's author. A fixer that failed on a head is not asked again.
    - **What it fixes:** it works through the blocking checklist items by id.
    - **Where it works:** an isolated checkout, with tests in the offline container. Its pushes can't touch `.git/`, `.github/` or the governance files (`AGENTS.md`, `CLAUDE.md` and the like).
+   - **What it is given:** the pull request's text inside `<untrusted>` tags that it cannot close, as for the reviewer, and the confirmed lessons that match the pull request and its changed files.
+   - **Stops and limits:** the stop switches, the administrator controls and the pull request's remaining allowance are checked before every model call the fixer makes, not only at the start. If a stop is pressed part-way, no further call is made and nothing is pushed. What was already paid for stays in the signed history as a round that was cut short; the vendor isn't blamed for it and may try again once the stop is lifted.
    - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push. If someone pushed meanwhile, their push wins and QA reviews the new head.
    - **When it can't start:** if the fixer's checkout can't be prepared, nothing was spent, so it's deferred.
-   - **Unknown cost:** a fix that stops with an unknown cost counts as $1.50 against the pull request's limit (an unknown review counts as $1.00), so unknown is never zero, and another vendor may try. If the fixer is refused or can't reach its model before any call completes, nothing is charged or recorded, and a later pass tries again.
+   - **Unknown cost:** a fix's cost is the sum of its own model calls, and it is unknown as soon as one call's cost is unknown; the agent's running total isn't used, because it adds a missing cost as zero. A fix with an unknown cost counts as $1.50 against the pull request's limit, on top of the calls whose cost is known (an unknown review counts as $1.00), so unknown is never zero, and another vendor may try. If the fixer is refused or can't reach its model before any call completes, nothing is charged or recorded, and a later pass tries again.
 9. **It re-reviews.** The same reviewer checks the new head once CI has run, item by item.
 10. **The final sign-off.** After fixes, once the reviewer passes the change, a **third vendor** that neither wrote, reviewed nor fixed it judges the change afresh. This stops the reviewer and the fixer wearing each other down. If it disagrees, a person decides. If no such vendor is configured, a person signs off.
-11. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit ($3 by default, with unknown costs counted as $1.00 per review and $1.50 per fix), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a source file GitHub won't show as text, including a renamed code file with no diff). Each time, it says so, and a person takes over. If the third vendor disagrees at sign-off, its findings go into the checklist for any later push.
-12. **Comment size.** Comments always fit GitHub's limit, and always keep their signed record.
+11. **The limit.** Each pull request has a QA limit ($3 by default). It is checked before every paid request: each reviewer tried, each call a fixer makes, and the sign-off. A request is made only if what already counts against the limit, plus the most that request could cost by the price list, still fits (with no price list, the request counts as an unknown one). So an expensive unreadable reply can't be followed by another paid request that takes the pull request past its limit. Comments show two figures and never mix them: the **measured** spend, which is "unknown" as soon as one cost is unknown, and what is **counted against the limit**, where an unknown cost counts as an allowance.
+12. **It stops.** It stops after `qa:pass` (and the sign-off), after 3 fixes, at the pull request's QA limit (with unknown costs counted as $1.00 per review and $1.50 per fix), or when a change can't be reviewed whole (more than 60 files or 120,000 characters, or a source file GitHub won't show as text, including a renamed code file with no diff). Each time, it says so, and a person takes over. If the third vendor disagrees at sign-off, its findings go into the checklist for any later push.
+13. **Comment size.** Comments always fit GitHub's limit, and always keep their signed record.
 
 ## Learning memory
 
@@ -51,6 +55,7 @@ QA uses the signed collective memory (`runtime/memory.py`):
 
 - **No forged state:** every step's comment carries a hidden record signed with the pilot handover key. Only the Quadrahelm App's own, correctly signed records count. Text from models and pull requests is made inert in comments: no HTML, mentions or table breaks.
 - **Only main's code spends money:** it runs only from the approved `ledgerslab` workflow on `main`. It wakes when CI finishes on a pull request, hourly, and by hand (`qa_pr`).
+- **The agents' gates apply before any spend:** like the agents' unattended dispatch, the command first verifies that `main` still requires a person's approval of the latest push, with stale approvals dismissed, the required checks and no bypass, and that the paid environment deploys only from `main`. If either is weakened, QA refuses to start.
 - **The usual stops and limits apply:**
   - the stop switches (`LEDGERSLAB_STOP`, a `team:stop` issue);
   - the administrator controls, with spend attributed to agent `quadrahelm-qa` and functions `verify` and `build`, so agent and function budgets apply;

@@ -1088,7 +1088,7 @@ def cmd_qa(args) -> int:
     Paid: only from the approved workflow on main, only when switched on."""
     from .caliber import open_flag
     from .github_app import select_installation, write_client
-    from .pilot_gates import verify_pilot_installation, verify_workflow_context
+    from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
     from .pilot_spend import pilot_providers
     from .projects import dispatch_project
     from . import qa
@@ -1126,6 +1126,10 @@ def cmd_qa(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        # The same gates as the agents' unattended dispatch, before anything is
+        # spent: production (main) keeps its human merge gate with no bypass, and
+        # the paid environment deploys only from the base branch.
+        verify_github_gates(gh, project, per_run_approval=False)
         if open_flag(gh, "team:stop"):
             _emit({"stopped": True})
             return 0
