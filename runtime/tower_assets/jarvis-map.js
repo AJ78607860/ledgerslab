@@ -138,7 +138,10 @@
       this.container.classList.toggle("orbit", layout === "orbit");
       this.orbit = null; this.arc = null; this.coreLayer.replaceChildren();
       this.scale = 1;
-      if (layout !== "orbit" && this.compact) { this.compact = false; this.container.classList.remove("compact"); }
+      if (layout !== "orbit") {   // numbers-only belongs to the orbit: the live map shows its titles again
+        this.compact = false; this.crowded = false;
+        this.container.classList.remove("compact"); this.container.classList.remove("crowded");
+      }
       this.follow = true; this.framed = false; this._dirty = true;
       this._render(true); this.reheat(1);
     }
@@ -284,7 +287,7 @@
 
     centreOn(n) {
       const {w, h} = this.size();
-      this.follow = false;
+      this._taken();
       this.transform.x = w / 2 - n.x * this.transform.k;
       this.transform.y = h / 2 - n.y * this.transform.k;
       this._applyTransform();
@@ -319,12 +322,20 @@
       minX -= m; maxX += m; minY -= m; maxY += m;
       const {w, h} = this.size(), i = this.insets;
       const iw = Math.max(60, w - i.left - i.right), ih = Math.max(60, h - i.top - i.bottom);
-      const k = clamp(Math.min(iw / (maxX - minX), ih / (maxY - minY)), .25, this.layout === "orbit" ? 1.7 : 1.35);
+      // The orbit is always shown whole, however many rings it needs; the live map stops at a quarter size.
+      const k = clamp(Math.min(iw / (maxX - minX), ih / (maxY - minY)), this.layout === "orbit" ? .04 : .25, this.layout === "orbit" ? 1.7 : 1.35);
       return {k, x: i.left + (iw - (minX + maxX) * k) / 2, y: i.top + (ih - (minY + maxY) * k) / 2};
     }
 
+    // The person has taken the camera: it stays where they put it, and a fit
+    // that was waiting (after full screen, after a change of view) is dropped.
+    _taken() { this.follow = false; this._fitAt = 0; }
+    // Fit once the panel has settled (in ms), unless the person moves the camera first.
+    fitSoon(ms) { this._fitAt = performance.now() + ms; }
+
     // Frame the graph now, and keep it framed from here on.
     fit() {
+      this._fitAt = 0;
       this.follow = true;
       const f = this._frame();
       if (!f) return;
@@ -635,6 +646,7 @@
     }
 
     _loop() {
+      if (this._fitAt && performance.now() >= this._fitAt) this.fit();
       if (this.alpha > .01) { this._step(); this._paint(); }
       this._camera();
       requestAnimationFrame(this._loop);
@@ -646,7 +658,8 @@
       this.viewport.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
       // Labels thin out as the map zooms out, so they never pile on top of
       // each other; hovering or selecting a node always shows its label.
-      const dense = this.nodes.size > DENSE;
+      // Only the live map thins labels by zoom: the orbit spaces its own, down to task numbers on more rings.
+      const dense = this.layout !== "orbit" && this.nodes.size > DENSE;
       this.container.classList.toggle("far", dense && k < .8);
       this.container.classList.toggle("mid", dense && k < 1.15);
       // On a map shown small, labels are drawn larger so they stay readable.
@@ -692,13 +705,13 @@
       });
       this.root.addEventListener("pointermove", (ev) => {
         if (!pan) return;
-        if (Math.abs(ev.clientX - pan.x) + Math.abs(ev.clientY - pan.y) > 2) this.follow = false;   // the person has taken the camera
+        if (Math.abs(ev.clientX - pan.x) + Math.abs(ev.clientY - pan.y) > 2) this._taken();
         const z = parseFloat(document.documentElement.style.zoom) || 1; this.transform.x = pan.ox + (ev.clientX - pan.x) / z; this.transform.y = pan.oy + (ev.clientY - pan.y) / z; this._applyTransform();
       });
       this.root.addEventListener("pointerup", () => { pan = null; });
       this.root.addEventListener("wheel", (ev) => {
         ev.preventDefault();
-        this.follow = false;
+        this._taken();
         const r = this.root.getBoundingClientRect();
         const z = parseFloat(document.documentElement.style.zoom) || 1, mx = (ev.clientX - r.left) / z, my = (ev.clientY - r.top) / z;
         const k = Math.max(.2, Math.min(3, this.transform.k * Math.exp(-ev.deltaY * .0015)));
@@ -715,7 +728,7 @@
         else if (ev.key === "ArrowUp") this.transform.y += step;
         else if (ev.key === "ArrowDown") this.transform.y -= step;
         else return;
-        this.follow = false;
+        this._taken();
         this._applyTransform();
       });
     }
@@ -754,13 +767,13 @@
     }
   }
 
-  // A title shortened for a map label: cut at a word wherever one ends in the
-  // room there is, and always marked as cut.
+  // A title shortened for a map label: cut at the last word that fits (only a
+  // single word longer than the room is cut inside), and always marked as cut.
   JarvisMap.brief = function (text, max) {
     text = String(text || "");
     if (text.length <= max) return text;
     const cut = text.slice(0, max - 1), space = cut.lastIndexOf(" ");
-    return (space >= max * .4 ? cut.slice(0, space) : cut).replace(/[\s,:;.(-]+$/, "") + "…";
+    return (space > 0 ? cut.slice(0, space) : cut).replace(/[\s,:;.(-]+$/, "") + "…";
   };
 
   // Only the latest request counts. begin() starts one and returns a check
@@ -774,9 +787,13 @@
   // What the recorded events show at time t, and nothing else. A stage is
   // open from its "stage.started" until the same agent's next recorded
   // outcome on the same task (passed, rejected, failed or released), so an
-  // agent with two tasks started and one finished is still working. Hand-offs
-  // are the changes of agent in each task's own order of events, one line per
-  // pair of agents whichever way the work went. Totals count events up to t.
+  // agent with two tasks started and one finished still has a stage open.
+  // An open stage is a recorded start with no recorded outcome: it is never
+  // closed by guesswork. But once another agent has a later event on that
+  // task, the record has moved on without the outcome, so the stage is marked
+  // "unconfirmed" and is not shown as work going on. Hand-offs are the changes
+  // of agent in each task's own order of events, one line per pair of agents
+  // whichever way the work went. Totals count events up to t.
   JarvisMap.replayState = function (events, t, {from = 0, to = 0, slots = 28} = {}) {
     const agents = new Map(), tasks = new Map(), span = Math.max(1, to - from);
     let passed = 0, rejected = 0, failed = 0, at = -1;
@@ -800,25 +817,46 @@
       if (!x) tasks.set(id, x = {id, number: e.task, project: e.project, visits: [], outcome: null});
       if (a) {
         if (x.visits[x.visits.length - 1] !== e.agent) x.visits.push(e.agent);
-        if (e.kind === "stage.started") a.open.set(id, {function: e.function, task: e.task});
+        if (e.kind === "stage.started") a.open.set(id, {function: e.function, task: e.task, unconfirmed: false});
         else a.open.delete(id);
+        // The record has moved on to another agent on this task: an earlier start with no outcome is unconfirmed.
+        for (const other of agents.values()) if (other !== a && other.open.has(id)) other.open.get(id).unconfirmed = true;
       }
       if (e.kind !== "stage.started") x.outcome = e.kind === "stage.passed" && e.function === "verify" ? "verified" : e.kind.slice(6);
     }
     const edges = [], pairs = new Set();
     for (const x of tasks.values()) {
-      x.working = [...agents.values()].filter((a) => a.open.has(x.id)).map((a) => a.id);
-      x.state = x.working.length ? "working" : x.outcome;
+      const holding = [...agents.values()].filter((a) => a.open.has(x.id));
+      x.open = holding.map((a) => a.id);                                                   // a start with no recorded outcome
+      x.working = holding.filter((a) => !a.open.get(x.id).unconfirmed).map((a) => a.id);   // and nothing recorded since by anyone else
+      x.state = x.working.length ? "working" : x.outcome || (x.open.length ? "unconfirmed" : null);
       for (const p of new Set(x.visits)) edges.push({source: p, target: x.id, kind: "works", active: x.working.includes(p)});
       for (let i = 1; i < x.visits.length; i++) {
         const pair = [x.visits[i - 1], x.visits[i]].sort().join("\u0001");
         if (!pairs.has(pair)) { pairs.add(pair); edges.push({source: x.visits[i - 1], target: x.visits[i], kind: "handoff"}); }
       }
     }
-    const list = [...agents.values()].map((a) => ({...a, open: [...a.open.values()], working: a.open.size > 0}));
-    return {at, agents: list, tasks: [...tasks.values()], edges,
-            stats: {working: list.filter((a) => a.working).length, in_progress: [...tasks.values()].filter((x) => x.working.length).length,
-                    seen: tasks.size, passed, rejected, failed}};
+    const list = [...agents.values()].map((a) => { const open = [...a.open.values()];
+      return {...a, open, working: open.some((o) => !o.unconfirmed), unconfirmed: open.filter((o) => o.unconfirmed).length}; });
+    const all = [...tasks.values()];
+    return {at, agents: list, tasks: all, edges,
+            stats: {open_agents: list.filter((a) => a.open.length).length, open_tasks: all.filter((x) => x.open.length).length,
+                    unconfirmed: list.reduce((n, a) => n + a.unconfirmed, 0), seen: tasks.size, passed, rejected, failed}};
+  };
+
+  // What one answer from the history endpoint lets the Time Machine show. A
+  // window holds at most `limit` events, the earliest first, across every
+  // project. When it was cut, the replay ends at the last event returned, and
+  // a project with no events among those returned is "unknown", not "none":
+  // its events may lie in the part that was not returned.
+  JarvisMap.replayWindow = function (data, {project = "", since, now, limit}) {
+    if (!data || !Array.isArray(data.events)) return {ok: false};
+    const cut = data.truncated === true || (data.truncated == null && data.events.length >= limit);
+    const last = data.events.length ? data.events[data.events.length - 1].ts : now;
+    const events = data.events.filter((e) => !project || !e.project || e.project === project);
+    return {ok: true, events, cut, last, to: cut ? last : now,
+            from: events.length ? Math.max(since, events[0].ts - 30) : since,
+            empty: events.length ? null : cut ? "unknown" : "none"};
   };
   window.JarvisMap = JarvisMap;
 })();

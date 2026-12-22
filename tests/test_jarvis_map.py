@@ -21,7 +21,7 @@ const frames = []; let clock = 0; const observers = [];
 class El {
   constructor(tag) { this.tag = tag; this.attrs = {}; this.children = []; this.parent = null; this.listeners = {}; this.textContent = "";
     const set = new Set(); const self = this;
-    this.classList = { add: (c) => { set.add(c); sync(); }, remove: (c) => { set.delete(c); sync(); }, contains: (c) => cls().includes(c),
+    this.classList = { add: (c) => { set.add(c); sync(); }, remove: (c) => { self.attrs.class = cls().filter((x) => x !== c).join(" "); }, contains: (c) => cls().includes(c),
       toggle: (c, on) => { const has = cls().includes(c); const want = on === undefined ? !has : !!on; const list = cls().filter((x) => x !== c); if (want) list.push(c); self.attrs.class = list.join(" "); return want; } };
     const cls = () => (self.attrs.class || "").split(/\s+/).filter(Boolean);
     const sync = () => { const list = cls().filter((x) => !set.has(x)); self.attrs.class = [...list, ...set].join(" "); set.clear(); };
@@ -163,7 +163,7 @@ for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 14
   // One peer starts two tasks and finishes only the first: it is still working.
   const two = JarvisMap.replayState([ev(10, "started", "a", 1), ev(20, "started", "a", 2), ev(30, "passed", "a", 1)], 30, {from: 0, to: 100});
   const a = two.agents[0];
-  out.two_tasks = {working: a.working, open: a.open.map((o) => o.task), stats: two.stats,
+  out.two_tasks = {working: a.working, open: a.open.map((o) => o.task), unconfirmed: a.unconfirmed, stats: two.stats,
     active: two.edges.filter((e) => e.kind === "works" && e.active).map((e) => e.target), at: two.at,
     states: Object.fromEntries(two.tasks.map((x) => [x.number, x.state]))};
   // A to B on one task and B to A on another: one line for the pair.
@@ -178,10 +178,48 @@ for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 14
   out.timeline = {early: [early.at, early.agents.length, early.tasks.length, early.stats.passed], mid: mid.stats, end: end.stats,
     verified: end.tasks.find((x) => x.number === 3).state, failed: end.tasks.find((x) => x.number === 4).state,
     busy_total: end.agents.reduce((n, x) => n + x.busy.reduce((p, q) => p + q, 0), 0)};
+  // A starts a build with no recorded outcome, then B verifies the same task: the start stays on
+  // record as open, but it is unconfirmed, and nothing is shown as work going on.
+  const lost = JarvisMap.replayState([ev(1, "started", "a", 34), ev(2, "passed", "b", 34, "verify")], 9, {from: 0, to: 10});
+  const la = lost.agents.find((x) => x.id === "agent:a");
+  out.unconfirmed = {open: la.open.length, working: la.working, unconfirmed: la.unconfirmed, stats: lost.stats,
+    active_edges: lost.edges.filter((e) => e.active).length, task_state: lost.tasks[0].state, task_open: lost.tasks[0].open};
+  // What one answer from the history endpoint lets the page show.
+  const rows = (n, project) => Array.from({length: n}, (_, i) => ({ts: 100 + i, kind: "stage.started", project, task: i, agent: "agent:a"}));
+  const win = (data, project) => { const w = JarvisMap.replayWindow(data, {project, since: 50, now: 900, limit: 4}); return w.ok ? [w.events.length, w.cut, w.empty, w.to, w.from] : "failed"; };
+  out.window = {other_project_cut: win({events: rows(4, "Other"), truncated: true}, "Lab"), none: win({events: [], truncated: false}, "Lab"),
+    whole: win({events: rows(3, "Lab"), truncated: false}, "Lab"), cut: win({events: rows(4, "Lab"), truncated: true}, "Lab"),
+    old_server: win({events: rows(4, "Lab")}, "Lab"), failed: [win(null, "Lab"), win({}, "Lab")]};
 }
-// 10. Titles are cut at a word and marked; a late answer is dropped.
+// 10. Leaving a crowded replay for the live map: titles are back, and the orbit never thins its own labels.
+{ const el = new El("div"); resize(el, 1440, 950);
+  const m = new JarvisMap(el, {}); m.setLayout("orbit"); m.setInsets({top: 96, bottom: 150, left: 286, right: 286});
+  const g = graph(60, 8); m.setData(g.nodes, g.edges); run(700);
+  const cls = () => (el.attrs.class || "").split(/\s+/);
+  out.crowded_view = {crowded: m.crowded, thinned: cls().includes("far") || cls().includes("mid")};
+  // A phone held upright, full screen: every ring still inside the map.
+  resize(el, 390, 844); m.setInsets({top: 96, bottom: 150}); run(900); m.fit(); run(60);
+  out.crowded_phone = {overlaps: overlapping(m), outside: outside(m, el)};
+  // Far more tasks than any ring holds, in a very small panel: still whole, below the live map's quarter-size floor.
+  { const el2 = new El("div"); resize(el2, 300, 420); const m2 = new JarvisMap(el2, {}); m2.setLayout("orbit"); m2.setInsets({top: 34, bottom: 26});
+    const big = graph(160, 8); m2.setData(big.nodes, big.edges); run(900); m2.fit(); run(60);
+    out.crowded_tiny = {overlaps: overlapping(m2), outside: outside(m2, el2), scale_below_quarter: m2.transform.k < .25}; }
+  m.setLayout("force"); const two = graph(2, 1); m.setData(two.nodes, two.edges); run(200);
+  const t = m.nodes.get("task:Lab#100");
+  out.after_crowded = {crowded: m.crowded, compact: !!m.compact, class_left: cls().includes("crowded") || cls().includes("compact"), title_has_room: t.box.x1 - t.box.x0 > 100};
+}
+// 11. A fit asked for a moment later (after full screen, after a change of view) yields to the person.
+{ const el = new El("div"); resize(el, 1440, 860);
+  const m = new JarvisMap(el, {}); const g = graph(6, 3); m.setData(g.nodes, g.edges); run(300);
+  m.fitSoon(300); run(5); el.fire("keydown", {key: "+"}); el.fire("keydown", {key: "ArrowRight"}); const mine = {...m.transform};
+  run(60);   // well past the 300 ms
+  const kept = m.transform.k === mine.k && m.transform.x === mine.x;
+  m.fitSoon(300); run(30); out.fit_soon = {input_wins: kept, fits_when_left_alone: m.follow === true && outside(m, el) === 0};
+}
+// 12. Titles are cut at a word and marked; a late answer is dropped.
 { out.brief = [JarvisMap.brief("Fix notification configuration settings", 28), JarvisMap.brief("Control Tower: show the queue, blockers and last observed action", 28),
-               JarvisMap.brief("Supercalifragilisticexpialidocious-and-more", 20), JarvisMap.brief("Short title", 28)];
+               JarvisMap.brief("Supercalifragilisticexpialidocious-and-more", 20), JarvisMap.brief("Short title", 28),
+               JarvisMap.brief("Fix supercalifragilisticexpialidocious settings", 28)];
   const requests = JarvisMap.latest(); const first = requests.begin(), second = requests.begin();
   const then = [first(), second()]; requests.cancel();
   out.latest = {first_dropped: then[0] === false, second_current: then[1] === true, none_after_leaving: second() === false};
@@ -268,9 +306,51 @@ def test_many_tasks_on_one_agent_keep_their_labels_apart_on_the_live_map(result)
 
 def test_an_agent_with_a_stage_still_open_is_working(result):
     two = result["two_tasks"]
-    assert two["working"] is True and two["open"] == [2] and two["at"] == 2
+    assert two["working"] is True and two["open"] == [2] and two["unconfirmed"] == 0 and two["at"] == 2
     assert two["active"] == ["task:Lab#2"] and two["states"] == {"1": "passed", "2": "working"}
-    assert two["stats"] == {"working": 1, "in_progress": 1, "seen": 2, "passed": 1, "rejected": 0, "failed": 0}
+    assert two["stats"] == {"open_agents": 1, "open_tasks": 1, "unconfirmed": 0, "seen": 2, "passed": 1, "rejected": 0, "failed": 0}
+
+
+def test_a_start_the_record_has_moved_past_stays_open_but_is_not_shown_as_work(result):
+    """QA on #240 (re-review): an unmatched start proves a start, not work still going on."""
+    lost = result["unconfirmed"]
+    assert lost["open"] == 1 and lost["task_open"] == ["agent:a"]      # never closed by guesswork
+    assert lost["working"] is False and lost["unconfirmed"] == 1 and lost["active_edges"] == 0
+    assert lost["task_state"] == "verified"
+    assert lost["stats"]["open_agents"] == 1 and lost["stats"]["open_tasks"] == 1 and lost["stats"]["unconfirmed"] == 1
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    assert 'stat("agents with a stage open")' in script and 'stat("tasks with a stage open")' in script
+    assert "working now" not in script and "in progress now" not in script
+    assert '"no outcome recorded: "' in script
+
+
+def test_a_cut_window_with_nothing_for_the_project_is_unknown_not_empty(result):
+    w = result["window"]
+    assert w["other_project_cut"] == [0, True, "unknown", 103, 50]     # may hold later events: not "none"
+    assert w["none"] == [0, False, "none", 900, 50]
+    assert w["whole"] == [3, False, None, 900, 70]
+    assert w["cut"] == [4, True, None, 103, 70] and w["old_server"] == [4, True, None, 103, 70]
+    assert w["failed"] == ["failed", "failed"]
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    load = script[script.index('if (win.empty === "unknown") {'):script.index("replay = {events: evs, from: win.from")]
+    assert "blank(" in load and "cutNote()" in load and "return;" in load      # dashes and the notice, never four zeroes
+
+
+def test_leaving_a_crowded_replay_gives_the_live_map_its_titles_back(result):
+    assert result["crowded_view"] == {"crowded": True, "thinned": False}      # the orbit never hides its own numbers by zoom
+    assert result["after_crowded"] == {"crowded": False, "compact": False, "class_left": False, "title_has_room": True}
+
+
+def test_a_crowded_orbit_fits_a_phone_held_upright(result):
+    assert result["crowded_phone"] == {"overlaps": 0, "outside": 0}
+    # The old floor of a quarter size left rings outside a small panel.
+    assert result["crowded_tiny"] == {"overlaps": 0, "outside": 0, "scale_below_quarter": True}
+
+
+def test_a_fit_waiting_to_happen_yields_to_the_person(result):
+    assert result["fit_soon"] == {"input_wins": True, "fits_when_left_alone": True}
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    assert "setTimeout(() => map.fit()" not in script and script.count("map.fitSoon(") == 2
 
 
 def test_hand_offs_follow_each_tasks_own_order_one_line_a_pair(result):
@@ -281,13 +361,13 @@ def test_hand_offs_follow_each_tasks_own_order_one_line_a_pair(result):
 def test_counts_cover_the_events_up_to_the_replay_position_only(result):
     t = result["timeline"]
     assert t["early"] == [-1, 0, 0, 0]
-    assert t["mid"] == {"working": 1, "in_progress": 1, "seen": 1, "passed": 1, "rejected": 0, "failed": 0}
-    assert t["end"] == {"working": 0, "in_progress": 0, "seen": 2, "passed": 2, "rejected": 0, "failed": 1}
+    assert t["mid"] == {"open_agents": 1, "open_tasks": 1, "unconfirmed": 0, "seen": 1, "passed": 1, "rejected": 0, "failed": 0}
+    assert t["end"] == {"open_agents": 0, "open_tasks": 0, "unconfirmed": 0, "seen": 2, "passed": 2, "rejected": 0, "failed": 1}
     assert t["verified"] == "verified" and t["failed"] == "failed" and t["busy_total"] == 5
 
 
 def test_titles_are_cut_at_a_word_and_a_late_answer_is_dropped(result):
-    assert result["brief"] == ["Fix notification…", "Control Tower: show the…", "Supercalifragilisti…", "Short title"]
+    assert result["brief"] == ["Fix notification…", "Control Tower: show the…", "Supercalifragilisti…", "Short title", "Fix…"]
     assert result["latest"] == {"first_dropped": True, "second_current": True, "none_after_leaving": True}
 
 
@@ -299,7 +379,7 @@ def test_the_replay_page_shows_unknown_not_zero_and_stays_marked_historical():
     assert '$("replay-banner").hidden = false;' in mount                              # before any history has loaded
     load = page[page.index("async function load()"):page.index("function follow(t)")]
     assert load.index("requests.begin()") < load.index("await api(") < load.index("if (!current()) return;")
-    assert load.count("blank(") == 2 and "data.truncated === true" in load            # loading and failure both clear the map
+    assert load.count("blank(") == 3 and "JarvisMap.replayWindow(" in load            # loading, failure and an unknown window all clear the map
     leave = page[page.index("return {leave() {"):]
     assert "requests.cancel();" in leave and "replayMode = false" in leave and "LIVE_MAP_LABEL" in leave
     assert "if (replay || replayMode || !state || !map) return;" in script            # the live graph is never drawn into the replay

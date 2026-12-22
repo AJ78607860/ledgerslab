@@ -1955,9 +1955,11 @@
       // Over the map in full screen: what the record shows at this moment, and
       // the same Play and timeline controls, so the replay can be run from there.
       // Unknown until the history has loaded: never a zero that nothing recorded.
+      // "A stage open" is what the record holds: a start with no outcome yet. It
+      // is not a claim that the agent is working at that moment.
       const UNKNOWN = "–";
       const stat = (label) => { const b = h("b", {text: UNKNOWN}); return [h("div", {}, b, h("small", {text: label})), b]; };
-      const [sWorking, nWorking] = stat("agents working now"), [sTasks, nTasks] = stat("tasks in progress now"), [sPassed, nPassed] = stat("stages passed so far"), [sRejected, nRejected] = stat("rejected so far");
+      const [sWorking, nWorking] = stat("agents with a stage open"), [sTasks, nTasks] = stat("tasks with a stage open"), [sPassed, nPassed] = stat("stages passed so far"), [sRejected, nRejected] = stat("rejected so far");
       const play2 = h("button", {type: "button", class: "primary", text: "▶ Play", "aria-label": "Play or pause the replay"});
       const scrub2 = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
       const nowLine = h("p", {class: "replay-now", role: "status"});
@@ -1997,18 +1999,22 @@
         log.replaceChildren(h("li", {}, h("span", {text: "Loading the recorded history…"})));
         const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
         if (!current()) return;   // a newer window was asked for, or the page was left: this answer is dropped
-        if (!data || !Array.isArray(data.events)) {
+        const win = window.JarvisMap.replayWindow(data, {project, since: now - hours * 3600, now, limit: REPLAY_WINDOW_LIMIT});
+        if (!win.ok) {
           blank("The replay history could not be loaded.");
           log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded. Nothing is shown rather than guessed; choose the window again to retry."})));
           return;
         }
-        const evs = data.events.filter((e) => !project || !e.project || e.project === project);
-        // A window holds at most REPLAY_WINDOW_LIMIT events, the earliest first. When
-        // it is cut, the replay stops at the last event it has: counts beyond that are not known.
-        const cut = data.truncated === true || (data.truncated == null && data.events.length >= REPLAY_WINDOW_LIMIT);
-        const last = data.events.length ? data.events[data.events.length - 1].ts : now;
-        const from = evs.length ? Math.max(now - hours * 3600, evs[0].ts - 30) : now - hours * 3600;
-        replay = {events: evs, from, to: cut ? last : now, t: from, playing: false, cut};
+        const evs = win.events, cut = win.cut, last = win.last;
+        const cutNote = () => h("li", {class: "cut", role: "note"}, h("span", {text: `Only the first ${REPLAY_WINDOW_LIMIT.toLocaleString("en-GB")} recorded events of this window were returned, up to ${stamp(last)}. The replay stops there; what happened after it is not shown. Choose a shorter window to see the rest.`}));
+        if (win.empty === "unknown") {
+          // Cut, and none of what came back belongs to this project: its events
+          // may lie in the part that was not returned. Unknown, not "none".
+          blank(`This window was cut at ${stamp(last)} and holds no event for ${project} up to there. Whether ${project} has later events in it is not known.`);
+          log.replaceChildren(cutNote());
+          return;
+        }
+        replay = {events: evs, from: win.from, to: win.to, t: win.from, playing: false, cut};
         play.textContent = play2.textContent = "▶ Play";
         // The timeline covers several days, so each day is named once above its events.
         const rows = []; let day = "";
@@ -2017,7 +2023,7 @@
           if (d !== day) { day = d; rows.push(h("li", {class: "day", text: d})); }
           const li = feedItem(e, false); li.dataset.i = i; rows.push(li); return li;
         });
-        if (cut) rows.push(h("li", {class: "cut", role: "note"}, h("span", {text: `Only the first ${REPLAY_WINDOW_LIMIT.toLocaleString("en-GB")} recorded events of this window are shown, up to ${clock(last)}. The replay stops there; what happened after it is not shown. Choose a shorter window to see the rest.`})));
+        if (cut) rows.push(cutNote());
         log.replaceChildren(...(evs.length ? rows
           : [h("li", {}, h("span", {text: "No events recorded in this window. History starts when this host first observed the workforce."}))]));
         shown = -2;
@@ -2042,7 +2048,9 @@
         // its last three events and its tallies so far.
         const cards = record.agents.map((a) => {
           const peak = Math.max(1, ...a.busy), peer = peerOf(a.id);
-          const doing = a.open.length ? `${a.open[a.open.length - 1].function} #${a.open[a.open.length - 1].task}` + (a.open.length > 1 ? ` +${a.open.length - 1} more` : "") : "no open stage";
+          // A stage with no recorded outcome is said to be open; one the record has since moved past says so.
+          const sure = a.open.filter((o) => !o.unconfirmed), shown = sure.length ? sure : a.open, top = shown[shown.length - 1];
+          const doing = !a.open.length ? "no open stage" : `${sure.length ? "open: " : "no outcome recorded: "}${top.function} #${top.task}` + (a.open.length > 1 ? ` +${a.open.length - 1} more` : "");
           const card = h("article", {class: "agent-card" + (a.working ? " working" : "")},
             h("header", {}, h("i", {"aria-hidden": "true"}), h("b", {text: peer}), h("span", {text: doing})),
             h("div", {class: "spark", role: "img", "aria-label": "Recorded events for this agent across the replay window (how many, not how long it worked)"},
@@ -2062,7 +2070,7 @@
         const nodes = [], edges = [];
         for (const a of record.agents) { const peer = peerOf(a.id), vendor = vendorOf({peer});
           nodes.push({id: a.id, kind: "agent", label: peer, initial: peer.replace("peer-", "")[0].toUpperCase(),
-            logo: LOGO[vendor] || null, colour: vendorColour(vendor), classes: a.working ? "working" : "idle"}); }
+            logo: LOGO[vendor] || null, colour: vendorColour(vendor), classes: a.working ? "working" : a.unconfirmed ? "idle unconfirmed" : "idle"}); }
         for (const x of record.tasks) {
           // The record holds task numbers, not titles: a title shown here is today's, and says so.
           const live = state && state.tasks.find((y) => y.id === x.id);
@@ -2084,7 +2092,7 @@
         $("replay-clock").textContent = when.toLocaleDateString("en-GB", {weekday: "short", day: "numeric", month: "short", year: "numeric"});
         scrub.value = scrub2.value = Math.round(1000 * (t - replay.from) / Math.max(1, replay.to - replay.from));
         map.setProgress((t - replay.from) / Math.max(1, replay.to - replay.from));
-        nWorking.textContent = record.stats.working; nTasks.textContent = record.stats.in_progress;
+        nWorking.textContent = record.stats.open_agents; nTasks.textContent = record.stats.open_tasks;
         nPassed.textContent = record.stats.passed; nRejected.textContent = record.stats.rejected;
         follow(t);
       }
@@ -2783,14 +2791,14 @@
   // ------------------------------------------------------------------ map controls
   function setView(view) {
     document.querySelectorAll(".seg button").forEach((b) => b.classList.toggle("on", b.dataset.view === view));
-    map.setView(view); renderMap(); setTimeout(() => map.fit(), 1200);
+    map.setView(view); renderMap(); map.fitSoon(1200);   // dropped if the person moves the camera first
   }
   document.querySelectorAll(".seg button").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
   $("show-done").addEventListener("change", (e) => { showDone = e.target.checked; renderMap(); });
   $("fit").addEventListener("click", () => map.fit());
   function enterFullscreen() {
     const shell = $("map-shell");
-    if (shell.requestFullscreen && !document.fullscreenElement) shell.requestFullscreen().then(() => setTimeout(() => map.fit(), 300)).catch(() => shell.classList.toggle("fullscreen"));
+    if (shell.requestFullscreen && !document.fullscreenElement) shell.requestFullscreen().then(() => map.fitSoon(300)).catch(() => shell.classList.toggle("fullscreen"));
     else if (document.fullscreenElement) document.exitFullscreen();
     else shell.classList.toggle("fullscreen");
   }

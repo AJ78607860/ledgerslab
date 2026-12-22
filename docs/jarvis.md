@@ -39,8 +39,8 @@ each day is named once). In full screen the replay has its own Play button
 and timeline, a clock, one panel per agent (the stage it has open at that
 moment, how its recorded events fall across the window, its last three events
 and its passed, rejected and failed stages so far) and four counts (agents
-working now, tasks in progress now, stages passed so far, rejected so far),
-all taken from the same recorded events. Reduced motion turns the movement
+with a stage open, tasks with a stage open, stages passed so far, rejected so
+far), all taken from the same recorded events. Reduced motion turns the movement
 off.
 
 What the replay does and does not claim:
@@ -50,8 +50,14 @@ What the replay does and does not claim:
   live map the same gesture still asks Quadrahelm to assign the task.
 - **A stage is open from its recorded start to the same agent's next recorded
   outcome on that task** (passed, rejected, failed or released). An agent with
-  two tasks started and one finished is still working. If the record holds no
-  outcome, the stage stays open: the replay does not guess that it ended.
+  two tasks started and one finished still has a stage open. If the record
+  holds no outcome, the stage stays open: the replay does not guess that it
+  ended. "Open" is what the record holds, not proof that work is going on, and
+  the counts are worded that way.
+- **An open stage the record has moved past is "unconfirmed".** Once another
+  agent has a later event on the same task, the earlier start still counts as
+  open, but its agent is no longer drawn as working and its panel says "no
+  outcome recorded".
 - **Hand-off lines** follow each task's own order of events, one line per pair
   of agents whichever way the work went.
 - **The bars in an agent's panel count recorded events**, not time worked.
@@ -67,9 +73,18 @@ What the replay does and does not claim:
 - **A window returns at most 2,000 events, the earliest first.** When a
   window is cut, the timeline says so, and the replay stops at the last event
   it has instead of running on to now with incomplete totals. Choose a
-  shorter window to see the rest.
+  shorter window to see the rest. If a project is selected and none of the
+  returned events belong to it, the page says its history in that window is
+  not known and shows dashes, because its events may lie in the part that was
+  not returned; it does not say "no events".
 - **When one ring cannot hold every task's label**, tasks show their number
-  only and take turns on several rings, so no two labels touch. On the live
+  only and take turns on several rings, so no two labels touch. The orbit is
+  always shown whole, however small the panel, and it never hides its own
+  numbers as it zooms out. Leaving the replay gives the live map its titles
+  back.
+- **A fit that is about to happen yields to you.** Entering full screen and
+  changing the view fit the map a moment later; if you pan or zoom first,
+  that fit is dropped. On the live
   map, labels are kept clear of each other up to 300 nodes; beyond that it
   relies on thinning labels as it zooms out.
 - **A project collapsed on the live map** hides nothing in the replay.

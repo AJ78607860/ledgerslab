@@ -1125,6 +1125,8 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 .map-shell:fullscreen .map-legend, .map-shell.fullscreen .map-legend { flex-direction: column; gap: 4px; }
 .map.orbit .node.agent .wire { stroke-width: 1.1; opacity: .5; }
 .map.orbit .node.agent.working .wire { opacity: 1; }
+/* A start with no recorded outcome that the record has since moved past: shown as unsettled, not as work going on. */
+.map.orbit .node.agent.unconfirmed .wire { stroke-dasharray: 3 5; }
 .map.orbit .node.agent:not(.working) circle.halo { fill: color-mix(in srgb, var(--vc) 14%, transparent); filter: blur(4px); }
 /* Full screen, wide: one live panel per agent either side of the orbit. */
 .replay-side { display: none; }
