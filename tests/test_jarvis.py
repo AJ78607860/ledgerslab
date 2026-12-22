@@ -1106,3 +1106,12 @@ def test_overview_counts_all_decisions_and_warns_on_stale_history(tmp_path):
     assert "25 items need attention" in overview(state)
     state["stale"] = True
     assert "stale" in _activity_report(j, state, PROJECT, [30])
+
+
+def test_journal_rows_carry_only_validated_observed_models():
+    """Watch Live shows the observed model where recorded (#208)."""
+    from runtime.jarvis import _models
+    assert _models({"models": ["openai/gpt-6.2-sol", "bad id!", 3, "x-ai/grok-4.7"]}) == [
+        "openai/gpt-6.2-sol", "x-ai/grok-4.7"]
+    assert _models({"models": [f"v/m{i}" for i in range(9)]}) == [f"v/m{i}" for i in range(4)]
+    assert _models(None) == [] and _models({"models": "openai/x"}) == [] and _models({}) == []

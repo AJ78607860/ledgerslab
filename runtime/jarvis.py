@@ -254,12 +254,23 @@ def decode_journal(comments, key: bytes | None = None, issue: int | None = None,
             "unreadable": _codes(data.get("unreadable")), "refused": _codes(data.get("refused")),
             "free_retries": data.get("free_retries") if type(data.get("free_retries")) is int else None,
             "usd": _usd(data.get("usd")),
+            # The exact response models the stage observed (signed econ), for
+            # Watch Live (#208). Validated IDs only; empty when not recorded.
+            "models": _models(data.get("econ")),
             "bot": _safe(user.get("login"), 60),
             # Lessons the builder was given (issue references only), signed with the record.
             "lessons": _lesson_refs(data.get("lessons")),
         })
     records.sort(key=lambda r: (r["ts"] or 0, r["comment"] or 0))
     return records
+
+
+def _models(econ) -> list[str]:
+    models = econ.get("models") if isinstance(econ, dict) else None
+    if not isinstance(models, list):
+        return []
+    return [m for m in models if isinstance(m, str)
+            and re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,120}", m)][:4]
 
 
 def _usd(value) -> float | None:

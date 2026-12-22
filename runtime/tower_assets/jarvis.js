@@ -1991,13 +1991,29 @@
     return snapshot.tasks.filter(t => (!selected || t.project === selected) &&
       (!scope || t.project === scope) && (task ? String(t.number) === task : isOpen(t)));
   }
+  // Elapsed time of a stage attempt from its signed start (#208): for a
+  // finish, the time since the matching start; for a start with no finish
+  // yet, "running" and the time so far. Unknown when no start was recorded.
+  function stageElapsed(journal, x, now) {
+    const same = e => e.stage === x.stage && e.peer === x.peer && e.attempt === x.attempt;
+    const fmt = s => s < 60 ? Math.round(s) + "s" : s < 3600 ? Math.round(s / 60) + "m"
+      : Math.floor(s / 3600) + "h " + Math.round((s % 3600) / 60) + "m";
+    if (typeof x.ts !== "number") return "Elapsed unknown";
+    if (x.action === "start") {
+      const done = journal.some(e => same(e) && e !== x && e.action !== "start" && e.ts >= x.ts);
+      return done ? "" : "Running " + fmt(Math.max(0, now - x.ts));
+    }
+    const start = journal.filter(e => same(e) && e.action === "start" && typeof e.ts === "number"
+      && e.ts <= x.ts).sort((a, b) => b.ts - a.ts)[0];
+    return start ? "Took " + fmt(x.ts - start.ts) : "Elapsed unknown";
+  }
   function watchLive(root, r) {
     const scope = r.q.get("p"), task = r.q.get("task");
     const status = h("span", {role: "status"}), log = h("ol", {class: "feed replay-log"});
     const slot = h("div", {class: "map-slot"});
     const history = h("a", {class: "btn", href: link("replay"), text: "History and replay"});
     const heading = h("div", {class: "replay-controls"}, status, history);
-    if (task) heading.append(h("a", {class: "btn", href: link("replay", {live: 1}), text: "Live project"}));
+    if (task) heading.append(h("a", {class: "btn", href: link("replay", {live: 1, p: scope}), text: "Live project"}));
     root.append(panel("Time Machine · Watch live", {}, heading),
       h("div", {class: "grid-2 replay-grid"}, slot, panel("Stage history", {note: "Latest first"}, log)));
     slot.append($("map-shell"));
@@ -2041,7 +2057,9 @@
       log.replaceChildren(...rows.sort((a,b) => b.x.ts - a.x.ts).map(({t,x}) =>
         h("li", {}, h("a", {href: taskHref(t)}, h("time", {text: stamp(x.ts)}),
           h("span", {text: [t.project + " #" + t.number, roles[x.stage] || x.stage, x.peer || x.vendor,
-            x.action, x.attempt && "Attempt " + x.attempt, x.reason].filter(Boolean).join(" · ")})))));
+            x.action, x.attempt && "Attempt " + x.attempt,
+            "Model " + (x.models && x.models.length ? x.models.join(", ") : "not recorded"),
+            stageElapsed(t.journal, x, Date.now() / 1000), x.reason].filter(Boolean).join(" · ")})))));
       if (!rows.length) log.append(h("li", {text: "No recorded stages yet."}));
     }
     draw();

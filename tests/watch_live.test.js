@@ -28,3 +28,14 @@ const start = {action:"start", ts:101, verified:true, function:"build"};
 assert.match(status({journal:[{...start, verified:false}, {...start, ts:99}]}), /No new signed/);
 assert.match(status({journal:[start]}), /Signed start recorded for build/);
 assert.match(status({journal_current:false, journal:[start]}), /unavailable/);
+
+vm.runInNewContext(src.slice(src.indexOf("  function stageElapsed("), src.indexOf("  function watchLive(")), context);
+const st = {stage:"review:1", peer:"p1", attempt:1, action:"start", ts:1000};
+const fin = {stage:"review:1", peer:"p1", attempt:1, action:"review", ts:1150};
+const other = {stage:"review:1", peer:"p2", attempt:1, action:"review", ts:1100};
+assert.equal(context.stageElapsed([st, fin], fin, 2000), "Took 3m");
+assert.equal(context.stageElapsed([st, fin], st, 2000), "");
+assert.equal(context.stageElapsed([st], st, 1030), "Running 30s");
+assert.equal(context.stageElapsed([st, other], other, 2000), "Elapsed unknown");
+assert.equal(context.stageElapsed([{...st, ts: null}], {...st, ts: null}, 2000), "Elapsed unknown");
+assert.equal(context.stageElapsed([{...st, ts:0}, {...fin, ts:7300}], {...fin, ts:7300}, 9000), "Took 2h 2m");
