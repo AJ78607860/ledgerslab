@@ -79,7 +79,7 @@
           if (now === last) return;
           const first = !last; last = now;
           if (first) return;
-          this.follow = true; this._dirty = true; this.reheat(.4);
+          this.follow = true; this._dirty = true; this._settle = 0; this.reheat(.4);
         }).observe(container);
       }
       if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { for (const n of this.nodes.values()) if (n.el) this._placeLabel(n); this._dirty = true; this.reheat(.1); });
@@ -425,7 +425,10 @@
       // each other. (A dense map thins its labels by zoom instead.)
       if (nodes.length <= DENSE && this._settle < 900) {
         this._settle++;
-        if (this._separate(nodes, .3)) this.alpha = Math.max(this.alpha, .03);
+        // Applied in full after the pulls and pushes above, so a strongly linked
+        // graph cannot draw two labels back over each other.
+        this._separate(nodes, 1);
+        if (this._separate(nodes, 1)) this.alpha = Math.max(this.alpha, .03);
       }
     }
 
@@ -607,7 +610,7 @@
       if (Math.abs(want - this.labelScale) >= .12 || (want === 1 && this.labelScale !== 1)) {
         this.labelScale = Math.round(want * 10) / 10;
         for (const n of this.nodes.values()) if (n.el) this._placeLabel(n);
-        this._dirty = true; this.reheat(.15);
+        this._dirty = true; this._settle = 0; this.reheat(.15);   // the labels changed size: space them again
       }
     }
 
