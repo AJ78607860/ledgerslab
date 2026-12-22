@@ -143,7 +143,10 @@ class Spend:
         the price list, or what an unknown cost counts as."""
         if worst is not None:
             return max(float(worst), 0.0)
-        return self.unknown_usd if self.each or not self.unknown else 0.0
+        # A request with no known price always reserves the allowance, even
+        # after an earlier unknown: it may still report a real cost that is
+        # added on top, so reserving nothing could pass the limit (Codex QA, #221).
+        return self.unknown_usd
 
 
 def worst_case(provider, text: str, max_tokens: int) -> float | None:
@@ -285,7 +288,12 @@ def ci_state(gh, head: str) -> str:
     waited for, and only all of them succeeding is a pass. A re-run replaces
     the earlier run of the same check suite. A cancelled, skipped or stale run
     is not evidence: waited for."""
-    runs = gh.get(f"{gh.base}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    runs = []
+    for page in range(1, 11):          # every page: a failure on page two still counts
+        batch = gh.get(f"{gh.base}/commits/{head}/check-runs?per_page=100&page={page}").get("check_runs", [])
+        runs += batch
+        if len(batch) < 100:
+            break
     mine = [r for r in runs if r.get("name") == REQUIRED_CHECK
             and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
             and r.get("head_sha", head) == head]
@@ -295,7 +303,9 @@ def ci_state(gh, head: str) -> str:
     for i, r in enumerate(mine):
         suite = (r.get("check_suite") or {}).get("id")
         key = suite if suite is not None else ("run", i)     # no suite given: each run counts
-        if key not in latest or (r.get("started_at") or "") >= (latest[key].get("started_at") or ""):
+        # The newest run of a suite is the one with the highest id: a queued
+        # re-run has no start time yet but is still newer than the run it replaces.
+        if key not in latest or _run_order(r) >= _run_order(latest[key]):
             latest[key] = r
     current = list(latest.values())
     if any(r.get("status") != "completed" for r in current):
@@ -306,6 +316,21 @@ def ci_state(gh, head: str) -> str:
     if all(c == "success" for c in conclusions):
         return "passed"
     return "missing"
+
+
+def _run_order(r: dict) -> tuple:
+    """Newer runs sort later: by id when GitHub gives one, else by start time."""
+    rid = r.get("id")
+    return (rid if isinstance(rid, int) and not isinstance(rid, bool) else -1, r.get("started_at") or "")
+
+
+def head_moved(gh, pr: dict, head: str) -> bool:
+    """True when the pull request no longer points at ``head`` (or is closed)."""
+    try:
+        same_head(gh, pr, head)
+        return False
+    except Deferred:
+        return True
 
 
 def same_head(gh, pr: dict, head: str) -> None:
@@ -506,8 +531,12 @@ def _parse(text: str, previous: list, expected_criteria: list) -> Review | None:
     for c in data.get("criteria") or []:
         if not isinstance(c, dict):
             continue
-        status = c.get("status") if c.get("status") in ("met", "not met", "unclear") else "unclear"
         cid = clean(str(c.get("id") or "")).strip().strip("[]").upper()
+        if c.get("status") not in ("met", "not met", "unclear"):
+            if expected_criteria and cid in expected_criteria:
+                return None    # an answer with no assessment is malformed, never a pass (Codex QA, #221)
+            continue
+        status = c["status"]
         if expected_criteria:
             # Each given criterion needs its own answer, matched by id: an answer
             # with no id, an unknown id or a second answer never stands in for another.
@@ -989,6 +1018,15 @@ def step(ctx: Context, pr: dict) -> dict:
                                        "problem": "The tests still pass with this change's code put back "
                                                   "as on the base branch, so they do not detect the change.",
                                        "fix": "Add tests that fail without the change and pass with it."})
+    if head_moved(ctx.gh, pr, head):
+        # The branch moved while this head was reviewed or its tests were checked:
+        # no verdict is published for a superseded head. The cost stays on the record.
+        ctx.say(n, note_comment("review superseded", f"the branch moved from {head[:7]} before the review "
+                                "could be published; the new head is reviewed next.", ctx.secret,
+                                {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "attempt",
+                                 "vendor": result.vendor, "signoff": False, "cost_usd": result.cost_usd,
+                                 "superseded": True}))
+        return {"pr": n, "status": "deferred: the head moved during the review"}
     rnd = len(reviews) + 1
     record = {**rec, "kind": "review", "round": rnd, "verdict": result.verdict, "qa_vendor": result.vendor,
               "qa_model": result.model, "cost_usd": result.cost_usd, "ci": ci, "authors": sorted(authors),
@@ -1032,6 +1070,13 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
         return _stop(ctx, n, head, "sign-off by a person", "no third vendor that neither wrote, reviewed "
                      "nor fixed this change could sign off. The independent review passed; a person gives "
                      "the final sign-off.", "no third vendor")
+    if head_moved(ctx.gh, pr, head):
+        ctx.say(n, note_comment("sign-off superseded", f"the branch moved from {head[:7]} before the "
+                                "sign-off could be published; the new head is reviewed next.", ctx.secret,
+                                {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "attempt",
+                                 "vendor": result.vendor, "signoff": True, "cost_usd": result.cost_usd,
+                                 "superseded": True}))
+        return {"pr": n, "status": "deferred: the head moved during the sign-off"}
     rnd = len([r for r in history if r.get("kind") == "review"])
     record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "signoff", "round": rnd,
               "verdict": result.verdict, "qa_vendor": result.vendor, "qa_model": result.model,

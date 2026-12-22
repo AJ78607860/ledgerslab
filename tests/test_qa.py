@@ -802,6 +802,7 @@ def test_unknown_costs_stay_unknown_and_allowances_are_shown_apart():
             out.cost_usd = 0.3                      # the agent's own total adds the missing cost as zero
             return out
     c.make_agent = lambda provider, ws: Zero(provider, ws)
+    c.per_pr_usd = 5.0     # room for an unpriced second call: each one reserves the $1.50 allowance
     qa.run(c)
     assert qa.run(c)[0]["status"] == "fix pushed"
     fix = qa.records(gh, 7, LOGIN, SECRET)[-1]
@@ -954,3 +955,81 @@ def test_qa_command_checks_the_repository_gates_before_any_spend(monkeypatch, ca
     assert cli.main(["--state", str(tmp_path / "s.db"), "qa"]) == 2
     assert "main must require human approval" in json.loads(capsys.readouterr().out)["error"]
     assert seen == [(True, "main", False)]             # refused before the stop flag, budget or providers
+
+
+
+# ---- Codex QA on #221 (independent review of 1010c01) ----
+
+def test_unpriced_fixer_calls_never_pass_the_limit():
+    # $0.20 review + a fixer whose first call's cost is unknown ($1.50 allowance)
+    # then $0.50 calls: before, a second unpriced call reserved nothing and the
+    # total reached $3.20 against $3. Now each unpriced call reserves the allowance.
+    gh = GH([pr()])
+    costs = iter([None, 0.5, 0.5, 0.5, 0.5])
+
+    class Mixed(Model):
+        def chat(self, *a):
+            reply = super().chat(*a)
+            reply.cost_usd = next(costs)
+            return reply
+    fixer = Mixed("anthropic")
+    c = ctx(gh, [fixer, Model("openai", [CHANGES])])
+    c.per_pr_usd = 3.0
+
+    def agent(provider, ws):
+        a = Calls(provider, ws)
+        a.n = 5
+        return a
+    c.make_agent = agent
+    qa.run(c)                                            # the review
+    qa.run(c)                                            # the fix
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert qa._counted(history) <= c.per_pr_usd
+    assert len(fixer.calls) == 1 and c.made["ws"][-1].pushed is None
+
+
+class _Checks:
+    def __init__(self, pages):
+        self.base, self.pages = "/repos/o/r", pages
+
+    def get(self, url):
+        page = int(url.split("&page=")[1]) if "&page=" in url else 1
+        return {"check_runs": self.pages[page - 1] if page <= len(self.pages) else []}
+
+
+def _run(rid, suite, status="completed", conclusion="success", started="2026-12-21T10:00:00Z"):
+    return {"id": rid, "name": "tests", "app": {"slug": "github-actions"}, "check_suite": {"id": suite},
+            "status": status, "conclusion": conclusion if status == "completed" else None,
+            "started_at": started}
+
+
+def test_a_queued_rerun_without_a_start_time_is_pending():
+    gh = _Checks([[_run(10, 1), _run(11, 1, status="queued", started=None)]])
+    assert qa.ci_state(gh, "abc") == "pending"
+
+
+def test_a_failure_on_a_later_page_of_checks_counts():
+    first = [_run(i, i) for i in range(1, 101)]          # 100 green runs, each its own suite
+    gh = _Checks([first, [_run(500, 500, conclusion="failure")]])
+    assert qa.ci_state(gh, "abc") == "failed"
+
+
+def test_criteria_answers_without_a_status_are_malformed():
+    ids = ["C1", "C2"]
+    assert qa.parse(answer(criteria=[{"id": "C1"}, {"id": "C2"}]), [], ids) is None
+    assert qa.parse(answer(criteria=[{"id": "C1", "status": "met"}, {"id": "C2", "status": "fine"}]),
+                    [], ids) is None
+
+
+def test_no_pass_is_published_when_the_head_moves_during_the_mutation_check(monkeypatch):
+    gh = GH([pr()], files=[CODE, TEST])
+
+    def moving(make_ws, pull, m):
+        gh.prs[7]["head"]["sha"] = "f" * 40            # someone pushed while the tests ran
+        return {"tests": ["tests/test_a.py"], "reverted": [], "caught": True, "error": None}
+    monkeypatch.setattr(qa, "mutation", moving)
+    c = ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    assert qa.run(c)[0]["status"] == "deferred: the head moved during the review"
+    assert not any("qa:pass" in b for b in gh.bodies())
+    rec = qa.records(gh, 7, LOGIN, SECRET)[-1]
+    assert rec["kind"] == "attempt" and rec.get("superseded") is True
