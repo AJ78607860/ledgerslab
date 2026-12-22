@@ -39,10 +39,10 @@ RECRUIT_ROUNDS = 2
 MAX_FAILOVERS = 2
 # A review, red-team or verification stage whose vendor used every attempt
 # without a signed result (empty or unreadable replies, the step limit, a
-# crash) can move twice per stage per round to another vendor that is still
+# crash) is handed once per stage per round to another vendor that is still
 # independent of the change. The vendor that could not finish never takes that
 # stage back. Then a human, with the real reasons.
-MAX_REASSIGNS = 2
+MAX_REASSIGNS = 1
 # Plain names for the stages, in comments and pause reasons people read.
 STAGE_WORDS = {REVIEW1: "review", REDTEAM: "red team", REVIEW2: "final check"}
 MAX_FINDINGS = 2000

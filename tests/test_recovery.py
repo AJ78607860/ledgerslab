@@ -679,7 +679,7 @@ def test_a_stalled_first_review_goes_once_to_a_vendor_still_independent():
              "head": head, "round": 0}])
 
 
-def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on():
+def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on(monkeypatch):
     head = "1" * 40
     records = _passed_stage("ready", "a", None)
     records[1]["result"] = head
@@ -695,6 +695,11 @@ def test_a_stalled_red_team_with_no_independent_vendor_left_is_not_handed_on():
     records.append(stuck.reassign_intent("d"))
     records += _failed_stage("redteam", "d", head)
     retry = Handover(records)
+    # Live policy refuses even a fresh vendor after one handoff.
+    assert not retry.can_reassign()
+    with pytest.raises(AppAuthError):
+        retry.reassign_intent("e")
+    monkeypatch.setattr("runtime.handover.MAX_REASSIGNS", 2)
     for vendor in "abcd":
         with pytest.raises(AppAuthError):
             retry.reassign_intent(vendor)
@@ -801,6 +806,7 @@ def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_
     providers[0].budget.prices[("openrouter", "qwen/test")] = (1.0, 2.0)
     providers.append(OpenRouterProvider("qwen/test", providers[0].budget, api_key="k" * 20))
     if two_outages:
+        monkeypatch.setattr("runtime.handover.MAX_REASSIGNS", 2)
         providers[0].budget.prices[("openrouter", "deepseek/test")] = (1.0, 2.0)
         reserve = OpenRouterProvider("deepseek/test", providers[0].budget, api_key="k" * 20)
         # Issue 7 rotates a five-vendor team by two.

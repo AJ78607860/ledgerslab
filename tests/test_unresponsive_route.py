@@ -285,19 +285,19 @@ def test_three_vendors_refuse_second_handoff_before_another_call(remote, monkeyp
     assert [(r["from"], r["vendor"]) for r in records if r["action"] == "reassign"] == [
         ("google", "openai")]
     stalled = Handover(records)
-    assert stalled.can_reassign()  # capacity remains, but no independent candidate
+    assert MAX_REASSIGNS == 1 and not stalled.can_reassign()
     for vendor in ("anthropic", "google", "openai"):
         with pytest.raises(AppAuthError, match="cannot hand"):
             stalled.reassign_intent(vendor)
     calls = len(seen)
-    with pytest.raises(AppAuthError, match="no other independent vendor"):
+    with pytest.raises(AppAuthError, match="reassignment limit"):
         advance()
     assert len(seen) == calls
     assert journal() == records
 
 
-def test_silent_reviewer_is_ineligible_for_either_red_team_handoff():
-    assert MAX_REASSIGNS == 2
+def test_silent_reviewer_is_ineligible_for_either_red_team_handoff(monkeypatch):
+    monkeypatch.setattr("runtime.handover.MAX_REASSIGNS", 2)
     records = _built() + _attempt("review:1", "b", H1, 1, reason=EMPTY)
     records.append(Handover(records).reassign_intent("c"))
     records += _passed_stage("review:1", "c", H1)
@@ -313,7 +313,8 @@ def test_silent_reviewer_is_ineligible_for_either_red_team_handoff():
     assert h.next_intent("f", "peer-f")["stage"] == "redteam"
 
 
-def test_new_head_restores_both_silent_reviewers_and_handoff_allowance():
+def test_new_head_restores_both_silent_reviewers_and_handoff_allowance(monkeypatch):
+    monkeypatch.setattr("runtime.handover.MAX_REASSIGNS", 2)
     records = _built()
     for failed, replacement in (("b", "c"), ("c", "d")):
         records += _attempt("review:1", failed, H1, 1, reason=EMPTY)
