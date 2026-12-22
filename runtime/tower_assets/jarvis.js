@@ -2027,20 +2027,26 @@
     return snapshot.tasks.filter(t => (!selected || t.project === selected) &&
       (!scope || t.project === scope) && (task ? String(t.number) === task : isOpen(t)));
   }
-  // Elapsed time of a stage attempt from its signed start (#208): for a
-  // finish, the time since the matching start; for a start with no finish
-  // yet, "running" and the time so far. Unknown when no start was recorded.
-  function stageElapsed(journal, x, now) {
-    const same = e => e.stage === x.stage && e.peer === x.peer && e.attempt === x.attempt;
-    const fmt = s => s < 60 ? Math.round(s) + "s" : s < 3600 ? Math.round(s / 60) + "m"
-      : Math.floor(s / 3600) + "h " + Math.round((s % 3600) / 60) + "m";
+  // Elapsed time of a stage attempt from its signed start (#208). A finish
+  // shows the time since its start. A start counts as running only while the
+  // runtime's current phase says that same attempt is working: a worker that
+  // died leaves no outcome, and its clock must not run for ever.
+  // ``phase`` is null when the feed is stale, so nothing is claimed as live.
+  function stageElapsed(journal, x, now, phase) {
+    const same = e => e.stage === x.stage && e.peer === x.peer && e.attempt === x.attempt
+      && typeof e.ts === "number";
+    const fmt = s => { const m = Math.round(s / 60);
+      return s < 59.5 ? Math.round(s) + "s" : m < 60 ? m + "m" : Math.floor(m / 60) + "h " + m % 60 + "m"; };
     if (typeof x.ts !== "number") return "Elapsed unknown";
     if (x.action === "start") {
-      const done = journal.some(e => same(e) && e !== x && e.action !== "start" && e.ts >= x.ts);
-      return done ? "" : "Running " + fmt(Math.max(0, now - x.ts));
+      const next = journal.filter(e => same(e) && e !== x && e.ts >= x.ts).sort((a, b) => a.ts - b.ts)[0];
+      if (next && next.action !== "start") return "";
+      const live = phase && phase.state === "working" && phase.stage === x.stage
+        && phase.peer === x.peer && phase.since === x.ts;
+      return live ? "Running " + fmt(Math.max(0, now - x.ts)) : "No outcome recorded";
     }
-    const start = journal.filter(e => same(e) && e.action === "start" && typeof e.ts === "number"
-      && e.ts <= x.ts).sort((a, b) => b.ts - a.ts)[0];
+    const start = journal.filter(e => same(e) && e.action === "start" && e.ts <= x.ts)
+      .sort((a, b) => b.ts - a.ts)[0];
     return start ? "Took " + fmt(x.ts - start.ts) : "Elapsed unknown";
   }
   function watchLive(root, r) {
@@ -2095,7 +2101,7 @@
           h("span", {text: [t.project + " #" + t.number, roles[x.stage] || x.stage, x.peer || x.vendor,
             x.action, x.attempt && "Attempt " + x.attempt,
             "Model " + (x.models && x.models.length ? x.models.join(", ") : "not recorded"),
-            stageElapsed(t.journal, x, Date.now() / 1000), x.reason].filter(Boolean).join(" · ")})))));
+            stageElapsed(t.journal, x, nowS(), stale ? null : t.phase), x.reason].filter(Boolean).join(" · ")})))));
       if (!rows.length) log.append(h("li", {text: "No recorded stages yet."}));
     }
     draw();

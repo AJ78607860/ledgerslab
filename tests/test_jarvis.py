@@ -1092,6 +1092,9 @@ def test_check_stall_requires_an_independent_replacement(tmp_path):
     models = configured_models({"LEDGERSLAB_WORKFORCE_MODELS": "openai/a,anthropic/b,google/c,qwen/d"})
     j.configured = {m.split("/")[0]: m for m in models}
     assert respond(j, "let #34 continue", can_write=True)["proposal"]
+    # A vendor prefix typed in capitals is still the same known vendor.
+    j.configured["qwen"] = "Qwen/d"
+    assert respond(j, "let #34 continue", can_write=True)["proposal"]
     assert not writer.calls
 
 

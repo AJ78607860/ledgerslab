@@ -40,8 +40,11 @@ button work. Filters and searches are kept in the address (for example
 | `#/controls`, `#/missions`, `#/memory`, `#/settings` | Control Centre switches and audit trail, missions, collective memory, data sources and preferences |
 | `#/command` | The full conversation with Quadrahelm |
 
-**Actions on a decision.** *Approve: let it continue* removes the
-`needs-human` label (Quadrahelm may remove it but never add it). *Reject: keep it
+**Actions on a decision.** *Check before clearing hold* first checks the signed
+journal for remaining allowance and, if a review stage stalled, an independent
+replacement. Only then does it offer to remove the `needs-human` label
+(Quadrahelm may remove it but never add it). Clearing the hold does not
+guarantee that a worker starts. *Reject: keep it
 on hold* asks for a pause. *Reply* posts your answer as a comment the runtime
 reads on its next wake. Each is proposed first and runs only after you press
 Confirm, and only when `LEDGERSLAB_JARVIS_TOKEN` is set. Pausing an agent stays

@@ -509,7 +509,7 @@ class Jarvis:
                 excluded = (replay.excluded(replay.stage) | replay.unresponsive()
                             | {replay.stage_failed_vendor})
                 from .pilot_spend import VENDORS
-                configured = {m.split("/")[0] for m in self.configured.values()}
+                configured = {m.split("/")[0].lower() for m in self.configured.values()}
                 if not (configured.intersection(VENDORS) - excluded):
                     return (f"No independent replacement for {replay.stage} is visible on this dashboard. "
                             "Check the worker and dashboard provider settings. Hold kept.")

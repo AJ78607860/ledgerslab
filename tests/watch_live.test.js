@@ -35,7 +35,19 @@ const fin = {stage:"review:1", peer:"p1", attempt:1, action:"review", ts:1150};
 const other = {stage:"review:1", peer:"p2", attempt:1, action:"review", ts:1100};
 assert.equal(context.stageElapsed([st, fin], fin, 2000), "Took 3m");
 assert.equal(context.stageElapsed([st, fin], st, 2000), "");
-assert.equal(context.stageElapsed([st], st, 1030), "Running 30s");
+const working = {state:"working", stage:"review:1", peer:"p1", since:1000};
+assert.equal(context.stageElapsed([st], st, 1030, working), "Running 30s");
+// A worker that died, a stale feed and a superseded attempt never look live.
+assert.equal(context.stageElapsed([st], st, 90000, {...working, state:"stalled"}), "No outcome recorded");
+assert.equal(context.stageElapsed([st], st, 1030, null), "No outcome recorded");
+const second = {...st, attempt:2, ts:1500};
+assert.equal(context.stageElapsed([st, second], st, 1600, {...working, since:1500}), "No outcome recorded");
+assert.equal(context.stageElapsed([st, second], second, 1600, {...working, since:1500}), "Running 2m");
+// Attempt numbers restart each round: a later round's result is not this start's.
+const again = {...st, ts:3000}, finAgain = {...fin, ts:3060};
+assert.equal(context.stageElapsed([st, again, finAgain], st, 4000, null), "No outcome recorded");
+assert.equal(context.stageElapsed([st, again, finAgain], finAgain, 4000, null), "Took 1m");
 assert.equal(context.stageElapsed([st, other], other, 2000), "Elapsed unknown");
 assert.equal(context.stageElapsed([{...st, ts: null}], {...st, ts: null}, 2000), "Elapsed unknown");
 assert.equal(context.stageElapsed([{...st, ts:0}, {...fin, ts:7300}], {...fin, ts:7300}, 9000), "Took 2h 2m");
+assert.equal(context.stageElapsed([{...st, ts:0}, {...fin, ts:7190}], {...fin, ts:7190}, 9000), "Took 2h 0m");
