@@ -936,7 +936,15 @@ def _counted(history: list) -> float:
     counts in full; any record stating what it counted counts that; a step whose
     cost is unknown and unstated counts as UNKNOWN_USD (a fix: UNKNOWN_FIX_USD):
     unknown is never zero. An allowance, not a measurement: see ``_measured``."""
-    resolved = {r.get("reserve") for r in history if r.get("kind") != "reserve" and r.get("reserve")}
+    # Only a terminal record resolves a reservation; an intermediate attempt does not (QA on #227, R1-F2).
+    resolved = {r.get("reserve") for r in history
+                if r.get("kind") not in ("reserve", "attempt") and r.get("reserve")}
+    attempted: dict = {}
+    for r in history:
+        c = r.get("counted_usd")
+        if r.get("kind") == "attempt" and r.get("reserve") and isinstance(c, (int, float)) \
+                and not isinstance(c, bool) and c >= 0:
+            attempted[r["reserve"]] = attempted.get(r["reserve"], 0.0) + c
     total = 0.0
     for r in history:
         kind = r.get("kind")
@@ -944,7 +952,7 @@ def _counted(history: list) -> float:
         stated = isinstance(counted, (int, float)) and not isinstance(counted, bool) and counted >= 0
         if kind == "reserve":
             if r.get("nonce") not in resolved and stated:
-                total += counted
+                total += max(0.0, counted - attempted.get(r.get("nonce"), 0.0))
         elif stated:
             total += counted
         elif kind in PAID:
