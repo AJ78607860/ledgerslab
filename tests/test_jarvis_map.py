@@ -194,7 +194,7 @@ for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 14
     audit_then_other_cut: win({events: [{ts: 100, kind: "runtime.audit", project: null, actor: "operator", action: "run"}, ...rows(3, "Other")], truncated: true}, "Lab"),
     audit_only_whole: win({events: [{ts: 100, kind: "runtime.audit", project: null}], truncated: false}, "Lab"),
     all_projects_cut: win({events: rows(4, "Other"), truncated: true}, "")};
-  out.insets = [JarvisMap.replayInsets({full: false, width: 1440}), JarvisMap.replayInsets({full: true, width: 1440}), JarvisMap.replayInsets({full: true, width: 1099}), JarvisMap.replayInsets({full: true, width: 390})];
+  out.insets = [JarvisMap.replayInsets({full: false, panels: false}), JarvisMap.replayInsets({full: true, panels: true}), JarvisMap.replayInsets({full: true, panels: false}), JarvisMap.replayInsets({full: false, panels: true})];
 }
 // 10. Leaving a crowded replay for the live map: titles are back, and the orbit never thins its own labels.
 { const el = new El("div"); resize(el, 1440, 950);
@@ -374,12 +374,15 @@ def test_zooming_out_never_zooms_in(result):
 
 
 def test_the_room_round_the_replay_follows_the_panel_also_while_paused(result):
-    small, wide, narrow, phone = result["insets"]
-    assert small == {"top": 34, "bottom": 26, "left": 0, "right": 0}
-    assert wide == {"top": 96, "bottom": 150, "left": 286, "right": 286}
-    assert narrow == phone == {"top": 96, "bottom": 150, "left": 0, "right": 0}   # no room kept for panels that are not shown
+    small, shown, hidden, small_again = result["insets"]
+    assert small == small_again == {"top": 34, "bottom": 26, "left": 0, "right": 0}
+    assert shown == {"top": 96, "bottom": 150, "left": 286, "right": 286}
+    assert hidden == {"top": 96, "bottom": 150, "left": 0, "right": 0}           # no room kept for panels that are not shown
     script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
     page = script[script.index("PAGES.replay = {"):script.index("PAGES.performance = {")]
+    # Decided from the panels themselves: a measured width disagrees with the
+    # style sheet when the page is scaled to fit (QA on #240, fourth review).
+    assert 'panels: getComputedStyle(sides[0]).display !== "none"' in page and "shell.clientWidth" not in page
     assert 'window.addEventListener("resize", makeRoom);' in page                # not only when the replay redraws
     assert 'window.removeEventListener("resize", makeRoom);' in page
     assert "const onFull = () => { makeRoom();" in page

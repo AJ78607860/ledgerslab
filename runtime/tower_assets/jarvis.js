@@ -2068,7 +2068,10 @@
       // screen, and across the width where the agent panels appear, whether the
       // replay is playing, paused, loading or empty. The camera the person moved is left alone.
       function makeRoom() {
-        const insets = window.JarvisMap.replayInsets({full: shell.matches(":fullscreen, .fullscreen"), width: shell.clientWidth});
+        // Whether the agent panels are on screen is read from the panels, as the
+        // style sheet shows or hides them: a width measured here can disagree with
+        // it when the page is scaled to fit a smaller window.
+        const insets = window.JarvisMap.replayInsets({full: shell.matches(":fullscreen, .fullscreen"), panels: getComputedStyle(sides[0]).display !== "none"});
         const key = JSON.stringify(insets);
         if (key !== wide) { wide = key; map.setInsets(insets); }
       }

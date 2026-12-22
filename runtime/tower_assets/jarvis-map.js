@@ -874,11 +874,12 @@
 
   // The room the Time Machine keeps clear round the map for what is drawn over
   // it: the clock and controls in full screen, and an agent panel either side
-  // only where the screen is wide enough to show them (the same 1100 px as the
-  // style sheet). Worked out again whenever the panel changes size.
-  JarvisMap.replayInsets = function ({full, width}) {
+  // only while those panels are actually on screen. The page tells it so from
+  // the panels themselves, never from a width: the page may be scaled to fit
+  // (fitZoom), and then the shell is wider than the screen the style sheet goes by.
+  JarvisMap.replayInsets = function ({full, panels}) {
     if (!full) return {top: 34, bottom: 26, left: 0, right: 0};
-    const side = width >= 1100 ? 286 : 0;
+    const side = panels ? 286 : 0;
     return {top: 96, bottom: 150, left: side, right: side};
   };
   window.JarvisMap = JarvisMap;

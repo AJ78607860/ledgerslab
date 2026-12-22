@@ -85,8 +85,10 @@ What the replay does and does not claim:
   numbers as it zooms out. Leaving the replay gives the live map its titles
   back.
 - **The room kept round the map follows the panel**, also while the replay
-  is paused: narrowing a full-screen window below 1100 px removes the room
-  kept for the two agent panels, which are no longer shown.
+  is paused. Room for the two agent panels is kept only while they are
+  actually on screen, which the page reads from the panels themselves: on a
+  laptop the page is scaled to fit, and a measured width would then disagree
+  with the style sheet that shows or hides them.
 - **Zooming out never zooms in.** Fit and your own zoom share the orbit's
   floor, so a map that Fit has drawn very small stays that small when you
   press minus or scroll out. The live map keeps its own limits.
