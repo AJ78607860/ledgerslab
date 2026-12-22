@@ -40,15 +40,18 @@ def session_secret_from_env(env) -> bytes | None:
     LEDGERSLAB_SESSION_SECRET when it is set, so sign-ins survive a deploy or
     restart. None when unset: then each process makes its own key and every
     restart signs everyone out, as before. A set but short value is refused
-    rather than quietly weakening sessions. Changing the value signs everyone
-    out."""
+    rather than quietly weakening sessions. The admin password is part of the
+    derivation, so changing either value signs everyone out: a password change
+    must end sessions issued under the old password (QA on #226)."""
     raw = (env.get(SESSION_SECRET_ENV) or "").strip()
     if not raw:
         return None
     if len(raw) < 32:
         raise ValueError(f"{SESSION_SECRET_ENV} must be at least 32 characters")
-    # A key of its own, so this secret is never used directly for anything else.
-    return hmac.new(raw.encode(), b"ledgerslab admin session v1", hashlib.sha256).digest()
+    # A key of its own, so neither secret is ever used directly for anything
+    # else, bound to the current admin password.
+    salt = hashlib.sha256((env.get("LEDGERSLAB_ADMIN_TOKEN") or "").encode()).digest()
+    return hmac.new(raw.encode(), b"ledgerslab admin session v1 " + salt, hashlib.sha256).digest()
 
 
 class SessionAuth:
@@ -75,9 +78,10 @@ class SessionAuth:
         if not value or "." not in value:
             return False
         expiry, mac = value.split(".", 1)
+        if not expiry.isdigit() or not mac.isascii():     # a crafted cookie must fail, not raise
+            return False
         expected = hmac.new(self._secret, expiry.encode(), hashlib.sha256).hexdigest()
-        return (expiry.isdigit() and hmac.compare_digest(mac, expected)
-                and int(expiry) > self.clock())
+        return hmac.compare_digest(mac, expected) and int(expiry) > self.clock()
 
 
 def sign_body(secret: bytes, body: bytes) -> str:

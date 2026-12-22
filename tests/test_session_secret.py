@@ -46,3 +46,20 @@ def test_expiry_still_applies():
     c = cookie(auth)
     now[0] += 12 * 3600 + 1
     assert not SessionAuth(clock=lambda: now[0], secret=key).valid(c)
+
+
+def test_changing_the_admin_password_signs_everyone_out():
+    """QA on #226 (merged): sessions issued under the old password must not
+    outlive it, even though the session secret is unchanged."""
+    env = {"LEDGERSLAB_SESSION_SECRET": SECRET, "LEDGERSLAB_ADMIN_TOKEN": "old password 123"}
+    before = SessionAuth(secret=session_secret_from_env(env))
+    rotated = SessionAuth(secret=session_secret_from_env({**env, "LEDGERSLAB_ADMIN_TOKEN": "new password 456"}))
+    same = SessionAuth(secret=session_secret_from_env(dict(env)))
+    assert same.valid(cookie(before))
+    assert not rotated.valid(cookie(before))
+
+
+def test_a_crafted_cookie_fails_instead_of_raising():
+    auth = SessionAuth(secret=session_secret_from_env({"LEDGERSLAB_SESSION_SECRET": SECRET}))
+    for value in ("99999999999.m\u00e1c", ".", "..", "1e9.aa", "\u00e9xpiry.aa"):
+        assert auth.valid(f"{SESSION_COOKIE}={value}") is False
