@@ -52,7 +52,7 @@ class GH:
             text = "RULES: unknown is not zero." if path.endswith("AGENTS.md") else "a = None\n"
             return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
         if "/issues/" in path and path.endswith("/comments"):
-            return self.comments.get(int(path.split("/")[-2]), []) if page == 1 else []
+            return self.comments.get(int(path.split("/")[-2]), [])[(page - 1) * 100:page * 100]
         if "/issues/" in path:
             return self.issues[int(path.split("/")[-1])]
         if "/pulls/" in path:
@@ -66,7 +66,19 @@ class GH:
         return {}
 
     def bodies(self, n=7):
+        """Comment bodies, without the reservations that precede each paid step."""
+        return [c["body"] for c in self.comments.get(n, []) if "paid review starting" not in c["body"]
+                and "paid fix starting" not in c["body"] and "paid sign-off starting" not in c["body"]
+                and "paid step released" not in c["body"]]
+
+    def all_bodies(self, n=7):
         return [c["body"] for c in self.comments.get(n, [])]
+
+
+def paid(gh, n=7, field="kind"):
+    """The signed records that stand for work, without each step's reservation
+    and release bookkeeping."""
+    return [r[field] for r in qa.records(gh, n, LOGIN, SECRET) if r["kind"] not in ("reserve", "release")]
 
 
 def pr(n=7, head=HEAD1, branch="claude/feature", author=AJ, draft=False, repo=REPO, body=None):
@@ -79,16 +91,18 @@ def pr(n=7, head=HEAD1, branch="claude/feature", author=AJ, draft=False, repo=RE
 class Model:
     """A synthetic model vendor that answers with canned reviews."""
 
-    def __init__(self, vendor, replies=(), cost=0.2, error=None):
+    def __init__(self, vendor, replies=(), cost=0.2, error=None, measured=True):
         self.vendor, self.name, self.model = vendor, "openrouter", f"{vendor}/m1"
         self.replies, self.calls, self.cost, self.error = list(replies), [], cost, error
+        self.measured = measured
 
     def chat(self, system, messages, max_tokens, task):
         if self.error:
             raise self.error
         self.calls.append((system, messages[0]["content"]))
         text = self.replies.pop(0) if self.replies else "{}"
-        return SimpleNamespace(text=text, vendor=self.vendor, model=self.model, cost_usd=self.cost)
+        return SimpleNamespace(text=text, vendor=self.vendor, model=self.model, cost_usd=self.cost,
+                               measured=self.measured)
 
 
 def answer(verdict="pass", findings=(), previous=(), criteria=()):
@@ -394,7 +408,7 @@ def test_failed_or_crashed_fixes_are_bounded():
     gh2 = GH([pr()])
     c2 = ctx(gh2, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": OSError("disk")})
     qa.run(c2)
-    assert qa.run(c2)[0]["status"] == "fix error" and "counts as $1.50" in gh2.bodies()[-1]
+    assert qa.run(c2)[0]["status"] == "fix error" and "Each of its model calls is counted" in gh2.bodies()[-1]
     assert qa.run(c2)[0]["status"] == "a person decides (no fixer)"     # another vendor could not be found
     # A checkout that could not be prepared spent nothing: deferred, nothing recorded.
     gh3 = GH([pr()])
@@ -557,7 +571,8 @@ def test_long_reviews_fit_in_one_comment_with_their_record():
     gh = GH([pr()])
     qa.run(ctx(gh, [Model("anthropic"), Model("openai", [long])]))
     body = gh.bodies()[0]
-    assert len(body) <= qa.MAX_COMMENT and qa.records(gh, 7, LOGIN, SECRET)[0]["verdict"] == "changes"
+    assert len(body) <= qa.MAX_COMMENT
+    assert next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review")["verdict"] == "changes"
     assert len(qa.fit(["x" * 100_000], ["tail", qa.seal(SECRET, {"a": 1})])) <= qa.MAX_COMMENT
 
 
@@ -658,7 +673,10 @@ def test_a_fixer_refused_before_any_call_is_deferred_and_recovers():
         qa.run(c)
         for _ in range(3):
             assert qa.run(c)[0]["status"].startswith("deferred: the fixer could not start")
-        assert [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)] == ["review"]
+        # Each attempt resolved its reservation at zero: nothing counts, nothing is lost.
+        assert paid(gh) == ["review", "fix", "fix", "fix"]
+        assert all(r["counted_usd"] == 0.0 and r["reserve"] for r in qa.records(gh, 7, LOGIN, SECRET)
+                   if r["kind"] == "fix")
         anthropic.error = None                        # credit is topped up
         assert qa.run(c)[0]["status"] == "fix pushed"
 
@@ -696,7 +714,7 @@ def test_the_limit_is_checked_before_every_paid_request():
     xai = Model("x-ai", [PASS])
     c = ctx(gh, [Model("anthropic"), Model("openai", ["not json"], cost=3.0), xai])
     assert qa.run(c)[0]["status"] == "a person decides (limit)" and xai.calls == []
-    assert [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)] == ["attempt", "stop"]
+    assert paid(gh) == ["attempt", "stop"]
     assert "counted against its limit: $3.00 of $3.00" in gh.bodies()[-1]
     assert qa.run(c)[0]["status"] == "waiting for a person" and xai.calls == []
     # A request whose worst case does not fit what is left is never made.
@@ -729,8 +747,9 @@ def test_a_fixer_that_makes_several_calls_stops_at_the_limit():
     assert qa.run(c)[0]["status"] == "a person decides (limit)"
     assert len(anthropic.calls) == 2                    # $0.20 + 2 × $0.50; a third could reach $1.70
     history = qa.records(gh, 7, LOGIN, SECRET)
-    assert [r["kind"] for r in history] == ["review", "fix", "stop"]
-    assert history[1]["cost_usd"] == 1.0 and history[1]["ok"] is False and history[1]["limit"] is True
+    assert paid(gh) == ["review", "fix", "stop"]
+    fix = next(r for r in history if r["kind"] == "fix")
+    assert fix["cost_usd"] == 1.0 and fix["ok"] is False and fix["limit"] is True
     assert qa._counted(history) == 1.2 <= c.per_pr_usd and c.made["ws"][-1].pushed is None
     assert qa.run(c)[0]["status"] == "waiting for a person" and len(anthropic.calls) == 2
 
@@ -746,7 +765,7 @@ def test_a_stop_during_a_fix_is_checked_before_each_call_and_keeps_what_was_spen
     out = qa.run(c)
     assert out[0]["status"] == "deferred: stopped" and len(anthropic.calls) == 1   # no second call
     history = qa.records(gh, 7, LOGIN, SECRET)
-    assert [r["kind"] for r in history] == ["review", "fix"]
+    assert paid(gh) == ["review", "fix"]
     fix = history[-1]
     assert fix["stopped"] is True and fix["ok"] is False and fix["pushed"] is None
     assert fix["cost_usd"] == 0.2 and fix["round"] == 1 and qa._counted(history) == 0.4
@@ -854,7 +873,7 @@ def test_a_head_that_moves_is_never_signed_for():
         out = str(exc)
     assert out and out.startswith("the head moved from aaaaaaa") and openai.calls == [] and gh.bodies() == []
     assert qa.run(c)[0]["status"] == "reviewed: qa:pass"
-    assert [r["head"] for r in qa.records(gh, 7, LOGIN, SECRET)] == [HEAD2]
+    assert paid(gh, field="head") == [HEAD2]
     # The mutation check's checkout is at another commit than the one reviewed: not a pass.
     gh = GH([pr()], files=[CODE, TEST])
     c = ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
@@ -1001,7 +1020,7 @@ def test_promotion_qa_findings():
     gh.get = moving
     assert qa.run(c)[0]["status"] == "deferred: the head moved during the review"
     assert "Verdict" not in gh.bodies()[-1]
-    assert [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)] == ["superseded"]
+    assert paid(gh) == ["superseded"]
     assert qa._counted(qa.records(gh, 7, LOGIN, SECRET)) == 0.2
     # 7. A required criterion with no explicit status is no answer: not a pass.
     issues = {182: {"title": "W", "user": {"id": AJ}, "body": "## Acceptance criteria\n- [ ] One\n- [ ] Two\n"}}
@@ -1028,7 +1047,7 @@ def test_promotion_qa_follow_up_findings():
     out = qa.run(c)[0]
     assert out["status"] == "deferred: the head was not confirmed after the review"
     history = qa.records(gh, 7, LOGIN, SECRET)
-    assert [r["kind"] for r in history] == ["superseded"] and qa._counted(history) == 0.2
+    assert paid(gh) == ["superseded"] and qa._counted(history) == 0.2
     assert "Verdict" not in gh.bodies()[-1]
     assert qa.run(c)[0]["status"] == "reviewed: qa:pass"          # the next pass reviews it again
     # M2. An unreadable attempt, then a readable review whose head moved: each cost counted once.
@@ -1040,7 +1059,7 @@ def test_promotion_qa_follow_up_findings():
                           if url.endswith("/pulls/7") and good.calls else real2(url))
     qa.run(c)
     history = qa.records(gh, 7, LOGIN, SECRET)
-    assert [r["kind"] for r in history] == ["attempt", "superseded"]
+    assert paid(gh) == ["attempt", "superseded"]
     assert qa._counted(history) == 0.7 and qa._measured(history) == 0.7
     # A review whose cost is unknown keeps its worst case on later passes, not a flat $1.00.
     gh = GH([pr()])
@@ -1082,3 +1101,131 @@ def test_an_unknown_fixer_cost_counts_its_price_list_worst_case_not_a_flat_floor
     assert calls >= 1 and fix["cost_usd"] is None
     assert fix["counted_usd"] == round(0.5 * calls, 4) < qa.UNKNOWN_FIX_USD
     assert qa._counted(history) == round(0.2 + 0.5 * calls, 4)   # on replay, from the signed records
+
+
+def test_codex_promotion_findings_b1_a_paid_review_is_never_free():
+    """#227 QA (Codex), B1: a reservation is posted before the model call, so a
+    review whose result cannot be posted still counts until a person clears it."""
+    gh = GH([pr()])
+    m = Model("openai", [PASS, PASS])
+    c = ctx(gh, [Model("anthropic"), m])
+    real_write = gh.write
+
+    def failing(method, path, body):
+        if m.calls and "comments" in path:
+            raise OSError("GitHub 502")                      # every post after the paid call fails
+        return real_write(method, path, body)
+    gh.write = failing
+    try:
+        qa.run(c)
+    except Exception:  # noqa: BLE001, S110  the run may surface the failure; the record must not be lost
+        pass
+    gh.write = real_write
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["reserve"]       # the reservation survived
+    assert qa._counted(history) == 3.0                       # unresolved: counts in full
+    assert qa.run(c)[0]["status"] == "a person decides (limit)"
+    assert len(m.calls) == 1                                 # no more paid calls under a lost result
+    # A review that does post resolves its reservation: only its own cost counts.
+    gh2 = GH([pr()])
+    qa.run(ctx(gh2, [Model("anthropic"), Model("openai", [PASS])]))
+    assert qa._counted(qa.records(gh2, 7, LOGIN, SECRET)) == 0.2
+
+
+def test_codex_promotion_findings_b1_a_deferral_releases_its_reservation():
+    gh = GH([pr()])
+    out = qa.run(ctx(gh, [Model("anthropic"), Model("openai", error=BudgetRefused("weekly cap"))]))
+    assert out[0]["status"].startswith("deferred: budget")
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["reserve", "release"]
+    assert qa._counted(history) == 0.0                       # a wait never eats the limit
+    assert qa.run(ctx(gh, [Model("anthropic"), Model("openai", [PASS])]))[0]["status"] == "reviewed: qa:pass"
+
+
+def test_codex_promotion_findings_b2_an_estimate_is_not_a_measurement():
+    """A provider cost the service did not measure counts at QA's worst case."""
+    gh = GH([pr()])
+    unmeasured = Priced("openai", [PASS], cost=0.07, measured=False)   # the provider's own estimate
+    unmeasured.budget = SimpleNamespace(price=lambda name, model: (1.0, 300.0))
+    qa.run(ctx(gh, [Model("anthropic"), unmeasured]))
+    review = next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review")
+    assert review["cost_usd"] is None                        # not claimed as measured
+    assert review["counted_usd"] >= 1.0                      # the worst case, not the estimate
+
+
+def test_codex_promotion_findings_b3_a_billed_failure_counts():
+    """A request that failed after it was sent may have been billed: it counts."""
+    gh = GH([pr()])
+    billed = Priced("openai", cost=0.2)
+    billed.budget = SimpleNamespace(price=lambda name, model: (1.0, 50.0))
+    error = OSError("response cut off")
+    error.possibly_billed = True
+    billed.error = error
+    xai = Model("x-ai", [PASS])
+    qa.run(ctx(gh, [Model("anthropic"), billed, xai]))
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    attempt = next(r for r in history if r["kind"] == "attempt")
+    assert attempt["error"] == "OSError" and attempt["cost_usd"] is None
+    assert attempt["counted_usd"] > 0                        # its worst case by the price list
+    assert qa._counted(history) == round(attempt["counted_usd"] + 0.2, 4)
+    # The same failure inside the fixer counts too, even when the agent swallows it.
+    gh2 = GH([pr()])
+    author = Priced("anthropic", cost=0.2)
+    author.budget = SimpleNamespace(price=lambda name, model: (1.0, 50.0))
+    author.error = error
+    c2 = ctx(gh2, [author, Model("openai", [CHANGES])])
+
+    class Billed(Fixer):
+        def run(self, mode, brief):
+            try:
+                self.provider.chat("s", [{"role": "user", "content": brief}], 10, "t")
+            except OSError:
+                pass                                         # the agent swallows it and gives up
+            return SimpleNamespace(status="error", tests_passed=False, cost_usd=0.0, failure="x")
+    c2.make_agent = lambda provider, ws: Billed(provider, ws)
+    qa.run(c2)
+    qa.run(c2)
+    fix = next(r for r in qa.records(gh2, 7, LOGIN, SECRET) if r["kind"] == "fix")
+    assert fix["counted_usd"] > 0                            # possibly billed, never free
+
+
+def test_codex_promotion_findings_m1_no_pass_without_known_authors():
+    gh = GH([pr(branch="feature/mystery")])                  # no vendor prefix, no trailers
+    m = Model("openai", [PASS])
+    out = qa.run(ctx(gh, [Model("anthropic"), m]))
+    assert out[0]["status"] == "a person decides (authorship unknown)"
+    assert "cannot claim an independent pass" in gh.bodies()[-1]
+    review = next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review")
+    assert review["authors_known"] is False
+    assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "waiting for a person"
+    # Advisory findings still flow: a changes verdict proceeds as usual.
+    gh2 = GH([pr(branch="feature/mystery")])
+    out = qa.run(ctx(gh2, [Model("anthropic"), Model("openai", [CHANGES])]))
+    assert out[0]["status"] == "reviewed: qa:changes"
+
+
+def test_codex_promotion_findings_m2_a_partial_history_stops_paid_work():
+    gh = GH([pr()])
+    gh.comments[7] = [{"user": {"login": LOGIN}, "body": "x"}] * (300 * 100)
+    m = Model("openai", [PASS])
+    out = qa.run(ctx(gh, [Model("anthropic"), m]))
+    assert m.calls == []                                     # nothing paid on a history read in part
+    assert out[0]["status"] == "error"
+    # Truncated commit listings prove nothing: authorship stays unknown.
+    gh2 = GH([pr(branch="feature/mystery")])
+    real = gh2.get
+
+    def paged_commits(url):
+        if "/commits" in url:
+            return [{"commit": {"message": "x"}}] * 100      # every page full: read in part
+        return real(url)
+    gh2.get = paged_commits
+    assert qa.author_vendors(gh2, {"number": 7, "head": {"ref": "feature/mystery"}}, LOGIN, SECRET)[1] is False
+
+
+def test_codex_promotion_findings_m1_rounding_never_rounds_down():
+    s = qa.Spend(1.5)
+    s.add(None, 0.50004)
+    assert s.counted == 0.5001 and s.last == 0.5001          # up, never down
+    assert qa._ceil4(0.1 + 0.2) >= 0.3
+    assert qa._counted([{"kind": "review", "counted_usd": 0.50004, "pr": 7}]) == 0.5001

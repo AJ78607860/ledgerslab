@@ -84,6 +84,9 @@ class Completion:
     cost_usd: float | None  # estimate; None when the model has no known price
     truncated: bool = False  # output hit max_tokens
     usage: dict = field(default_factory=dict)  # numeric provider usage (cached, reasoning...)
+    # False when the service reported no usage and no price, so cost_usd is this
+    # side's estimate, not a measurement. Spend limits must not treat it as known.
+    measured: bool = True
 
 
 CACHE = {"type": "ephemeral"}
@@ -212,16 +215,26 @@ class Provider:
             usage = numeric_usage(data.get("usage"))
             text, tin, tout = self._parse(data)
             truncated = self._truncated(data)
-        except BaseException:
-            # The request may have been billed; retain the reservation estimate.
+        except BaseException as exc:
+            # The request may have been billed; retain the reservation estimate,
+            # and say so to callers that keep their own per-task limits.
+            try:
+                exc.possibly_billed = True
+            except Exception:  # noqa: BLE001, S110  an exception that refuses attributes
+                pass
             self.budget.settle(res, None, None, response_model=exact_model,
                                duration=time.monotonic() - started, status="error", usage=usage)
             raise
+        actual = self._actual_cost()
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
                                    duration=time.monotonic() - started, usage=usage,
-                                   actual_usd=self._actual_cost())
+                                   actual_usd=actual)
+        # Settled from the service's own figure or from counted tokens: measured.
+        # With neither, settle() falls back to the reservation's character
+        # estimate: an estimate, not a measurement (QA counts its own worst case).
         return Completion(self.name, self.vendor, exact_model or self.model, text, tin, tout,
-                          spent, truncated, usage)
+                          spent, truncated, usage,
+                          measured=actual is not None or (tin is not None and tout is not None))
 
     def _truncated(self, data) -> bool:
         return False

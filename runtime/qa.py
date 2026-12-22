@@ -53,10 +53,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
+import math
 import re
+import secrets
 import shlex
 import time
 from contextlib import contextmanager
@@ -126,15 +129,29 @@ class Spend:
     def __init__(self, unknown_usd: float):
         self.known, self.unknown, self.unknown_usd, self.unknown_counted = 0.0, 0, unknown_usd, 0.0
         self.last = 0.0          # what the latest request counts as, for its own signed record
+        self.nonce = None        # this step's reservation, carried by each of its records
+        self.posted = 0.0        # how much of `counted` this step's records have already carried
 
     def add(self, cost, worst=None) -> None:
         if cost is None:
             self.unknown += 1
-            self.last = round(self.reserve(worst), 4)
+            self.last = _ceil4(self.reserve(worst))     # against the limit, never rounded down
             self.unknown_counted += self.last
         else:
-            self.last = round(max(float(cost), 0.0), 4)
+            self.last = _ceil4(max(float(cost), 0.0))
             self.known += self.last
+
+    def note(self, record: dict, remainder: bool = False) -> dict:
+        """Mark a record as carrying this step's reservation and its share of the
+        counted total: the latest request's, or everything not yet carried."""
+        share = self.unposted if remainder else self.last
+        self.posted = round(self.posted + share, 4)
+        record.update(reserve=self.nonce, counted_usd=share)
+        return record
+
+    @property
+    def unposted(self) -> float:
+        return max(round(self.counted - self.posted, 4), 0.0)
 
     @property
     def measured(self) -> float | None:
@@ -142,7 +159,7 @@ class Spend:
 
     @property
     def counted(self) -> float:
-        return round(self.known + self.unknown_counted, 4)
+        return _ceil4(self.known + self.unknown_counted)
 
     def reserve(self, worst) -> float:
         """What the next request counts as before it is made, and what it
@@ -150,6 +167,11 @@ class Spend:
         if worst is not None:
             return max(float(worst), 0.0)
         return self.unknown_usd
+
+
+def _ceil4(x: float) -> float:
+    """Amounts counted against a limit round up, never down (QA on #227, m1)."""
+    return math.ceil(float(x) * 10000 - 1e-9) / 10000
 
 
 def worst_case(provider, text: str, max_tokens: int) -> float | None:
@@ -210,20 +232,31 @@ def seal(secret: bytes, record: dict) -> str:
 
 
 def _pages(gh, path: str, limit: int = 10) -> list:
+    return _pages_complete(gh, path, limit)[0]
+
+
+def _pages_complete(gh, path: str, limit: int = 10) -> tuple[list, bool]:
+    """(items, whether that is all of them). A capped read is never silently
+    treated as the whole (QA on #227, M2)."""
     items = []
     for page in range(1, limit + 1):
         batch = gh.get(f"{gh.base}{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
         items += batch
         if len(batch) < 100:
-            break
-    return items
+            return items, True
+    return items, False
 
 
 def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
     """This pull request's signed QA records, oldest first. Anyone else's
     comment, an edited body or a record for another repository is ignored."""
     out, seen = [], set()
-    for comment in _pages(gh, f"/issues/{pr}/comments", 30):
+    comments, complete = _pages_complete(gh, f"/issues/{pr}/comments", 300)
+    if not complete:
+        # The record of what was spent cannot be read whole, so nothing more is
+        # spent and nothing is claimed: a person takes over this pull request.
+        raise QAError(f"pull request #{pr} has too many comments to read its signed history whole")
+    for comment in comments:
         if (comment.get("user") or {}).get("login") != login:
             continue
         for encoded, signature in MARK.findall(comment.get("body") or ""):
@@ -256,7 +289,10 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
         for record in read_records(gh, int(agent.group(1)), login, secret):
             if record.get("stage") in AUTHOR_STAGES and record.get("vendor"):
                 vendors.add(str(record["vendor"]))
-    for commit in _pages(gh, f"/pulls/{pr['number']}/commits", 3):
+    commits, complete = _pages_complete(gh, f"/pulls/{pr['number']}/commits", 3)
+    if not complete:
+        return vendors, False        # authorship evidence read in part proves nothing
+    for commit in commits:
         message = ((commit.get("commit") or {}).get("message") or "").lower()
         for line in message.splitlines():
             if line.strip().startswith("co-authored-by:"):
@@ -645,16 +681,19 @@ def review(provider, m: dict, ci: str, lessons: str, author_known: bool, previou
         c = provider.chat(SYSTEM + (SIGNOFF if signoff else ""),
                           [{"role": "user", "content": prompt(m, ci, lessons, author_known, previous)}],
                           REVIEW_TOKENS, f"qa:{m['title'][:40]}")
+    # A cost the service did not measure (no usage, no reported price) is
+    # unknown here, so the limit counts this call's worst case (QA on #227, B2).
+    cost = c.cost_usd if getattr(c, "measured", True) else None
     result = parse(c.text, previous, m.get("criteria_ids") or m.get("criteria_count", 0))
     if result is None:
-        return None, c.cost_usd
-    result.vendor, result.model, result.cost_usd = c.vendor, c.model, c.cost_usd
+        return None, cost
+    result.vendor, result.model, result.cost_usd = c.vendor, c.model, cost
     if ci == "failed":
         result.verdict = "changes"
         result.findings.insert(0, {"severity": "blocker", "file": "", "line": None,
                                    "problem": f"The required `{REQUIRED_CHECK}` check failed on this head.",
                                    "fix": "Make the test suite pass."})
-    return result, c.cost_usd
+    return result, cost
 
 
 # ------------------------------------------------------------- comments ---
@@ -852,30 +891,68 @@ def _moved(ctx: Context, pr: dict, head: str, result, spend: Spend, kind: str) -
                        "so no verdict is given; a later pass reviews it again."), "unconfirmed"
     # Only the final, readable reply: earlier unreadable replies already have their own records.
     ctx.say(n, note_comment(f"{kind} not posted", why, ctx.secret,
-                            {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "superseded",
-                             "qa_vendor": result.vendor, "cost_usd": result.cost_usd,
-                             "counted_usd": spend.last, "at": ctx.clock()}))
+                            spend.note({"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
+                                        "kind": "superseded", "qa_vendor": result.vendor,
+                                        "cost_usd": result.cost_usd, "at": ctx.clock()})))
     return {"pr": n, "status": f"deferred: the head {'moved during' if status == 'moved' else 'was not confirmed after'}"
                                " the review", "vendor": result.vendor}
 
 
+def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: list) -> None:
+    """A signed reservation, posted BEFORE a step's first paid request, for all
+    this step may spend. Every record the step posts carries it (``reserve``),
+    which resolves it; while unresolved it counts in full, so a paid call whose
+    result could not be posted is never free (QA on #227, B1). If even this
+    cannot be posted, nothing is spent."""
+    spend.nonce = f"{head[:7]}-{step}-{int(ctx.clock())}-{secrets.token_hex(4)}"
+    cap = max(round(ctx.per_pr_usd - _counted(history), 4), 0.0)
+    try:
+        ctx.say(n, note_comment(f"paid {step} starting", f"up to {money(cap)} is reserved against this pull "
+                                "request's QA limit; the signed result resolves it. If no result follows, "
+                                "the reservation keeps counting until a person clears the pull request.",
+                                ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
+                                             "kind": "reserve", "step": step, "nonce": spend.nonce,
+                                             "counted_usd": cap, "at": ctx.clock()}))
+    except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
+        raise Deferred(f"could not write the reservation ({type(exc).__name__})") from None
+
+
+def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
+    """A deferred step spent nothing more: resolve its reservation at what the
+    step's records already carry (usually nothing), so a wait for a budget or
+    an outage never eats the pull request's limit. If this cannot be posted,
+    the reservation stays counted: conservative, never free."""
+    if not spend.nonce:
+        return
+    with contextlib.suppress(Exception):
+        ctx.say(n, note_comment("paid step released", "deferred with nothing more spent; the reservation "
+                                "is resolved.", ctx.secret,
+                                spend.note({"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
+                                            "kind": "release", "at": ctx.clock()}, remainder=True)))
+
+
 def _counted(history: list) -> float:
-    """What counts against this pull request's limit. A step whose cost is
-    unknown counts as UNKNOWN_USD (a fix: UNKNOWN_FIX_USD, on top of the calls
-    whose cost is known): unknown is never zero, and it still has a limit.
-    This is an allowance, not a measurement: see ``_measured``."""
+    """What counts against this pull request's limit. An unresolved reservation
+    counts in full; any record stating what it counted counts that; a step whose
+    cost is unknown and unstated counts as UNKNOWN_USD (a fix: UNKNOWN_FIX_USD):
+    unknown is never zero. An allowance, not a measurement: see ``_measured``."""
+    resolved = {r.get("reserve") for r in history if r.get("kind") != "reserve" and r.get("reserve")}
     total = 0.0
     for r in history:
-        if r.get("kind") not in PAID:
-            continue
+        kind = r.get("kind")
         counted = r.get("counted_usd")
-        if isinstance(counted, (int, float)) and not isinstance(counted, bool) and counted >= 0:
+        stated = isinstance(counted, (int, float)) and not isinstance(counted, bool) and counted >= 0
+        if kind == "reserve":
+            if r.get("nonce") not in resolved and stated:
+                total += counted
+        elif stated:
             total += counted
-        elif r.get("cost_usd") is None:
-            total += UNKNOWN_FIX_USD if r.get("kind") == "fix" else UNKNOWN_USD
-        else:
-            total += r["cost_usd"]
-    return round(total, 4)
+        elif kind in PAID:
+            if r.get("cost_usd") is None:
+                total += UNKNOWN_FIX_USD if kind == "fix" else UNKNOWN_USD
+            else:
+                total += r["cost_usd"]
+    return _ceil4(total)
 
 
 def _measured(history: list, *more) -> float | None:
@@ -894,9 +971,12 @@ def _lessons(ctx: Context, pr: dict, names: list) -> str:
         return ""
 
 
-def _stop(ctx: Context, n: int, head: str, title: str, text: str, reason: str) -> dict:
+def _stop(ctx: Context, n: int, head: str, title: str, text: str, reason: str,
+          extra: dict | None = None) -> dict:
+    """``extra`` carries a step's reservation and what it counted, so stopping
+    inside a reserved step still resolves its reservation."""
     ctx.say(n, note_comment(title, text, ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
-                                                      "kind": "stop", "reason": reason}))
+                                                      "kind": "stop", "reason": reason, **(extra or {})}))
     return {"pr": n, "status": f"a person decides ({reason})"}
 
 
@@ -927,29 +1007,42 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
             result, cost = review(provider, m, ci, lessons, known, previous, signoff)
         except BudgetRefused as exc:
             raise Deferred(f"budget: {exc}"[:160]) from None
-        except Exception as exc:  # noqa: BLE001  an outage before an answer: the next vendor
+        except Exception as exc:  # noqa: BLE001  an outage: the next vendor may still answer
             ctx.events.append({"pr": n, "vendor": provider.vendor, "error": type(exc).__name__})
             errors += 1
+            if getattr(exc, "possibly_billed", False):
+                # The request was sent, so it may have been billed: it counts at its
+                # worst case, in its own signed record (QA on #227, B3).
+                spend.add(None, worst)
+                ctx.say(n, note_comment(f"`{provider.vendor}` failed after the request was sent",
+                                        f"{type(exc).__name__}: the call may have been billed, so it counts "
+                                        "at its worst case. The next independent vendor reviews.",
+                                        ctx.secret, spend.note({"repo": ctx.gh.repo.lower(), "pr": n,
+                                                                "head": head, "kind": "attempt",
+                                                                "vendor": provider.vendor, "signoff": signoff,
+                                                                "error": type(exc).__name__,
+                                                                "cost_usd": None, "at": ctx.clock()})))
             continue
         spend.add(cost, worst)
         if result is not None:
             return result
         ctx.say(n, note_comment(f"`{provider.vendor}` gave no readable review",
                                 "it is passed over for this head; the next independent vendor reviews.",
-                                ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
-                                             "kind": "attempt", "vendor": provider.vendor,
-                                             "signoff": signoff, "cost_usd": cost,
-                                             "counted_usd": spend.last}))
+                                ctx.secret, spend.note({"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
+                                                        "kind": "attempt", "vendor": provider.vendor,
+                                                        "signoff": signoff, "cost_usd": cost,
+                                                        "at": ctx.clock()})))
 
 
 def _limit(ctx: Context, n: int, head: str, history: list, spend: Spend | None, why: str = "") -> dict:
     """The pull request's QA limit is reached (or the next request might pass it)."""
     step_costs = [None] * spend.unknown + ([spend.known] if spend and spend.known else []) if spend else []
     counted = _counted(history) + (spend.counted if spend else 0.0)
+    extra = spend.note({}, remainder=True) if spend is not None and spend.nonce else None
     return _stop(ctx, n, head, "limit reached",
                  f"QA will not make another paid request on this pull request: "
                  f"{costs(_measured(history, *step_costs), counted, ctx.per_pr_usd)}."
-                 + (f" {safe(why)}." if why else "") + " A person takes it from here.", "limit")
+                 + (f" {safe(why)}." if why else "") + " A person takes it from here.", "limit", extra)
 
 
 def step(ctx: Context, pr: dict) -> dict:
@@ -958,7 +1051,7 @@ def step(ctx: Context, pr: dict) -> dict:
     rec = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head}
     history = records(ctx.gh, n, ctx.login, ctx.secret)
     reviews = [r for r in history if r.get("kind") == "review"]
-    fixes = [r for r in history if r.get("kind") == "fix"]
+    fixes = [r for r in history if r.get("kind") == "fix" and r.get("started") is not False]
     here = [r for r in history if r.get("head") == head]
     if any(r.get("kind") in ("stop", "skip") for r in here):
         return {"pr": n, "status": "waiting for a person"}
@@ -1007,15 +1100,19 @@ def step(ctx: Context, pr: dict) -> dict:
     lessons = _lessons(ctx, pr, m["names"])
     ctx.providers = ranked(ctx.providers, ctx.ranking)
     spend = Spend(UNKNOWN_USD)
+    _reserve(ctx, n, head, "review", spend, history)
     try:
         result = _ask(ctx, pr, m, ci, lessons, known, previous, authors | fixers | silent, sticky, head,
                       total, spend)
     except LimitReached as exc:
         return _limit(ctx, n, head, history, spend, str(exc))
+    except Deferred:
+        _release(ctx, n, head, spend)
+        raise
     if result is None:
         return _stop(ctx, n, head, f"no independent reviewer for {head[:7]}", "every configured vendor "
                      "either wrote or fixed this change, or gave no readable review. A person reviews it.",
-                     "no vendor")
+                     "no vendor", spend.note({}, remainder=True))
     mut = None
     can_fix = fixable(pr, ctx.gh.repo, ctx.trusted) and ctx.make_ws is not None
     if result.verdict == "pass":
@@ -1042,13 +1139,20 @@ def step(ctx: Context, pr: dict) -> dict:
               "resolved": [i["id"] for i in result.previous if i["status"] == "resolved"],
               "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
               "mutation": None if mut is None else mut["caught"], "at": ctx.clock(),
-              "counted_usd": spend.last}
+              "authors_known": known}
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
     if (moved := _moved(ctx, pr, head, result, spend, "review")) is not None:
         return moved
+    spend.note(record)
     ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
                               record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
                               chosen_by="benchmark catch rate" if ctx.ranking else ""))
+    if result.verdict == "pass" and not known:
+        # Advisory only: with no proven authorship there is no proven independence,
+        # so no pass is claimed without a person (QA on #227, M1).
+        return _stop(ctx, n, head, "a person confirms this pass", "the review found nothing blocking, but "
+                     "the change's authors could not be identified, so QA cannot claim an independent pass.",
+                     "authorship unknown")
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
         _learn(ctx, pr, [*reviews, record], fixes)
     return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor}
@@ -1077,6 +1181,9 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
                       excluded, None, head, total, spend, signoff=True)
     except LimitReached as exc:
         return _limit(ctx, n, head, history, spend, str(exc))
+    except Deferred:
+        _release(ctx, n, head, spend)
+        raise
     if result is None:
         return _stop(ctx, n, head, "sign-off by a person", "no third vendor that neither wrote, reviewed "
                      "nor fixed this change could sign off. The independent review passed; a person gives "
@@ -1139,25 +1246,24 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     counted = _Counted(provider, before, spend)
     agent_cost = 0.0      # the agent's own total: it adds a missing cost as zero, so it is only a floor
 
-    def charged(unknown: bool = False) -> dict:
+    def charged() -> dict:
         """What this fix cost so far, for its signed record: measured (unknown
-        as soon as one call's cost is unknown) and as counted against the limit."""
-        if unknown:
-            spend.add(None)
+        as soon as one call's cost is unknown), what counts against the limit,
+        and this step's reservation. The agent's own total is a floor for the
+        known part; each unmeasured or possibly billed call counts its worst
+        case once, never a flat allowance on top (QA on #231 and #227 M3)."""
         measured = None if spend.unknown else round(max(spend.known, agent_cost), 4)
-        return {"cost_usd": measured,
-                # The agent's own total is a floor for the known part; each unknown call
-                # adds what it counted as (its price-list worst case, or the allowance)
-                # once, never a flat $1.50 on top (Codex QA on #231).
-                "counted_usd": round(max(spend.counted, agent_cost + spend.unknown_counted), 4)}
+        return {"cost_usd": measured, "reserve": spend.nonce,
+                "counted_usd": _ceil4(max(spend.counted, agent_cost + spend.unknown_counted))}
 
     def incurred() -> bool:
-        return counted.completed > 0 or agent_cost > 0
+        return counted.completed > 0 or agent_cost > 0 or spend.counted > 0
 
     try:
         if ws.head() != head:
             # The branch moved after the review: nothing is spent on a head nobody reviewed.
             raise Deferred(f"the branch moved from {head[:7]}; the new head is reviewed first")
+        _reserve(ctx, n, head, "fix", spend, history)
         agent = ctx.make_agent(counted, ws)
         with attributed("build"):
             outcome = agent.run("build", fix_brief(pr, items, lessons))
@@ -1191,6 +1297,12 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
                                     "pull request's record.", ctx.secret,
                                     {**base_record, "pushed": None, **charged(), "ok": False, "stopped": True,
                                      "reason": str(exc)[:120]}))
+        elif spend.nonce:
+            # Nothing was spent, but the reservation stands until resolved.
+            ctx.say(n, note_comment("fix not started", f"the fix by `{provider.vendor}` stopped before any "
+                                    f"model call ({safe(exc)}). Nothing was spent; a later pass tries again.",
+                                    ctx.secret, {**base_record, "pushed": None, **charged(), "ok": False,
+                                                 "started": False, "stopped": True, "reason": str(exc)[:120]}))
         raise
     except LimitReached as exc:
         # The fixer's next call might not fit this pull request's limit: it stops here.
@@ -1205,14 +1317,21 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         from .budget import BudgetRefused
         from .providers import ProviderError
         if isinstance(exc, (BudgetRefused, ProviderError)) and not incurred():
-            # Refused or unreachable before any model call completed: nothing was
-            # spent and nothing was tried, so nothing is charged. A later pass tries again.
+            # Refused or unreachable with nothing spent and nothing possibly billed:
+            # nothing is charged, and a later pass tries again. The reservation, if
+            # already posted, is resolved at zero so it cannot eat the limit.
+            if spend.nonce:
+                ctx.say(n, note_comment("fix not started", f"the fixer (`{provider.vendor}`) could not start "
+                                        f"({type(exc).__name__}). Nothing was spent; a later pass tries again.",
+                                        ctx.secret, {**base_record, "pushed": None, **charged(), "ok": False,
+                                                     "started": False, "stopped": True,
+                                                     "reason": "could not start"}))
             raise Deferred(f"the fixer could not start ({type(exc).__name__})") from None
         ctx.say(n, note_comment("fix not pushed", f"the fix by `{provider.vendor}` stopped with "
-                                f"{type(exc).__name__}. Its cost is unknown, so it counts as "
-                                f"${UNKNOWN_FIX_USD:.2f} against this pull request's limit (an allowance, "
-                                "on top of any call whose cost is known). Another vendor may try.", ctx.secret,
-                                {**base_record, "pushed": None, **charged(unknown=True), "ok": False}))
+                                f"{type(exc).__name__}. Each of its model calls is counted (an unmeasured "
+                                "one at its worst case); no flat allowance is added on top. Another vendor "
+                                "may try.", ctx.secret,
+                                {**base_record, "pushed": None, **charged(), "ok": False}))
         return {"pr": n, "status": "fix error", "vendor": provider.vendor}
     finally:
         try:
@@ -1243,10 +1362,20 @@ class _Counted:
         if self._before is not None:
             worst = self._before(str(system) + "".join(str(m.get("content") or "") for m in messages),
                                  max_tokens)
-        result = self._p.chat(system, messages, max_tokens, task)
+        try:
+            result = self._p.chat(system, messages, max_tokens, task)
+        except Exception as exc:
+            if self._spend is not None and getattr(exc, "possibly_billed", False):
+                # Sent, so possibly billed: it counts at its worst case even if the
+                # agent retries or gives up (QA on #227, B3).
+                self._spend.add(None, worst)
+            raise
         self.completed += 1
         if self._spend is not None:
-            self._spend.add(getattr(result, "cost_usd", None), worst)
+            # A cost the service did not measure is unknown here: it counts at
+            # its worst case, never at the provider's own estimate (B2).
+            cost = getattr(result, "cost_usd", None) if getattr(result, "measured", True) else None
+            self._spend.add(cost, worst)
         return result
 
 
