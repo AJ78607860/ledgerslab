@@ -1055,3 +1055,30 @@ def test_promotion_qa_follow_up_findings():
     gh = GH([pr()], issues=issues)
     m = Model("openai", ['{"verdict":"pass","summary":"ok","findings":[],"criteria":[{"id":"C1","status":"Met"}]}'])
     assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "reviewed: qa:pass"
+
+
+def test_an_unknown_fixer_cost_counts_its_price_list_worst_case_not_a_flat_floor():
+    # Codex QA on #231: one priced call whose cost came back unknown (worst case
+    # $0.50) and an agent total of zero were signed as $1.50, so with a $0.20
+    # review the total reached $1.70 against a $1.50 limit. It is $0.50, once.
+    gh = GH([pr()])
+    fixer = Priced("anthropic", cost=None)
+    c = ctx(gh, [fixer, Model("openai", [CHANGES])])
+    c.per_pr_usd = 1.5
+
+    class ZeroTotal(Calls):
+        n = 1
+
+        def run(self, mode, brief):
+            out = super().run(mode, brief)
+            out.cost_usd = 0.0                           # the real agent adds an unknown cost as zero
+            return out
+    c.make_agent = lambda provider, ws: ZeroTotal(provider, ws)
+    qa.run(c)                                            # the review: $0.20
+    qa.run(c)                                            # the fix: its calls' costs unknown
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    fix = [r for r in history if r["kind"] == "fix"][-1]
+    calls = len(fixer.calls)                             # every fixer call's cost came back unknown
+    assert calls >= 1 and fix["cost_usd"] is None
+    assert fix["counted_usd"] == round(0.5 * calls, 4) < qa.UNKNOWN_FIX_USD
+    assert qa._counted(history) == round(0.2 + 0.5 * calls, 4)   # on replay, from the signed records
