@@ -224,3 +224,19 @@ def test_grok_is_shown_with_its_mark_not_a_letter():
     assert mark.lstrip().startswith("<svg") and "<script" not in mark.lower() and "http" not in mark.replace(
         "http://www.w3.org/2000/svg", "")
     assert "grok.svg" in (assets / "logos" / "README.md").read_text()
+
+
+def test_task_detail_shows_the_agents_company_mark_with_a_text_label():
+    # Codex QA on #225: Task Detail's Current agent and Journal showed only the
+    # peer id. Both now go through peerLink, which draws the shared badge (vav)
+    # and keeps a readable company name plus the agent id and its link.
+    from pathlib import Path
+    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    helper = script[script.index("function peerLink(peer)"):]
+    helper = helper[:helper.index("\n  }\n")]
+    assert "vav(v, 16)" in helper and "vendorName(v)" in helper and "agentHref(peer)" in helper
+    assert "${peer}" in helper  # the agent id stays visible
+    detail = script[script.index('["Current agent"'):script.index('panel("Journal"') + 2000]
+    assert 'peerLink(t.phase.peer)' in detail and 'peerLink(x.peer)' in detail
+    assert 'h("a", {href: agentHref(x.peer), text: x.peer})' not in script
+    assert ".peer-link" in Path("runtime/tower_assets/jarvis.css").read_text()
