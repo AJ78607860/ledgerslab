@@ -1082,6 +1082,99 @@ def cmd_control(args) -> int:
         return 2
 
 
+def cmd_qa(args) -> int:
+    """Quadrahelm QA (#220): review every open pull request into staging, fix
+    what an independent reviewer finds, and review again until it passes.
+    Paid: only from the approved workflow on main, only when switched on."""
+    from .caliber import open_flag
+    from .github_app import select_installation, write_client
+    from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
+    from .pilot_spend import pilot_providers
+    from .projects import dispatch_project
+    from . import qa
+    if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
+        _emit({"qa": "off", "hint": "set the repository variable LEDGERSLAB_QA to on"})
+        return 0
+    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
+        _emit({"error": "paid calls disabled"})
+        return 2
+    if _env_stop():
+        _emit({"stopped": True})
+        return 0
+    try:
+        from .autonomous import SettingsError, apply, settings
+        project = dispatch_project("ledgerslab")
+        verify_workflow_context(os.environ, project.repository, autonomous=True)
+        try:
+            apply(settings())   # the single LEDGERSLAB control, as the agent pipeline reads it
+        except SettingsError as exc:
+            raise ValueError(str(exc)) from None
+        policy = BudgetPolicy.from_env()
+        if not policy or not policy.weekly_cap or not math.isfinite(policy.weekly_cap):
+            raise ValueError("QA requires a positive weekly_usd budget")
+        raw = os.environ.get("LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS", "")
+        if not re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", raw):
+            raise ValueError("configure explicit trusted author IDs")
+        trusted = {int(v) for v in raw.split(",")}
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < 32:
+            raise ValueError("configure the pilot handover signing secret")
+        app = GitHubApp(os.environ.get("LEDGERSLAB_PILOT_APP_ID", ""),
+                        os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
+        installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
+        verify_pilot_installation(app, installation, project.repository)
+        gh = write_client(app, installation, project.repository)
+        logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
+        login = app.app()["slug"] + "[bot]"
+        # The same gates as the agents' unattended dispatch, before anything is
+        # spent: production (main) keeps its human merge gate with no bypass, and
+        # the paid environment deploys only from the base branch.
+        verify_github_gates(gh, project, per_run_approval=False)
+        if open_flag(gh, "team:stop"):
+            _emit({"stopped": True})
+            return 0
+        if args.state == ":memory:":
+            raise ValueError("paid QA requires a filesystem ledger")
+        budget = Budget(Store(args.state), policy, prices={})
+        providers = pilot_providers(os.environ, budget)
+
+        def make_ws(branch):
+            from .workspace import Workspace
+            ws = Workspace.clone(f"https://github.com/{project.repository}.git", branch,
+                                 gh.git_auth_header(), gh.secret_values())
+            ws.test_image = os.environ.get("LEDGERSLAB_TEST_IMAGE") or project.test_image
+            if not ws.test_image:
+                ws.remove()
+                raise ValueError("the fixer runs tests only in the isolated test container")
+            from .workspace import GOVERNANCE_FILES
+            # On a pull request a person merges, the fixer may change runtime code (the
+            # person's review and merge gate it), never the governance files or dotfiles.
+            instructions = GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
+            ws.governance = lambda path: (path.strip("/") in instructions
+                                          or path.startswith(".") or "/." in path)
+            return ws
+
+        def make_agent(provider, ws):
+            from .agent import Agent
+            from .workspace import default_test_command
+            return Agent(provider, ws, project.test_command or default_test_command(ws.root),
+                         max_steps=args.max_steps, task_key="qa-fix")
+
+        from .memory import Memory
+        ctx = qa.Context(gh, login, secret, providers, trusted, make_ws=make_ws,
+                         make_agent=make_agent, memory=Memory(gh, login, secret, trusted=trusted),
+                         stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
+                         gate=budget.control, per_pr_usd=args.per_pr_usd,
+                         ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")
+                                  if v.strip()])
+        report = qa.run(ctx, only=args.pr or None)
+    except (ValueError, AppAuthError, ProviderError, OSError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    _emit({"qa": report, "events": ctx.events})
+    return 0
+
+
 def cmd_watchdog(args) -> int:
     from . import watchdog
     return watchdog.run(args.repo, dry_run=args.dry_run)
@@ -1403,6 +1496,12 @@ def main(argv=None) -> int:
     s.add_argument("--text", required=True)
     s.add_argument("--max-tasks", type=int, default=10)
     s.set_defaults(fn=cmd_mission)
+    s = sub.add_parser("qa", help="Quadrahelm QA: review, fix and re-review open pull requests "
+                       "(paid; approved workflow on main only)")
+    s.add_argument("--pr", type=int, default=0, help="only this pull request")
+    s.add_argument("--max-steps", type=int, default=20)
+    s.add_argument("--per-pr-usd", type=float, default=3.0)
+    s.set_defaults(fn=cmd_qa)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
                                                     "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
