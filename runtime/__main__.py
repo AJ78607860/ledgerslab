@@ -561,16 +561,16 @@ def pause_advice(report: dict) -> str:
     if kind == "stage-stalled":
         error = str(report.get("error") or "")
         if "budget is spent" in error:
-            return ("The vendor at this stage sent no usable answer in any of its attempts (the "
-                    "reason is above), and the task's budget was spent before the stage could be "
+            return ("The vendor at this stage stopped on one signed empty or unreadable reply, or "
+                    "used its attempts for another reason (the real reason is above), and the task's budget was spent before the stage could be "
                     "handed to another independent vendor. Nothing was rejected. A maintainer can "
                     "raise its budget with a `Budget: $N` line, then remove `needs-human`: the "
                     "stage is then handed on.")
         why = ("the stage reached its reassignment limit" if "reassignment limit" in error else
                "it was already handed on once in this round" if "handed on once" in error else
                "no other vendor is still independent of this change")
-        return ("The vendor at this stage sent no usable answer in any of its attempts (the "
-                f"reason is above), and {why}, so it was not handed on. Nothing was rejected: "
+        return ("The vendor at this stage stopped on one signed empty or unreadable reply, or "
+                f"used its attempts for another reason (the real reason is above), and {why}, so it was not handed on. Nothing was rejected: "
                 "the built change is intact. Removing `needs-human` alone will not restart it. "
                 "A maintainer can close the PR to start afresh (the agents rebuild it, and the "
                 "stages fall to vendors in a new order), or narrow the issue.")
