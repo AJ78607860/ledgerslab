@@ -44,17 +44,17 @@ def test_workforce_distinguishes_missing_telemetry_from_observed_zero():
     assert build_overview({})["workforce_by_project"] == []
 
 
-def test_tower_empty_workers_require_connected_sources():
-    for project, ledger, expected in [
-        ("connected", "connected", 0),
-        ("not authorised", "connected", None),
-        ("unavailable", "connected", None),
-        ("stale", "connected", None),
-        ("connected", "unavailable", None),
-        ("connected", None, None),
+def test_empty_worker_lists_report_unknown_unless_observed():
+    """An empty worker list means "no busy workers" only when the ledger was
+    actually read (workers_observed): unknown is never zero. GitHub staleness
+    does not make worker counts unknown, because workers come from the ledger."""
+    for project, expected in [
+        ({"name": "alpha", "status": "connected", "workers": [], "workers_observed": True}, 0),
+        ({"name": "alpha", "status": "connected", "workers": [], "workers_observed": False}, None),
+        ({"name": "alpha", "status": "not authorised", "workers": [], "workers_observed": False}, None),
+        ({"name": "alpha", "status": "unavailable", "workers": [], "workers_observed": False}, None),
+        ({"name": "alpha", "status": "stale", "workers": [], "workers_observed": True}, 0),
+        ({"name": "alpha", "workers": None}, None),
     ]:
-        snapshot = {"projects": [{"name": "alpha", "status": project, "workers": []}]}
-        if ledger:
-            snapshot["ledger"] = {"status": ledger}
-        row = build_overview(snapshot)["workforce_by_project"][0]
+        row = build_overview({"projects": [project]})["workforce_by_project"][0]
         assert row["busy_runs"] == row["busy_agents"] == expected
