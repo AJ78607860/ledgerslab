@@ -70,11 +70,12 @@ impossible criterion if the right change breaks a test the agent cannot edit.
 
 ## Keep it small
 
-Each stage is one agent loop with a limited number of steps. The autonomous
-`run` and `worker` commands give each stage 40 by default (`--max-steps` in
-`runtime/__main__.py`), and no command allows more than 40; the agent's own
-default of 30 (`runtime/agent.py`) applies only when it is called directly. Reading, searching, editing and running the
-tests all use steps. So:
+Each stage is one agent loop with a limited number of steps (`--max-steps` in
+`runtime/__main__.py`). The autonomous `run` and `worker` commands give each
+stage 40 by default and `run` refuses more; `agent` and `bench run` default to
+30, `dispatch` and `qa` to 20. Write issues for a 40-step stage: a person can
+pass a higher number to some commands, but the queue never does. Reading,
+searching, editing and running the tests all use steps. So:
 
 - One small, testable change per issue.
 - Name the files to change and the tests to add or update.
