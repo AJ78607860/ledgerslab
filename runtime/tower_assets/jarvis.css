@@ -1051,3 +1051,188 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 
 /* Task Detail: a peer's mark beside its id (promotion QA, finding 8). */
 .peer-link { display: inline-flex; align-items: center; gap: 6px; vertical-align: middle; }
+/* ---- The map, December 2026: agents as orbs round a living core ----
+   One renderer, two layouts (jarvis-map.js): the live map and the Time
+   Machine's orbit. Each agent's orb carries its company's colour (--vc);
+   the glow stays tight to the rim, and only a working agent moves. */
+.map.far .node.task .lab, .map.far .node.pr .lab { display: none; }
+.map .node:hover .lab, .map .node.selected .lab, .map .node:focus .lab { display: block !important; }
+.edge { fill: none; }
+.node.agent { --vc: var(--indigo); }
+.node.agent circle.body { fill: var(--bg-solid); stroke: var(--vc); stroke-width: 2; filter: drop-shadow(0 0 3px var(--vc)); }
+.node.agent .wires { transform-box: fill-box; transform-origin: center; }
+.node.agent .wire { fill: none; stroke: var(--vc); stroke-width: 1; opacity: .42; }
+.node.agent.working .wire { opacity: .95; }
+.node.agent.working .wires { animation: orb-turn 9s linear infinite; }
+.node.agent.working circle.body { stroke-width: 2.5; filter: drop-shadow(0 0 2px var(--vc)) drop-shadow(0 0 9px var(--vc)); }
+.node.agent.working circle.halo { fill: color-mix(in srgb, var(--vc) 24%, transparent); }
+.node.agent text.initial { fill: var(--ink); }
+.node.agent .logo-disc { stroke: none; }
+.node.agent .name { font: 600 10px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; }
+@keyframes orb-turn { to { transform: rotate(360deg); } }
+/* A task's label is a small plate, so it reads over the threads behind it. */
+.node .chip { fill: color-mix(in srgb, var(--bg-solid) 86%, transparent); stroke: color-mix(in srgb, var(--blue) 42%, transparent); stroke-width: 1; }
+.node.task .lab text { stroke: none; }
+.node.task .name { font: 600 10.5px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .05em; }
+.node.task.working .chip { stroke: var(--indigo); }
+.node.task.blocked .chip { stroke: var(--bad); }
+.node.task.status-merged .chip, .node.task.status-closed .chip { stroke: color-mix(in srgb, var(--good) 70%, transparent); }
+.node.task.working circle.body { filter: drop-shadow(0 0 4px var(--indigo)); }
+/* The orbit (Time Machine): rings round Quadrahelm's square core, and threads that bend through the middle. */
+.map.orbit { background: radial-gradient(ellipse 46% 52% at 50% 52%, color-mix(in srgb, #7B93FF 9%, transparent), transparent 100%); }
+.orbit-core .ring { fill: none; stroke: var(--line-strong); stroke-width: 1; }
+.orbit-core .ring.inner { stroke-dasharray: 2 7; }
+.orbit-core .ring.outer { stroke: var(--line); }
+.orbit-core .core { fill: #7B93FF; }
+.orbit-core .core-glow { fill: #7B93FF; filter: blur(4px); animation: core-beat 2.4s ease-in-out infinite; }
+@keyframes orbit-ticks { to { stroke-dashoffset: -12; } }
+@keyframes core-beat { 0%, 40%, 100% { opacity: .5; } 12% { opacity: 1; } 24% { opacity: .5; } 32% { opacity: .85; } }
+.map.orbit .edge.works { stroke: color-mix(in srgb, var(--blue) 30%, transparent); stroke-width: 1.1; }
+.map.orbit .edge.works.active { stroke: var(--indigo); stroke-width: 2; stroke-dasharray: 6 6; filter: drop-shadow(0 0 3px var(--indigo)); }
+.map.orbit .edge.handoff { stroke: color-mix(in srgb, var(--indigo) 34%, transparent); stroke-width: 1.4; }
+.map.orbit .node.agent.idle, .map.orbit .node.agent.dormant { opacity: .78; }
+/* The replay's clock: one line in the panel, a large clock in full screen. */
+.replay-banner { top: 48px; display: flex; align-items: baseline; gap: 10px; background: color-mix(in srgb, var(--bg-solid) 82%, transparent); color: var(--ink); border: 1px solid var(--line-strong); padding: 5px 14px; letter-spacing: 0; pointer-events: none; z-index: 2; }
+.rb-tag { font: 600 10px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .16em; text-transform: uppercase; color: var(--muted); }
+.rb-time { font: 600 14px "Space Grotesk", Inter, sans-serif; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.rb-date { font: 500 11px Inter, sans-serif; color: var(--muted); }
+.replay-hud { display: none; }
+.map-shell:fullscreen .replay-banner, .map-shell.fullscreen .replay-banner { top: 26px; flex-direction: column; align-items: center; gap: 2px; background: none; border: 0; border-radius: 0; padding: 0; }
+.map-shell:fullscreen .rb-time, .map-shell.fullscreen .rb-time { font-size: 44px; line-height: 1.05; }
+.map-shell:fullscreen .rb-date, .map-shell.fullscreen .rb-date { font-size: 12px; }
+.map-shell:fullscreen .replay-hud, .map-shell.fullscreen .replay-hud { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(620px, 78%); }
+.replay-stats { display: flex; gap: 38px; }
+.replay-stats div { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.replay-stats b { font: 600 26px/1 "Space Grotesk", Inter, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
+.replay-stats small { font: 600 9.5px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.replay-now { margin: 0; min-height: 17px; max-width: 100%; font: 400 11.5px "JetBrains Mono", ui-monospace, monospace; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.replay-transport { display: flex; align-items: center; gap: 12px; width: 100%; }
+.replay-transport .replay-scrub { flex: 1 1 auto; }
+.replay-transport button { white-space: nowrap; }
+.map-shell:fullscreen .map-legend, .map-shell.fullscreen .map-legend { bottom: 14px; }
+/* The timeline keeps step with the replay. */
+.replay-log { position: relative; scroll-behavior: auto; }
+.replay-log li.now { opacity: 1; background: var(--hover); box-shadow: inset 2px 0 0 var(--indigo); }
+.replay-log li.day { position: sticky; top: 0; z-index: 1; padding: 5px 4px; border-bottom: 1px solid var(--line-strong); background: var(--glass-strong); font: 600 10px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+@media (min-width: 1100px) { .replay-grid { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); } }
+@media (prefers-reduced-motion: reduce) { .node.agent.working .wires, .orbit-core .core-glow { animation: none; } }
+.map.compact .node.task .sub { display: none; }
+/* While replaying, the live map's own switches do nothing, so they are put away. */
+.map-shell.replaying .seg, .map-shell.replaying .toggle, .map-shell.replaying .map-legend span:nth-child(3) { display: none; }
+.map-shell:fullscreen .map-legend, .map-shell.fullscreen .map-legend { flex-direction: column; gap: 4px; }
+.map.orbit .node.agent .wire { stroke-width: 1.1; opacity: .5; }
+.map.orbit .node.agent.working .wire { opacity: 1; }
+.map.orbit .node.agent:not(.working) circle.halo { fill: color-mix(in srgb, var(--vc) 14%, transparent); filter: blur(4px); }
+/* Full screen, wide: one live panel per agent either side of the orbit. */
+.replay-side { display: none; }
+@media (min-width: 1100px) {
+  .map-shell:fullscreen .replay-side, .map-shell.fullscreen .replay-side { display: flex; flex-direction: column; gap: 14px; position: absolute; top: 112px; bottom: 150px; width: 262px; z-index: 2; overflow: hidden; pointer-events: none; }
+}
+.replay-side.left { left: 18px; }
+.replay-side.right { right: 18px; }
+.agent-card { --vc: var(--indigo); padding: 12px 14px 11px; border: 1px solid color-mix(in srgb, var(--vc) 42%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--bg-solid) 74%, transparent); box-shadow: inset 0 2px 0 color-mix(in srgb, var(--vc) 70%, transparent); opacity: .8; transition: opacity .3s, box-shadow .3s, border-color .3s; }
+.agent-card.working { opacity: 1; border-color: var(--vc); box-shadow: inset 0 2px 0 var(--vc), 0 0 26px color-mix(in srgb, var(--vc) 32%, transparent); }
+.agent-card header { display: grid; grid-template-columns: 10px 1fr auto; column-gap: 8px; align-items: center; }
+.agent-card header i { width: 8px; height: 8px; border-radius: 50%; background: var(--vc); box-shadow: 0 0 8px var(--vc); }
+.agent-card header b { font: 600 11.5px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
+.agent-card header span { font: 600 10px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.agent-card.working header span { color: var(--vc); }
+.agent-card .spark { display: flex; align-items: flex-end; gap: 2px; height: 30px; margin: 10px 0 6px; }
+.agent-card .spark i { flex: 1 1 0; min-height: 2px; border-radius: 1px; background: color-mix(in srgb, var(--vc) 22%, transparent); }
+.agent-card .spark i.on { background: var(--vc); box-shadow: 0 0 6px color-mix(in srgb, var(--vc) 70%, transparent); }
+.agent-card .feed { max-height: none; overflow: visible; font-size: 11.5px; }
+.agent-card .feed li { opacity: .62; }
+.agent-card .feed li.now { opacity: 1; }
+.agent-card .feed li > span:only-child { display: grid; grid-template-columns: 36px 1fr; gap: 8px; padding: 4px 0; color: var(--ink); }
+.agent-card footer { display: flex; gap: 14px; margin-top: 7px; font: 600 9.5px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
+.agent-card footer b { font: 600 14px "Space Grotesk", Inter, sans-serif; letter-spacing: 0; color: var(--ink); margin-right: 3px; }
+.agent-card footer .good b { color: var(--good); }
+.agent-card footer .bad b { color: var(--bad); }
+/* The orbit's agents are its centrepiece: large orbs in their company's colour, hoops always turning, faster at work. */
+.map.orbit .node.agent .aura { fill: var(--vc); opacity: .2; filter: blur(12px); }
+.map.orbit .node.agent.working .aura { opacity: .5; animation: aura-breathe 2.6s ease-in-out infinite; }
+.map.orbit .node.agent circle.body { fill: color-mix(in srgb, var(--vc) 28%, var(--bg-solid)); stroke: var(--vc); stroke-width: 1.6; filter: drop-shadow(0 0 4px var(--vc)) drop-shadow(0 0 14px color-mix(in srgb, var(--vc) 55%, transparent)); }
+.map.orbit .node.agent.working circle.body { stroke-width: 2.2; filter: drop-shadow(0 0 5px var(--vc)) drop-shadow(0 0 24px var(--vc)); }
+.map.orbit .node.agent .glass { fill: url(#orbGlass); pointer-events: none; }
+.map.orbit .node.agent .wire { stroke: color-mix(in srgb, var(--vc) 72%, #fff); stroke-width: 1; opacity: .62; }
+.map.orbit .node.agent.working .wire { opacity: 1; stroke-width: 1.3; }
+.map.orbit .node.agent .wires { animation: orb-turn 40s linear infinite; }
+.map.orbit .node.agent .wires.inner { animation: orb-turn 28s linear infinite reverse; }
+.map.orbit .node.agent.working .wires { animation-duration: 7s; }
+.map.orbit .node.agent.working .wires.inner { animation-duration: 5s; }
+.map.orbit .node.agent:not(.working) circle.halo { fill: none; filter: none; }
+.map.orbit .node.agent .logo-disc { filter: drop-shadow(0 0 5px rgba(255,255,255,.55)); }
+.map.orbit .node.agent .name { font-size: 11.5px; fill: color-mix(in srgb, var(--vc) 45%, var(--ink)); }
+.map.orbit .node.agent.idle, .map.orbit .node.agent.dormant { opacity: .92; }
+@keyframes aura-breathe { 0%, 100% { opacity: .35; } 50% { opacity: .62; } }
+/* Threads and tasks carry colour: a thread its agent's, a task its state's. */
+.map.orbit .edge.works { stroke: color-mix(in srgb, var(--vc, var(--blue)) 40%, transparent); stroke-width: 1.2; }
+.map.orbit .edge.works.active { stroke: var(--vc, var(--indigo)); stroke-width: 2.4; filter: drop-shadow(0 0 4px var(--vc, var(--indigo))); }
+.map.orbit .node.task circle.body { stroke-width: 2; filter: drop-shadow(0 0 3px color-mix(in srgb, var(--blue) 70%, transparent)); }
+.map.orbit .node.task.status-merged circle.body { filter: drop-shadow(0 0 4px var(--good)); }
+.map.orbit .node.task.blocked circle.body { filter: drop-shadow(0 0 4px var(--bad)); }
+.map.orbit .node.task.status-merged .chip { stroke: var(--good); }
+.replay-stats div:nth-child(3) b { color: var(--good); }
+.replay-stats div:nth-child(4) b { color: var(--bad); }
+.replay-stats b { font-size: 30px; }
+@media (prefers-reduced-motion: reduce) { .map.orbit .node.agent .wires, .map.orbit .node.agent.working .aura { animation: none; } }
+/* ---- The Time Machine's stage: Neon grid (chosen 22 December 2026) ----
+   The replay plays on its own dark stage in either theme, like a screen in
+   the page: near-black blue, a lit floor running to the horizon, thick
+   glowing rings, cyan for tasks and pink for the core's pulse. The tokens
+   are set here so everything on the stage reads on it. */
+.map-shell.replaying { color-scheme: dark; --neon: #3DF5FF; --hot: #FF4FD8; --ring: #6C7BFF; --void: #050817;
+  --bg-solid: #050817; --ink: #F4F6FF; --ink2: #DADDF2; --muted: #B4BBE0; --faint: #9BA1C2; --line: rgba(255,255,255,.1); --line-strong: rgba(255,255,255,.2);
+  --glass-strong: #0A1038; --hover: rgba(255,255,255,.08); --blue: #8FA6F5; --indigo: #A8B8FF; --good: #6DF0B4; --bad: #FF6F9C;
+  color: var(--ink); background: linear-gradient(180deg, #050A2A 0%, #070D36 52%, #02030C 100%); border-color: rgba(108,123,255,.35); }
+.map-shell.replaying.fullscreen, .map-shell.replaying:fullscreen { background: linear-gradient(180deg, #050A2A 0%, #070D36 52%, #02030C 100%); }
+.map-shell.replaying:fullscreen::backdrop { background: #02030C; }
+.map-shell.replaying .map.orbit { background: none; overflow: hidden; }
+.map-shell.replaying .map.orbit > svg { position: relative; z-index: 1; }
+.map-shell.replaying .map.orbit::before, .map-shell.replaying .map.orbit::after { content: ""; position: absolute; pointer-events: none; }
+.map-shell.replaying .map.orbit::before { inset: 52% -30% -10% -30%; opacity: .55; transform: perspective(520px) rotateX(64deg); transform-origin: 50% 0;
+  background: linear-gradient(rgba(96,120,255,.55) 1.5px, transparent 1.5px) 0 0 / 100% 46px, linear-gradient(90deg, rgba(96,120,255,.55) 1.5px, transparent 1.5px) 0 0 / 64px 100%;
+  -webkit-mask-image: linear-gradient(180deg, transparent 0%, #000 30%, #000 70%, transparent 100%); mask-image: linear-gradient(180deg, transparent 0%, #000 30%, #000 70%, transparent 100%); }
+.map-shell.replaying .map.orbit::after { inset: 44% 0 auto 0; height: 110px; background: radial-gradient(ellipse 50% 100% at 50% 50%, rgba(255,79,216,.2), transparent 70%); }
+.orbit-core .ping, .orbit-core .core-frame, .orbit-core .ring.progress { fill: none; }
+.orbit-core .ring.outer { stroke: var(--ring); stroke-width: 2.5; filter: drop-shadow(0 0 8px var(--ring)); }
+.orbit-core .ring.inner { stroke: var(--hot); stroke-width: 1.6; stroke-dasharray: none; opacity: .8; filter: drop-shadow(0 0 8px var(--hot)); }
+.orbit-core .ring.progress { stroke: var(--neon); stroke-width: 5; filter: drop-shadow(0 0 10px var(--neon)); }
+.orbit-core .ping { stroke: var(--hot); stroke-width: 1.5; transform-origin: 0 0; animation: core-ping 4.5s ease-out infinite; }
+.orbit-core .ping.b { animation-delay: 2.25s; }
+.orbit-core .core-frame { stroke: var(--neon); stroke-width: 2; filter: drop-shadow(0 0 6px var(--neon)); transform-box: fill-box; transform-origin: center; animation: orb-turn 16s linear infinite; }
+.orbit-core .core-frame.b { stroke: var(--hot); filter: drop-shadow(0 0 6px var(--hot)); animation: orb-turn 24s linear infinite reverse; }
+.orbit-core .core, .orbit-core .core-glow { fill: #fff; }
+@keyframes core-ping { 0% { transform: scale(.08); opacity: .9; } 100% { transform: scale(1); opacity: 0; } }
+.map.orbit .node.agent circle.body { stroke-width: 3; fill: color-mix(in srgb, var(--vc) 38%, var(--void)); filter: drop-shadow(0 0 6px var(--vc)) drop-shadow(0 0 26px var(--vc)); }
+.map.orbit .node.agent.working circle.body { stroke-width: 3.6; filter: drop-shadow(0 0 8px var(--vc)) drop-shadow(0 0 38px var(--vc)); }
+.map.orbit .node.agent .aura { opacity: .42; }
+.map.orbit .node.agent.working .aura { opacity: .7; }
+.map.orbit .node.agent .wire { stroke-width: 1.6; opacity: .9; }
+.map.orbit .node.agent .name { font-size: 12.5px; fill: #fff; stroke: var(--void); }
+.map.orbit .edge.works { stroke: color-mix(in srgb, var(--vc, var(--ring)) 70%, transparent); stroke-width: 1.6; filter: drop-shadow(0 0 3px var(--vc, var(--ring))); }
+.map.orbit .edge.works.active { stroke-width: 3; }
+.map.orbit .edge.handoff { stroke: color-mix(in srgb, var(--ring) 55%, transparent); }
+.map.orbit .node.task circle.body { stroke: var(--neon); stroke-width: 2.6; fill: var(--void); filter: drop-shadow(0 0 6px var(--neon)); }
+.map.orbit .node.task circle.ring { stroke: var(--neon); }
+.map.orbit .node.task.status-merged circle.body { stroke: var(--good); filter: drop-shadow(0 0 6px var(--good)); }
+.map.orbit .node.task.blocked circle.body { stroke: var(--bad); filter: drop-shadow(0 0 6px var(--bad)); }
+.map.orbit .node .chip { fill: var(--void); stroke: var(--neon); stroke-width: 1.4; filter: drop-shadow(0 0 5px color-mix(in srgb, var(--neon) 70%, transparent)); }
+.map.orbit .node.task.status-merged .chip { stroke: var(--good); filter: drop-shadow(0 0 5px var(--good)); }
+.map.orbit .node.task.blocked .chip { stroke: var(--bad); filter: drop-shadow(0 0 5px var(--bad)); }
+.map.orbit .node.task .lab text { fill: #fff; }
+.map.orbit .node.task .sub { fill: var(--muted); }
+.map-shell.replaying .replay-banner { background: color-mix(in srgb, var(--void) 84%, transparent); border-color: color-mix(in srgb, var(--hot) 55%, transparent); color: var(--ink); }
+.map-shell.replaying .rb-tag { color: var(--neon); text-shadow: 0 0 10px var(--neon); }
+.map-shell.replaying .rb-time { color: #fff; text-shadow: 0 0 8px var(--hot), 0 0 22px var(--hot); }
+.map-shell.replaying:fullscreen .replay-banner, .map-shell.replaying.fullscreen .replay-banner { background: none; border: 0; }
+.map-shell.replaying:fullscreen .rb-time, .map-shell.replaying.fullscreen .rb-time { font: 700 54px/1.05 "Space Grotesk", Inter, sans-serif; letter-spacing: .03em; text-shadow: 0 0 8px var(--hot), 0 0 26px var(--hot), 0 0 60px color-mix(in srgb, var(--hot) 50%, transparent); }
+.map-shell.replaying .rb-date { color: var(--muted); }
+.replay-stats b { font-size: 38px; font-weight: 700; text-shadow: 0 0 12px currentColor, 0 0 30px currentColor; }
+.replay-stats div:nth-child(1) b, .replay-stats div:nth-child(2) b { color: var(--neon); }
+.agent-card { border-radius: 14px; border: 2px solid var(--vc); background: color-mix(in srgb, var(--void) 82%, transparent); opacity: .92; box-shadow: 0 0 18px color-mix(in srgb, var(--vc) 55%, transparent), inset 0 0 22px color-mix(in srgb, var(--vc) 14%, transparent); }
+.agent-card.working { opacity: 1; box-shadow: 0 0 30px var(--vc), inset 0 0 26px color-mix(in srgb, var(--vc) 24%, transparent); }
+.replay-transport button.primary { background: var(--hot); color: #14001C; border-color: transparent; border-radius: 999px; box-shadow: 0 0 22px var(--hot); }
+.replay-transport .replay-scrub { accent-color: var(--neon); }
+.map-shell.replaying .map-legend { background: color-mix(in srgb, var(--void) 80%, transparent); border: 1px solid var(--line); color: var(--ink); }
+@media (prefers-reduced-motion: reduce) { .orbit-core .ping, .orbit-core .core-frame { animation: none; } .orbit-core .ping { display: none; } }

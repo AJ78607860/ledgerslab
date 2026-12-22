@@ -23,6 +23,24 @@ Unknown values stay unknown. An agent exists on the map only because a journal
 record or ledger row names it; an animation plays only because an event was
 recorded. Replays are marked HISTORICAL REPLAY.
 
+**The Time Machine's map (December 2026).** A replay plays on its own dark
+"Neon grid" stage in either theme, with an arc on the outer ring showing how
+far it has run. It draws the workforce as an
+orbit: Quadrahelm's square core in the middle, each agent as an orb in its
+company's colour on an inner ring, and the tasks it touched on an outer ring
+with their labels pointing outwards. An agent's hoops turn slowly at rest and
+fast, with a brighter glow, while the record shows it working; each thread
+takes its agent's colour. The map frames itself and keeps doing so when the
+panel changes size (entering and leaving full screen), until you pan or zoom;
+**Fit** hands the camera back. Labels never sit on top of each other; a small
+panel shows task numbers only, and full screen shows titles. The timeline
+keeps step with the replay (the latest event is marked and kept in view, and
+each day is named once). In full screen the replay has its own Play button
+and timeline, a clock, one panel per agent (what it is doing at that moment,
+when it was active, its last three events and its passed, rejected and failed
+stages) and four counts (agents working, tasks in play, stages passed, rejected), all
+taken from the same recorded events. Reduced motion turns the movement off.
+
 ## Pages
 
 Every page has its own address, so links, bookmarks and the browser’s back
