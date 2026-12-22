@@ -157,7 +157,10 @@ def test_proposals_exclude_closed_tasks_and_require_both_unblock_labels():
 
 
 def test_queue_empty_queued_and_in_progress():
+    # Nothing observed: unknown, never "Idle" with zeros (promotion QA, finding 3).
     assert build_overview({})["queue"] == {
+        "queued": None, "in_progress": None, "idle": None, "last_agent_activity_at": None}
+    assert build_overview({"projects": [{"tasks": []}]})["queue"] == {
         "queued": 0, "in_progress": 0, "idle": True, "last_agent_activity_at": None}
     queued = build_overview({"projects": [{"tasks": [{"status": "queued"}]}]})
     assert queued["queue"] == {"queued": 1, "in_progress": 0, "idle": False, "last_agent_activity_at": None}
@@ -197,3 +200,21 @@ def test_queue_ignores_nan_and_inf():
             out = build_overview({"projects": [{"workers": workers}]})
             assert out["queue"]["last_agent_activity_at"] == 5.0
     assert build_overview({"projects": [{"workers": [{"heartbeat_at": nan, "finished_at": inf}]}]})["queue"]["last_agent_activity_at"] is None
+
+
+def test_unobserved_projects_report_unknown_not_zero():
+    """Promotion QA findings 1 and 3: unknown is never shown as zero."""
+    out = build_overview({"projects": [
+        {"name": "arena", "status": "not authorised", "tasks": [], "workers": [], "workers_observed": False},
+        {"name": "ledgerslab", "status": "unavailable", "tasks": [], "workers": [], "workers_observed": False},
+    ]})
+    assert out["queue"]["queued"] is None and out["queue"]["idle"] is None
+    assert out["tasks"]["blocked"] is None and out["tasks"]["in_progress"] is None
+    assert [(w["busy_runs"], w["busy_agents"]) for w in out["workforce_by_project"]] == [(None, None)] * 2
+    # One observed project makes the counts known; the other stays unknown.
+    out = build_overview({"projects": [
+        {"name": "arena", "status": "not authorised", "tasks": [], "workers": [], "workers_observed": False},
+        {"name": "ledgerslab", "status": "stale", "tasks": [{"status": "queued"}], "workers": []},
+    ]})
+    assert out["queue"]["queued"] == 1 and out["tasks"]["blocked"] == 0
+    assert [(w["busy_runs"], w["busy_agents"]) for w in out["workforce_by_project"]] == [(None, None), (0, 0)]
