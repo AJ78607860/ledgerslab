@@ -24,7 +24,7 @@ NUMBER = re.compile(r"(?:#|\b(?:task|issue|number|item)\s+#?)([1-9][0-9]{0,6})\b
 THIS = re.compile(r"\b(this|that|it|selected|current one)\b", re.I)
 PROJECT_WORDS = {"caliber": "Caliber", "ledger": "Ledger’s Lab", "ledgers": "Ledger’s Lab",
                  "ledger's": "Ledger’s Lab", "lab": "Ledger’s Lab", "arena": "Arena"}
-FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "verify": "verifying"}
+FUNCTION_TEXT = {"build": "building", "challenge": "challenging and improving", "redteam": "red-team testing", "verify": "verifying"}
 
 
 AGENT_VENDOR = {"claude": "anthropic", "anthropic": "anthropic", "gpt": "openai", "openai": "openai",
@@ -155,7 +155,8 @@ def overview(state, project=None):
     now = state["now"]
     tasks = [t for t in state["tasks"] if project is None or t["project"] == project]
     working = [t for t in tasks if t["phase"]["state"] == "working"]
-    attention = [t for t in state["attention"] if project is None or t["project"] == project]
+    attention = [t for t in tasks if t.get("attention") and t["attention"]["level"] != "info"]
+    attention.sort(key=lambda t: t["attention"]["level"] != "critical")
     open_tasks = [t for t in tasks if t["status"] not in ("merged", "closed")]
     scope = project or "the workforce"
     p = next((x for x in state["projects"] if x["name"] == project), None)
@@ -179,6 +180,56 @@ def overview(state, project=None):
     if state.get("stale"):
         lines.append("Note: my data is stale; the last successful refresh was "
                      f"{_ago(state['observed_at'], now)}.")
+    return " ".join(lines)
+
+
+def _activity_periods(text):
+    """Recognise a spoken range independently of stray words before the question."""
+    if not re.search(r"\b(happened|happening|activity|update|progress|changed|completed|"
+                     r"done|finished|failed|brief|catch me up|what did)\b", text):
+        return []
+    match = re.search(r"\b(?:last|past|previous)\s+(.+)", text)
+    if not match:
+        return []
+    tail = match[1]
+    periods = []
+    if re.search(r"\b(?:(?:thirty|30)\s*(?:minutes?|mins?)|half (?:an? )?hour)\b", tail):
+        periods.append(30)
+    if re.search(r"^(?:an? |one |1 )?hour\b|\b(?:one|1|an) hours?\b|"
+                 r"\b(?:sixty|60)\s*(?:minutes?|mins?)\b", tail):
+        periods.append(60)
+    return periods
+
+
+def _activity_report(jarvis, state, project, periods):
+    visible = {p["name"] for p in state["projects"] if p.get("status") == "connected"
+               and (not project or p["name"] == project)}
+    if not visible:
+        return "I can't read the requested project history right now."
+    now = state["now"]
+    lines = []
+    for minutes in periods:
+        counts = jarvis.events.activity_counts(now - minutes * 60, now, visible)
+        label = "Last 30 minutes" if minutes == 30 else "Last hour"
+        if not counts:
+            lines.append(f"{label}, no recorded stage or merge activity.")
+            continue
+        facts = []
+        for kind, noun in (("stage.started", "stage start"), ("stage.passed", "stage pass"),
+                           ("stage.failed", "failed attempt"), ("stage.rejected", "rejection"),
+                           ("pr.merged", "merge")):
+            n = counts.get(kind, 0)
+            if n:
+                facts.append(f"{n} stage passes" if noun == "stage pass" and n != 1 else _plural(n, noun))
+        lines.append(f"{label}, I recorded " + ", ".join(facts) + ".")
+    if state.get("stale"):
+        lines.append("The feed is stale, so recent changes may be missing.")
+    else:
+        held = [t for t in state["tasks"] if t["project"] in visible and "needs-human" in t["labels"]
+                and t["status"] not in ("merged", "closed")]
+        if held:
+            lines.append("Waiting for a person now: " + ", ".join(
+                f"{t['project']} #{t['number']}" for t in held[:3]) + ".")
     return " ".join(lines)
 
 
@@ -544,11 +595,34 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
         if jarvis.writer is None or subject["project"] != "Ledger’s Lab":
             out["reply"] = "I can change task labels on Ledger's Lab only, and only when writes are configured."
             return out
+        if can_write:
+            try:
+                current = jarvis.writer.issue(subject["number"])
+                labels = {label["name"] for label in current["labels"]}
+            except (RuntimeError, OSError, KeyError, TypeError, ValueError):
+                out["reply"] = "I couldn't verify the hold on GitHub. No change made."
+                return out
+            if "needs-human" not in labels:
+                out["reply"] = (f"GitHub already shows the human hold cleared on #{subject['number']}. "
+                                "No worker start confirmed.")
+                return out
         ui("select", id=subject["id"])
+        latest = next((r for r in reversed(subject.get("journal", []))
+                       if r.get("action") in ("start", "failed", "passed", "rejected")), {})
+        budget_failure = latest.get("action") == "failed" and "budget" in (latest.get("reason") or "").lower()
+        if can_write:
+            blocker = jarvis.continuation_blocker(current, subject["project"], budget_failure)
+            if blocker:
+                out["reply"] = blocker
+                return out
+        if budget_failure:
+            note = "The last attempt hit its stage budget. Clearing the hold adds no funds."
+        else:
+            note = "This does not reset failed attempts or guarantee a restart."
         return propose({"kind": "remove_label", "label": "needs-human", "number": subject["number"],
+                        "budget_failure": budget_failure, "updated_at": current.get("updated_at") if can_write else None,
                         "project": subject["project"]},
-                       f"I'll remove `needs-human` from #{subject['number']} so the runtime may continue it. "
-                       "If every review round has been used, it will not restart on its own; read the findings first.")
+                       f"{note} I’ll remove only the `needs-human` label from #{subject['number']}.")
 
     m = SEND_RE.search(low)
     # "put Claude on hold", "move GPT off this": those take an agent away,
@@ -647,6 +721,21 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
                         "Actions → Variables. I can't change it from here, and I won't pretend to.")
         return out
 
+
+    periods = _activity_periods(low)
+    project = _project(low, context, state)
+    if re.fullmatch(r"you(?: are|['’]re) not listening(?: to me)?[.!? ]*", low):
+        previous = context.get("activity_window")
+        if previous not in ("30", "60", "30,60"):
+            out["reply"] = "I missed your question. Which task or time period should I check?"
+            return out
+        periods = [int(n) for n in previous.split(",")]
+        project = context.get("activity_project") or project
+    if periods:
+        out["reply"] = _activity_report(jarvis, state, project, periods)
+        out["activity_window"] = ",".join(map(str, periods))
+        out["activity_project"] = project
+        return out
 
     # -- questions ------------------------------------------------------------------
     if re.search(r"\b(brief|briefing|good morning|morning report|catch me up|summary of the day)\b", low):

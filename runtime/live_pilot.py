@@ -869,7 +869,16 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
         out["task_budget_usd"] = task_usd
 
     for _ in range(4 * MAX_ROUNDS):
-        handoff = Handover(runner.journal.read())
+        records = runner.journal.read()
+        handoff = Handover(records)
+        if autonomous and runner.staging and not mission and handoff.stage_stalled:
+            # Observe the verified incident before a reassignment can clear attempts.
+            failures = [r for r in records if r.get("action") == "failed"
+                        and r.get("stage") == handoff.stage and r.get("head") == handoff.head
+                        and r.get("vendor") == handoff.stage_failed_vendor]
+            count = len(handoff.attempts[handoff.stage])
+            if count:
+                runner.learn_failure(task, failures[-count:], "checks-exhausted")
         if autonomous and runner.staging and compete.pending(handoff) and compete.requested(issue):
             # Two vendors build separately; only the scored winner enters the cycle.
             if not providers:

@@ -59,3 +59,22 @@ def test_no_failures_no_lesson():
     assert lesson_from_failures([], issue=1, title="x", outcome="impossible") is None
     assert lesson_from_failures([{"stage": "ready", "vendor": "", "reason": "x"}],
                                 issue=1, title="x", outcome="impossible") is None
+
+
+def test_check_incident_requires_matching_evidence_and_preserves_unknown_cost():
+    from runtime.policy import SILENT_FAILURE
+
+    def candidate(items):
+        return lesson_from_failures(items, issue=182, title="Worker concurrency",
+                                    outcome="checks-exhausted")
+
+    r = {"stage": "review:1", "vendor": "google", "head": "a" * 40,
+         "reason": SILENT_FAILURE + "; 6 unreadable replies", "usd": 0.1912}
+    for change in ({"head": None}, {"stage": "ready"}, {"vendor": "unknown"},
+                   {"reason": "tests failed"}):
+        assert candidate([{**r, **change}]) is None
+    assert candidate([r, {**r, "head": "b" * 40}]) is None
+    lesson = candidate([r, {**r, "usd": None}])
+    assert lesson.status == "unverified" and not OUT_OF_SCOPE.search(lesson.text)
+    assert lesson.evidence["usd"] is None and lesson.evidence["priced_attempts"] == 1
+    assert "no verdict" in lesson.text
