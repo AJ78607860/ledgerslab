@@ -166,8 +166,11 @@ class Provider:
                 # not resolve) is safe to retry: nothing was sent. A reset, a TLS
                 # failure or a timeout may come after the request ran.
                 reason = getattr(exc, "reason", None)
-                if delay is None or not isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
-                    raise ProviderError(f"{self.name} unreachable") from None
+                unsent = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+                if delay is None or not unsent:
+                    error = ProviderError(f"{self.name} unreachable")
+                    error.possibly_billed = not unsent
+                    raise error from None
                 status, body = 0, b""
             if status not in RETRYABLE and status != 0 or delay is None:
                 break
@@ -219,7 +222,7 @@ class Provider:
             # The request may have been billed; retain the reservation estimate,
             # and say so to callers that keep their own per-task limits.
             try:
-                exc.possibly_billed = True
+                exc.possibly_billed = getattr(exc, "possibly_billed", True)
             except Exception:  # noqa: BLE001, S110  an exception that refuses attributes
                 pass
             self.budget.settle(res, None, None, response_model=exact_model,

@@ -128,6 +128,7 @@ class Spend:
 
     def __init__(self, unknown_usd: float):
         self.known, self.unknown, self.unknown_usd, self.unknown_counted = 0.0, 0, unknown_usd, 0.0
+        self.known_counted = 0.0
         self.last = 0.0          # what the latest request counts as, for its own signed record
         self.nonce = None        # this step's reservation, carried by each of its records
         self.posted = 0.0        # how much of `counted` this step's records have already carried
@@ -138,8 +139,10 @@ class Spend:
             self.last = _ceil4(self.reserve(worst))     # against the limit, never rounded down
             self.unknown_counted += self.last
         else:
-            self.last = _ceil4(max(float(cost), 0.0))
-            self.known += self.last
+            measured = max(float(cost), 0.0)
+            self.known += measured
+            self.last = _ceil4(measured)
+            self.known_counted += self.last
 
     def note(self, record: dict, remainder: bool = False) -> dict:
         """Mark a record as carrying this step's reservation and its share of the
@@ -155,11 +158,11 @@ class Spend:
 
     @property
     def measured(self) -> float | None:
-        return None if self.unknown else round(self.known, 4)
+        return None if self.unknown else self.known
 
     @property
     def counted(self) -> float:
-        return _ceil4(self.known + self.unknown_counted)
+        return _ceil4(self.known_counted + self.unknown_counted)
 
     def reserve(self, worst) -> float:
         """What the next request counts as before it is made, and what it
@@ -290,8 +293,11 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
             if record.get("stage") in AUTHOR_STAGES and record.get("vendor"):
                 vendors.add(str(record["vendor"]))
     commits, complete = _pages_complete(gh, f"/pulls/{pr['number']}/commits", 3)
-    if not complete:
-        return vendors, False        # authorship evidence read in part proves nothing
+    # GitHub caps this listing at 250 even when its last page is short.
+    current = same_head(gh, pr, pr["head"]["sha"])
+    expected = current.get("commits")
+    if not complete or type(expected) is not int or expected != len(commits):
+        raise Deferred("cannot confirm the complete commit list for authorship")
     for commit in commits:
         message = ((commit.get("commit") or {}).get("message") or "").lower()
         for line in message.splitlines():
@@ -362,12 +368,13 @@ def ci_state(gh, head: str) -> str:
     return "missing"
 
 
-def same_head(gh, pr: dict, head: str) -> None:
+def same_head(gh, pr: dict, head: str) -> dict:
     """The evidence was gathered for ``head``; if the pull request has moved
     since, nothing is paid for or signed and a later pass reviews the new head."""
     current = gh.get(f"{gh.base}/pulls/{pr['number']}")
     if ((current.get("head") or {}).get("sha")) != head or current.get("state", "open") != "open":
         raise Deferred(f"the head moved from {head[:7]} while it was being read; the new head is reviewed next")
+    return current
 
 
 def _content(gh, path: str, ref: str) -> str | None:
@@ -724,6 +731,9 @@ def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measure
              (f"**Verdict: `qa:{verdict}`** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · "
               f"author: {author}" + (f" · reviewer chosen by {chosen_by}" if chosen_by else "")),
              "", safe(r.summary)]
+    if record.get("verdict") == "advisory":
+        lines[0] = f"## Advisory QA review (Quadrahelm QA · `{safe(r.vendor)}/{safe(model)}`) of {head}"
+        lines[2] = f"**Advisory only** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · author: {author}"
     if r.previous:
         lines += ["", "**Checklist from the last round**", ""]
         lines += [f"- [{'x' if i['status'] == 'resolved' else ' '}] `{i['id']}` {safe(i['problem'])}"
@@ -754,6 +764,9 @@ def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measure
                "re-checks the new head against this checklist.")
     elif r.verdict == "changes":
         nxt = "This is not fixed automatically; the author or a person addresses it."
+    elif record.get("verdict") == "advisory":
+        nxt = ("A person must confirm authorship and independence. With unknown authorship, "
+               "QA cannot claim an independent pass.")
     elif record.get("needs_signoff"):
         nxt = "Next: a final sign-off by a third vendor that neither wrote, reviewed nor fixed this."
     else:
@@ -967,7 +980,7 @@ def _measured(history: list, *more) -> float | None:
     """What QA measurably spent on this pull request, with ``more`` costs from
     the step in hand. Unknown as soon as any one cost is unknown."""
     values = [r.get("cost_usd") for r in history if r.get("kind") in PAID] + list(more)
-    return None if any(v is None for v in values) else round(sum(values), 4)
+    return None if any(v is None for v in values) else math.fsum(values)
 
 
 def _lessons(ctx: Context, pr: dict, names: list) -> str:
@@ -1067,6 +1080,9 @@ def step(ctx: Context, pr: dict) -> dict:
     if signoffs:
         return {"pr": n, "status": f"signed off: qa:{signoffs[-1].get('verdict')}"}
     done = [r for r in here if r.get("kind") == "review"]
+    if done and (done[-1].get("verdict") == "advisory" or
+                 (done[-1].get("verdict") == "pass" and done[-1].get("authors_known") is False)):
+        return {"pr": n, "status": "waiting for a person"}
     if done and done[-1].get("verdict") == "pass" and not done[-1].get("needs_signoff"):
         return {"pr": n, "status": "approved"}
     total = _counted(history)
@@ -1098,7 +1114,6 @@ def step(ctx: Context, pr: dict) -> dict:
                                 "change is never reviewed in part.", ctx.secret,
                                 {**rec, "kind": "skip", "reason": str(exc)[:200]}))
         return {"pr": n, "status": "too large"}
-    same_head(ctx.gh, pr, head)      # the files just read belong to this head, or nothing is paid for
     authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
@@ -1148,6 +1163,8 @@ def step(ctx: Context, pr: dict) -> dict:
               "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
               "mutation": None if mut is None else mut["caught"], "at": ctx.clock(),
               "authors_known": known}
+    if result.verdict == "pass" and not known:
+        record.update(verdict="advisory", needs_signoff=False, fixable=False)
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
     if (moved := _moved(ctx, pr, head, result, spend, "review")) is not None:
         return moved
@@ -1155,12 +1172,8 @@ def step(ctx: Context, pr: dict) -> dict:
     ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
                               record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
                               chosen_by="benchmark catch rate" if ctx.ranking else ""))
-    if result.verdict == "pass" and not known:
-        # Advisory only: with no proven authorship there is no proven independence,
-        # so no pass is claimed without a person (QA on #227, M1).
-        return _stop(ctx, n, head, "a person confirms this pass", "the review found nothing blocking, but "
-                     "the change's authors could not be identified, so QA cannot claim an independent pass.",
-                     "authorship unknown")
+    if record["verdict"] == "advisory":
+        return {"pr": n, "status": "a person decides (authorship unknown)"}
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
         _learn(ctx, pr, [*reviews, record], fixes)
     return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor}
@@ -1184,6 +1197,7 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
         return _stop(ctx, n, head, "sign-off by a person", f"{safe(exc)}.", "too large")
     same_head(ctx.gh, pr, head)
     total, spend = _counted(history), Spend(UNKNOWN_USD)
+    _reserve(ctx, n, head, "sign-off", spend, history)
     try:
         result = _ask(ctx, pr, m, ci, _lessons(ctx, pr, m["names"]), True, [],
                       excluded, None, head, total, spend, signoff=True)
@@ -1195,14 +1209,15 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     if result is None:
         return _stop(ctx, n, head, "sign-off by a person", "no third vendor that neither wrote, reviewed "
                      "nor fixed this change could sign off. The independent review passed; a person gives "
-                     "the final sign-off.", "no third vendor")
+                     "the final sign-off.", "no third vendor", spend.note({}, remainder=True))
     rnd = len([r for r in history if r.get("kind") == "review"])
     record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "signoff", "round": rnd,
               "verdict": result.verdict, "qa_vendor": result.vendor, "qa_model": result.model,
-              "cost_usd": result.cost_usd, "counted_usd": spend.last, "at": ctx.clock(),
+              "cost_usd": result.cost_usd, "at": ctx.clock(),
               "items": numbered(result, rnd) if result.verdict == "changes" else []}
     if (moved := _moved(ctx, pr, head, result, spend, "sign-off")) is not None:
         return moved
+    spend.note(record, remainder=True)
     ctx.say(n, review_comment(result, head, rnd, ci, ", ".join(last.get("authors") or []) or "unknown",
                               _measured(history, spend.measured), ctx.secret, record, ctx.per_pr_usd,
                               signoff=True, counted=round(total + spend.counted, 4)))
@@ -1252,20 +1267,13 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         ctx.afford(_counted(history) + spend.counted, spend.reserve(worst))
         return worst
     counted = _Counted(provider, before, spend)
-    agent_cost = 0.0      # the agent's own total: it adds a missing cost as zero, so it is only a floor
 
     def charged() -> dict:
-        """What this fix cost so far, for its signed record: measured (unknown
-        as soon as one call's cost is unknown), what counts against the limit,
-        and this step's reservation. The agent's own total is a floor for the
-        known part; each unmeasured or possibly billed call counts its worst
-        case once, never a flat allowance on top (QA on #231 and #227 M3)."""
-        measured = None if spend.unknown else round(max(spend.known, agent_cost), 4)
-        return {"cost_usd": measured, "reserve": spend.nonce,
-                "counted_usd": _ceil4(max(spend.counted, agent_cost + spend.unknown_counted))}
+        # The agent total can include estimates already debited at worst case.
+        return {"cost_usd": spend.measured, "reserve": spend.nonce, "counted_usd": spend.counted}
 
     def incurred() -> bool:
-        return counted.completed > 0 or agent_cost > 0 or spend.counted > 0
+        return counted.completed > 0 or spend.counted > 0
 
     try:
         if ws.head() != head:
@@ -1275,7 +1283,6 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         agent = ctx.make_agent(counted, ws)
         with attributed("build"):
             outcome = agent.run("build", fix_brief(pr, items, lessons))
-        agent_cost = float(outcome.cost_usd or 0.0)
         cost = charged()["cost_usd"]
         if outcome.status != "finished" or not outcome.tests_passed or not ws.changed():
             ctx.say(n, note_comment("fix not pushed", f"the fixer (`{provider.vendor}`) did not finish with "

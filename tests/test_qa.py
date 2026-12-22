@@ -1,6 +1,10 @@
 """Quadrahelm QA (#220): independent review, fix, re-review, sign-off, learning memory."""
 import base64
 import json
+import socket
+import urllib.error
+
+import pytest
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +60,7 @@ class GH:
         if "/issues/" in path:
             return self.issues[int(path.split("/")[-1])]
         if "/pulls/" in path:
-            return self.prs[int(path.split("/")[-1])]
+            return {"commits": len(self.commits), **self.prs[int(path.split("/")[-1])]}
         raise AssertionError(url)
 
     def write(self, method, rel, body):
@@ -422,7 +426,7 @@ def test_failed_or_crashed_fixes_are_bounded():
     assert qa.run(c3)[0]["status"].startswith("deferred: could not prepare") and len(gh3.bodies()) == n_comments
     # Someone pushed during the fix: the push is refused, the cost is known, the new head wins.
     gh4 = GH([pr()])
-    c4 = ctx(gh4, [Model("anthropic"), Model("openai", [CHANGES])])
+    c4 = ctx(gh4, [Model("anthropic", cost=0.5), Model("openai", [CHANGES])], fixer_kw={"call_first": True})
     qa.run(c4)
     real = c4.make_ws
 
@@ -790,7 +794,7 @@ def test_a_stop_during_a_fix_is_checked_before_each_call_and_keeps_what_was_spen
     qa.run(c)
     assert qa.run(c)[0]["status"] == "deferred: stopped" and c.made["ws"][-1].pushed is None
     fix = qa.records(gh, 7, LOGIN, SECRET)[-1]
-    assert fix["kind"] == "fix" and fix["stopped"] is True and fix["cost_usd"] == 0.5
+    assert fix["kind"] == "fix" and fix["stopped"] is True and fix["cost_usd"] == anthropic.cost
 
 
 def test_unknown_costs_stay_unknown_and_allowances_are_shown_apart():
@@ -1192,11 +1196,16 @@ def test_codex_promotion_findings_b3_a_billed_failure_counts():
 def test_codex_promotion_findings_m1_no_pass_without_known_authors():
     gh = GH([pr(branch="feature/mystery")])                  # no vendor prefix, no trailers
     m = Model("openai", [PASS])
-    out = qa.run(ctx(gh, [Model("anthropic"), m]))
+    out = qa.run(ctx(gh, [m]))
     assert out[0]["status"] == "a person decides (authorship unknown)"
     assert "cannot claim an independent pass" in gh.bodies()[-1]
     review = next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review")
     assert review["authors_known"] is False
+    assert review["verdict"] == "advisory" and not review["needs_signoff"]
+    assert len(gh.bodies()) == 1
+    body = gh.bodies()[0]
+    assert "Advisory only" in body and "A person must confirm" in body
+    assert "qa:pass" not in body and "Independent QA review" not in body and "Approved by" not in body
     assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "waiting for a person"
     # Advisory findings still flow: a changes verdict proceeds as usual.
     gh2 = GH([pr(branch="feature/mystery")])
@@ -1220,7 +1229,8 @@ def test_codex_promotion_findings_m2_a_partial_history_stops_paid_work():
             return [{"commit": {"message": "x"}}] * 100      # every page full: read in part
         return real(url)
     gh2.get = paged_commits
-    assert qa.author_vendors(gh2, {"number": 7, "head": {"ref": "feature/mystery"}}, LOGIN, SECRET)[1] is False
+    with pytest.raises(qa.Deferred, match="commit list"):
+        qa.author_vendors(gh2, gh2.prs[7], LOGIN, SECRET)
 
 
 def test_codex_promotion_findings_m1_rounding_never_rounds_down():
@@ -1229,3 +1239,101 @@ def test_codex_promotion_findings_m1_rounding_never_rounds_down():
     assert s.counted == 0.5001 and s.last == 0.5001          # up, never down
     assert qa._ceil4(0.1 + 0.2) >= 0.3
     assert qa._counted([{"kind": "review", "counted_usd": 0.50004, "pr": 7}]) == 0.5001
+
+
+@pytest.mark.parametrize("failure", ["reservation", "result", None])
+def test_signoff_reservation_survives_a_lost_result(failure):
+    gh = GH([pr()])
+    third = Model("x-ai", [PASS])
+    c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES, RESOLVED]), third])
+    qa.run(c)
+    qa.run(c)
+    gh.prs[7]["head"]["sha"] = HEAD2
+    assert qa.run(c)[0]["status"] == "reviewed: qa:pass"
+    write = gh.write
+
+    def interrupted(method, path, data):
+        reservation = "paid sign-off starting" in data["body"]
+        if reservation:
+            assert not third.calls
+        if failure == ("reservation" if reservation else "result"):
+            raise OSError("write failed")
+        return write(method, path, data)
+
+    gh.write = interrupted
+    status = qa.run(c)[0]["status"]
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    if failure == "reservation":
+        assert status.startswith("deferred") and not third.calls
+    elif failure == "result":
+        assert status == "error" and len(third.calls) == 1
+        assert history[-1]["kind"] == "reserve" and qa._counted(history) == c.per_pr_usd
+        gh.write = write
+        assert qa.run(c)[0]["status"] == "a person decides (limit)"
+        assert len(third.calls) == 1
+    else:
+        assert history[-1]["kind"] == "signoff"
+        assert history[-1]["reserve"] == history[-2]["nonce"]
+        assert qa._counted(history) == 0.6
+
+
+@pytest.mark.parametrize("count", [251, None])
+def test_short_third_commit_page_does_not_prove_completeness(count):
+    gh = GH([{**pr(), "commits": count}])
+    original = gh.get
+    pages = []
+
+    def capped(url):
+        if url.split("?")[0].endswith("/commits"):
+            page = int(url.split("&page=")[1])
+            pages.append(page)
+            return [{"sha": str(i)} for i in range((page - 1) * 100, min(page * 100, 250))]
+        return original(url)
+
+    gh.get = capped
+    model = Model("openai", [PASS])
+    assert qa.run(ctx(gh, [model]))[0]["status"].startswith("deferred")
+    assert pages == [1, 2, 3] and not model.calls and not gh.all_bodies()
+
+
+@pytest.mark.parametrize("reason,billed", [(socket.gaierror(), False), (ConnectionRefusedError(), False),
+                                           (ConnectionResetError(), True), (TimeoutError(), True)])
+def test_adapter_distinguishes_unsent_from_possibly_billed(reason, billed):
+    from unittest.mock import Mock
+    from runtime.providers import OpenAIProvider, ProviderError, RETRY_DELAYS
+
+    transport = Mock(side_effect=urllib.error.URLError(reason))
+    provider = OpenAIProvider("synthetic", Mock(), api_key="synthetic", transport=transport, sleep=lambda _: None)
+    spend = qa.Spend(1.5)
+    with pytest.raises(ProviderError) as caught:
+        qa._Counted(provider, lambda *_: 0.5, spend).chat("s", [{"role": "user", "content": "test"}])
+    assert caught.value.possibly_billed is billed
+    assert transport.call_count == (1 if billed else len(RETRY_DELAYS) + 1)
+    assert spend.counted == (0.5 if billed else 0)
+
+
+def test_fixer_estimate_is_not_added_to_its_worst_case():
+    class Estimated(Fixer):
+        def run(self, mode, brief):
+            reply = self.provider.chat("s", [{"role": "user", "content": brief}], 10, "t")
+            outcome = super().run(mode, brief)
+            outcome.cost_usd = reply.cost_usd
+            return outcome
+
+    gh = GH([pr()])
+    c = ctx(gh, [Priced("anthropic", cost=0.07, measured=False), Model("openai", [CHANGES])])
+    c.make_agent = Estimated
+    qa.run(c)
+    assert qa.run(c)[0]["status"] == "fix pushed"
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    fix = history[-1]
+    assert fix["kind"] == "fix" and fix["cost_usd"] is None and fix["counted_usd"] == 0.5
+    assert qa._counted(history) == 0.7
+
+
+def test_raw_measurements_are_summed_separately_from_rounded_debits():
+    spend = qa.Spend(1.5)
+    spend.add(0.00011)
+    spend.add(0.00011)
+    assert spend.measured == 0.00022
+    assert spend.counted == 0.0004
