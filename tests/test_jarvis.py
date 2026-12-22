@@ -960,7 +960,7 @@ def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
         assert WAKE.sub("", said).strip() == "brief me"
 
 
-def test_guide_page_matches_the_runtime_it_describes():
+def test_guide_page_matches_the_runtime_it_describes(monkeypatch):
     """The dashboard guide must state the real labels, budgets and pause classes."""
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
@@ -969,12 +969,34 @@ def test_guide_page_matches_the_runtime_it_describes():
     assert 'data-route="guide"' in html
     assert "PAGES.guide" in js
     guide = js[js.index("PAGES.guide"):js.index("PAGES.missions")]
-    from runtime import qa, workforce
-    for label in ("agent-task", "ready", "priority", "needs-human"):
-        assert label in guide
-    for cls in ("budget", "stage-stalled", "builders-exhausted", "pr-mismatch", "runtime-error"):
-        assert cls in guide
-    assert "$1000" in guide and workforce.MAX_TASK_USD == 1000.0
+    import re
+    from runtime import autonomous, caliber, events, jarvis, qa, workforce
+    from runtime.__main__ import pause_class
+
+    codes = re.findall(r'h\("code", \{text: "([^"]+)"\}\)', guide)
+    _, *sizes, task, ready, priority, _ = codes
+    assert sizes == [f"size:{size}" for size in workforce.TASK_BUDGETS]
+    assert (task, ready) == (caliber.TASK_LABEL, events.READY_LABEL)
+    assert {task, ready, priority} <= jarvis.WRITE_LABELS
+    hold = re.search(r'what to do with the ([\w-]+) label"', guide).group(1)
+    assert {hold} == jarvis.REMOVE_ONLY_LABELS
+    assert hold in caliber.BLOCKED_LABELS
+
+    # The priority label is defined by discovery's sort, not a named constant.
+    issues = [{"number": n, "state": "open", "author_association": "OWNER",
+               "user": {"type": "User", "id": 1},
+               "labels": [{"name": name} for name in labels]}
+              for n, labels in [(901, [task, ready]), (902, [task, ready, priority])]]
+    monkeypatch.setattr(autonomous, "_pages", lambda gh, path: [] if "team:stop" in path else issues)
+    monkeypatch.setattr(autonomous, "merged_agent_pr", lambda *args: False)
+    monkeypatch.setattr(autonomous, "agent_pr_state", lambda *args: None)
+    assert autonomous.discover(None, {1})["tasks"] == [902, 901]
+
+    errors = ["task budget is spent", "no vendor could finish the review stage",
+              "no builder could finish the build stage", "PR changed", "unexpected error"]
+    assert re.findall(r'pause\("([^"]+)"', guide) == [pause_class({"error": e}) for e in errors]
+    cap, = re.findall(r'capped at \$([0-9]+(?:\.[0-9]+)?)\)', guide)
+    assert float(cap) == workforce.MAX_TASK_USD
     b = workforce.TASK_BUDGETS
     assert " / ".join(f"${b[k]:g}" for k in ("small", "medium", "large")) in guide
     assert f"${qa.PER_PR_USD:g} per pull request" in guide
