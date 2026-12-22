@@ -82,6 +82,9 @@ def _add_proposal(group, kind, issue, title, reason, number=None):
                     "reason": reason}
 
 
+UNOBSERVED = ("not authorised", "unavailable")
+
+
 def build_overview(snapshot, weekly_cap_usd=None, now=None):
     now = _num(now) if _num(now) is not None else _num(snapshot.get("observed_at"))
     today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d") if now is not None else None
@@ -90,9 +93,16 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
     counts = {"queued": 0, "in_progress": 0, "completed_today": 0 if today else None, "blocked": 0}
     completed = 0
     week, workers_seen, stalled = [], [], []
+    # Task counts are known only if at least one project's tasks were read from
+    # GitHub (now or from a cached copy). Otherwise they are unknown, not zero.
+    tasks_observed = False
     for project in snapshot.get("projects", []):
         repo = project.get("repository") or project.get("name")
         workers = project.get("workers")
+        if project.get("workers_observed") is False:
+            workers = None
+        if project.get("status") not in UNOBSERVED:
+            tasks_observed = True
         workers_seen.extend(workers or [])
         stalled.extend(_stalled(repo, project.get("tasks", []), workers or []))
         busy_runs, busy_agents = 0, set()
@@ -148,8 +158,10 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
         for value in (_num(worker.get(field)),)
         if value is not None and (not isinstance(value, float) or math.isfinite(value))
     )
+    if not tasks_observed:
+        counts.update(queued=None, in_progress=None, blocked=None, completed_today=None)
     queue = {"queued": counts["queued"], "in_progress": counts["in_progress"],
-             "idle": counts["queued"] == 0 and counts["in_progress"] == 0,
+             "idle": (counts["queued"] == 0 and counts["in_progress"] == 0) if tasks_observed else None,
              "last_agent_activity_at": max(activity, default=None)}
     week_usd = round(sum(week), 8) if week else None
     per_task = round(week_usd / completed, 8) if week_usd is not None and completed else None

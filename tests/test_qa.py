@@ -786,7 +786,7 @@ def test_unknown_costs_stay_unknown_and_allowances_are_shown_apart():
     # A fixer with one call of unknown cost: the fix's cost is unknown, never the known part alone.
     gh = GH([pr()])
     anthropic = Model("anthropic")
-    costs = iter([None, 0.3])
+    costs = iter([0.3, None])
 
     class Mixed(Model):
         def chat(self, *a):
@@ -954,3 +954,104 @@ def test_qa_command_checks_the_repository_gates_before_any_spend(monkeypatch, ca
     assert cli.main(["--state", str(tmp_path / "s.db"), "qa"]) == 2
     assert "main must require human approval" in json.loads(capsys.readouterr().out)["error"]
     assert seen == [(True, "main", False)]             # refused before the stop flag, budget or providers
+
+
+def test_promotion_qa_findings():
+    """Independent QA of the staging promotion (22 Dec)."""
+    # 2. Every fixer call of unknown cost counts: a run of them stops at the limit.
+    gh = GH([pr()])
+    anthropic = Model("anthropic", cost=None)
+    c = ctx(gh, [anthropic, Model("openai", [CHANGES])])
+    c.make_agent = lambda provider, ws: type("Many", (Calls,), {"n": 10})(provider, ws)
+    qa.run(c)                                                # the review: $0.20
+    assert qa.run(c)[0]["status"] == "a person decides (limit)"
+    assert len(anthropic.calls) == 1                         # $0.20 + $1.50; a second could reach $3.20
+    assert qa._counted(qa.records(gh, 7, LOGIN, SECRET)) <= c.per_pr_usd
+    spend = qa.Spend(1.5)
+    spend.add(None, 0.4)
+    spend.add(None)
+    assert spend.counted == 1.9 and spend.measured is None and spend.reserve(None) == 1.5
+    # 4. A failure on the second page of check runs, and a queued re-run with no start time.
+    runs = [{"name": "other", "status": "completed", "conclusion": "success"}] * 100
+    pages = {1: runs, 2: [{"name": "tests", "status": "completed", "conclusion": "failure",
+                           "app": {"slug": "github-actions"}}]}
+
+    class Paged:
+        base = "https://x"
+
+        def get(self, url):
+            return {"check_runs": pages.get(int(url.rsplit("page=", 1)[1]), [])}
+    assert qa.ci_state(Paged(), HEAD1) == "failed"
+    pages = {1: [{"name": "tests", "status": "completed", "conclusion": "success",
+                  "started_at": "2026-12-22T01:00:00Z", "check_suite": {"id": 1}},
+                 {"name": "tests", "status": "queued", "conclusion": None, "started_at": None,
+                  "check_suite": {"id": 1}}]}
+    assert qa.ci_state(Paged(), HEAD1) == "pending"
+    # 5. The head moves during the review: no verdict for the old head, the cost is still recorded.
+    gh = GH([pr()])
+    m = Model("openai", [PASS])
+    c = ctx(gh, [Model("anthropic"), m])
+    real = gh.get
+
+    def moving(url):
+        out = real(url)
+        if url.endswith("/pulls/7") and m.calls:
+            out = {**out, "head": {**out["head"], "sha": "f" * 40}}
+        return out
+    gh.get = moving
+    assert qa.run(c)[0]["status"] == "deferred: the head moved during the review"
+    assert "Verdict" not in gh.bodies()[-1]
+    assert [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)] == ["superseded"]
+    assert qa._counted(qa.records(gh, 7, LOGIN, SECRET)) == 0.2
+    # 7. A required criterion with no explicit status is no answer: not a pass.
+    issues = {182: {"title": "W", "user": {"id": AJ}, "body": "## Acceptance criteria\n- [ ] One\n- [ ] Two\n"}}
+    gh = GH([pr()], issues=issues)
+    m = Model("openai", ['{"verdict":"pass","summary":"ok","findings":[],"criteria":[{"id":"C1"},{"id":"C2"}]}'])
+    assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] != "reviewed: qa:pass"
+
+
+def test_promotion_qa_follow_up_findings():
+    """Independent QA of #231 (5fc3c42): what a review costs is always recorded once."""
+    # M1. The head can't be confirmed after a paid review: no verdict, but the cost is recorded.
+    gh = GH([pr()])
+    m = Model("openai", [PASS, PASS])
+    c = ctx(gh, [Model("anthropic"), m])
+    real = gh.get
+
+    def flaky(url):
+        if url.endswith("/pulls/7") and len(m.calls) == 1 and not flaky.done:
+            flaky.done = True
+            raise OSError("502")
+        return real(url)
+    flaky.done = False
+    gh.get = flaky
+    out = qa.run(c)[0]
+    assert out["status"] == "deferred: the head was not confirmed after the review"
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["superseded"] and qa._counted(history) == 0.2
+    assert "Verdict" not in gh.bodies()[-1]
+    assert qa.run(c)[0]["status"] == "reviewed: qa:pass"          # the next pass reviews it again
+    # M2. An unreadable attempt, then a readable review whose head moved: each cost counted once.
+    gh = GH([pr()])
+    good = Model("x-ai", [PASS])
+    c = ctx(gh, [Model("anthropic"), Model("openai", ["junk"], cost=0.5), good])
+    real2 = gh.get
+    gh.get = lambda url: ({**real2(url), "head": {**real2(url)["head"], "sha": "f" * 40}}
+                          if url.endswith("/pulls/7") and good.calls else real2(url))
+    qa.run(c)
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["attempt", "superseded"]
+    assert qa._counted(history) == 0.7 and qa._measured(history) == 0.7
+    # A review whose cost is unknown keeps its worst case on later passes, not a flat $1.00.
+    gh = GH([pr()])
+    priced = Priced("openai", [CHANGES], cost=None)
+    priced.budget = SimpleNamespace(price=lambda name, model: (1.0, 300.0))   # a review's worst case: about $1.80
+    qa.run(ctx(gh, [Model("anthropic"), priced]))
+    review = qa.records(gh, 7, LOGIN, SECRET)[-1]
+    assert review["kind"] == "review" and review["cost_usd"] is None and review["counted_usd"] > 1.0
+    assert qa._counted([review]) == review["counted_usd"]
+    # A criterion answered "Met" (any case) is an answer.
+    issues = {182: {"title": "W", "user": {"id": AJ}, "body": "## Acceptance criteria\n- [ ] One\n"}}
+    gh = GH([pr()], issues=issues)
+    m = Model("openai", ['{"verdict":"pass","summary":"ok","findings":[],"criteria":[{"id":"C1","status":"Met"}]}'])
+    assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "reviewed: qa:pass"

@@ -72,6 +72,11 @@ def test_live_dependency_and_exact_head_review(tmp_path):
     project, arena = snapshot["projects"]
     assert arena["status"] == "not authorised"
     assert snapshot["ledger"]["status"] == "unavailable"
+    # No ledger and no access: workers unknown, not zero (promotion QA, finding 1).
+    assert project["workers_observed"] is False and arena["workers_observed"] is False
+    from runtime.overview import build_overview
+    assert [(w["busy_runs"], w["busy_agents"]) for w in build_overview(snapshot)["workforce_by_project"]] == [
+        (None, None), (None, None)]
     assert not (tmp_path / "missing.db").exists()
     task = project["tasks"][0]
     assert task["number"] == 8

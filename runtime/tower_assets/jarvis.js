@@ -201,6 +201,9 @@
     if (LOGO[v]) { const e = h("span", {class: "vav logo", "aria-hidden": "true"}, h("img", {src: LOGO[v], alt: ""}));
       e.style.setProperty("--vc", vendorColour(v)); if (size) e.style.width = e.style.height = size + "px"; return e; }
     const e = h("span", {class: "vav", text: vendorName(v)[0], "aria-hidden": "true"}); e.style.setProperty("--vc", vendorColour(v)); if (size) { e.style.width = e.style.height = size + "px"; e.style.fontSize = Math.round(size * 0.42) + "px"; } return e; }
+  // A peer as everywhere else: the vendor's mark (or letter), then its id as a link.
+  const peerLink = (peer) => { const v = vendorOf({peer});
+    return h("span", {class: "peer-link"}, v ? vav(v, 16) : null, h("a", {href: agentHref(peer), text: peer})); };
   const canWrite = () => !!(state && state.operator && state.capabilities && state.capabilities.write_repository);
   const writesNote = () => !state ? "" : !state.operator ? "Sign in as the administrator to act."
     : !state.capabilities.write_repository ? "GitHub actions are off on this host (LEDGERSLAB_JARVIS_TOKEN is not set). Act on GitHub directly." : "";
@@ -1016,7 +1019,7 @@
             h("div", {style: "margin-top:12px"}, acts), writesNote() && isOpen(t) ? h("p", {class: "muted", text: writesNote()}) : null),
           h("div", {class: "grid-2"},
             panel("Facts", {}, dl([
-              ["Current agent", t.phase.state === "working" && t.phase.peer ? h("a", {href: agentHref(t.phase.peer), text: t.phase.peer}) : "none"],
+              ["Current agent", t.phase.state === "working" && t.phase.peer ? peerLink(t.phase.peer) : "none"],
               ["Since", t.phase.since ? `${stamp(t.phase.since)} (${ago(t.phase.since)})` : "—"],
               ["Correction rounds", t.phase.rounds], ["Rejections", t.phase.rejections],
               ["Depends on", t.dependencies.length ? h("span", {}, ...t.dependencies.flatMap((d, i) => [i ? ", " : "", h("a", {href: taskHrefN(t.project, d), text: "#" + d})])) : "none"],
@@ -1034,7 +1037,7 @@
               t.attention && t.attention.findings ? h("div", {}, h("b", {text: "Latest reviewer findings (untrusted text)"}), h("pre", {class: "findings", text: t.attention.findings})) : null)),
           panel("Journal", {note: "signed runtime records, newest first"}, t.journal.length ? h("ul", {class: "timeline"}, t.journal.slice().reverse().map((x) =>
             h("li", {}, h("time", {text: stamp(x.ts)}), h("div", {},
-              h("span", {class: x.action === "rejected" || x.action === "failed" ? "rej" : x.action === "passed" ? "pass" : ""}, h("a", {href: agentHref(x.peer), text: x.peer}),
+              h("span", {class: x.action === "rejected" || x.action === "failed" ? "rej" : x.action === "passed" ? "pass" : ""}, peerLink(x.peer),
                 ` ${x.action} ${x.function} (attempt ${x.attempt || 1})${x.tests_passed === true ? " · tests passed" : x.tests_passed === false ? " · tests failed" : ""}${x.verified ? " · signature verified" : ""}`),
               x.reason ? h("div", {class: "muted", text: "Why it failed: " + x.reason}) : null,
               replyNote(x) ? h("div", {class: "muted", text: replyNote(x)}) : null,

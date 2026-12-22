@@ -118,17 +118,23 @@ def inert(text) -> str:
 class Spend:
     """What the paid requests of one step cost: measured (unknown as soon as
     one cost is unknown) and, separately, as counted against the pull
-    request's limit, where an unknown cost counts as ``unknown_usd`` (for each
-    request, or once for a whole fix)."""
+    request's limit. Every request whose cost is unknown counts on its own:
+    as its worst case by the price list (an upper bound), or as ``unknown_usd``
+    when the model has no price, so a run of unknown costs can never slip
+    past the limit."""
 
-    def __init__(self, unknown_usd: float, each: bool = True):
-        self.known, self.unknown, self.unknown_usd, self.each = 0.0, 0, unknown_usd, each
+    def __init__(self, unknown_usd: float):
+        self.known, self.unknown, self.unknown_usd, self.unknown_counted = 0.0, 0, unknown_usd, 0.0
+        self.last = 0.0          # what the latest request counts as, for its own signed record
 
-    def add(self, cost) -> None:
+    def add(self, cost, worst=None) -> None:
         if cost is None:
             self.unknown += 1
+            self.last = round(self.reserve(worst), 4)
+            self.unknown_counted += self.last
         else:
-            self.known += max(float(cost), 0.0)
+            self.last = round(max(float(cost), 0.0), 4)
+            self.known += self.last
 
     @property
     def measured(self) -> float | None:
@@ -136,23 +142,25 @@ class Spend:
 
     @property
     def counted(self) -> float:
-        return round(self.known + self.unknown_usd * (self.unknown if self.each else min(self.unknown, 1)), 4)
+        return round(self.known + self.unknown_counted, 4)
 
     def reserve(self, worst) -> float:
-        """What the next request counts as before it is made: its worst case by
-        the price list, or what an unknown cost counts as."""
+        """What the next request counts as before it is made, and what it
+        counts as if its cost then comes back unknown."""
         if worst is not None:
             return max(float(worst), 0.0)
-        return self.unknown_usd if self.each or not self.unknown else 0.0
+        return self.unknown_usd
 
 
 def worst_case(provider, text: str, max_tokens: int) -> float | None:
     """The most one request can cost by the provider's price list; None when
     the model has no known price."""
     try:
-        from .budget import cost, estimate_tokens
+        from .budget import cost
         prices = provider.budget.price(provider.name, provider.model)
-        return cost(prices, estimate_tokens(text), max_tokens) if prices else None
+        # An upper bound, not an estimate: no tokeniser gives more tokens than
+        # UTF-8 bytes, plus room for the message framing.
+        return cost(prices, len(text.encode("utf-8")) + 256, max_tokens) if prices else None
     except Exception:  # noqa: BLE001  no price list: unknown, never zero
         return None
 
@@ -285,19 +293,29 @@ def ci_state(gh, head: str) -> str:
     waited for, and only all of them succeeding is a pass. A re-run replaces
     the earlier run of the same check suite. A cancelled, skipped or stale run
     is not evidence: waited for."""
-    runs = gh.get(f"{gh.base}/commits/{head}/check-runs?per_page=100").get("check_runs", [])
+    runs: list = []
+    for page in range(1, 11):              # every page: a failure on page two still counts
+        batch = gh.get(f"{gh.base}/commits/{head}/check-runs?per_page=100&page={page}").get("check_runs", [])
+        runs += batch
+        if len(batch) < 100:
+            break
+    else:
+        return "pending"                   # more than 1,000 runs: not read whole, so not a pass
     mine = [r for r in runs if r.get("name") == REQUIRED_CHECK
             and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
             and r.get("head_sha", head) == head]
     if not mine:
         return "missing"
-    latest: dict = {}
+    suites: dict = {}
     for i, r in enumerate(mine):
         suite = (r.get("check_suite") or {}).get("id")
-        key = suite if suite is not None else ("run", i)     # no suite given: each run counts
-        if key not in latest or (r.get("started_at") or "") >= (latest[key].get("started_at") or ""):
-            latest[key] = r
-    current = list(latest.values())
+        suites.setdefault(suite if suite is not None else ("run", i), []).append(r)   # no suite: each run counts
+    current = []
+    for group in suites.values():
+        # An unfinished run (a queued re-run has no start time yet) is the
+        # current one; otherwise the latest to start.
+        unfinished = [r for r in group if r.get("status") != "completed"]
+        current.append(unfinished[0] if unfinished else max(group, key=lambda r: r.get("started_at") or ""))
     if any(r.get("status") != "completed" for r in current):
         return "pending"
     conclusions = [r.get("conclusion") for r in current]
@@ -506,12 +524,14 @@ def _parse(text: str, previous: list, expected_criteria: list) -> Review | None:
     for c in data.get("criteria") or []:
         if not isinstance(c, dict):
             continue
+        c = {**c, "status": " ".join(str(c.get("status") or "").lower().replace("_", " ").split()) or None}
         status = c.get("status") if c.get("status") in ("met", "not met", "unclear") else "unclear"
         cid = clean(str(c.get("id") or "")).strip().strip("[]").upper()
         if expected_criteria:
             # Each given criterion needs its own answer, matched by id: an answer
             # with no id, an unknown id or a second answer never stands in for another.
-            if cid not in expected_criteria:
+            # An answer with no explicit status is no answer: left unanswered, not a pass.
+            if cid not in expected_criteria or c.get("status") not in WORST:
                 continue
             entry = {"id": cid, "criterion": clean(str(c.get("criterion") or cid))[:300], "status": status,
                      "evidence": clean(str(c.get("evidence") or ""))[:300]}
@@ -649,8 +669,9 @@ def costs(measured: float | None, counted: float, limit: float) -> str:
     text = (f"measured on this pull request: {money(measured)} · counted against its limit: "
             f"${counted:.2f} of ${limit:.2f}")
     if measured is None:
-        text += (f" (an unknown cost counts as ${UNKNOWN_USD:.2f} for a review and "
-                 f"${UNKNOWN_FIX_USD:.2f} for a fix; that is an allowance, not a measurement)")
+        text += (" (each unknown cost counts as its worst case by the price list, or, for a model with "
+                 f"no price, ${UNKNOWN_USD:.2f} for a review and ${UNKNOWN_FIX_USD:.2f} for a fixer call; "
+                 "that is an allowance, not a measurement)")
     return text
 
 
@@ -812,7 +833,30 @@ class Context:
                                f"and the next request could add up to ${reserve:.2f}")
 
 
-PAID = ("review", "attempt", "fix", "signoff")
+PAID = ("review", "attempt", "fix", "signoff", "superseded")
+
+
+def _moved(ctx: Context, pr: dict, head: str, result, spend: Spend, kind: str) -> dict | None:
+    """Just before a verdict is posted: if the pull request moved while it was
+    being reviewed, no verdict is signed for the old head. What was paid is
+    still recorded (it counts against the limit) and the new head is reviewed next."""
+    n = pr["number"]
+    try:
+        same_head(ctx.gh, pr, head)
+        return None
+    except Deferred:
+        why, status = (f"the pull request moved past `{head[:7]}` or was closed while it was being "
+                       "reviewed, so no verdict is given for it; any new head is reviewed next."), "moved"
+    except Exception as exc:  # noqa: BLE001  can't confirm the head: no verdict, but the spend is recorded
+        why, status = (f"GitHub could not confirm that `{head[:7]}` is still the head ({type(exc).__name__}), "
+                       "so no verdict is given; a later pass reviews it again."), "unconfirmed"
+    # Only the final, readable reply: earlier unreadable replies already have their own records.
+    ctx.say(n, note_comment(f"{kind} not posted", why, ctx.secret,
+                            {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "superseded",
+                             "qa_vendor": result.vendor, "cost_usd": result.cost_usd,
+                             "counted_usd": spend.last, "at": ctx.clock()}))
+    return {"pr": n, "status": f"deferred: the head {'moved during' if status == 'moved' else 'was not confirmed after'}"
+                               " the review", "vendor": result.vendor}
 
 
 def _counted(history: list) -> float:
@@ -876,7 +920,8 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
                 raise Deferred("no reviewer reachable now")
             return None
         ctx.check(provider, "verify")
-        ctx.afford(counted + spend.counted, spend.reserve(worst_case(provider, text, REVIEW_TOKENS)))
+        worst = worst_case(provider, text, REVIEW_TOKENS)
+        ctx.afford(counted + spend.counted, spend.reserve(worst))
         excluded = excluded | {provider.vendor}
         try:
             result, cost = review(provider, m, ci, lessons, known, previous, signoff)
@@ -886,14 +931,15 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
             ctx.events.append({"pr": n, "vendor": provider.vendor, "error": type(exc).__name__})
             errors += 1
             continue
-        spend.add(cost)
+        spend.add(cost, worst)
         if result is not None:
             return result
         ctx.say(n, note_comment(f"`{provider.vendor}` gave no readable review",
                                 "it is passed over for this head; the next independent vendor reviews.",
                                 ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
                                              "kind": "attempt", "vendor": provider.vendor,
-                                             "signoff": signoff, "cost_usd": cost}))
+                                             "signoff": signoff, "cost_usd": cost,
+                                             "counted_usd": spend.last}))
 
 
 def _limit(ctx: Context, n: int, head: str, history: list, spend: Spend | None, why: str = "") -> dict:
@@ -995,8 +1041,11 @@ def step(ctx: Context, pr: dict) -> dict:
               "fixable": can_fix, "items": numbered(result, rnd) if result.verdict == "changes" else [],
               "resolved": [i["id"] for i in result.previous if i["status"] == "resolved"],
               "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
-              "mutation": None if mut is None else mut["caught"], "at": ctx.clock()}
+              "mutation": None if mut is None else mut["caught"], "at": ctx.clock(),
+              "counted_usd": spend.last}
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
+    if (moved := _moved(ctx, pr, head, result, spend, "review")) is not None:
+        return moved
     ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
                               record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
                               chosen_by="benchmark catch rate" if ctx.ranking else ""))
@@ -1035,8 +1084,10 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     rnd = len([r for r in history if r.get("kind") == "review"])
     record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "signoff", "round": rnd,
               "verdict": result.verdict, "qa_vendor": result.vendor, "qa_model": result.model,
-              "cost_usd": result.cost_usd, "at": ctx.clock(),
+              "cost_usd": result.cost_usd, "counted_usd": spend.last, "at": ctx.clock(),
               "items": numbered(result, rnd) if result.verdict == "changes" else []}
+    if (moved := _moved(ctx, pr, head, result, spend, "sign-off")) is not None:
+        return moved
     ctx.say(n, review_comment(result, head, rnd, ci, ", ".join(last.get("authors") or []) or "unknown",
                               _measured(history, spend.measured), ctx.secret, record, ctx.per_pr_usd,
                               signoff=True, counted=round(total + spend.counted, 4)))
@@ -1074,13 +1125,17 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         ws = ctx.make_ws(pr["head"]["ref"])
     except Exception as exc:  # noqa: BLE001  nothing ran and nothing was spent: try again later
         raise Deferred(f"could not prepare the fixer's checkout ({type(exc).__name__})") from None
-    spend = Spend(UNKNOWN_FIX_USD, each=False)
+    spend = Spend(UNKNOWN_FIX_USD)
 
-    def before(text: str, max_tokens: int) -> None:
+    def before(text: str, max_tokens: int):
         """Before every model call the fixer makes: a stop switch or an
-        administrator control wins, and the call must fit this pull request's limit."""
+        administrator control wins, and the call must fit this pull request's
+        limit. Returns the call's worst case, which it counts as if its cost
+        comes back unknown."""
         ctx.check(provider, "build")
-        ctx.afford(_counted(history) + spend.counted, spend.reserve(worst_case(provider, text, max_tokens)))
+        worst = worst_case(provider, text, max_tokens)
+        ctx.afford(_counted(history) + spend.counted, spend.reserve(worst))
+        return worst
     counted = _Counted(provider, before, spend)
     agent_cost = 0.0      # the agent's own total: it adds a missing cost as zero, so it is only a floor
 
@@ -1181,12 +1236,14 @@ class _Counted:
         return getattr(self._p, name)
 
     def chat(self, system, messages, max_tokens=1024, task=None):
+        worst = None
         if self._before is not None:
-            self._before(str(system) + "".join(str(m.get("content") or "") for m in messages), max_tokens)
+            worst = self._before(str(system) + "".join(str(m.get("content") or "") for m in messages),
+                                 max_tokens)
         result = self._p.chat(system, messages, max_tokens, task)
         self.completed += 1
         if self._spend is not None:
-            self._spend.add(getattr(result, "cost_usd", None))
+            self._spend.add(getattr(result, "cost_usd", None), worst)
         return result
 
 
