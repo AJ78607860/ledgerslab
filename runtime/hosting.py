@@ -49,9 +49,10 @@ def session_secret_from_env(env) -> bytes | None:
     if len(raw) < 32:
         raise ValueError(f"{SESSION_SECRET_ENV} must be at least 32 characters")
     # A key of its own, so neither secret is ever used directly for anything
-    # else, bound to the current admin password.
-    salt = hashlib.sha256((env.get("LEDGERSLAB_ADMIN_TOKEN") or "").encode()).digest()
-    return hmac.new(raw.encode(), b"ledgerslab admin session v1 " + salt, hashlib.sha256).digest()
+    # else, bound to the current admin password however it is supplied:
+    # rotating LEDGERSLAB_ADMIN_TOKEN_SHA256 must end sessions too (QA on #235).
+    salt = (admin_secret_digest(env) or "").strip().lower()
+    return hmac.new(raw.encode(), f"ledgerslab admin session v1 {salt}".encode(), hashlib.sha256).digest()
 
 
 class SessionAuth:

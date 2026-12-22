@@ -63,3 +63,21 @@ def test_a_crafted_cookie_fails_instead_of_raising():
     auth = SessionAuth(secret=session_secret_from_env({"LEDGERSLAB_SESSION_SECRET": SECRET}))
     for value in ("99999999999.m\u00e1c", ".", "..", "1e9.aa", "\u00e9xpiry.aa"):
         assert auth.valid(f"{SESSION_COOKIE}={value}") is False
+
+
+def test_rotating_the_digest_variable_signs_everyone_out_too():
+    """QA on #235: hosts may supply the password as LEDGERSLAB_ADMIN_TOKEN_SHA256;
+    rotating that must end sessions as well."""
+    import hashlib
+    d1, d2 = (hashlib.sha256(t.encode()).hexdigest() for t in ("old password 123", "new password 456"))
+    env = {"LEDGERSLAB_SESSION_SECRET": SECRET, "LEDGERSLAB_ADMIN_TOKEN_SHA256": d1}
+    before = SessionAuth(secret=session_secret_from_env(env))
+    assert SessionAuth(secret=session_secret_from_env(dict(env))).valid(cookie(before))
+    assert not SessionAuth(secret=session_secret_from_env(
+        {**env, "LEDGERSLAB_ADMIN_TOKEN_SHA256": d2})).valid(cookie(before))
+    # The same password as plain token or as digest gives the same key (with any
+    # case or spacing), so switching how it is supplied keeps sessions.
+    plain = session_secret_from_env({"LEDGERSLAB_SESSION_SECRET": SECRET,
+                                     "LEDGERSLAB_ADMIN_TOKEN": "old password 123"})
+    assert plain == session_secret_from_env(env)
+    assert plain == session_secret_from_env({**env, "LEDGERSLAB_ADMIN_TOKEN_SHA256": f" {d1.upper()} "})
