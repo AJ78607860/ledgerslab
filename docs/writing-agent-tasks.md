@@ -19,11 +19,12 @@ see [Autonomous execution](autonomous.md) and [Quadrahelm](jarvis.md).
 | label `agent:<vendor>` | A preference for who builds first. |
 | label `reviewer:<vendor>` | A preference for who reviews. |
 
-The vendors are `anthropic`, `openai`, `google` and `xai`. The vendor labels
-are a preference for the first build only; no model reviews its own work and the
-red team is never chosen by hand. Without a `Budget:` line, the size is guessed
-from the length of the issue and the number of listed items, so a long issue
-gets a bigger budget.
+The vendor names the runtime accepts are `anthropic`, `openai`, `google`,
+`xai`, `moonshotai`, `deepseek`, `qwen` and `mistralai` (`AGENT_LABELS` in
+`runtime/jarvis.py`). Each label is an order preference, applied only where the
+independence rules allow. There is no label that chooses the red team. Without
+a `Budget:` line, the size is guessed from the length of the issue and the
+number of listed items, so a long issue gets a bigger budget.
 
 ## Which files agents may change
 
