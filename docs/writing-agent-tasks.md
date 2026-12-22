@@ -33,7 +33,8 @@ In this repository agents may write only these paths (`AGENT_WRITABLE` in
 `runtime/workspace.py`):
 
 - `runtime/tower_assets/<name>.css` and `runtime/tower_assets/<name>.png`, where
-  `<name>` uses only letters, digits, `_`, `.` and `-`
+  `<name>` uses only letters, digits, `_`, `.` and `-` and does not start with
+  `.` (so `.x.css` is refused)
 - `tests/test_tower<rest>.py` and `tests/test_overview<rest>.py`, where `<rest>`
   uses only letters, digits and `_` (no `-`, `.` or spaces)
 - `runtime/overview.py`
