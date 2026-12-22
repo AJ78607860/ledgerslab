@@ -35,7 +35,8 @@ RECRUIT_ROUNDS = 2
 # result: unreadable replies, the step limit, failing tests, a crash) is
 # replaced by a different vendor that has not failed this task, at most
 # MAX_FAILOVERS times per task. Each failover is signed, budget-checked and
-# leaves the two other vendors as independent reviewers. Then a human.
+# leaves vendors other than the builder as independent reviewers (with the
+# core three, the two others). Then a human.
 MAX_FAILOVERS = 2
 # A review, red-team or verification stage whose vendor used every attempt
 # without a signed result (empty or unreadable replies, the step limit, a
