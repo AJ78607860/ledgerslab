@@ -12,8 +12,12 @@ python -m runtime --state /tmp/ledger.db tower --hosted
 - **Sign-in on every page.** Only `/login` and `/healthz` are public. The
   administrator signs in with the password held in `LEDGERSLAB_ADMIN_TOKEN`
   (12 or more characters, kept in the host's secret environment). The session
-  cookie is HttpOnly, Secure, SameSite=Strict, signed with a per-process secret,
-  and expires after 12 hours. A restart signs everyone out. Repeated wrong
+  cookie is HttpOnly, Secure, SameSite=Strict, and expires after 12 hours. It is
+  signed with a key derived from `LEDGERSLAB_SESSION_SECRET` (a secret of 32 or
+  more random characters), so a deploy or restart keeps everyone signed in;
+  changing that secret signs everyone out. Without it, the key lives only in
+  the process and every deploy or restart signs everyone out. A value shorter
+  than 32 characters stops the service from starting. Repeated wrong
   passwords lock sign-in for a while.
 - **Listens on `$PORT` on all interfaces** and accepts only the public host
   names in `LEDGERSLAB_TOWER_HOST` (one name, or a comma-separated list such

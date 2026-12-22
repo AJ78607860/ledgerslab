@@ -32,10 +32,30 @@ EXPORT_TABLES = ("tasks", "touches", "ci", "audit", "spend", "worker_runs", "inv
                  "spend_attribution")
 
 
+SESSION_SECRET_ENV = "LEDGERSLAB_SESSION_SECRET"
+
+
+def session_secret_from_env(env) -> bytes | None:
+    """The administrator-session signing key, derived from
+    LEDGERSLAB_SESSION_SECRET when it is set, so sign-ins survive a deploy or
+    restart. None when unset: then each process makes its own key and every
+    restart signs everyone out, as before. A set but short value is refused
+    rather than quietly weakening sessions. Changing the value signs everyone
+    out."""
+    raw = (env.get(SESSION_SECRET_ENV) or "").strip()
+    if not raw:
+        return None
+    if len(raw) < 32:
+        raise ValueError(f"{SESSION_SECRET_ENV} must be at least 32 characters")
+    # A key of its own, so this secret is never used directly for anything else.
+    return hmac.new(raw.encode(), b"ledgerslab admin session v1", hashlib.sha256).digest()
+
+
 class SessionAuth:
     """Short-lived signed session cookies issued after an administrator logs
-    in. The signing secret lives only in this process, so a restart signs
-    everyone out."""
+    in. With LEDGERSLAB_SESSION_SECRET set, the signing key survives restarts
+    and deploys; without it, the key lives only in this process and a restart
+    signs everyone out."""
 
     def __init__(self, clock=time.time, secret: bytes | None = None):
         self.clock = clock
