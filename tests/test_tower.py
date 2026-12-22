@@ -203,9 +203,24 @@ def test_fonts_and_logos_are_served_only_as_listed_files(tmp_path):
         status, kind, csp, body = get("/fonts/inter-latin-400-normal.woff2")
         assert status == 200 and kind == "font/woff2" and body[:4] == b"wOF2"
         assert get("/")[2].count("font-src 'self'") == 1
-        for name in ("claude", "openai", "gemini"):
+        for name in ("claude", "openai", "gemini", "grok"):
             status, kind, _, body = get(f"/logos/{name}.svg")
             assert status == 200 and kind == "image/svg+xml"
             assert b"<script" not in body.lower() and b"href=\"http" not in body
         for path in ("/fonts/../tower.py", "/logos/README.md", "/fonts/LICENSE-Inter.txt", "/logos/%2e%2e/tower.py"):
             assert get(path)[0] == 404, path
+
+
+def test_grok_is_shown_with_its_mark_not_a_letter():
+    # Every badge and map node takes its picture from one table in jarvis.js;
+    # a vendor missing from it falls back to its initial (Grok was "G").
+    from pathlib import Path
+    assets = Path("runtime/tower_assets")
+    script = (assets / "jarvis.js").read_text()
+    table = script[script.index("const LOGO = {"):]
+    table = table[:table.index("};")]
+    assert 'xai: "/logos/grok.svg"' in table
+    mark = (assets / "logos" / "grok.svg").read_text()
+    assert mark.lstrip().startswith("<svg") and "<script" not in mark.lower() and "http" not in mark.replace(
+        "http://www.w3.org/2000/svg", "")
+    assert "grok.svg" in (assets / "logos" / "README.md").read_text()
