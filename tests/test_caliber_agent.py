@@ -339,7 +339,7 @@ def test_agent_refuses_finish_with_failing_tests(remote):
             self.n += 1
             from runtime.providers import Completion
             acts = [{"action": "write", "path": "notes.txt", "content": "x"},
-                    {"action": "finish", "summary": "done"}, "not json at all"]
+                    {"action": "finish", "summary": "done"}, "{not json}"]
             a = acts[min(self.n - 1, 2)]
             return Completion("fake", "fake", "fake", a if isinstance(a, str) else
                               json.dumps(a), 1, 1, 0.0)
@@ -421,7 +421,8 @@ def test_docs_task_with_literal_newlines_completes(remote):
 def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
     ws = Workspace.clone(str(remote), "main", None, [], allow_local=True)
     try:
-        model = Scripted(['{"action":"list","path":"."}', "not json at all"])
+        # Malformed JSON, not prose: prose stops sooner (MAX_PROSE_IN_A_ROW).
+        model = Scripted(['{"action":"list","path":"."}', "{not json}"])
         agent = Agent(model, ws, "true", max_steps=5)
         o = agent.run("build", "task")
         # A model that only sends unreadable replies is stopped at the policy's
@@ -430,13 +431,13 @@ def test_agent_sees_its_step_budget_and_failures_are_diagnosable(remote):
         from runtime.policy import MAX_UNREADABLE_REPLIES
         assert o.failure == UNREADABLE_FAILURE and o.edits == 0
         assert "[Steps remaining: 4]" in model.prompts[1]
-        assert "no JSON object was found" in model.prompts[2]
+        assert "could not be parsed" in model.prompts[2]
         # Unreadable replies are first retried without using a step (bounded),
         # then each uses one, until the total stops the run.
         assert o.free_retries == MAX_FREE_RETRIES
         assert o.steps == 1 + (MAX_UNREADABLE_REPLIES - 1 - MAX_FREE_RETRIES)
         assert agent.action_counts(o) == {"list": 1, "invalid": MAX_UNREADABLE_REPLIES}
-        assert o.invalid == {"no_json": MAX_UNREADABLE_REPLIES}
+        assert o.invalid == {"unparsable": MAX_UNREADABLE_REPLIES}
         assert o.usage["calls"] == 1 + MAX_UNREADABLE_REPLIES
         assert "did not use a step" in model.prompts[2]
     finally:
