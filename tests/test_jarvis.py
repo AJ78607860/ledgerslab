@@ -579,10 +579,24 @@ def test_writer_may_remove_but_never_add_needs_human():
         w.add_label(34, "needs-human")
 
 
-def test_human_decision_commands_need_confirmation(tmp_path):
+def held_task(tmp_path):
+    from runtime.handover import task_digest
     writer = Writer()
+    writer.labels.add("needs-human")
     j, reader = make_jarvis(tmp_path, writer=writer)
     reader.issue["labels"].append({"name": "needs-human"})
+    reader.issue.update(id=12, user={"id": 1}, body="Budget: $5")
+    issue = writer.issue
+    writer.issue = lambda n: {**reader.issue, **issue(n)}
+    j.bot = "lab-pilot[bot]"
+    reader.journal = [record(action, "ready", "peer-openai", "openai", n,
+                             digest=task_digest(REPO, reader.issue), usd=0.2, reason="provider unavailable")
+                      for n, action in enumerate(("start", "failed"))]
+    return j, reader, writer
+
+
+def test_human_decision_commands_need_confirmation(tmp_path):
+    j, reader, writer = held_task(tmp_path)
     j.poll()
     r = respond(j, "let #34 continue", can_write=True)
     assert r["proposal"] and writer.calls == []
@@ -988,6 +1002,152 @@ def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
     from runtime.jarvis_commands import WAKE
     for said in ("Quadrahelm, brief me", "hey quadra helm brief me", "Jarvis: brief me"):
         assert WAKE.sub("", said).strip() == "brief me"
+
+
+def test_real_attack_distinct_from_review_and_final_verification():
+    comments = [record("start", "review:1", "peer-b", "b"),
+                record("passed", "review:1", "peer-b", "b", 1),
+                record("start", "redteam", "peer-c", "c", 2),
+                record("failed", "redteam", "peer-c", "c", 3)]
+    records = decode_journal(comments, KEY)
+    assert [r["function"] for r in records] == ["challenge", "challenge", "redteam", "redteam"]
+    assert task_phase(records)["state"] == "failed"
+    assert decode_journal(comments, b"z" * 32) == []
+    comments[-1] = record("passed", "redteam", "peer-c", "c", 3)
+    assert task_phase(decode_journal(comments, KEY))["state"] == "passed"
+
+
+def test_continue_on_stale_dashboard_does_not_repeat_a_write(tmp_path):
+    j, reader, writer = held_task(tmp_path)
+    j.poll()
+    def ask():
+        return respond(j, "let #34 continue", can_write=True)
+    first, duplicate = ask(), ask()
+    assert "guarantee a restart" in first["reply"]
+    result = j.execute(first["proposal"]["token"])
+    assert "No worker start confirmed" in result["message"]
+    assert not j.execute(duplicate["proposal"]["token"])["ok"]
+    assert ask()["proposal"] is None
+    assert writer.calls == [("remove", 34, "needs-human")]
+
+
+def test_changed_hold_cannot_be_cleared_by_old_confirmation(tmp_path, monkeypatch):
+    j, reader, writer = held_task(tmp_path)
+    j.poll()
+    issue = writer.issue
+    times = iter(["earlier", "later"])
+    monkeypatch.setattr(writer, "issue", lambda n: {**issue(n), "updated_at": next(times)})
+    proposal = respond(j, "let #34 continue", can_write=True)["proposal"]
+    with pytest.raises(PermissionError, match="changed"):
+        j.execute(proposal["token"])
+    assert writer.calls == []
+
+
+def test_signed_stage_reserve_before_proposal_and_confirmation(tmp_path, monkeypatch):
+    from runtime.handover import task_digest
+    writer = Writer()
+    j, reader = make_jarvis(tmp_path, writer=writer)
+    j.bot = "lab-pilot[bot]"
+    reader.issue.update(id=123, user={"id": 4}, body="Budget: $5")
+    reader.issue["labels"].append({"name": "needs-human"})
+    monkeypatch.setattr(writer, "issue", lambda n: reader.issue)
+    digest = task_digest(REPO, reader.issue)
+
+    def history(cost, key=KEY):
+        reader.journal = [record(action, "ready", "peer-openai", "openai", n, key=key,
+                                 digest=digest, usd=cost, reason="budget exhausted")
+                          for n, action in enumerate(("start", "failed"))]
+
+    history(4.844922)
+    j.poll()
+    def ask():
+        return respond(j, "let #34 continue", can_write=True)
+
+    denied = ask()
+    assert denied["proposal"] is None and "$1.50" in denied["reply"] and "$4.84" in denied["reply"]
+    history(0, b"x" * 32)
+    assert "Cannot verify" in ask()["reply"]
+    history(1)
+    token = ask()["proposal"]["token"]
+    history(4.844922)
+    assert not j.execute(token)["ok"]
+    assert not writer.calls
+
+
+def test_spoken_activity_windows(tmp_path):
+    j, _ = make_jarvis(tmp_path)
+    j.poll()
+    j.events.add("one", NOW - 2400, "stage.failed", {}, PROJECT, 34)
+    j.events.add("other", NOW - 10, "stage.failed", {}, "unknown", 34)
+    r = respond(j, "Rail what has happened in the last thirty minutes or one hour", can_write=True)
+    assert r["proposal"] is None
+    assert "Last 30 minutes" in r["reply"] and "Last hour" in r["reply"]
+    assert r["reply"].count("1 failed attempt") == 1
+
+
+def test_silent_reviewer_cannot_replace_a_stalled_red_team(tmp_path):
+    from runtime.handover import Handover, task_digest
+    from tests.test_recovery import _passed_stage, _failed_stage
+    j, reader, writer = held_task(tmp_path)
+    head = "1" * 40
+    events = _passed_stage("ready", "openai", None)
+    events[1]["result"] = head
+    events += _failed_stage("review:1", "qwen", head)[:2]
+    events.append(dict(Handover(events).reassign_intent("anthropic"), peer="peer-anthropic"))
+    events += _passed_stage("review:1", "anthropic", head)
+    events += _failed_stage("redteam", "google", head)[:2]
+    reader.journal = [record(**event, n=n, digest=task_digest(REPO, reader.issue))
+                      for n, event in enumerate(events)]
+    j.poll()
+    j.configured = {v: f"{v}/model" for v in ("openai", "anthropic", "google", "qwen")}
+    denied = respond(j, "let #34 continue", can_write=True)
+    assert denied["proposal"] is None and "No independent replacement" in denied["reply"]
+    assert not writer.calls
+
+
+def test_check_stall_requires_an_independent_replacement(tmp_path):
+    from runtime.handover import task_digest
+    from tests.test_recovery import _passed_stage, _failed_stage
+    from runtime.jarvis import configured_models
+    j, reader, writer = held_task(tmp_path)
+    head = "1" * 40
+    events = _passed_stage("ready", "openai", None)
+    events[1]["result"] = head
+    events += _passed_stage("review:1", "anthropic", head) + _failed_stage("redteam", "google", head)
+    reader.journal = [record(**event, n=n, digest=task_digest(REPO, reader.issue))
+                      for n, event in enumerate(events)]
+    j.poll()
+    denied = respond(j, "let #34 continue", can_write=True)
+    assert denied["proposal"] is None and "No independent replacement" in denied["reply"]
+    models = configured_models({"LEDGERSLAB_WORKFORCE_MODELS": "openai/a,anthropic/b,google/c,qwen/d"})
+    j.configured = {m.split("/")[0]: m for m in models}
+    assert respond(j, "let #34 continue", can_write=True)["proposal"]
+    # A vendor prefix typed in capitals is still the same known vendor.
+    j.configured["qwen"] = "Qwen/d"
+    assert respond(j, "let #34 continue", can_write=True)["proposal"]
+    assert not writer.calls
+
+
+def test_overview_counts_all_decisions_and_warns_on_stale_history(tmp_path):
+    from runtime.jarvis_commands import overview, _activity_report
+    j, reader, _ = held_task(tmp_path)
+    j.poll()
+    state = j.state()
+    task = next(t for t in state["tasks"] if t["number"] == 34)
+    assert task["journal_current"]
+    state["tasks"] = [dict(task, number=i) for i in range(25)]
+    assert "25 items need attention" in overview(state)
+    state["stale"] = True
+    assert "stale" in _activity_report(j, state, PROJECT, [30])
+
+
+def test_journal_rows_carry_only_validated_observed_models():
+    """Watch Live shows the observed model where recorded (#208)."""
+    from runtime.jarvis import _models
+    assert _models({"models": ["openai/gpt-6.2-sol", "bad id!", 3, "x-ai/grok-4.7"]}) == [
+        "openai/gpt-6.2-sol", "x-ai/grok-4.7"]
+    assert _models({"models": [f"v/m{i}" for i in range(9)]}) == [f"v/m{i}" for i in range(4)]
+    assert _models(None) == [] and _models({"models": "openai/x"}) == [] and _models({}) == []
 
 
 def test_guide_page_matches_the_runtime_it_describes(monkeypatch):

@@ -331,6 +331,7 @@ def test_one_worker_per_state_directory(tmp_path):
 def test_stopping_signals_the_whole_process_group():
     import os
     import signal
+    import sys
     import time
     from runtime.worker import _signal
     proc = subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60"], start_new_session=True)
@@ -344,6 +345,11 @@ def test_stopping_signals_the_whole_process_group():
         except ProcessLookupError:
             alive = False
             break
+        except PermissionError:
+            # macOS can deny the probe transiently during teardown. Still
+            # require ESRCH within the original deadline to prove exit.
+            if sys.platform != "darwin" or _ == 49:
+                raise
         time.sleep(0.1)
     assert not alive
 

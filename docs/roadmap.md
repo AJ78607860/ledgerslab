@@ -4,6 +4,8 @@ Strategic milestones and their status are defined in the [Founding Bible](AGENTI
 
 Milestones are proposed and have no committed dates.
 
+How long-running agent work runs today: [long-running agents](long-running-agents.md).
+
 1. Foundation: approve charter, contribution policy, threat model, architecture decisions and CI quality gates.
 2. Runtime MVP: task and event contracts, isolated worker, policy enforcement, audit trail, cancellation and synthetic end-to-end tests.
 3. Multi-model engineering: provider adapters, independent evaluation, competing branches, reproducible benchmarks and cost reporting.

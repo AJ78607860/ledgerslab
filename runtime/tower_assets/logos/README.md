@@ -8,8 +8,10 @@ Used only to show which company's model an agent runs on. The first three marks 
 
 - grok.svg: the Grok mark (xAI), from [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons), unchanged. It is drawn in black on the badge's white ground.
 
-The Claude, OpenAI, Gemini and Grok marks are trademarks of their owners. Ledger's Lab's Apache 2.0 licence does not cover them.
-The following licence applies to the grok.svg file.
+- kimi.svg (Moonshot AI), deepseek-color.svg (DeepSeek), qwen-color.svg (Qwen, Alibaba) and mistral-color.svg (Mistral AI): also from [Lobe Icons](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons), unchanged. Added on 22 Dec 2026 for the larger model pool.
+
+The Claude, OpenAI, Gemini, Grok, Kimi, DeepSeek, Qwen and Mistral marks are trademarks of their owners. Ledger's Lab's Apache 2.0 licence does not cover them.
+The following licence applies to the five Lobe Icons files: grok.svg, kimi.svg, deepseek-color.svg, qwen-color.svg and mistral-color.svg.
 
 MIT License
 
