@@ -25,6 +25,16 @@ BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
 PROMOTION_TITLE = "Promote staging to production"
 
 
+def handoff_vendor(vendors: list[str], blocked: set[str],
+                   reassigned: dict[str, list[str]]) -> str | None:
+    """The vendor a stalled stage is handed to: the first in configured order
+    that is not blocked, with vendors that already used every attempt at an
+    earlier stage of this round placed last (a fresh reserve goes first)."""
+    exhausted = {v for prior in reassigned.values() for v in prior}
+    ordered = sorted((v for v in vendors if v not in blocked), key=lambda v: v in exhausted)
+    return ordered[0] if ordered else None
+
+
 def branch_head(gh, branch: str) -> str | None:
     refs = gh.get(f"{gh.base}/git/matching-refs/heads/{quote(branch, safe='')}")
     return next((ref["object"]["sha"] for ref in refs if ref["ref"] == f"refs/heads/{branch}"), None)
@@ -949,8 +959,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             runner.learn_failure(task, handoff.failures, "builders-exhausted")
             raise AppAuthError(f"no builder could finish the build stage ({declined})")
         if handoff.stage_stalled and autonomous and runner.staging:
-            # A reviewer, the red team or the verifier used every attempt with
-            # no signed result (empty replies, say). Hand the stage to a
+            # A reviewer, the red team or the verifier stopped on one signed
+            # empty or unreadable reply, or used every attempt for another
+            # reason (step limit, crash). Hand the stage to a
             # vendor still independent of this change; then stop for a person,
             # saying what really happened.
             if not providers:
@@ -960,7 +971,8 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             tries = len(handoff.attempts[stage])
             # Never a vendor that sent no usable answer on this head (#193).
             blocked = handoff.excluded(stage) | {failed} | handoff.unresponsive()
-            vendor = next((p.vendor for p in providers if p.vendor not in blocked), None)
+            vendor = handoff_vendor([p.vendor for p in providers], blocked,
+                                    handoff.reassigned)
             left = round(task_usd - handoff.charged_usd, 2) if task_usd is not None else None
             if handoff.can_reassign() and vendor and (left is None or left > 0):
                 runner.journal.write(handoff.reassign_intent(vendor))

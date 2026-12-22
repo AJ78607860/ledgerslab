@@ -859,3 +859,17 @@ def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_
     assert not scripts["qwen"]
     assert not scripts["openai"]
     assert scripts["google"].broken
+
+
+def test_a_stalled_stage_goes_to_a_fresh_reserve_before_an_exhausted_vendor():
+    """Grok review of #215 (c44c212): b used every attempt at review:1, then the
+    red team stalled on d with a and c excluded. The handoff picked b; the
+    fresh reserve e must go first, exhausted vendors last."""
+    from runtime.live_pilot import handoff_vendor
+    vendors = ["a", "b", "c", "d", "e"]
+    assert handoff_vendor(vendors, {"a", "c", "d"}, {"review:1": ["b"]}) == "e"
+    # With no fresh vendor left, an exhausted one is still better than none.
+    assert handoff_vendor(vendors, {"a", "c", "d", "e"}, {"review:1": ["b"]}) == "b"
+    assert handoff_vendor(vendors, set(vendors), {}) is None
+    # Nothing exhausted: configured order as before.
+    assert handoff_vendor(vendors, {"a"}, {}) == "b"
