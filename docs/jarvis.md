@@ -36,10 +36,43 @@ panel changes size (entering and leaving full screen), until you pan or zoom;
 panel shows task numbers only, and full screen shows titles. The timeline
 keeps step with the replay (the latest event is marked and kept in view, and
 each day is named once). In full screen the replay has its own Play button
-and timeline, a clock, one panel per agent (what it is doing at that moment,
-when it was active, its last three events and its passed, rejected and failed
-stages) and four counts (agents working, tasks in play, stages passed, rejected), all
-taken from the same recorded events. Reduced motion turns the movement off.
+and timeline, a clock, one panel per agent (the stage it has open at that
+moment, how its recorded events fall across the window, its last three events
+and its passed, rejected and failed stages so far) and four counts (agents
+working now, tasks in progress now, stages passed so far, rejected so far),
+all taken from the same recorded events. Reduced motion turns the movement
+off.
+
+What the replay does and does not claim:
+
+- **It is read-only.** Nothing in the Time Machine opens a record or sends a
+  command. Dragging a recorded task onto an agent does nothing there; on the
+  live map the same gesture still asks Quadrahelm to assign the task.
+- **A stage is open from its recorded start to the same agent's next recorded
+  outcome on that task** (passed, rejected, failed or released). An agent with
+  two tasks started and one finished is still working. If the record holds no
+  outcome, the stage stays open: the replay does not guess that it ended.
+- **Hand-off lines** follow each task's own order of events, one line per pair
+  of agents whichever way the work went.
+- **The bars in an agent's panel count recorded events**, not time worked.
+- **Task titles are today's.** The record holds task numbers only, and the
+  tooltip says so.
+- **The clock is the replay position**, not the time of the last recorded
+  event.
+- **Unknown is shown as a dash.** Until the history has loaded, and if it
+  cannot be loaded, the counts show "–", the map is empty and the HISTORICAL
+  REPLAY marker stays up. A window that is still loading, or that fails,
+  leaves nothing from the previous window on screen, and an answer that
+  arrives after you leave the page is dropped.
+- **A window returns at most 2,000 events, the earliest first.** When a
+  window is cut, the timeline says so, and the replay stops at the last event
+  it has instead of running on to now with incomplete totals. Choose a
+  shorter window to see the rest.
+- **When one ring cannot hold every task's label**, tasks show their number
+  only and take turns on several rings, so no two labels touch. On the live
+  map, labels are kept clear of each other up to 300 nodes; beyond that it
+  relies on thinning labels as it zooms out.
+- **A project collapsed on the live map** hides nothing in the replay.
 
 ## Pages
 

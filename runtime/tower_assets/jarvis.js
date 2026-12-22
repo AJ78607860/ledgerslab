@@ -1869,13 +1869,8 @@
     requestAnimationFrame(drawLines);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => requestAnimationFrame(drawLines));
   }
-  // A title shortened for a map label: cut at a word where it can be, and marked as cut.
-  function brief(text, max) {
-    text = String(text || "");
-    if (text.length <= max) return text;
-    const cut = text.slice(0, max - 1), space = cut.lastIndexOf(" ");
-    return (space > max * .6 ? cut.slice(0, space) : cut).replace(/[\s,:;.(-]+$/, "") + "…";
-  }
+  // A title shortened for a map label: cut at a word, and marked as cut (jarvis-map.js).
+  const brief = window.JarvisMap.brief;
   function graphModel(snapshot) {
     const nodes = [], edges = [];
     const view = map.view;
@@ -1927,7 +1922,7 @@
     return {nodes, edges};
   }
   function renderMap() {
-    if (replay || !state || !map) return;
+    if (replay || replayMode || !state || !map) return;   // the Time Machine owns the map while it is open
     const {nodes, edges} = graphModel(state);
     map.setData(nodes, edges);
     map.dim(agentFilter ? (n) => n.id === agentFilter || n.kind === "project" || state.edges.some((e) => e.source === agentFilter && e.target === n.id) : null);
@@ -1935,6 +1930,12 @@
 
   // ---- Replay (Time Machine)
   let replay = null;
+  // True from the moment the Time Machine opens until it is left, also while
+  // its history is loading or could not be loaded: the map is then historical
+  // and read-only, and the live graph is never drawn into it.
+  let replayMode = false;
+  const LIVE_MAP_LABEL = $("map").getAttribute("aria-label");
+  const REPLAY_WINDOW_LIMIT = 2000;   // the most events one window returns (runtime/tower.py)
   PAGES.replay = {
     title: "Work", nav: "tasks", sub: "Time Machine: recorded runtime events, historical not live",
     mount(root) {
@@ -1953,8 +1954,10 @@
       slot.append(shell);
       // Over the map in full screen: what the record shows at this moment, and
       // the same Play and timeline controls, so the replay can be run from there.
-      const stat = (label) => { const b = h("b", {text: "0"}); return [h("div", {}, b, h("small", {text: label})), b]; };
-      const [sWorking, nWorking] = stat("agents working"), [sTasks, nTasks] = stat("tasks in play"), [sPassed, nPassed] = stat("stages passed"), [sRejected, nRejected] = stat("rejected");
+      // Unknown until the history has loaded: never a zero that nothing recorded.
+      const UNKNOWN = "–";
+      const stat = (label) => { const b = h("b", {text: UNKNOWN}); return [h("div", {}, b, h("small", {text: label})), b]; };
+      const [sWorking, nWorking] = stat("agents working now"), [sTasks, nTasks] = stat("tasks in progress now"), [sPassed, nPassed] = stat("stages passed so far"), [sRejected, nRejected] = stat("rejected so far");
       const play2 = h("button", {type: "button", class: "primary", text: "▶ Play", "aria-label": "Play or pause the replay"});
       const scrub2 = h("input", {type: "range", class: "replay-scrub", min: "0", max: "1000", value: "0", "aria-label": "Timeline"});
       const nowLine = h("p", {class: "replay-now", role: "status"});
@@ -1963,16 +1966,49 @@
       const sides = [h("aside", {class: "replay-side left", "aria-label": "Agents at this moment"}), h("aside", {class: "replay-side right", "aria-label": "Agents at this moment"})];
       shell.append(hud, ...sides);
       shell.classList.add("replaying");
+      replayMode = true;
+      map.setReadOnly(true);
       map.setLayout("orbit");
+      // Said to a screen reader too: this is a recording, and its nodes open nothing.
+      $("map").setAttribute("aria-label", "Historical replay of recorded events, not live. Nodes do not open records here; the Timeline lists the same events.");
+      $("replay-banner").hidden = false;   // the historical marker is up before, during and after loading
+      $("replay-time").title = "Replay position: the moment being shown, not the time of the last recorded event";
       let items = [], shown = -2, wide = null;
+      const requests = window.JarvisMap.latest();
+      // Nothing known: an empty map, no agent panels, and dashes where the counts go.
+      const blank = (message) => {
+        replay = null; items = []; shown = -2;
+        map.setData([], []); map.setProgress(null);
+        for (const b of [nWorking, nTasks, nPassed, nRejected]) b.textContent = UNKNOWN;
+        sides.forEach((x) => x.replaceChildren());
+        nowLine.textContent = message;
+        $("replay-time").textContent = UNKNOWN; $("replay-clock").textContent = message;
+        scrub.value = scrub2.value = 0;
+        play.textContent = play2.textContent = "▶ Play";
+        const empty = $("map-empty"); empty.hidden = !message; empty.textContent = message;
+      };
       const setPlaying = (on) => { replay.playing = on; play.textContent = play2.textContent = on ? "❚❚ Pause" : "▶ Play"; };
       async function load() {
         const hours = Number(range.value), now = Date.now() / 1000;
+        // The window asked for replaces what is shown at once: while it loads, and
+        // if it fails, nothing from an earlier window is left beside the message.
+        const current = requests.begin();
+        blank("Loading the recorded history…");
+        log.replaceChildren(h("li", {}, h("span", {text: "Loading the recorded history…"})));
         const data = await api(`/api/jarvis/replay?since=${now - hours * 3600}&until=${now}`).catch(() => null);
-        if (!data) { log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded."}))); return; }
+        if (!current()) return;   // a newer window was asked for, or the page was left: this answer is dropped
+        if (!data || !Array.isArray(data.events)) {
+          blank("The replay history could not be loaded.");
+          log.replaceChildren(h("li", {}, h("span", {text: "The replay history could not be loaded. Nothing is shown rather than guessed; choose the window again to retry."})));
+          return;
+        }
         const evs = data.events.filter((e) => !project || !e.project || e.project === project);
+        // A window holds at most REPLAY_WINDOW_LIMIT events, the earliest first. When
+        // it is cut, the replay stops at the last event it has: counts beyond that are not known.
+        const cut = data.truncated === true || (data.truncated == null && data.events.length >= REPLAY_WINDOW_LIMIT);
+        const last = data.events.length ? data.events[data.events.length - 1].ts : now;
         const from = evs.length ? Math.max(now - hours * 3600, evs[0].ts - 30) : now - hours * 3600;
-        replay = {events: evs, from, to: now, t: from, playing: false};
+        replay = {events: evs, from, to: cut ? last : now, t: from, playing: false, cut};
         play.textContent = play2.textContent = "▶ Play";
         // The timeline covers several days, so each day is named once above its events.
         const rows = []; let day = "";
@@ -1981,17 +2017,17 @@
           if (d !== day) { day = d; rows.push(h("li", {class: "day", text: d})); }
           const li = feedItem(e, false); li.dataset.i = i; rows.push(li); return li;
         });
+        if (cut) rows.push(h("li", {class: "cut", role: "note"}, h("span", {text: `Only the first ${REPLAY_WINDOW_LIMIT.toLocaleString("en-GB")} recorded events of this window are shown, up to ${clock(last)}. The replay stops there; what happened after it is not shown. Choose a shorter window to see the rest.`})));
         log.replaceChildren(...(evs.length ? rows
           : [h("li", {}, h("span", {text: "No events recorded in this window. History starts when this host first observed the workforce."}))]));
         shown = -2;
-        $("replay-banner").hidden = false;
+        $("replay-clock").textContent = "";
         apply(replay.from);
       }
       // The timeline keeps step with the replay: what has played is dimmed, the
       // latest event is marked and kept in view. Only the list scrolls, never the page.
       function follow(t) {
-        let at = -1;
-        for (let i = 0; i < replay.events.length && replay.events[i].ts <= t; i++) at = i;
+        const at = record.at;
         if (at === shown) return;
         shown = at;
         items.forEach((li, i) => { li.classList.toggle("past", i <= at); li.classList.toggle("now", i === at); });
@@ -2001,61 +2037,40 @@
           if (log.scrollTo) log.scrollTo({top, behavior: replay.playing && !reduced() ? "smooth" : "auto"}); else log.scrollTop = top;
         }
         nowLine.textContent = at >= 0 ? `${clock(replay.events[at].ts)} · ${describeEvent(replay.events[at])}` : "";
-        // The agent panels, from the same recorded events and nothing else:
-        // what the agent is doing, when it was active, its last events and its tallies.
-        const upTo = replay.events.slice(0, at + 1), seen = new Map(), SLOTS = 28, span = Math.max(1, replay.to - replay.from);
-        for (const e of upTo) {
-          if (!e.agent || !e.kind.startsWith("stage.")) continue;
-          const a = seen.get(e.agent) || {passed: 0, rejected: 0, failed: 0, doing: null, last: [], busy: new Array(SLOTS).fill(0)};
-          if (e.kind === "stage.passed") a.passed++; else if (e.kind === "stage.rejected") a.rejected++; else if (e.kind === "stage.failed") a.failed++;
-          a.doing = e.kind === "stage.started" ? `${e.function} #${e.task}` : null;
-          a.last.push(e); if (a.last.length > 3) a.last.shift();
-          a.busy[Math.min(SLOTS - 1, Math.floor(SLOTS * (e.ts - replay.from) / span))]++;
-          seen.set(e.agent, a);
-        }
-        const cards = [...seen].map(([id, a]) => {
-          const peak = Math.max(1, ...a.busy);
-          const card = h("article", {class: "agent-card" + (a.doing ? " working" : "")},
-            h("header", {}, h("i", {"aria-hidden": "true"}), h("b", {text: peerOf(id)}), h("span", {text: a.doing || "idle"})),
-            h("div", {class: "spark", role: "img", "aria-label": "When this agent was active in the replay window"},
+        // The agent panels, from the same recorded events and nothing else: what
+        // each agent has open, how its recorded events fall across the window,
+        // its last three events and its tallies so far.
+        const cards = record.agents.map((a) => {
+          const peak = Math.max(1, ...a.busy), peer = peerOf(a.id);
+          const doing = a.open.length ? `${a.open[a.open.length - 1].function} #${a.open[a.open.length - 1].task}` + (a.open.length > 1 ? ` +${a.open.length - 1} more` : "") : "no open stage";
+          const card = h("article", {class: "agent-card" + (a.working ? " working" : "")},
+            h("header", {}, h("i", {"aria-hidden": "true"}), h("b", {text: peer}), h("span", {text: doing})),
+            h("div", {class: "spark", role: "img", "aria-label": "Recorded events for this agent across the replay window (how many, not how long it worked)"},
               a.busy.map((n) => { const bar = h("i", {class: n ? "on" : ""}); bar.style.height = (n ? 22 + 78 * n / peak : 6) + "%"; return bar; })),
             h("ol", {class: "feed"}, a.last.map((e, k) => h("li", {class: k === a.last.length - 1 ? "now" : ""},
-              h("span", {}, h("time", {text: clock(e.ts)}), h("span", {class: "k-" + e.kind.replace(".", "-"), text: describeEvent(e).replace(peerOf(id) + " ", "")}))))),
+              h("span", {}, h("time", {text: clock(e.ts)}), h("span", {class: "k-" + e.kind.replace(".", "-"), text: describeEvent(e).replace(peer + " ", "")}))))),
             h("footer", {}, h("span", {class: "good"}, h("b", {text: a.passed}), " passed"), h("span", {class: "bad"}, h("b", {text: a.rejected}), " rejected"), h("span", {}, h("b", {text: a.failed}), " failed")));
-          card.style.setProperty("--vc", vendorColour(vendorOf({peer: peerOf(id)})));
+          card.style.setProperty("--vc", vendorColour(vendorOf({peer})));
           return card;
         });
         sides[0].replaceChildren(...cards.filter((_, k) => k % 2 === 0)); sides[1].replaceChildren(...cards.filter((_, k) => k % 2 === 1));
       }
+      let record = null;   // what the record shows at the replay position (JarvisMap.replayState)
       function apply(t) {
         replay.t = t;
-        const tasksAt = new Map(), agentsAt = new Map();
-        let passed = 0, rejected = 0;
-        for (const e of replay.events) {
-          if (e.ts > t) break;
-          if (!e.kind.startsWith("stage.") || !e.task) continue;
-          if (e.kind === "stage.passed") passed++; else if (e.kind === "stage.rejected") rejected++;
-          const id = `task:${e.project}#${e.task}`;
-          const cur = tasksAt.get(id) || {id, number: e.task, project: e.project, peers: []};
-          cur.state = {"stage.started": "working", "stage.passed": "passed", "stage.rejected": "rejected", "stage.released": "released"}[e.kind];
-          cur.peer = e.agent;
-          if (!cur.peers.includes(e.agent)) cur.peers.push(e.agent);
-          if (e.kind === "stage.passed" && e.function === "verify") cur.state = "verified";
-          tasksAt.set(id, cur);
-          agentsAt.set(e.agent, {working: e.kind === "stage.started" ? id : null});
-        }
-        const nodes = [], edges = [], handoffs = new Set();
-        for (const [id, a] of agentsAt) { const vendor = vendorOf({peer: peerOf(id)});
-          nodes.push({id, kind: "agent", label: peerOf(id), initial: peerOf(id).replace("peer-", "")[0].toUpperCase(),
+        record = window.JarvisMap.replayState(replay.events, t, {from: replay.from, to: replay.to});
+        const nodes = [], edges = [];
+        for (const a of record.agents) { const peer = peerOf(a.id), vendor = vendorOf({peer});
+          nodes.push({id: a.id, kind: "agent", label: peer, initial: peer.replace("peer-", "")[0].toUpperCase(),
             logo: LOGO[vendor] || null, colour: vendorColour(vendor), classes: a.working ? "working" : "idle"}); }
-        for (const x of tasksAt.values()) {
+        for (const x of record.tasks) {
+          // The record holds task numbers, not titles: a title shown here is today's, and says so.
           const live = state && state.tasks.find((y) => y.id === x.id);
-          nodes.push({id: x.id, kind: "task", project: x.project, label: "#" + x.number, sub: live ? brief(live.title, 28) : "", title: live ? `#${x.number} ${live.title}` : "#" + x.number, check: x.state === "verified",
+          nodes.push({id: x.id, kind: "task", project: x.project, label: "#" + x.number, sub: live ? brief(live.title, 28) : "",
+                      title: live ? `#${x.number} ${live.title}\n(the title as it is today; the replay records the task number only)` : "#" + x.number, check: x.state === "verified",
                       classes: `${x.state === "working" ? "working" : ""} ${x.state === "rejected" ? "blocked attention" : ""} ${x.state === "verified" ? "status-merged" : ""}`});
-          x.peers.forEach((p, i) => { edges.push({source: p, target: x.id, kind: "works", active: x.state === "working" && x.peer === p, colour: vendorColour(vendorOf({peer: peerOf(p)}))});
-            // One thread per pair of agents, however many tasks passed between them.
-            const pair = i ? x.peers[i - 1] + ">" + p : ""; if (i && !handoffs.has(pair)) { handoffs.add(pair); edges.push({source: x.peers[i - 1], target: p, kind: "handoff"}); } });
         }
+        for (const e of record.edges) edges.push(e.kind === "works" ? {...e, colour: vendorColour(vendorOf({peer: peerOf(e.source)}))} : e);
         // The map keeps what is already drawn and frames itself, so this is
         // safe to call on every frame of the replay.
         map.setData(nodes, edges);
@@ -2069,8 +2084,8 @@
         $("replay-clock").textContent = when.toLocaleDateString("en-GB", {weekday: "short", day: "numeric", month: "short", year: "numeric"});
         scrub.value = scrub2.value = Math.round(1000 * (t - replay.from) / Math.max(1, replay.to - replay.from));
         map.setProgress((t - replay.from) / Math.max(1, replay.to - replay.from));
-        nWorking.textContent = [...agentsAt.values()].filter((a) => a.working).length;
-        nTasks.textContent = tasksAt.size; nPassed.textContent = passed; nRejected.textContent = rejected;
+        nWorking.textContent = record.stats.working; nTasks.textContent = record.stats.in_progress;
+        nPassed.textContent = record.stats.passed; nRejected.textContent = record.stats.rejected;
         follow(t);
       }
       function tick(prev) {
@@ -2090,7 +2105,7 @@
       }
       const toggle = async () => {
         if (!replay) await load();
-        if (!replay) return;
+        if (!replay || !replayMode) return;
         setPlaying(!replay.playing);
         if (replay.playing) { if (replay.t >= replay.to) apply(replay.from); tick(0); }
       };
@@ -2103,8 +2118,11 @@
       document.addEventListener("fullscreenchange", onFull);
       map.setData([], []);
       load();
-      return {leave() { replay = null; document.removeEventListener("fullscreenchange", onFull); hud.remove(); sides.forEach((x) => x.remove()); shell.classList.remove("replaying"); $("replay-banner").hidden = true; $("map-empty").hidden = true;
-        map.setData([], []); map.setProgress(null); map.setLayout("force"); map.setInsets(null); }};
+      return {leave() {
+        requests.cancel();   // an answer still on its way is dropped: it must not clear the live map or bring the banner back
+        replay = null; replayMode = false; document.removeEventListener("fullscreenchange", onFull); hud.remove(); sides.forEach((x) => x.remove()); shell.classList.remove("replaying"); $("replay-banner").hidden = true; $("map-empty").hidden = true;
+        $("map").setAttribute("aria-label", LIVE_MAP_LABEL); $("replay-time").removeAttribute("title");
+        map.setData([], []); map.setProgress(null); map.setLayout("force"); map.setInsets(null); map.setReadOnly(false); }};
     },
   };
 
@@ -2785,13 +2803,16 @@
   // ------------------------------------------------------------------ boot
   const map = new window.JarvisMap($("map"), {
     onSelect: (n) => {
-      if (replay) return;
+      if (replay || replayMode) return;
       if (n.kind === "task") { const t = state.tasks.find((x) => x.id === n.id); if (t) go(taskHref(t)); }
       else if (n.kind === "agent") go(agentHref(peerOf(n.id)));
       else if (n.kind === "pr") go(link("prs", {f: "all", q: "#" + n.id.split("#")[1]}));
       else if (n.kind === "project") { project = n.label; $("project").value = project; sessionStorage.setItem("jarvis.project", project); renderChrome(); mount(); }
     },
     onDropTask: (task, agent) => {
+      // A recorded task dropped on an agent is not an instruction: the Time
+      // Machine never reaches the command service (the map is read-only there too).
+      if (replay || replayMode) return;
       const n = (String(task.id).match(/#(\d+)$/) || [])[1];
       if (n) ask(`send ${vendorName(vendorOf({peer: agent.id.replace("agent:", "")}))} to #${n}`);
     },

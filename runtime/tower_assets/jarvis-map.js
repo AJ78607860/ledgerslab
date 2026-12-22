@@ -9,6 +9,8 @@
 //            tasks they touched on an outer ring, labels pointing outwards.
 // The camera frames the graph by itself and follows it as it grows or the
 // panel changes size, until the person pans or zooms; "Fit" hands it back.
+// A read-only map (the Time Machine) never reports a task dropped on an
+// agent: a recorded moment is looked at, never acted on.
 (() => {
   const NS = "http://www.w3.org/2000/svg";
   const TAU = Math.PI * 2;
@@ -23,7 +25,8 @@
   const RADIUS = {project: 26, agent: 20, task: 13, pr: 8};
   const ORBIT = {agent: 56, task: 10, inner: 152, outer: 300};
   const GAP = 5;      // clear space kept between two labels
-  const DENSE = 24;   // above this the live map thins labels by zoom instead of spacing them
+  const DENSE = 24;   // above this the live map also thins labels as it zooms out
+  const SPACED = 300; // up to this many nodes, labels are kept clear of each other whatever the zoom
   // What a node looks like. While this is unchanged its element is kept, so
   // redrawing the same graph costs nothing and restarts no animation.
   const SHAPE = ["kind", "label", "sub", "check", "logo", "initial", "title", "aria", "colour"];
@@ -48,6 +51,8 @@
       this.insets = {top: 0, right: 0, bottom: 0, left: 0};
       this.labelScale = 1;
       this.orbit = null;
+      this.readOnly = false;    // true in the Time Machine: nothing dropped here reaches a command
+      this.crowded = false;     // the orbit has more tasks than one ring holds: numbers only, on several rings
       this._edgeSig = "";
       this._settle = 0;
       this.root = svg("svg", {role: "img", "aria-label": "Workforce graph"}, container);
@@ -79,7 +84,9 @@
           if (now === last) return;
           const first = !last; last = now;
           if (first) return;
-          this.follow = true; this._dirty = true; this._settle = 0; this.reheat(.4);
+          // Framed again only while the camera is still the map's: once the
+          // person has panned or zoomed it stays where they put it, until Fit.
+          this._dirty = true; this._settle = 0; this.reheat(.4);
         }).observe(container);
       }
       if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { for (const n of this.nodes.values()) if (n.el) this._placeLabel(n); this._dirty = true; this.reheat(.1); });
@@ -111,7 +118,7 @@
       for (const id of [...this.nodes.keys()]) if (!seen.has(id)) { const n = this.nodes.get(id); n.el && n.el.remove(); this.nodes.delete(id); structural = true; }
       const next = edges.filter((e) => this.nodes.has(e.source) && this.nodes.has(e.target));
       const sig = (list) => list.map((e) => `${e.source}>${e.target}:${e.kind}`).join("|");
-      const state = (list) => list.map((e) => e.active ? 1 : 0).join("");
+      const state = (list) => list.map((e) => (e.active ? 1 : 0) + (e.colour || "")).join("|");
       if (sig(next) !== sig(this.edges)) structural = true;
       else if (state(next) !== state(this.edges)) changed = true;
       // The same graph again (the replay asks every frame; the live map every
@@ -136,12 +143,15 @@
       this._render(true); this.reheat(1);
     }
     // Room kept clear at the edges of the map for what is drawn over it (a clock, a legend).
-    setInsets(insets) { Object.assign(this.insets, {top: 0, right: 0, bottom: 0, left: 0}, insets || {}); this.follow = true; }
+    setInsets(insets) { Object.assign(this.insets, {top: 0, right: 0, bottom: 0, left: 0}, insets || {}); this._dirty = true; }
+    // The Time Machine shows recorded events: dragging a task onto an agent there reports nothing.
+    setReadOnly(on) { this.readOnly = !!on; this._dropTarget = null; }
     reheat(a) { this.alpha = Math.max(this.alpha, a); }
 
     visible(n) {
       if (n.hidden) return false;
-      if (n.project && this.collapsed.has("project:" + n.project) && n.kind !== "project" && n.kind !== "agent") return false;
+      // A project collapsed on the live map hides nothing in the replay, which has no project node to open it again.
+      if (this.layout !== "orbit" && n.project && this.collapsed.has("project:" + n.project) && n.kind !== "project" && n.kind !== "agent") return false;
       return true;
     }
 
@@ -235,7 +245,7 @@
     _placeLabel(n) {
       if (!n.el || !n.parts) return;
       const {lab, chip, name} = n.parts, r = this._radius(n), place = n.place || "below", s = this.labelScale;
-      const sub = this.compact && n.kind === "task" ? null : n.parts.sub;   // a small panel shows task numbers only
+      const sub = (this.compact || this.crowded) && n.kind === "task" ? null : n.parts.sub;   // a small panel or a full ring shows task numbers only
       const width = (el, px) => {
         let wpx = 0;
         try { wpx = el.getComputedTextLength ? el.getComputedTextLength() : 0; } catch (_) { wpx = 0; }
@@ -351,10 +361,9 @@
       return null;
     }
 
-    _box(n) {
-      const hidden = n.kind !== "agent" && n.kind !== "project" && this.container.classList.contains("far");
-      return (hidden ? n.bare : n.box) || {x0: -16, x1: 16, y0: -16, y1: 16};
-    }
+    // The room a node and its label take. Always the whole label, also while
+    // labels are thinned by zoom, so the spacing and the frame hold still.
+    _box(n) { return n.box || {x0: -16, x1: 16, y0: -16, y1: 16}; }
 
     // Push apart any two nodes whose boxes (node plus label) come within the
     // clear space of each other, along the shorter way out. Returns true
@@ -421,9 +430,10 @@
         n.vx *= .6; n.vy *= .6;
         n.x += n.vx; n.y += n.vy;
       }
-      // On a map small enough to show every label, labels never sit on top of
-      // each other. (A dense map thins its labels by zoom instead.)
-      if (nodes.length <= DENSE && this._settle < 900) {
+      // Labels never sit on top of each other, however many tasks hang off one
+      // agent. (Only a very large map, past SPACED nodes, relies on thinning
+      // its labels by zoom alone.)
+      if (nodes.length <= SPACED && this._settle < 900) {
         this._settle++;
         // Applied in full after the pulls and pushes above, so a strongly linked
         // graph cannot draw two labels back over each other.
@@ -450,6 +460,8 @@
       }
       const inner = ORBIT.inner * g, outer = ORBIT.outer * g;
       const agents = nodes.filter((n) => n.kind === "agent"), rest = nodes.filter((n) => n.kind !== "agent");
+      // Start from titled labels on one ring; only a ring that cannot hold them goes to numbers on several.
+      if (this.crowded) { this.crowded = false; this.container.classList.remove("crowded"); for (const n of rest) this._placeLabel(n); }
       const angle = new Map();
       agents.forEach((a, i) => {
         const th = -Math.PI / 2 + i * TAU / Math.max(1, agents.length);
@@ -474,7 +486,16 @@
       // The room a label needs along the ring: stacked labels at the sides, side by side at top and bottom.
       const wideOf = (n) => (n.box ? n.box.x1 - n.box.x0 : 120) + 14, tallOf = (n) => (n.box ? n.box.y1 - n.box.y0 : 30) + 8;
       const home = want.map((p) => p.th);
-      let rx = 0, ry = 0, extra = 1;
+      let rx = 0, ry = 0, extra = 1, clear = !want.length, rings = null;
+      const clashes = () => {
+        for (let a = 0; a < nodes.length; a++) for (let b = a + 1; b < nodes.length; b++) {
+          const p = nodes[a], q = nodes[b];
+          if (p.tx == null || q.tx == null || !p.box || !q.box) continue;
+          if (Math.min(p.tx + p.box.x1, q.tx + q.box.x1) - Math.max(p.tx + p.box.x0, q.tx + q.box.x0) > -2 &&
+              Math.min(p.ty + p.box.y1, q.ty + q.box.y1) - Math.max(p.ty + p.box.y0, q.ty + q.box.y0) > -2) return true;
+        }
+        return false;
+      };
       // Lay the ring out, then check every pair where it will come to rest; if
       // two boxes would still touch (a label that changed side, an agent's
       // name under its orb), widen both rings a little and lay them out again.
@@ -509,18 +530,41 @@
           const place = c > .34 ? "right" : c < -.34 ? "left" : sn < 0 ? "above" : "below";
           if (n.place !== place) { n.place = place; this._placeLabel(n); }
         }
-        let clash = false;
-        for (let a = 0; a < nodes.length && !clash; a++) for (let b = a + 1; b < nodes.length; b++) {
-          const p = nodes[a], q = nodes[b];
-          if (p.tx == null || q.tx == null || !p.box || !q.box) continue;
-          if (Math.min(p.tx + p.box.x1, q.tx + q.box.x1) - Math.max(p.tx + p.box.x0, q.tx + q.box.x0) > -2 &&
-              Math.min(p.ty + p.box.y1, q.ty + q.box.y1) - Math.max(p.ty + p.box.y0, q.ty + q.box.y0) > -2) { clash = true; break; }
-        }
-        if (!clash) break;
+        if (!clashes()) { clear = true; break; }
         extra *= 1.07;
       }
-      const o = {rx, ry, irx: inner * extra * stretch, iry: inner * extra, s};
-      if (!this.orbit || ["rx", "ry", "irx", "iry"].some((k) => Math.abs(this.orbit[k] - o[k]) > .5)) { this.orbit = o; this._drawCore(); }
+      if (!clear) {
+        // One ring cannot hold this many labels. Rather than leave any two
+        // touching, tasks show their number only and take turns on as many
+        // rings as it takes: neighbours on a ring are a whole label apart, and
+        // the rings are far enough apart that two rings cannot touch either.
+        this.crowded = true; this.container.classList.add("crowded");
+        for (const p of want) { p.n.place = "below"; this._placeLabel(p.n); }
+        // The agents' own ring first: wide enough that no two orbs or names touch.
+        const apart = () => { for (let a = 0; a < agents.length; a++) for (let b = a + 1; b < agents.length; b++) { const p = agents[a], q = agents[b];
+          if (Math.min(p.tx + p.box.x1, q.tx + q.box.x1) - Math.max(p.tx + p.box.x0, q.tx + q.box.x0) > -2 &&
+              Math.min(p.ty + p.box.y1, q.ty + q.box.y1) - Math.max(p.ty + p.box.y0, q.ty + q.box.y0) > -2) return false; } return true; };
+        for (extra = 1; extra < 8; extra *= 1.07) {
+          for (const a of agents) { const th = angle.get(a.id); a.tx = inner * extra * stretch * Math.cos(th); a.ty = inner * extra * Math.sin(th); }
+          if (agents.every((a) => a.box) ? apart() : true) break;
+        }
+        const cell = Math.max(...want.map((p) => Math.max(p.n.box.x1 - p.n.box.x0, p.n.box.y1 - p.n.box.y0))) + GAP + 4;
+        const reach = Math.max(0, ...agents.map((a) => a.box ? Math.max(a.box.x1, -a.box.x0, a.box.y1, -a.box.y0) : 40));
+        const first = Math.max(outer, inner * extra + reach + cell), step = cell * Math.SQRT2;
+        const N = want.length;
+        for (let m = Math.max(1, Math.ceil(N * Math.SQRT2 * cell / (TAU * first))); m <= N; m++) {
+          want.forEach((p, k) => {
+            const ring = first + (k % m) * step, th = -Math.PI / 2 + k * TAU / N;
+            p.n.tx = ring * stretch * Math.cos(th); p.n.ty = ring * Math.sin(th);
+          });
+          rings = Array.from({length: Math.min(m, N)}, (_, j) => first + j * step);
+          if (!clashes()) break;
+        }
+        ry = rings[rings.length - 1]; rx = ry * stretch;
+      }
+      const o = {rx, ry, irx: inner * extra * stretch, iry: inner * extra, s, stretch, rings: rings ? rings.slice(0, -1) : []};
+      if (!this.orbit || ["rx", "ry", "irx", "iry"].some((k) => Math.abs(this.orbit[k] - o[k]) > .5)
+          || this.orbit.rings.length !== o.rings.length) { this.orbit = o; this._drawCore(); }
     }
 
     // The core the workforce turns round: Quadrahelm's square core in two turning frames, two rings,
@@ -530,6 +574,7 @@
       this.coreLayer.replaceChildren();
       if (this.layout !== "orbit" || !o) return;
       svg("ellipse", {class: "ring outer", rx: o.rx, ry: o.ry}, this.coreLayer);
+      for (const r of o.rings || []) svg("ellipse", {class: "ring outer", rx: r * o.stretch, ry: r}, this.coreLayer);
       // How far the replay has run, as an arc from the top of the outer ring.
       this.arc = svg("ellipse", {class: "ring progress", rx: o.rx + 13, ry: o.ry + 13, pathLength: 1000, transform: "rotate(-90)"}, this.coreLayer);
       this.arc.setAttribute("rx", o.ry + 13); this.arc.setAttribute("ry", o.rx + 13);   // turned a quarter, so its axes swap
@@ -628,12 +673,12 @@
       let moved = false;
       const move = (e) => {
         const p = this._toGraph(e); n.x = p.x; n.y = p.y; moved = true; this.reheat(.25); this._paint();
-        if (n.kind === "task") this._dropTarget = [...this.nodes.values()].find((m) => m.kind === "agent" && m.el && Math.hypot(m.x - p.x, m.y - p.y) < 28);
+        if (n.kind === "task" && !this.readOnly) this._dropTarget = [...this.nodes.values()].find((m) => m.kind === "agent" && m.el && Math.hypot(m.x - p.x, m.y - p.y) < 28);
       };
       const up = () => {
         n.dragging = false; if (moved) n.fixed = true;
         el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", up);
-        if (moved && n.kind === "task" && this._dropTarget) this.onDropTask(n, this._dropTarget);
+        if (moved && n.kind === "task" && this._dropTarget && !this.readOnly) this.onDropTask(n, this._dropTarget);
         this._dropTarget = null;
       };
       el.addEventListener("pointermove", move); el.addEventListener("pointerup", up);
@@ -708,5 +753,72 @@
       requestAnimationFrame(tick);
     }
   }
+
+  // A title shortened for a map label: cut at a word wherever one ends in the
+  // room there is, and always marked as cut.
+  JarvisMap.brief = function (text, max) {
+    text = String(text || "");
+    if (text.length <= max) return text;
+    const cut = text.slice(0, max - 1), space = cut.lastIndexOf(" ");
+    return (space >= max * .4 ? cut.slice(0, space) : cut).replace(/[\s,:;.(-]+$/, "") + "…";
+  };
+
+  // Only the latest request counts. begin() starts one and returns a check
+  // that says whether it is still the latest; cancel() retires them all (the
+  // page was left). An answer that arrives late is then dropped, not drawn.
+  JarvisMap.latest = function () {
+    let turn = 0;
+    return {begin() { const mine = ++turn; return () => mine === turn; }, cancel() { turn++; }};
+  };
+
+  // What the recorded events show at time t, and nothing else. A stage is
+  // open from its "stage.started" until the same agent's next recorded
+  // outcome on the same task (passed, rejected, failed or released), so an
+  // agent with two tasks started and one finished is still working. Hand-offs
+  // are the changes of agent in each task's own order of events, one line per
+  // pair of agents whichever way the work went. Totals count events up to t.
+  JarvisMap.replayState = function (events, t, {from = 0, to = 0, slots = 28} = {}) {
+    const agents = new Map(), tasks = new Map(), span = Math.max(1, to - from);
+    let passed = 0, rejected = 0, failed = 0, at = -1;
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
+      if (e.ts > t) break;
+      at = i;
+      if (!e.kind || !e.kind.startsWith("stage.")) continue;
+      if (e.kind === "stage.passed") passed++; else if (e.kind === "stage.rejected") rejected++; else if (e.kind === "stage.failed") failed++;
+      const id = e.task ? `task:${e.project}#${e.task}` : null;
+      let a = null;
+      if (e.agent) {
+        a = agents.get(e.agent);
+        if (!a) agents.set(e.agent, a = {id: e.agent, passed: 0, rejected: 0, failed: 0, open: new Map(), last: [], busy: new Array(slots).fill(0)});
+        if (e.kind === "stage.passed") a.passed++; else if (e.kind === "stage.rejected") a.rejected++; else if (e.kind === "stage.failed") a.failed++;
+        a.last.push(e); if (a.last.length > 3) a.last.shift();
+        a.busy[clamp(Math.floor(slots * (e.ts - from) / span), 0, slots - 1)]++;
+      }
+      if (!id) continue;
+      let x = tasks.get(id);
+      if (!x) tasks.set(id, x = {id, number: e.task, project: e.project, visits: [], outcome: null});
+      if (a) {
+        if (x.visits[x.visits.length - 1] !== e.agent) x.visits.push(e.agent);
+        if (e.kind === "stage.started") a.open.set(id, {function: e.function, task: e.task});
+        else a.open.delete(id);
+      }
+      if (e.kind !== "stage.started") x.outcome = e.kind === "stage.passed" && e.function === "verify" ? "verified" : e.kind.slice(6);
+    }
+    const edges = [], pairs = new Set();
+    for (const x of tasks.values()) {
+      x.working = [...agents.values()].filter((a) => a.open.has(x.id)).map((a) => a.id);
+      x.state = x.working.length ? "working" : x.outcome;
+      for (const p of new Set(x.visits)) edges.push({source: p, target: x.id, kind: "works", active: x.working.includes(p)});
+      for (let i = 1; i < x.visits.length; i++) {
+        const pair = [x.visits[i - 1], x.visits[i]].sort().join("\u0001");
+        if (!pairs.has(pair)) { pairs.add(pair); edges.push({source: x.visits[i - 1], target: x.visits[i], kind: "handoff"}); }
+      }
+    }
+    const list = [...agents.values()].map((a) => ({...a, open: [...a.open.values()], working: a.open.size > 0}));
+    return {at, agents: list, tasks: [...tasks.values()], edges,
+            stats: {working: list.filter((a) => a.working).length, in_progress: [...tasks.values()].filter((x) => x.working.length).length,
+                    seen: tasks.size, passed, rejected, failed}};
+  };
   window.JarvisMap = JarvisMap;
 })();

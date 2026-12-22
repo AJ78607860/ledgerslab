@@ -1100,8 +1100,8 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 .map-shell:fullscreen .replay-banner, .map-shell.fullscreen .replay-banner { top: 26px; flex-direction: column; align-items: center; gap: 2px; background: none; border: 0; border-radius: 0; padding: 0; }
 .map-shell:fullscreen .rb-time, .map-shell.fullscreen .rb-time { font-size: 44px; line-height: 1.05; }
 .map-shell:fullscreen .rb-date, .map-shell.fullscreen .rb-date { font-size: 12px; }
-.map-shell:fullscreen .replay-hud, .map-shell.fullscreen .replay-hud { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(620px, 78%); }
-.replay-stats { display: flex; gap: 38px; }
+.map-shell:fullscreen .replay-hud, .map-shell.fullscreen .replay-hud { position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 10px; width: min(800px, 86%); }
+.replay-stats { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 38px; max-width: 100%; }
 .replay-stats div { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .replay-stats b { font: 600 26px/1 "Space Grotesk", Inter, sans-serif; font-variant-numeric: tabular-nums; color: var(--ink); }
 .replay-stats small { font: 600 9.5px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
@@ -1116,7 +1116,10 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 .replay-log li.day { position: sticky; top: 0; z-index: 1; padding: 5px 4px; border-bottom: 1px solid var(--line-strong); background: var(--glass-strong); font: 600 10px "JetBrains Mono", ui-monospace, monospace; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
 @media (min-width: 1100px) { .replay-grid { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); } }
 @media (prefers-reduced-motion: reduce) { .node.agent.working .wires, .orbit-core .core-glow { animation: none; } }
-.map.compact .node.task .sub { display: none; }
+.map.compact .node.task .sub, .map.crowded .node.task .sub { display: none; }
+/* A window cut at the most events one request returns says so, at the end of the timeline. */
+.replay-log li.cut { opacity: 1; border-top: 1px solid var(--line-strong); color: var(--ink); font-weight: 600; }
+@media (max-width: 760px) { .map-shell:fullscreen .replay-hud, .map-shell.fullscreen .replay-hud { width: calc(100% - 24px); } .replay-stats { gap: 8px 18px; } .replay-stats b { font-size: 20px; } }
 /* While replaying, the live map's own switches do nothing, so they are put away. */
 .map-shell.replaying .seg, .map-shell.replaying .toggle, .map-shell.replaying .map-legend span:nth-child(3) { display: none; }
 .map-shell:fullscreen .map-legend, .map-shell.fullscreen .map-legend { flex-direction: column; gap: 4px; }
@@ -1126,7 +1129,7 @@ body.qh-speaking .dock-head .orb-btn .ll-core { animation-duration: .7s; filter:
 /* Full screen, wide: one live panel per agent either side of the orbit. */
 .replay-side { display: none; }
 @media (min-width: 1100px) {
-  .map-shell:fullscreen .replay-side, .map-shell.fullscreen .replay-side { display: flex; flex-direction: column; gap: 14px; position: absolute; top: 112px; bottom: 150px; width: 262px; z-index: 2; overflow: hidden; pointer-events: none; }
+  .map-shell:fullscreen .replay-side, .map-shell.fullscreen .replay-side { display: flex; flex-direction: column; gap: 14px; position: absolute; top: 112px; bottom: 150px; width: 262px; z-index: 2; overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; }
 }
 .replay-side.left { left: 18px; }
 .replay-side.right { right: 18px; }

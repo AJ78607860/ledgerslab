@@ -32,6 +32,7 @@ TASK_LABELS = {"agent-task", "ready", "building", "hold", "design:needed"}
 GOOD_CHECKS = {"success", "neutral", "skipped"}
 HEARTBEAT_TTL = 90
 STREAMS = threading.BoundedSemaphore(8)  # concurrent Quadrahelm event streams
+REPLAY_WINDOW = 2000  # the most recorded events one Time Machine window returns (jarvis.js knows this number)
 TOKEN = re.compile(
     r"(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
     r"sk-(?:ant-|proj-|or-v1-)?[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{20,})"
@@ -895,7 +896,11 @@ def make_handler(tower, allowed_hosts, centre=None, hosting=None, jarvis=None, v
                         return self._json(200, {"events": jarvis.events.after(after)})
                     since = float((query.get("since") or ["0"])[0])
                     until = float((query.get("until") or ["1e12"])[0])
-                    return self._json(200, {"events": jarvis.events.window(since, until)})
+                    # One more than is returned, so a window that was cut says so
+                    # instead of looking complete (the replay stops where it ends).
+                    events = jarvis.events.window(since, until, limit=REPLAY_WINDOW + 1)
+                    return self._json(200, {"events": events[:REPLAY_WINDOW],
+                                            "truncated": len(events) > REPLAY_WINDOW})
                 except ValueError:
                     return self._json(400, {"error": "bad cursor"})
             if parsed.path == "/api/jarvis/stream":

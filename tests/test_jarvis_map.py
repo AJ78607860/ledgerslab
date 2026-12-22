@@ -102,6 +102,90 @@ const copy = (g) => ({nodes: g.nodes.map((n) => ({...n})), edges: g.edges.map((e
   const drift = Math.max(...[...m.nodes.values()].map((n, i) => Math.hypot(n.x - at[i][0], n.y - at[i][1])));
   out.live = {overlaps: overlapping(m), outside: outside(m, el), loose: loose(m), at_rest: drift < .01, straight: /^M[-\d.,]+ L[-\d.,]+$/.test(m.edges[0].el.getAttribute("d"))};
 }
+// 3. The Time Machine is read-only: a recorded task dropped on an agent reports nothing.
+{ const el = new El("div"); resize(el, 900, 600);
+  const drops = [];
+  const m = new JarvisMap(el, {onDropTask: (task, agent) => drops.push(task.id + ">" + agent.id)});
+  const g = graph(2, 1); m.setData(g.nodes, g.edges); run(300);
+  const drag = () => { const task = m.nodes.get("task:Lab#100"), agent = m.nodes.get("agent:peer-0");
+    const at = {clientX: agent.x * m.transform.k + m.transform.x, clientY: agent.y * m.transform.k + m.transform.y};
+    task.el.fire("pointerdown", {stopPropagation() {}, pointerId: 1}); task.el.fire("pointermove", at); task.el.fire("pointerup", at); };
+  drag(); const live = drops.length;
+  m.setReadOnly(true); m.setLayout("orbit"); run(300); drag();
+  out.read_only = {live_drop_reported: live === 1, replay_drops: drops.length - live};
+  m.setReadOnly(false); out.read_only.off_again = m.readOnly === false;
+}
+// 4. The camera the person moved stays put when the panel changes size, and Fit hands it back.
+{ const el = new El("div"); resize(el, 1440, 860);
+  const m = new JarvisMap(el, {}); m.setLayout("orbit");
+  const g = graph(6, 3); m.setData(g.nodes, g.edges); run(300);
+  el.fire("keydown", {key: "+"}); el.fire("keydown", {key: "ArrowLeft"}); const mine = {...m.transform};
+  resize(el, 1380, 860); m.setInsets({top: 34, bottom: 26}); run(300);
+  out.camera = {kept: m.transform.k === mine.k && m.transform.x === mine.x && m.transform.y === mine.y};
+  m.fit(); run(5); out.camera.fit_frames = outside(m, el) === 0 && m.transform.k !== mine.k;
+}
+// 5. A project collapsed on the live map hides nothing in the replay.
+{ const el = new El("div"); resize(el, 900, 600);
+  const m = new JarvisMap(el, {});
+  const g = graph(3, 2); g.nodes.push({id: "project:Lab", kind: "project", label: "Lab"});
+  m.setData(g.nodes, g.edges); run(50);
+  m.nodes.get("project:Lab").el.fire("dblclick", {stopPropagation() {}});
+  const hidden = !m.nodes.get("task:Lab#100").el;
+  m.setLayout("orbit"); const r = graph(3, 2); m.setData(r.nodes, r.edges); run(50);
+  out.collapsed = {hidden_live: hidden, shown_in_replay: [...m.nodes.values()].filter((n) => n.kind === "task" && n.el).length};
+}
+// 6. A change of colour alone redraws the line in the new colour.
+{ const el = new El("div"); resize(el, 900, 600);
+  const m = new JarvisMap(el, {}); const g = graph(1, 1);
+  g.edges[0].colour = "red"; m.setData(g.nodes, g.edges); run(5);
+  const c = copy(g); c.edges[0].colour = "blue"; m.setData(c.nodes, c.edges);
+  out.colour = m.edges[0].el.attrs["style:--vc"];
+}
+// 7. More tasks than one ring holds: numbers on several rings, none touching, all in the panel.
+for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 1440, 950, {top: 96, bottom: 150, left: 286, right: 286}],
+    ["crowd_eight_agents", 60, 8, 1440, 950, {top: 96, bottom: 150, left: 286, right: 286}], ["crowd_small_panel", 30, 2, 420, 330, {top: 34, bottom: 26}]]) {
+  const el = new El("div"); resize(el, w, h);
+  const m = new JarvisMap(el, {}); m.setLayout("orbit"); m.setInsets(insets);
+  const g = graph(tasks, agents); m.setData(g.nodes, g.edges); run(700);
+  const circles = [...m.nodes.values()].filter((n) => n.kind === "task"); let touching = 0;
+  for (let i = 0; i < circles.length; i++) for (let j = i + 1; j < circles.length; j++) if (Math.hypot(circles[i].x - circles[j].x, circles[i].y - circles[j].y) < 2 * m._radius(circles[i])) touching++;
+  out[name] = {overlaps: overlapping(m), outside: outside(m, el), loose: loose(m), circles_touching: touching, crowded: m.crowded};
+}
+// 8. The live map with many tasks on one agent: every label clear of the others.
+{ const el = new El("div"); resize(el, 1200, 700);
+  const m = new JarvisMap(el, {}); const nodes = [{id: "agent:peer-0", kind: "agent", label: "peer-0", initial: "A"}], edges = [];
+  for (let t = 0; t < 33; t++) { const id = "task:Lab#" + (200 + t); nodes.push({id, kind: "task", project: "Lab", label: "#" + (200 + t), sub: "A title of about this length…"}); edges.push({source: "agent:peer-0", target: id, kind: "works"}); }
+  m.setData(nodes, edges); run(1500);
+  out.live_dense = {overlaps: overlapping(m), loose: loose(m), nodes: m.nodes.size};
+}
+// 9. What the record shows at a moment (the Time Machine's counts, panels and lines).
+{ const ev = (ts, kind, agent, task, fn = "build") => ({ts, kind: "stage." + kind, agent: "agent:" + agent, task, project: "Lab", function: fn});
+  // One peer starts two tasks and finishes only the first: it is still working.
+  const two = JarvisMap.replayState([ev(10, "started", "a", 1), ev(20, "started", "a", 2), ev(30, "passed", "a", 1)], 30, {from: 0, to: 100});
+  const a = two.agents[0];
+  out.two_tasks = {working: a.working, open: a.open.map((o) => o.task), stats: two.stats,
+    active: two.edges.filter((e) => e.kind === "works" && e.active).map((e) => e.target), at: two.at,
+    states: Object.fromEntries(two.tasks.map((x) => [x.number, x.state]))};
+  // A to B on one task and B to A on another: one line for the pair.
+  const both = JarvisMap.replayState([ev(1, "passed", "a", 1), ev(2, "started", "b", 1, "review"), ev(3, "passed", "b", 2), ev(4, "started", "a", 2, "review")], 9, {from: 0, to: 10});
+  // A, then B, then A again, then C: the lines are A-B and A-C, never B-C.
+  const back = JarvisMap.replayState([ev(1, "passed", "a", 7), ev(2, "rejected", "b", 7, "review"), ev(3, "passed", "a", 7), ev(4, "started", "c", 7, "review")], 9, {from: 0, to: 10});
+  const pairs = (r) => r.edges.filter((e) => e.kind === "handoff").map((e) => [e.source, e.target].sort().join("+")).sort();
+  out.handoffs = {both_ways: pairs(both), return_visit: pairs(back)};
+  // Before the first event nothing is known; a verified task says so; totals count events up to the moment only.
+  const run3 = [ev(5, "started", "a", 3), ev(6, "passed", "a", 3), ev(7, "started", "b", 3, "verify"), ev(8, "passed", "b", 3, "verify"), ev(9, "failed", "a", 4)];
+  const early = JarvisMap.replayState(run3, 1, {from: 0, to: 10}), mid = JarvisMap.replayState(run3, 7, {from: 0, to: 10}), end = JarvisMap.replayState(run3, 10, {from: 0, to: 10});
+  out.timeline = {early: [early.at, early.agents.length, early.tasks.length, early.stats.passed], mid: mid.stats, end: end.stats,
+    verified: end.tasks.find((x) => x.number === 3).state, failed: end.tasks.find((x) => x.number === 4).state,
+    busy_total: end.agents.reduce((n, x) => n + x.busy.reduce((p, q) => p + q, 0), 0)};
+}
+// 10. Titles are cut at a word and marked; a late answer is dropped.
+{ out.brief = [JarvisMap.brief("Fix notification configuration settings", 28), JarvisMap.brief("Control Tower: show the queue, blockers and last observed action", 28),
+               JarvisMap.brief("Supercalifragilisticexpialidocious-and-more", 20), JarvisMap.brief("Short title", 28)];
+  const requests = JarvisMap.latest(); const first = requests.begin(), second = requests.begin();
+  const then = [first(), second()]; requests.cancel();
+  out.latest = {first_dropped: then[0] === false, second_current: then[1] === true, none_after_leaving: second() === false};
+}
 console.log(JSON.stringify(out));
 """
 
@@ -149,12 +233,85 @@ def test_the_live_map_comes_to_rest_and_keeps_straight_lines(result):
     assert result["live"]["straight"] is True
 
 
+def test_a_recorded_task_dropped_on_an_agent_reports_nothing(result):
+    """QA on #240 (blocker): the replay could reach the live command service."""
+    assert result["read_only"] == {"live_drop_reported": True, "replay_drops": 0, "off_again": True}
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    drop = script[script.index("onDropTask: (task, agent) => {"):]
+    assert drop.index("if (replay || replayMode) return;") < drop.index("ask(`send ")   # refused before any command
+    assert "map.setReadOnly(true);" in script and "map.setReadOnly(false)" in script
+
+
+def test_the_camera_the_person_moved_survives_a_change_of_panel_size(result):
+    assert result["camera"] == {"kept": True, "fit_frames": True}
+
+
+def test_a_project_collapsed_on_the_live_map_hides_nothing_in_the_replay(result):
+    assert result["collapsed"] == {"hidden_live": True, "shown_in_replay": 3}
+
+
+def test_a_line_takes_a_new_colour_when_only_its_colour_changes(result):
+    assert result["colour"] == "blue"
+
+
+@pytest.mark.parametrize("case", ["crowd_one_agent", "crowd_eight_agents", "crowd_small_panel"])
+def test_a_ring_too_full_for_its_labels_goes_to_numbers_on_more_rings(result, case):
+    # A small panel already shows numbers only, so one ring may still do there.
+    assert result[case]["crowded"] is (case != "crowd_small_panel")
+    assert result[case]["overlaps"] == 0 and result[case]["circles_touching"] == 0
+    assert result[case]["outside"] == 0 and result[case]["loose"] == 0
+
+
+def test_many_tasks_on_one_agent_keep_their_labels_apart_on_the_live_map(result):
+    assert result["live_dense"] == {"overlaps": 0, "loose": 0, "nodes": 34}
+
+
+def test_an_agent_with_a_stage_still_open_is_working(result):
+    two = result["two_tasks"]
+    assert two["working"] is True and two["open"] == [2] and two["at"] == 2
+    assert two["active"] == ["task:Lab#2"] and two["states"] == {"1": "passed", "2": "working"}
+    assert two["stats"] == {"working": 1, "in_progress": 1, "seen": 2, "passed": 1, "rejected": 0, "failed": 0}
+
+
+def test_hand_offs_follow_each_tasks_own_order_one_line_a_pair(result):
+    assert result["handoffs"]["both_ways"] == ["agent:a+agent:b"]
+    assert result["handoffs"]["return_visit"] == ["agent:a+agent:b", "agent:a+agent:c"]
+
+
+def test_counts_cover_the_events_up_to_the_replay_position_only(result):
+    t = result["timeline"]
+    assert t["early"] == [-1, 0, 0, 0]
+    assert t["mid"] == {"working": 1, "in_progress": 1, "seen": 1, "passed": 1, "rejected": 0, "failed": 0}
+    assert t["end"] == {"working": 0, "in_progress": 0, "seen": 2, "passed": 2, "rejected": 0, "failed": 1}
+    assert t["verified"] == "verified" and t["failed"] == "failed" and t["busy_total"] == 5
+
+
+def test_titles_are_cut_at_a_word_and_a_late_answer_is_dropped(result):
+    assert result["brief"] == ["Fix notification…", "Control Tower: show the…", "Supercalifragilisti…", "Short title"]
+    assert result["latest"] == {"first_dropped": True, "second_current": True, "none_after_leaving": True}
+
+
+def test_the_replay_page_shows_unknown_not_zero_and_stays_marked_historical():
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    page = script[script.index("PAGES.replay = {"):script.index("PAGES.performance = {")]
+    assert 'h("b", {text: "0"})' not in page and 'const UNKNOWN = "–";' in page       # counts start unknown
+    mount = page[:page.index("async function load()")]
+    assert '$("replay-banner").hidden = false;' in mount                              # before any history has loaded
+    load = page[page.index("async function load()"):page.index("function follow(t)")]
+    assert load.index("requests.begin()") < load.index("await api(") < load.index("if (!current()) return;")
+    assert load.count("blank(") == 2 and "data.truncated === true" in load            # loading and failure both clear the map
+    leave = page[page.index("return {leave() {"):]
+    assert "requests.cancel();" in leave and "replayMode = false" in leave and "LIVE_MAP_LABEL" in leave
+    assert "if (replay || replayMode || !state || !map) return;" in script            # the live graph is never drawn into the replay
+    assert "Historical replay of recorded events, not live." in page
+
+
 def test_the_replay_page_follows_the_timeline_and_marks_cut_titles():
     script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
     styles = (ASSETS / "jarvis.css").read_text(encoding="utf-8")
     page = (ASSETS / "jarvis.html").read_text(encoding="utf-8")
     assert "title.slice(0, 26)" not in script          # titles were cut mid-word with no mark
-    assert 'brief(t.title, 28)' in script and '"…"' in script
+    assert 'brief(t.title, 28)' in script and '"…"' in (ASSETS / "jarvis-map.js").read_text(encoding="utf-8")
     assert 'li.classList.toggle("now", i === at)' in script and "log.scrollTo" in script
     assert 'map.setLayout("orbit")' in script and 'map.setLayout("force")' in script
     assert ".replay-log li.now" in styles and "prefers-reduced-motion: reduce) { .node.agent.working .wires" in styles
