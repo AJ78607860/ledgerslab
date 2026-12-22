@@ -32,10 +32,34 @@ EXPORT_TABLES = ("tasks", "touches", "ci", "audit", "spend", "worker_runs", "inv
                  "spend_attribution")
 
 
+SESSION_SECRET_ENV = "LEDGERSLAB_SESSION_SECRET"
+
+
+def session_secret_from_env(env) -> bytes | None:
+    """The administrator-session signing key, derived from
+    LEDGERSLAB_SESSION_SECRET when it is set, so sign-ins survive a deploy or
+    restart. None when unset: then each process makes its own key and every
+    restart signs everyone out, as before. A set but short value is refused
+    rather than quietly weakening sessions. The admin password is part of the
+    derivation, so changing either value signs everyone out: a password change
+    must end sessions issued under the old password (QA on #226)."""
+    raw = (env.get(SESSION_SECRET_ENV) or "").strip()
+    if not raw:
+        return None
+    if len(raw) < 32:
+        raise ValueError(f"{SESSION_SECRET_ENV} must be at least 32 characters")
+    # A key of its own, so neither secret is ever used directly for anything
+    # else, bound to the current admin password however it is supplied:
+    # rotating LEDGERSLAB_ADMIN_TOKEN_SHA256 must end sessions too (QA on #235).
+    salt = (admin_secret_digest(env) or "").strip().lower()
+    return hmac.new(raw.encode(), f"ledgerslab admin session v1 {salt}".encode(), hashlib.sha256).digest()
+
+
 class SessionAuth:
     """Short-lived signed session cookies issued after an administrator logs
-    in. The signing secret lives only in this process, so a restart signs
-    everyone out."""
+    in. With LEDGERSLAB_SESSION_SECRET set, the signing key survives restarts
+    and deploys; without it, the key lives only in this process and a restart
+    signs everyone out."""
 
     def __init__(self, clock=time.time, secret: bytes | None = None):
         self.clock = clock
@@ -55,9 +79,10 @@ class SessionAuth:
         if not value or "." not in value:
             return False
         expiry, mac = value.split(".", 1)
+        if not expiry.isdigit() or not mac.isascii():     # a crafted cookie must fail, not raise
+            return False
         expected = hmac.new(self._secret, expiry.encode(), hashlib.sha256).hexdigest()
-        return (expiry.isdigit() and hmac.compare_digest(mac, expected)
-                and int(expiry) > self.clock())
+        return hmac.compare_digest(mac, expected) and int(expiry) > self.clock()
 
 
 def sign_body(secret: bytes, body: bytes) -> str:
