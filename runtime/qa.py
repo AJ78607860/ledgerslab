@@ -125,13 +125,16 @@ class Spend:
 
     def __init__(self, unknown_usd: float):
         self.known, self.unknown, self.unknown_usd, self.unknown_counted = 0.0, 0, unknown_usd, 0.0
+        self.last = 0.0          # what the latest request counts as, for its own signed record
 
     def add(self, cost, worst=None) -> None:
         if cost is None:
             self.unknown += 1
-            self.unknown_counted += self.reserve(worst)
+            self.last = round(self.reserve(worst), 4)
+            self.unknown_counted += self.last
         else:
-            self.known += max(float(cost), 0.0)
+            self.last = round(max(float(cost), 0.0), 4)
+            self.known += self.last
 
     @property
     def measured(self) -> float | None:
@@ -521,6 +524,7 @@ def _parse(text: str, previous: list, expected_criteria: list) -> Review | None:
     for c in data.get("criteria") or []:
         if not isinstance(c, dict):
             continue
+        c = {**c, "status": " ".join(str(c.get("status") or "").lower().replace("_", " ").split()) or None}
         status = c.get("status") if c.get("status") in ("met", "not met", "unclear") else "unclear"
         cid = clean(str(c.get("id") or "")).strip().strip("[]").upper()
         if expected_criteria:
@@ -665,8 +669,9 @@ def costs(measured: float | None, counted: float, limit: float) -> str:
     text = (f"measured on this pull request: {money(measured)} · counted against its limit: "
             f"${counted:.2f} of ${limit:.2f}")
     if measured is None:
-        text += (f" (an unknown cost counts as ${UNKNOWN_USD:.2f} for a review and "
-                 f"${UNKNOWN_FIX_USD:.2f} for a fix; that is an allowance, not a measurement)")
+        text += (" (each unknown cost counts as its worst case by the price list, or, for a model with "
+                 f"no price, ${UNKNOWN_USD:.2f} for a review and ${UNKNOWN_FIX_USD:.2f} for a fixer call; "
+                 "that is an allowance, not a measurement)")
     return text
 
 
@@ -840,14 +845,18 @@ def _moved(ctx: Context, pr: dict, head: str, result, spend: Spend, kind: str) -
         same_head(ctx.gh, pr, head)
         return None
     except Deferred:
-        pass
-    ctx.say(n, note_comment(f"{kind} not posted", f"the pull request moved past `{head[:7]}` while it was "
-                            "being reviewed, so no verdict is given for it; the new head is reviewed next.",
-                            ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
-                                         "kind": "superseded", "qa_vendor": result.vendor,
-                                         "cost_usd": spend.measured, "counted_usd": spend.counted,
-                                         "at": ctx.clock()}))
-    return {"pr": n, "status": "deferred: the head moved during the review", "vendor": result.vendor}
+        why, status = (f"the pull request moved past `{head[:7]}` or was closed while it was being "
+                       "reviewed, so no verdict is given for it; any new head is reviewed next."), "moved"
+    except Exception as exc:  # noqa: BLE001  can't confirm the head: no verdict, but the spend is recorded
+        why, status = (f"GitHub could not confirm that `{head[:7]}` is still the head ({type(exc).__name__}), "
+                       "so no verdict is given; a later pass reviews it again."), "unconfirmed"
+    # Only the final, readable reply: earlier unreadable replies already have their own records.
+    ctx.say(n, note_comment(f"{kind} not posted", why, ctx.secret,
+                            {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "superseded",
+                             "qa_vendor": result.vendor, "cost_usd": result.cost_usd,
+                             "counted_usd": spend.last, "at": ctx.clock()}))
+    return {"pr": n, "status": f"deferred: the head {'moved during' if status == 'moved' else 'was not confirmed after'}"
+                               " the review", "vendor": result.vendor}
 
 
 def _counted(history: list) -> float:
@@ -929,7 +938,8 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
                                 "it is passed over for this head; the next independent vendor reviews.",
                                 ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
                                              "kind": "attempt", "vendor": provider.vendor,
-                                             "signoff": signoff, "cost_usd": cost}))
+                                             "signoff": signoff, "cost_usd": cost,
+                                             "counted_usd": spend.last}))
 
 
 def _limit(ctx: Context, n: int, head: str, history: list, spend: Spend | None, why: str = "") -> dict:
@@ -1031,7 +1041,8 @@ def step(ctx: Context, pr: dict) -> dict:
               "fixable": can_fix, "items": numbered(result, rnd) if result.verdict == "changes" else [],
               "resolved": [i["id"] for i in result.previous if i["status"] == "resolved"],
               "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
-              "mutation": None if mut is None else mut["caught"], "at": ctx.clock()}
+              "mutation": None if mut is None else mut["caught"], "at": ctx.clock(),
+              "counted_usd": spend.last}
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
     if (moved := _moved(ctx, pr, head, result, spend, "review")) is not None:
         return moved
@@ -1073,7 +1084,7 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     rnd = len([r for r in history if r.get("kind") == "review"])
     record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "signoff", "round": rnd,
               "verdict": result.verdict, "qa_vendor": result.vendor, "qa_model": result.model,
-              "cost_usd": result.cost_usd, "at": ctx.clock(),
+              "cost_usd": result.cost_usd, "counted_usd": spend.last, "at": ctx.clock(),
               "items": numbered(result, rnd) if result.verdict == "changes" else []}
     if (moved := _moved(ctx, pr, head, result, spend, "sign-off")) is not None:
         return moved

@@ -1008,3 +1008,50 @@ def test_promotion_qa_findings():
     gh = GH([pr()], issues=issues)
     m = Model("openai", ['{"verdict":"pass","summary":"ok","findings":[],"criteria":[{"id":"C1"},{"id":"C2"}]}'])
     assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] != "reviewed: qa:pass"
+
+
+def test_promotion_qa_follow_up_findings():
+    """Independent QA of #231 (5fc3c42): what a review costs is always recorded once."""
+    # M1. The head can't be confirmed after a paid review: no verdict, but the cost is recorded.
+    gh = GH([pr()])
+    m = Model("openai", [PASS, PASS])
+    c = ctx(gh, [Model("anthropic"), m])
+    real = gh.get
+
+    def flaky(url):
+        if url.endswith("/pulls/7") and len(m.calls) == 1 and not flaky.done:
+            flaky.done = True
+            raise OSError("502")
+        return real(url)
+    flaky.done = False
+    gh.get = flaky
+    out = qa.run(c)[0]
+    assert out["status"] == "deferred: the head was not confirmed after the review"
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["superseded"] and qa._counted(history) == 0.2
+    assert "Verdict" not in gh.bodies()[-1]
+    assert qa.run(c)[0]["status"] == "reviewed: qa:pass"          # the next pass reviews it again
+    # M2. An unreadable attempt, then a readable review whose head moved: each cost counted once.
+    gh = GH([pr()])
+    good = Model("x-ai", [PASS])
+    c = ctx(gh, [Model("anthropic"), Model("openai", ["junk"], cost=0.5), good])
+    real2 = gh.get
+    gh.get = lambda url: ({**real2(url), "head": {**real2(url)["head"], "sha": "f" * 40}}
+                          if url.endswith("/pulls/7") and good.calls else real2(url))
+    qa.run(c)
+    history = qa.records(gh, 7, LOGIN, SECRET)
+    assert [r["kind"] for r in history] == ["attempt", "superseded"]
+    assert qa._counted(history) == 0.7 and qa._measured(history) == 0.7
+    # A review whose cost is unknown keeps its worst case on later passes, not a flat $1.00.
+    gh = GH([pr()])
+    priced = Priced("openai", [CHANGES], cost=None)
+    priced.budget = SimpleNamespace(price=lambda name, model: (1.0, 300.0))   # a review's worst case: about $1.80
+    qa.run(ctx(gh, [Model("anthropic"), priced]))
+    review = qa.records(gh, 7, LOGIN, SECRET)[-1]
+    assert review["kind"] == "review" and review["cost_usd"] is None and review["counted_usd"] > 1.0
+    assert qa._counted([review]) == review["counted_usd"]
+    # A criterion answered "Met" (any case) is an answer.
+    issues = {182: {"title": "W", "user": {"id": AJ}, "body": "## Acceptance criteria\n- [ ] One\n"}}
+    gh = GH([pr()], issues=issues)
+    m = Model("openai", ['{"verdict":"pass","summary":"ok","findings":[],"criteria":[{"id":"C1","status":"Met"}]}'])
+    assert qa.run(ctx(gh, [Model("anthropic"), m]))[0]["status"] == "reviewed: qa:pass"
