@@ -189,7 +189,12 @@ for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 14
   const win = (data, project) => { const w = JarvisMap.replayWindow(data, {project, since: 50, now: 900, limit: 4}); return w.ok ? [w.events.length, w.cut, w.empty, w.to, w.from] : "failed"; };
   out.window = {other_project_cut: win({events: rows(4, "Other"), truncated: true}, "Lab"), none: win({events: [], truncated: false}, "Lab"),
     whole: win({events: rows(3, "Lab"), truncated: false}, "Lab"), cut: win({events: rows(4, "Lab"), truncated: true}, "Lab"),
-    old_server: win({events: rows(4, "Lab")}, "Lab"), failed: [win(null, "Lab"), win({}, "Lab")]};
+    old_server: win({events: rows(4, "Lab")}, "Lab"), failed: [win(null, "Lab"), win({}, "Lab")],
+    // An operator's audit entry carries no project: it is shown, but it is no sign of Lab's own history.
+    audit_then_other_cut: win({events: [{ts: 100, kind: "runtime.audit", project: null, actor: "operator", action: "run"}, ...rows(3, "Other")], truncated: true}, "Lab"),
+    audit_only_whole: win({events: [{ts: 100, kind: "runtime.audit", project: null}], truncated: false}, "Lab"),
+    all_projects_cut: win({events: rows(4, "Other"), truncated: true}, "")};
+  out.insets = [JarvisMap.replayInsets({full: false, width: 1440}), JarvisMap.replayInsets({full: true, width: 1440}), JarvisMap.replayInsets({full: true, width: 1099}), JarvisMap.replayInsets({full: true, width: 390})];
 }
 // 10. Leaving a crowded replay for the live map: titles are back, and the orbit never thins its own labels.
 { const el = new El("div"); resize(el, 1440, 950);
@@ -203,7 +208,17 @@ for (const [name, tasks, agents, w, h, insets] of [["crowd_one_agent", 30, 1, 14
   // Far more tasks than any ring holds, in a very small panel: still whole, below the live map's quarter-size floor.
   { const el2 = new El("div"); resize(el2, 300, 420); const m2 = new JarvisMap(el2, {}); m2.setLayout("orbit"); m2.setInsets({top: 34, bottom: 26});
     const big = graph(160, 8); m2.setData(big.nodes, big.edges); run(900); m2.fit(); run(60);
-    out.crowded_tiny = {overlaps: overlapping(m2), outside: outside(m2, el2), scale_below_quarter: m2.transform.k < .25}; }
+    out.crowded_tiny = {overlaps: overlapping(m2), outside: outside(m2, el2), scale_below_quarter: m2.transform.k < .25};
+    // Zooming out from there never zooms in (the keys and the wheel used to jump to a fifth and clip the rings).
+    const at = m2.transform.k; el2.fire("keydown", {key: "-"}); const key = m2.transform.k;
+    m2.fit(); run(5); m2.root.fire("wheel", {preventDefault() {}, clientX: 150, clientY: 210, deltaY: 400}); const wheel = m2.transform.k;
+    m2.fit(); run(5); el2.fire("keydown", {key: "+"}); const closer = m2.transform.k;
+    out.zoom_out = {fit_scale_small: at < .2, minus_no_larger: key <= at, wheel_no_larger: wheel <= at, plus_larger: closer > at}; }
+  // The live map keeps its own floor: Fit stops at a quarter, and zooming out stops at a fifth.
+  { const el3 = new El("div"); resize(el3, 900, 600); const m3 = new JarvisMap(el3, {}); const g3 = graph(4, 2); m3.setData(g3.nodes, g3.edges); run(200);
+    for (let i = 0; i < 40; i++) el3.fire("keydown", {key: "-"}); const low = m3.transform.k;
+    for (let i = 0; i < 60; i++) el3.fire("keydown", {key: "+"});
+    out.live_zoom = {floor: Math.round(low * 100) / 100, ceiling: Math.round(m3.transform.k * 100) / 100}; }
   m.setLayout("force"); const two = graph(2, 1); m.setData(two.nodes, two.edges); run(200);
   const t = m.nodes.get("task:Lab#100");
   out.after_crowded = {crowded: m.crowded, compact: !!m.compact, class_left: cls().includes("crowded") || cls().includes("compact"), title_has_room: t.box.x1 - t.box.x0 > 100};
@@ -331,6 +346,10 @@ def test_a_cut_window_with_nothing_for_the_project_is_unknown_not_empty(result):
     assert w["whole"] == [3, False, None, 900, 70]
     assert w["cut"] == [4, True, None, 103, 70] and w["old_server"] == [4, True, None, 103, 70]
     assert w["failed"] == ["failed", "failed"]
+    # QA on #240 (third review): a projectless audit entry made a cut window look like Lab's own, complete history.
+    assert w["audit_then_other_cut"][1:3] == [True, "unknown"]
+    assert w["audit_only_whole"] == [1, False, None, 900, 70]             # a whole window with only an audit entry is known
+    assert w["all_projects_cut"] == [4, True, None, 103, 70]               # no project chosen: every returned event counts
     script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
     load = script[script.index('if (win.empty === "unknown") {'):script.index("replay = {events: evs, from: win.from")]
     assert "blank(" in load and "cutNote()" in load and "return;" in load      # dashes and the notice, never four zeroes
@@ -345,6 +364,27 @@ def test_a_crowded_orbit_fits_a_phone_held_upright(result):
     assert result["crowded_phone"] == {"overlaps": 0, "outside": 0}
     # The old floor of a quarter size left rings outside a small panel.
     assert result["crowded_tiny"] == {"overlaps": 0, "outside": 0, "scale_below_quarter": True}
+
+
+def test_zooming_out_never_zooms_in(result):
+    """QA on #240 (third review): below a fifth, minus and the wheel jumped up to a fifth and clipped the rings."""
+    assert result["zoom_out"] == {"fit_scale_small": True, "minus_no_larger": True, "wheel_no_larger": True,
+                                  "plus_larger": True}
+    assert result["live_zoom"] == {"floor": 0.2, "ceiling": 3}             # the live map's own limits are unchanged
+
+
+def test_the_room_round_the_replay_follows_the_panel_also_while_paused(result):
+    small, wide, narrow, phone = result["insets"]
+    assert small == {"top": 34, "bottom": 26, "left": 0, "right": 0}
+    assert wide == {"top": 96, "bottom": 150, "left": 286, "right": 286}
+    assert narrow == phone == {"top": 96, "bottom": 150, "left": 0, "right": 0}   # no room kept for panels that are not shown
+    script = (ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    page = script[script.index("PAGES.replay = {"):script.index("PAGES.performance = {")]
+    assert 'window.addEventListener("resize", makeRoom);' in page                # not only when the replay redraws
+    assert 'window.removeEventListener("resize", makeRoom);' in page
+    assert "const onFull = () => { makeRoom();" in page
+    styles = (ASSETS / "jarvis.css").read_text(encoding="utf-8")
+    assert "@media (min-width: 1100px) {\n  .map-shell:fullscreen .replay-side" in styles   # the same width as the style sheet
 
 
 def test_a_fit_waiting_to_happen_yields_to_the_person(result):

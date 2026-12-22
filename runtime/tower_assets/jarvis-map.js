@@ -27,6 +27,9 @@
   const GAP = 5;      // clear space kept between two labels
   const DENSE = 24;   // above this the live map also thins labels as it zooms out
   const SPACED = 300; // up to this many nodes, labels are kept clear of each other whatever the zoom
+  // How far out the camera goes. The orbit is always shown whole, however many
+  // rings it needs, so its floor is low; Fit and the person's own zoom share it.
+  const FLOOR = {orbit: {fit: .04, input: .04}, force: {fit: .25, input: .2}};
   // What a node looks like. While this is unchanged its element is kept, so
   // redrawing the same graph costs nothing and restarts no animation.
   const SHAPE = ["kind", "label", "sub", "check", "logo", "initial", "title", "aria", "colour"];
@@ -322,11 +325,17 @@
       minX -= m; maxX += m; minY -= m; maxY += m;
       const {w, h} = this.size(), i = this.insets;
       const iw = Math.max(60, w - i.left - i.right), ih = Math.max(60, h - i.top - i.bottom);
-      // The orbit is always shown whole, however many rings it needs; the live map stops at a quarter size.
-      const k = clamp(Math.min(iw / (maxX - minX), ih / (maxY - minY)), this.layout === "orbit" ? .04 : .25, this.layout === "orbit" ? 1.7 : 1.35);
+      const k = clamp(Math.min(iw / (maxX - minX), ih / (maxY - minY)), this._floor("fit"), this.layout === "orbit" ? 1.7 : 1.35);
       return {k, x: i.left + (iw - (minX + maxX) * k) / 2, y: i.top + (ih - (minY + maxY) * k) / 2};
     }
 
+    _floor(use) { return (FLOOR[this.layout] || FLOOR.force)[use]; }
+    // The scale after the person zooms by `factor`. Zooming out never zooms in:
+    // a map already below the floor (framed that small by Fit) stays where it is.
+    _zoomed(factor) {
+      const k = this.transform.k, lo = Math.min(this._floor("input"), k);
+      return clamp(k * factor, factor < 1 ? lo : Math.min(k, 3), Math.max(3, k));
+    }
     // The person has taken the camera: it stays where they put it, and a fit
     // that was waiting (after full screen, after a change of view) is dropped.
     _taken() { this.follow = false; this._fitAt = 0; }
@@ -714,15 +723,15 @@
         this._taken();
         const r = this.root.getBoundingClientRect();
         const z = parseFloat(document.documentElement.style.zoom) || 1, mx = (ev.clientX - r.left) / z, my = (ev.clientY - r.top) / z;
-        const k = Math.max(.2, Math.min(3, this.transform.k * Math.exp(-ev.deltaY * .0015)));
+        const k = this._zoomed(Math.exp(-ev.deltaY * .0015));
         this.transform.x = mx - (mx - this.transform.x) * k / this.transform.k;
         this.transform.y = my - (my - this.transform.y) * k / this.transform.k;
         this.transform.k = k; this._applyTransform();
       }, {passive: false});
       this.container.addEventListener("keydown", (ev) => {
         const step = 40;
-        if (ev.key === "+" || ev.key === "=") this.transform.k = Math.min(3, this.transform.k * 1.15);
-        else if (ev.key === "-") this.transform.k = Math.max(.2, this.transform.k / 1.15);
+        if (ev.key === "+" || ev.key === "=") this.transform.k = this._zoomed(1.15);
+        else if (ev.key === "-") this.transform.k = this._zoomed(1 / 1.15);
         else if (ev.key === "ArrowLeft") this.transform.x += step;
         else if (ev.key === "ArrowRight") this.transform.x -= step;
         else if (ev.key === "ArrowUp") this.transform.y += step;
@@ -854,9 +863,23 @@
     const cut = data.truncated === true || (data.truncated == null && data.events.length >= limit);
     const last = data.events.length ? data.events[data.events.length - 1].ts : now;
     const events = data.events.filter((e) => !project || !e.project || e.project === project);
+    // Events with no project (an operator's audit entry) are shown with every
+    // project, but they say nothing about this one: only an event that is the
+    // project's own shows that its history reached the part that was returned.
+    const own = project ? data.events.some((e) => e.project === project) : data.events.length > 0;
     return {ok: true, events, cut, last, to: cut ? last : now,
             from: events.length ? Math.max(since, events[0].ts - 30) : since,
-            empty: events.length ? null : cut ? "unknown" : "none"};
+            empty: cut && !own ? "unknown" : events.length ? null : "none"};
+  };
+
+  // The room the Time Machine keeps clear round the map for what is drawn over
+  // it: the clock and controls in full screen, and an agent panel either side
+  // only where the screen is wide enough to show them (the same 1100 px as the
+  // style sheet). Worked out again whenever the panel changes size.
+  JarvisMap.replayInsets = function ({full, width}) {
+    if (!full) return {top: 34, bottom: 26, left: 0, right: 0};
+    const side = width >= 1100 ? 286 : 0;
+    return {top: 96, bottom: 150, left: side, right: side};
   };
   window.JarvisMap = JarvisMap;
 })();

@@ -76,12 +76,20 @@ What the replay does and does not claim:
   shorter window to see the rest. If a project is selected and none of the
   returned events belong to it, the page says its history in that window is
   not known and shows dashes, because its events may lie in the part that was
-  not returned; it does not say "no events".
+  not returned; it does not say "no events". Events that belong to no
+  project (an operator's audit entry) are shown with every project, but they
+  do not count as that project's own history.
 - **When one ring cannot hold every task's label**, tasks show their number
   only and take turns on several rings, so no two labels touch. The orbit is
   always shown whole, however small the panel, and it never hides its own
   numbers as it zooms out. Leaving the replay gives the live map its titles
   back.
+- **The room kept round the map follows the panel**, also while the replay
+  is paused: narrowing a full-screen window below 1100 px removes the room
+  kept for the two agent panels, which are no longer shown.
+- **Zooming out never zooms in.** Fit and your own zoom share the orbit's
+  floor, so a map that Fit has drawn very small stays that small when you
+  press minus or scroll out. The live map keeps its own limits.
 - **A fit that is about to happen yields to you.** Entering full screen and
   changing the view fit the map a moment later; if you pan or zoom first,
   that fit is dropped. On the live

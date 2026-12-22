@@ -2064,6 +2064,14 @@
         sides[0].replaceChildren(...cards.filter((_, k) => k % 2 === 0)); sides[1].replaceChildren(...cards.filter((_, k) => k % 2 === 1));
       }
       let record = null;   // what the record shows at the replay position (JarvisMap.replayState)
+      // The room kept clear round the map follows the panel: into and out of full
+      // screen, and across the width where the agent panels appear, whether the
+      // replay is playing, paused, loading or empty. The camera the person moved is left alone.
+      function makeRoom() {
+        const insets = window.JarvisMap.replayInsets({full: shell.matches(":fullscreen, .fullscreen"), width: shell.clientWidth});
+        const key = JSON.stringify(insets);
+        if (key !== wide) { wide = key; map.setInsets(insets); }
+      }
       function apply(t) {
         replay.t = t;
         record = window.JarvisMap.replayState(replay.events, t, {from: replay.from, to: replay.to});
@@ -2082,9 +2090,7 @@
         // The map keeps what is already drawn and frames itself, so this is
         // safe to call on every frame of the replay.
         map.setData(nodes, edges);
-        const full = shell.matches(":fullscreen, .fullscreen");
-        const room = full && shell.clientWidth >= 1100;   // the side panels need a wide screen
-        if (full + ":" + room !== wide) { wide = full + ":" + room; map.setInsets(full ? {top: 96, bottom: 150, left: room ? 286 : 0, right: room ? 286 : 0} : {top: 34, bottom: 26}); }
+        makeRoom();
         const empty = $("map-empty"); empty.hidden = nodes.length > 0;
         empty.textContent = replay.events.length ? "No agent had started a stage yet at this point. Press Play or drag the timeline." : "";
         const when = new Date(t * 1000);
@@ -2122,13 +2128,15 @@
       scrub.addEventListener("input", () => seek(scrub)); scrub2.addEventListener("input", () => seek(scrub2));
       range.addEventListener("change", load);
       // Entering or leaving full screen while paused: redraw once so the map makes room for the controls.
-      const onFull = () => { if (replay && !replay.playing) apply(replay.t); };
+      const onFull = () => { makeRoom(); if (replay && !replay.playing) apply(replay.t); };
       document.addEventListener("fullscreenchange", onFull);
+      window.addEventListener("resize", makeRoom);
+      makeRoom();
       map.setData([], []);
       load();
       return {leave() {
         requests.cancel();   // an answer still on its way is dropped: it must not clear the live map or bring the banner back
-        replay = null; replayMode = false; document.removeEventListener("fullscreenchange", onFull); hud.remove(); sides.forEach((x) => x.remove()); shell.classList.remove("replaying"); $("replay-banner").hidden = true; $("map-empty").hidden = true;
+        replay = null; replayMode = false; document.removeEventListener("fullscreenchange", onFull); window.removeEventListener("resize", makeRoom); hud.remove(); sides.forEach((x) => x.remove()); shell.classList.remove("replaying"); $("replay-banner").hidden = true; $("map-empty").hidden = true;
         $("map").setAttribute("aria-label", LIVE_MAP_LABEL); $("replay-time").removeAttribute("title");
         map.setData([], []); map.setProgress(null); map.setLayout("force"); map.setInsets(null); map.setReadOnly(false); }};
     },
