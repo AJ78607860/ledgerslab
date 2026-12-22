@@ -300,6 +300,36 @@ def _call(base, path, method="GET", body=None, headers=None, timeout=10):
         return e.code, e.read()
 
 
+def test_a_replay_window_that_was_cut_says_so(tmp_path, monkeypatch):
+    """QA on #240: more events than one window returns looked like a complete history."""
+    from runtime import tower
+    monkeypatch.setattr(tower, "REPLAY_WINDOW", 3)
+    state = str(tmp_path / "dash.db")
+    Store(state).db.close()
+    centre = ControlCentre(LocalControlStore(str(tmp_path / "control.db")), state,
+                           AdminAuth(hashlib.sha256(PASSWORD.encode()).hexdigest()), {})
+    session = SessionAuth()
+    hosting = {"session": session, "auth": centre.auth, "secure": False, "importer": None, "ingest_secret": b""}
+    j, _ = make_jarvis(tmp_path, writer=Writer(), centre=centre)
+    for i in range(5):
+        j.events.add(f"cut-{i}", 100 + i, "stage.started", {"function": "build"}, project=PROJECT, task=i, agent="agent:peer-x")
+    handler = make_handler(j.tower, {"127.0.0.1", HOST}, centre, hosting, j, Voice(lambda *a: (500, b""), env={}))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        base, cookie = f"http://127.0.0.1:{httpd.server_address[1]}", {"Cookie": "ll_session=" + session.issue()}
+        cut = json.loads(_call(base, "/api/jarvis/replay?since=100&until=104", headers=cookie)[1])
+        assert cut["truncated"] is True and [e["task"] for e in cut["events"]] == [0, 1, 2]   # the earliest, and it says so
+        whole = json.loads(_call(base, "/api/jarvis/replay?since=100&until=102", headers=cookie)[1])
+        assert whole["truncated"] is False and len(whole["events"]) == 3                      # exactly full is not cut
+        assert _call(base, "/api/jarvis/replay?since=100&until=104")[0] == 401                # still needs a session
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    script = (tower.ASSETS / "jarvis.js").read_text(encoding="utf-8")
+    assert f"const REPLAY_WINDOW_LIMIT = {2000};" in script and tower.REPLAY_WINDOW == 3    # the page knows the real limit
+
+
 def test_http_requires_session_and_origin(server):
     base, cookie = server
     assert _call(base, "/api/jarvis/state")[0] == 401
@@ -958,3 +988,91 @@ def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
     from runtime.jarvis_commands import WAKE
     for said in ("Quadrahelm, brief me", "hey quadra helm brief me", "Jarvis: brief me"):
         assert WAKE.sub("", said).strip() == "brief me"
+
+
+def test_guide_page_matches_the_runtime_it_describes(monkeypatch):
+    """The dashboard guide must state the real labels, budgets and pause classes."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "runtime" / "tower_assets" / "jarvis.js").read_text(encoding="utf-8")
+    html = (root / "runtime" / "tower_assets" / "jarvis.html").read_text(encoding="utf-8")
+    assert 'data-route="guide"' in html
+    assert "PAGES.guide" in js
+    guide = js[js.index("PAGES.guide"):js.index("PAGES.missions")]
+    import re
+    from runtime import autonomous, caliber, events, jarvis, qa, workforce
+    from runtime.__main__ import pause_class
+
+    def row_codes(heading):
+        row, = [line for line in guide.splitlines() if line.strip().startswith(f'li("{heading}",')]
+        return re.findall(r'h\("code", \{text: "([^"]+)"\}\)', row)
+
+    sizes = [code for code in row_codes("Set the budget.") if code.startswith("size:")]
+    task, ready, priority = [code for code in row_codes("Release it.") if " " not in code]
+    assert sizes == [f"size:{size}" for size in workforce.TASK_BUDGETS]
+    assert (task, ready) == (caliber.TASK_LABEL, events.READY_LABEL)
+    assert {task, ready, priority} <= jarvis.WRITE_LABELS
+    hold = re.search(r'what to do with the ([\w-]+) label"', guide).group(1)
+    assert {hold} == jarvis.REMOVE_ONLY_LABELS
+    assert hold in caliber.BLOCKED_LABELS
+
+    # The priority label is defined by discovery's sort, not a named constant.
+    issues = [{"number": n, "state": "open", "author_association": "OWNER",
+               "user": {"type": "User", "id": 1},
+               "labels": [{"name": name} for name in labels]}
+              for n, labels in [(901, [task, ready]), (902, [task, ready, priority])]]
+    monkeypatch.setattr(autonomous, "_pages", lambda gh, path: [] if "team:stop" in path else issues)
+    monkeypatch.setattr(autonomous, "merged_agent_pr", lambda *args: False)
+    monkeypatch.setattr(autonomous, "agent_pr_state", lambda *args: None)
+    assert autonomous.discover(None, {1})["tasks"] == [902, 901]
+
+    errors = ["task budget is spent", "no vendor could finish the review stage",
+              "no builder could finish the build stage", "PR changed", "unexpected error"]
+    assert re.findall(r'pause\("([^"]+)"', guide) == [pause_class({"error": e}) for e in errors]
+    cap, = re.findall(r'capped at \$([0-9]+(?:\.[0-9]+)?)\)', guide)
+    assert float(cap) == workforce.MAX_TASK_USD
+    b = workforce.TASK_BUDGETS
+    assert " / ".join(f"${b[k]:g}" for k in ("small", "medium", "large")) in guide
+    assert f"${qa.PER_PR_USD:g} per pull request" in guide
+
+
+def test_guide_pause_advice_matches_discovery_and_journal_scope():
+    import re
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from runtime import autonomous, handover
+
+    js = (Path(__file__).resolve().parents[1] / "runtime/tower_assets/jarvis.js").read_text(encoding="utf-8")
+    guide = js[js.index("PAGES.guide"):js.index("PAGES.missions")]
+    advice = dict(re.findall(r'pause\("([^"]+)", "[^"]+", "([^"]+)"\)', guide))
+    stalled, exhausted = advice["stage-stalled"], advice["builders-exhausted"]
+
+    # Even with the hold removed, a maintainer's closure prevents rediscovery.
+    issue = {"number": 901, "id": 901, "title": "Update the guide", "body": "Budget: $5",
+             "state": "open", "author_association": "OWNER", "user": {"type": "User", "id": 1},
+             "labels": [{"name": autonomous.TASK_LABEL}, {"name": "ready"}]}
+    gh = Mock(repo="example/lab", base="/repos/example/lab")
+    pr = {"number": 902, "state": "closed", "user": {"type": "Bot", "login": "builder[bot]"}}
+
+    def get(url):
+        if "/pulls?" in url:
+            return [pr]
+        if "/issues/902/events" in url:
+            return [{"event": "closed", "actor": {"login": "maintainer"}}]
+        return [] if "team:stop" in url else [issue]
+
+    gh.get.side_effect = get
+    result = autonomous.discover(gh, {1})
+    assert result["skipped"] == {"901": "PR closed by a maintainer"}
+    assert "Closing the PR yourself blocks the original task." in stalled
+    assert "leave needs-human in place and open a narrower issue" in stalled
+
+    scope = handover.task_scope(gh.repo, issue)
+    assert handover.task_scope(gh.repo, {**issue, "body": "Budget: $10"}) == scope
+    assert handover.task_scope(gh.repo, {**issue, "title": "Update one row"}) != scope
+    assert "raise only the Budget amount, then remove needs-human" in stalled
+    assert "raise only the Budget amount. For a weekly limit, wait for the reset. Then remove needs-human" in exhausted
+    assert "If no eligible builder remains, narrow or split the work." in exhausted
+    assert "With no branch or PR, edit the issue and remove needs-human to start a new journal" in exhausted
+    assert "Otherwise leave needs-human in place and open a new issue" in exhausted
