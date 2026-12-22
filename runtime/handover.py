@@ -35,13 +35,13 @@ RECRUIT_ROUNDS = 2
 # result: unreadable replies, the step limit, failing tests, a crash) is
 # replaced by a different vendor that has not failed this task, at most
 # MAX_FAILOVERS times per task. Each failover is signed, budget-checked and
-# leaves the two other vendors as independent reviewers. Then a human.
+# leaves vendors other than the builder as independent reviewers (with the
+# core three, the two others). Then a human.
 MAX_FAILOVERS = 2
-# A review, red-team or verification stage whose vendor used every attempt
-# without a signed result (empty or unreadable replies, the step limit, a
-# crash) is handed once per stage per round to another vendor that is still
-# independent of the change. The vendor that could not finish never takes that
-# stage back. Then a human, with the real reasons.
+# A review, red-team or verification stage stalls on one signed failure for
+# empty or unreadable replies, or after all attempts fail for other reasons
+# (e.g. step limit or crash). Once per stage per round, an independent vendor
+# can take over. The failed vendor cannot take that stage back in this round.
 MAX_REASSIGNS = 1
 # Plain names for the stages, in comments and pause reasons people read.
 STAGE_WORDS = {REVIEW1: "review", REDTEAM: "red team", REVIEW2: "final check"}
@@ -281,8 +281,7 @@ class Handover:
         self.recruit_bases: list[str] = []  # signed fresh starts, oldest first
         self.failovers: list[str] = []  # vendors given the build after another failed
         self.failed_builders: list[str] = []  # vendors that used every build attempt
-        # Per stage, this round: vendors that used every attempt with no result
-        # and were replaced (see MAX_REASSIGNS).
+        # Only validated reassign "from" values, per stage in this round.
         self.reassigned: dict[str, list[str]] = {s: [] for s in STAGES}
         self.reassigned_to: dict[str, str] = {}  # per stage, this round: who it was handed to
         self._builder: str | None = None
@@ -540,6 +539,11 @@ class Handover:
                 reasons.append(item["reason"])
         return "; ".join(reasons) or "no signed result"
 
+    @property
+    def reassigned_from(self) -> set[str]:
+        """Vendors replaced this round. The journal's "vendor" is the recipient."""
+        return {vendor for stage in self.reassigned.values() for vendor in stage}
+
     def can_reassign(self) -> bool:
         return self.stage_stalled and len(self.reassigned[self.stage]) < MAX_REASSIGNS
 
@@ -561,7 +565,7 @@ class Handover:
                 or event.get("round") != self.round or not event.get("vendor")
                 or event["vendor"] == failed or event["vendor"] in self.excluded(self.stage)):
             raise AppAuthError("pilot journal contains an unexpected stage reassignment")
-        self.reassigned[self.stage].append(failed)
+        self.reassigned[self.stage].append(event["from"])
         self.reassigned_to[self.stage] = event["vendor"]
         self.attempts[self.stage] = []
 

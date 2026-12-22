@@ -321,7 +321,7 @@ def cycle(api, remote, monkeypatch, project, gh=None):  # noqa: F811
         provider.transport = Model(provider.vendor, provider.vendor != "anthropic", roles)
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
-    out = advance_pilot(gh or writer(api), lambda: providers, store, LOGIN, project, 7,
+    out = advance_pilot(gh or writer(api), lambda *, workforce: providers, store, LOGIN, project, 7,
                         task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
                         sleep=lambda _: None)
@@ -483,13 +483,13 @@ def test_rejection_goes_back_to_the_builder_and_is_reviewed_again(remote, monkey
                                       scripts[provider.vendor], seen)
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
-    out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
+    out = advance_pilot(gh, lambda *, workforce: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
                         7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
                         sleep=lambda _: None)
     assert out["stage_failed"] == "review:2" and not api.prs[100]["merged_at"]
     assert "X must be 2, not 1" in api.comments[100][-1]["body"]
-    out = advance_pilot(gh, lambda: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
+    out = advance_pilot(gh, lambda *, workforce: providers, store, LOGIN, replace(PROJECT, base_branch=STAGING),
                         7, task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                         allow_local=True, clone_url=str(remote), autonomous=True,
                         sleep=lambda _: None)
@@ -599,7 +599,7 @@ def test_a_stage_that_dies_after_pushing_is_rolled_back_and_retried(remote, monk
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     project = replace(PROJECT, base_branch=STAGING)
-    run = lambda: advance_pilot(gh, lambda: providers, store, LOGIN, project, 7,  # noqa: E731
+    run = lambda: advance_pilot(gh, lambda *, workforce: providers, store, LOGIN, project, 7,  # noqa: E731
                                 task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                                 allow_local=True, clone_url=str(remote), autonomous=True,
                                 sleep=lambda _: None)
@@ -898,7 +898,7 @@ def test_live_cycle_recruits_the_critic_only_with_budget_then_merges(remote, mon
     reserved = []
 
     def advance(budget_ok):
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -1237,7 +1237,7 @@ def test_the_scout_pauses_a_task_that_needs_protected_files_before_any_spend(
     for provider in providers:
         provider.transport = Model(provider.vendor, True, roles)
     with pytest.raises(AppAuthError, match="scout: .*runtime/jarvis_commands.py"):
-        advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+        advance_pilot(writer(api), lambda *, workforce: providers, store, LOGIN, PROJECT, 7,
                       task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                       allow_local=True, clone_url=str(remote), autonomous=True,
                       sleep=lambda _: None)
@@ -1289,7 +1289,7 @@ def test_the_scout_comments_once_per_wording_and_only_counts_its_own_comment(
         provider.transport = Model(provider.vendor, True, roles)
     def run():
         with pytest.raises(AppAuthError, match="scout:") as err:
-            advance_pilot(writer(api), lambda: providers, store, LOGIN, PROJECT, 7,
+            advance_pilot(writer(api), lambda *, workforce: providers, store, LOGIN, PROJECT, 7,
                           task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                           allow_local=True, clone_url=str(remote), autonomous=True,
                           sleep=lambda _: None)
@@ -1354,7 +1354,7 @@ def test_builder_notes_reach_the_next_round_builder_only(remote, monkeypatch):  
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     for _ in range(2):
-        out = advance_pilot(gh, lambda: providers, store, LOGIN,
+        out = advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                             replace(PROJECT, base_branch=STAGING), 7,
                             task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                             allow_local=True, clone_url=str(remote), autonomous=True,
@@ -1387,7 +1387,7 @@ def _checkpoint_cycle(remote, monkeypatch, builder_script, runs=3):
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     outs = []
     for _ in range(runs):
-        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+        outs.append(advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                                   replace(PROJECT, base_branch=STAGING), 7,
                                   task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
                                   allow_local=True, clone_url=str(remote), autonomous=True,
@@ -1546,7 +1546,7 @@ def _routed_cycle(remote, monkeypatch, router, builder):
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
     outs = []
     for _ in range(3):
-        outs.append(advance_pilot(gh, lambda: providers, store, LOGIN,
+        outs.append(advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                                   replace(PROJECT, base_branch=STAGING), 7,
                                   task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 4, 0,
                                   allow_local=True, clone_url=str(remote), autonomous=True,
