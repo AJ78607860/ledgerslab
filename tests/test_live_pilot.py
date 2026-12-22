@@ -134,7 +134,8 @@ def pilot(api, store, remote, monkeypatch, ci_timeout=0, billing_available=True,
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -c "from pathlib import Path; '
                                    "assert Path('docs/handoff.md').is_file()\"")
-    def load_providers():
+    def load_providers(*, workforce):
+        assert not workforce
         assert billing_available, "CI-only replay must not initialise providers"
         return providers
 

@@ -23,7 +23,8 @@ def test_stalled_checks_survive_replay_and_require_confirmation(remote, tmp_path
     class StopBeforeModel(Exception):
         pass
 
-    def offline():
+    def offline(*, workforce):
+        assert workforce is True
         raise StopBeforeModel
 
     def observe():
