@@ -1344,13 +1344,13 @@
             li("Build → review → red team → final check.", "Three model vendors, and no model ever reviews its own work. You merge; nothing reaches production without you."),
             li("The QA agent.", "Once a pull request into staging has green tests, an independent vendor reviews it and posts a checklist; a different vendor fixes; a third signs off. It spends at most $3 per pull request, and every cent (known or reserved) is in a signed record on the pull request."),
             li("Spending.", "Only code merged to main spends money, inside the weekly budget. Unknown is never zero: an unmeasured cost counts at its worst case."))),
-          panel("When something pauses", {note: "the pause comment names one of these; fix the cause, then remove the needs-human label"},
+          panel("When something pauses", {note: "the pause comment names one of these; each row says whether to remove the needs-human label"},
             h("table", {class: "guide-table"}, h("thead", {}, h("tr", {}, h("th", {text: "Pause"}), h("th", {text: "What it means"}), h("th", {text: "What you do"}))), h("tbody", {},
-              pause("budget", "The task spent its budget.", "Raise the Budget: $N line, remove needs-human."),
+              pause("budget", "The task spent its budget.", "Raise the Budget: $N line, then remove needs-human; it resumes at the same stage."),
               pause("stage-stalled", "A reviewer, the red team or the final verifier could not finish and no independent vendor was left.", "If it names the budget, raise it; otherwise close the PR and start afresh, or narrow the issue."),
               pause("builders-exhausted", "No builder finished with passing tests.", "Read the failed build records; usually the issue needs narrowing or a protected file blocks it."),
               pause("pr-mismatch", "The task's pull request no longer matches its journal (often an edited issue).", "Close the stray PR or restore the issue text."),
-              pause("runtime-error", "Something broke mid-run.", "Read the pause comment; a later sweep retries on its own."))))),
+              pause("runtime-error", "Something broke mid-run.", "Read the pause comment, review the branch and PR, then remove needs-human (or close the PR) to let it continue."))))),
         panel("The fine print", {}, h("p", {class: "muted"}, "The full rules live in the repository: ", doc("writing-agent-tasks.md"), " (what agents can finish), ", doc("autonomous.md"), " (how the queue works), ", doc("troubleshooting.md"), " (every pause and code), and ", doc("quadrahelm-qa.md"), " (the QA agent). This page is a summary; where they disagree, the documents win.")));
       return {update: () => {}};
     },

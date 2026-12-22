@@ -975,6 +975,6 @@ def test_guide_page_matches_the_runtime_it_describes():
     for cls in ("budget", "stage-stalled", "builders-exhausted", "pr-mismatch", "runtime-error"):
         assert cls in guide
     assert "$1000" in guide and workforce.MAX_TASK_USD == 1000.0
-    sizes = {k: int(v) for k, v in workforce.TASK_BUDGETS.items()}
-    assert "$5 / $15 / $40" in guide and sizes == {"small": 5, "medium": 15, "large": 40}
-    assert f"${qa.PER_PR_USD:.0f} per pull request" in guide
+    b = workforce.TASK_BUDGETS
+    assert " / ".join(f"${b[k]:g}" for k in ("small", "medium", "large")) in guide
+    assert f"${qa.PER_PR_USD:g} per pull request" in guide
