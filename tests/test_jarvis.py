@@ -973,8 +973,12 @@ def test_guide_page_matches_the_runtime_it_describes(monkeypatch):
     from runtime import autonomous, caliber, events, jarvis, qa, workforce
     from runtime.__main__ import pause_class
 
-    codes = re.findall(r'h\("code", \{text: "([^"]+)"\}\)', guide)
-    _, *sizes, task, ready, priority, _ = codes
+    def row_codes(heading):
+        row, = [line for line in guide.splitlines() if line.strip().startswith(f'li("{heading}",')]
+        return re.findall(r'h\("code", \{text: "([^"]+)"\}\)', row)
+
+    sizes = [code for code in row_codes("Set the budget.") if code.startswith("size:")]
+    task, ready, priority = [code for code in row_codes("Release it.") if " " not in code]
     assert sizes == [f"size:{size}" for size in workforce.TASK_BUDGETS]
     assert (task, ready) == (caliber.TASK_LABEL, events.READY_LABEL)
     assert {task, ready, priority} <= jarvis.WRITE_LABELS
@@ -1000,3 +1004,45 @@ def test_guide_page_matches_the_runtime_it_describes(monkeypatch):
     b = workforce.TASK_BUDGETS
     assert " / ".join(f"${b[k]:g}" for k in ("small", "medium", "large")) in guide
     assert f"${qa.PER_PR_USD:g} per pull request" in guide
+
+
+def test_guide_pause_advice_matches_discovery_and_journal_scope():
+    import re
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from runtime import autonomous, handover
+
+    js = (Path(__file__).resolve().parents[1] / "runtime/tower_assets/jarvis.js").read_text(encoding="utf-8")
+    guide = js[js.index("PAGES.guide"):js.index("PAGES.missions")]
+    advice = dict(re.findall(r'pause\("([^"]+)", "[^"]+", "([^"]+)"\)', guide))
+    stalled, exhausted = advice["stage-stalled"], advice["builders-exhausted"]
+
+    # Even with the hold removed, a maintainer's closure prevents rediscovery.
+    issue = {"number": 901, "id": 901, "title": "Update the guide", "body": "Budget: $5",
+             "state": "open", "author_association": "OWNER", "user": {"type": "User", "id": 1},
+             "labels": [{"name": autonomous.TASK_LABEL}, {"name": "ready"}]}
+    gh = Mock(repo="example/lab", base="/repos/example/lab")
+    pr = {"number": 902, "state": "closed", "user": {"type": "Bot", "login": "builder[bot]"}}
+
+    def get(url):
+        if "/pulls?" in url:
+            return [pr]
+        if "/issues/902/events" in url:
+            return [{"event": "closed", "actor": {"login": "maintainer"}}]
+        return [] if "team:stop" in url else [issue]
+
+    gh.get.side_effect = get
+    result = autonomous.discover(gh, {1})
+    assert result["skipped"] == {"901": "PR closed by a maintainer"}
+    assert "Closing the PR yourself blocks the original task." in stalled
+    assert "leave needs-human in place and open a narrower issue" in stalled
+
+    scope = handover.task_scope(gh.repo, issue)
+    assert handover.task_scope(gh.repo, {**issue, "body": "Budget: $10"}) == scope
+    assert handover.task_scope(gh.repo, {**issue, "title": "Update one row"}) != scope
+    assert "raise only the Budget amount, then remove needs-human" in stalled
+    assert "raise only the Budget amount. For a weekly limit, wait for the reset. Then remove needs-human" in exhausted
+    assert "If no eligible builder remains, narrow or split the work." in exhausted
+    assert "With no branch or PR, edit the issue and remove needs-human to start a new journal" in exhausted
+    assert "Otherwise leave needs-human in place and open a new issue" in exhausted

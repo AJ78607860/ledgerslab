@@ -1345,13 +1345,14 @@
             li("The QA agent.", "Once a pull request into staging has green tests, an independent vendor reviews it and posts a checklist; a different vendor fixes; a third signs off. It spends at most $3 per pull request, and every cent (known or reserved) is in a signed record on the pull request."),
             li("Spending.", "Only code merged to main spends money, inside the weekly budget. Unknown is never zero: an unmeasured cost counts at its worst case."))),
           panel("When something pauses", {note: "common pauses and what to do with the needs-human label"},
+            h("p", {class: "muted"}, "For other pause codes, see ", doc("troubleshooting.md"), "."),
             h("table", {class: "guide-table"}, h("thead", {}, h("tr", {}, h("th", {text: "Pause"}), h("th", {text: "What it means"}), h("th", {text: "What you do"}))), h("tbody", {},
               pause("budget", "The task spent its budget.", "Raise the Budget: $N line, then remove needs-human; it resumes at the same stage."),
-              pause("stage-stalled", "A reviewer, the red team or the final verifier could not finish or hand over.", "If the task budget is spent, raise it and remove needs-human. Otherwise leave needs-human on the original issue, close the PR and start a narrower replacement task."),
-              pause("builders-exhausted", "No builder finished with passing tests.", "If funds blocked a handoff, raise the task budget or wait for the weekly reset, then remove needs-human. If all builders failed, leave needs-human in place and start a narrower replacement task."),
-              pause("pr-mismatch", "The task's pull request no longer matches its journal (often an edited issue).", "Restore the original issue text or close the stray PR, then remove needs-human."),
+              pause("stage-stalled", "A reviewer, the red team or the final verifier could not finish or hand over.", "If the task budget is spent, raise only the Budget amount, then remove needs-human. Otherwise leave needs-human in place and open a narrower issue. Closing the PR yourself blocks the original task."),
+              pause("builders-exhausted", "No builder finished with passing tests.", "For a task limit, raise only the Budget amount. For a weekly limit, wait for the reset. Then remove needs-human. If no eligible builder remains, narrow or split the work. With no branch or PR, edit the issue and remove needs-human to start a new journal. Otherwise leave needs-human in place and open a new issue."),
+              pause("pr-mismatch", "The task's pull request no longer matches its journal (often an edited issue).", "Restore the original issue text and check the branch and PR match the journal before removing needs-human. Closing the PR yourself blocks the task."),
               pause("runtime-error", "Something broke mid-run.", "Read the pause comment, review the branch and PR, then remove needs-human when safe to resume."))))),
-        panel("The fine print", {}, h("p", {class: "muted"}, "The full rules live in the repository: ", doc("writing-agent-tasks.md"), " (what agents can finish), ", doc("autonomous.md"), " (how the queue works), ", doc("troubleshooting.md"), " (every pause and code), and ", doc("quadrahelm-qa.md"), " (the QA agent). This page is a summary; where they disagree, the documents win.")));
+        panel("The fine print", {}, h("p", {class: "muted"}, "The full rules live in the repository: ", doc("writing-agent-tasks.md"), " (what agents can finish), ", doc("autonomous.md"), " (how the queue works), ", doc("troubleshooting.md"), " (every pause and code), and ", doc("quadrahelm-qa.md"), " (the QA agent). This page summarises the queue’s recovery checks.")));
       return {update: () => {}};
     },
   };
