@@ -59,7 +59,7 @@ def _paused_on_budget(remote, monkeypatch):  # noqa: F811
 
     def advance():
         # As the autonomous runner does: the digest of the issue as it reads now.
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,

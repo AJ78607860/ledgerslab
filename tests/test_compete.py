@@ -175,7 +175,7 @@ def setup(remote, monkeypatch, scripts, labels=("compete",)):  # noqa: F811
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,

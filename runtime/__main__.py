@@ -424,7 +424,7 @@ def cmd_dispatch(args) -> int:
                 raise AppAuthError("pilot task stopped, held or lease expired")
             store = Store()
             checked = pilot_providers(os.environ, Budget(store, policy, prices={}, enabled=False),
-                                      workforce=autonomous)
+                                      workforce=autonomous and project.base_branch == STAGING)
             weekly_remaining_usd = round(checked[0].verify_cap(), 4)
             _emit({"verified_repository_gates": True, "verified_pilot_installation": True,
                    "verified_billing_cap": True,
@@ -446,10 +446,10 @@ def cmd_dispatch(args) -> int:
         def weekly_usage():
             return round(float(weekly_aggregate(loaded[0].metadata("/api/v1/key"))), 6)
 
-        def load_providers():
+        def load_providers(*, workforce):
             if budget.spent(since=store.clock() - WEEK_SECONDS) >= policy.weekly_cap:
                 raise ValueError("weekly budget exhausted")
-            loaded[:] = pilot_providers(os.environ, budget, workforce=autonomous)
+            loaded[:] = pilot_providers(os.environ, budget, workforce=workforce)
             billing["provider_weekly_usage_before_usd"] = weekly_usage()
             return loaded
 
@@ -802,10 +802,12 @@ def cmd_missions(args) -> int:
         def week_total() -> float:
             return earlier + budget.spent(since=started - 1)
 
-        def load_providers():
+        def load_providers(*, workforce):
+            if workforce:
+                raise AppAuthError("missions require the three pilot models")
             if week_total() >= cap:
                 raise ValueError("weekly budget exhausted")
-            loaded[:] = pilot_providers(os.environ, budget)
+            loaded[:] = pilot_providers(os.environ, budget, workforce=False)
             return loaded
 
         def reserve(usd):

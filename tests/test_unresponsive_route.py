@@ -166,7 +166,7 @@ def _incident(remote, monkeypatch, budget_line=None, *, silent=("google",)):  # 
     digest = task_digest(REPO, api.issues[7])
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7, digest, {AUTHOR}, SECRET,
                              8, 0, allow_local=True, clone_url=str(remote), autonomous=True,
                              sleep=lambda _: None, reserve=lambda usd: True)

@@ -116,7 +116,7 @@ def test_live_failover_hands_the_build_to_another_vendor_then_merges(remote, mon
     reserved = []
 
     def advance(budget_ok=True):
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -377,7 +377,7 @@ def test_live_failover_in_a_revision_round_starts_afresh_and_stays_independent(
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -530,7 +530,7 @@ def test_a_budget_refusal_is_costed_signed_and_paused_and_resumes_at_the_same_st
         raise BudgetRefused("per-task budget exhausted")
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -618,7 +618,7 @@ def test_an_agent_label_picks_the_first_builder_but_never_undoes_a_failover(remo
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -781,7 +781,7 @@ def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # n
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
 
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, lambda *, workforce: providers, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -797,8 +797,8 @@ def test_live_stalled_review_is_handed_on_then_merges(remote, monkeypatch):  # n
     assert not scripts["openai"]                 # openai reviewed in google's place
 
 
-@pytest.mark.parametrize("two_outages", [False, True])
-def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_outages):  # noqa: F811
+@pytest.mark.parametrize("two_outages,step_limit", [(False, False), (True, False), (False, True)])
+def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_outages, step_limit):  # noqa: F811
     api, gh = _staging(remote)
     store = Store()
     providers = team(Budget(store, None, enabled=True, env={}))
@@ -828,6 +828,10 @@ def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_
     # anthropic builds; google, the first reviewer, can't produce a readable reply.
     scripts = {"anthropic": build, "google": Broken([tests, passed]),
                "openai": [tests, passed], "qwen": [tests, passed]}
+    if step_limit:
+        # Valid actions exhaust all eight steps without a verdict. Google remains
+        # eligible for red team, so only the ordering can put Qwen ahead of it.
+        scripts["google"] = [{"action": "read", "path": "docs/notes.md"}] * (8 * MAX_ATTEMPTS)
     if two_outages:
         scripts.update(openai=Broken(), qwen=[tests, passed], deepseek=[tests, passed])
     seen = []
@@ -837,8 +841,12 @@ def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_
     monkeypatch.setattr(PilotRunner, "_test_command",
                         lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
 
+    def load(*, workforce):
+        assert workforce is True
+        return providers
+
     def advance():
-        return advance_pilot(gh, lambda: providers, store, LOGIN,
+        return advance_pilot(gh, load, store, LOGIN,
                              replace(PROJECT, base_branch=STAGING), 7,
                              task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
                              allow_local=True, clone_url=str(remote), autonomous=True,
@@ -858,7 +866,26 @@ def test_reserve_vendors_complete_review_during_outage(remote, monkeypatch, two_
     assert out["merged_to_staging"] is True, out
     assert not scripts["qwen"]
     assert not scripts["openai"]
-    assert scripts["google"].broken
+    if step_limit:
+        from runtime.handover import Journal
+        from runtime.live_pilot import handoff_vendor
+
+        records = Journal(gh, 7, task_digest(REPO, api.issues[7]), LOGIN, SECRET).read()
+        move, = [r for r in records if r["action"] == "reassign"]
+        assert (move["from"], move["vendor"]) == ("google", "openai")
+        assert "to" not in move  # only the dispatch summary calls the recipient "to"
+        handoff = Handover(records[:records.index(move) + 1])
+        assert handoff.reassigned["review:1"] == ["google"]
+        assert handoff.reassigned_to["review:1"] == "openai"
+        assert handoff.stage_failure_reasons("google", "review:1") == "step limit reached"
+        assert not handoff.unresponsive()
+        assert handoff_vendor(["google", "openai"], set(), handoff.reassigned_from) == "openai"
+        attack = next(r for r in records if r["stage"] == "redteam" and r["action"] == "start")
+        before = Handover(records[:records.index(attack)])
+        assert "google" not in before.excluded("redteam") | before.unresponsive()
+        assert attack["vendor"] == "qwen"
+    else:
+        assert scripts["google"].broken
 
 
 def test_a_stalled_stage_goes_to_a_fresh_reserve_before_an_exhausted_vendor():
@@ -867,9 +894,54 @@ def test_a_stalled_stage_goes_to_a_fresh_reserve_before_an_exhausted_vendor():
     fresh reserve e must go first, exhausted vendors last."""
     from runtime.live_pilot import handoff_vendor
     vendors = ["a", "b", "c", "d", "e"]
-    assert handoff_vendor(vendors, {"a", "c", "d"}, {"review:1": ["b"]}) == "e"
+    assert handoff_vendor(vendors, {"a", "c", "d"}, {"b"}) == "e"
     # With no fresh vendor left, an exhausted one is still better than none.
-    assert handoff_vendor(vendors, {"a", "c", "d", "e"}, {"review:1": ["b"]}) == "b"
-    assert handoff_vendor(vendors, set(vendors), {}) is None
+    assert handoff_vendor(vendors, {"a", "c", "d", "e"}, {"b"}) == "b"
+    assert handoff_vendor(vendors, set(vendors), set()) is None
     # Nothing exhausted: configured order as before.
-    assert handoff_vendor(vendors, {"a"}, {}) == "b"
+    assert handoff_vendor(vendors, {"a"}, set()) == "b"
+
+
+def test_mission_uses_three_pilot_models_with_six_workforce_models(remote, monkeypatch):  # noqa: F811
+    import json
+
+    from runtime.budget import BudgetPolicy
+    from runtime.pilot_spend import pilot_providers
+    from tests.test_autonomous import Model
+    from tests.test_live_pilot import SAFE_KEY, pilot_env
+
+    api, gh = _staging(remote)
+    store = Store()
+    budget = Budget(store, BudgetPolicy(weekly_usd=250), enabled=True, env={})
+    pilot = "openai/test-model,anthropic/test-model,google/test-model"
+    workforce_models = pilot + ",qwen/m,deepseek/m,mistralai/m"
+    env = {**pilot_env(), "LEDGERSLAB_PILOT_MODELS": pilot,
+           "LEDGERSLAB_WORKFORCE_MODELS": workforce_models}
+    roles = []
+    models = {v: Model(v, True, roles) for v in ("openai", "anthropic", "google")}
+
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/key"):
+            return 200, json.dumps({"data": SAFE_KEY}).encode()
+        if url.endswith("/models"):
+            prices = {"prompt": "0.000001", "completion": "0.000002"}
+            return 200, json.dumps({"data": [{"id": m, "pricing": prices}
+                                             for m in workforce_models.split(",")]}).encode()
+        vendor = json.loads(body)["model"].split("/")[0]
+        return models[vendor](method, url, headers, body, timeout)
+
+    assert len(pilot_providers(env, budget, transport, workforce=True)) == 6
+
+    def load(*, workforce):
+        assert workforce is False
+        return pilot_providers(env, budget, transport, workforce=workforce)
+
+    monkeypatch.setattr(PilotRunner, "_test_command",
+                        lambda *_: f'{sys.executable} -B -c "open(\'docs/notes.md\').read()"')
+    out = advance_pilot(gh, load, store, LOGIN, replace(PROJECT, base_branch=STAGING), 7,
+                        task_digest(REPO, api.issues[7]), {AUTHOR}, SECRET, 8, 0,
+                        allow_local=True, clone_url=str(remote), autonomous=True,
+                        mission_cap_usd=5, mission_live=lambda: True, sleep=lambda _: None)
+    assert out["dispatched"] == 4, out
+    assert roles == [("anthropic", "build"), ("google", "review"),
+                     ("openai", "redteam"), ("openai", "review")]

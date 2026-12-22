@@ -26,13 +26,10 @@ PROMOTION_TITLE = "Promote staging to production"
 
 
 def handoff_vendor(vendors: list[str], blocked: set[str],
-                   reassigned: dict[str, list[str]]) -> str | None:
-    """The vendor a stalled stage is handed to: the first in configured order
-    that is not blocked, with vendors that already used every attempt at an
-    earlier stage of this round placed last (a fresh reserve goes first)."""
-    exhausted = {v for prior in reassigned.values() for v in prior}
-    ordered = sorted((v for v in vendors if v not in blocked), key=lambda v: v in exhausted)
-    return ordered[0] if ordered else None
+                   reassigned_from: set[str]) -> str | None:
+    """Prefer fresh independent vendors, preserving configured order within each group."""
+    eligible = (v for v in vendors if v not in blocked)
+    return min(eligible, key=lambda v: v in reassigned_from, default=None)
 
 
 def branch_head(gh, branch: str) -> str | None:
@@ -769,8 +766,8 @@ VENDOR_LABELS = ("anthropic", "openai", "google", "xai", "moonshotai", "deepseek
 
 
 def _team(load_providers, runner, task, rotate: int | None):
-    providers = load_providers()
     elastic = runner.staging and not getattr(runner, "mission", False) and rotate is not None
+    providers = load_providers(workforce=elastic)
     if (len(providers) < 3 or (not elastic and len(providers) != 3)
             or len({provider.vendor for provider in providers}) != len(providers)):
         raise AppAuthError("pilot requires three distinct underlying model vendors")
@@ -972,7 +969,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             # Never a vendor that sent no usable answer on this head (#193).
             blocked = handoff.excluded(stage) | {failed} | handoff.unresponsive()
             vendor = handoff_vendor([p.vendor for p in providers], blocked,
-                                    handoff.reassigned)
+                                    handoff.reassigned_from)
             left = round(task_usd - handoff.charged_usd, 2) if task_usd is not None else None
             if handoff.can_reassign() and vendor and (left is None or left > 0):
                 runner.journal.write(handoff.reassign_intent(vendor))
@@ -1093,10 +1090,9 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             team = sorted(team, key=lambda pair: pair[0].vendor != wanted)
             out["preferred_vendor"] = wanted
         if len(providers) > 3 and assigned is None and handoff.stage != READY:
-            # Don't prefer a vendor that exhausted its attempts earlier in this
-            # round. Existing assignments and independence checks still apply.
-            exhausted = {v for prior in handoff.reassigned.values() for v in prior}
-            team.sort(key=lambda pair: pair[0].vendor in exhausted)
+            # Prefer fresh vendors over earlier reassign sources. Keep existing assignments.
+            replaced = handoff.reassigned_from
+            team.sort(key=lambda pair: pair[0].vendor in replaced)
         # A vendor whose model sent no usable answer on this head is not paid
         # again for it, at this stage or a later one (#193). Its place goes to a
         # vendor still independent of the change; if none is left, the task
