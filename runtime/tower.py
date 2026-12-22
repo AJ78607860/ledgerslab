@@ -242,7 +242,9 @@ class Tower:
         repository = self.projects[project]
         if repository is None:
             return {"name": project, "status": "not authorised", "tasks": [],
-                    "fetched_at": None, "invocations": [], "workers": []}
+                    "fetched_at": None, "invocations": [], "workers": [],
+                    # Unknown is not zero: nothing about this project's workers was observed.
+                    "workers_observed": False}
         source = self._github(project, now)
         ref = repository.lower()
         scoped = lambda row: row["task"].startswith(ref + "#")
@@ -322,6 +324,8 @@ class Tower:
         return {
             "name": project, "repository": repository, "status": source["status"],
             "fetched_at": source["fetched_at"], "tasks": tasks, "workers": workers,
+            # With no ledger, an empty list means "not observed", not "no workers".
+            "workers_observed": ledger["status"] != "unavailable",
             "metrics": self._metrics(tasks, invocations),
             "historical_usage": self.historical_usage.get(project), "required_checks": list(sorted(
                 self.required_checks.get(project, ()))),

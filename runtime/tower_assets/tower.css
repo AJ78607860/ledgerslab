@@ -63,7 +63,7 @@ main { margin-left: 204px; padding: 0 34px; max-width: 1720px; }
 .amber { background: #fcf3df; color: #8a621b; }
 .sky { background: #e6eff9; color: #2c5697; }
 .stat strong { display: block; font: 650 29px/1.1 ui-monospace, monospace; letter-spacing: -.06em; margin-bottom: 4px; }
-.stat small { color: var(--muted); font-size: 11px; }
+.stat small { display: block; color: var(--muted); font-size: 11px; }
 .section-head { display: flex; justify-content: space-between; gap: 10px; align-items: end; margin-bottom: 13px; }
 .section-head h2 { font-size: 21px; letter-spacing: -.045em; margin: 0; }
 .section-head p { color: var(--muted); font-size: 12px; margin: 3px 0 0; }
