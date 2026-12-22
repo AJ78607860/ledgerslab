@@ -510,7 +510,13 @@ def test_no_third_vendor_means_a_person_signs_off():
     qa.run(c)
     gh.prs[7]["head"]["sha"] = HEAD2
     qa.run(c)
+    before = len(gh.all_bodies())
     assert qa.run(c)[0]["status"] == "a person decides (no third vendor)"
+    assert len(gh.all_bodies()) == before + 1
+    assert qa.records(gh, 7, LOGIN, SECRET)[-1]["kind"] == "stop"
+    assert "paid sign-off starting" not in gh.all_bodies()[-1]
+    assert qa.run(c)[0]["status"] == "waiting for a person"
+    assert len(gh.all_bodies()) == before + 1
 
 
 def test_qa_command_is_off_unless_switched_on(monkeypatch, capsys):
@@ -1277,8 +1283,8 @@ def test_signoff_reservation_survives_a_lost_result(failure):
         assert qa._counted(history) == 0.6
 
 
-@pytest.mark.parametrize("count", [251, None])
-def test_short_third_commit_page_does_not_prove_completeness(count):
+@pytest.mark.parametrize("count,moved", [(251, False), (251, True), (249, False), (None, False), (250, False)])
+def test_short_third_commit_page_stops_only_for_confirmed_cap(count, moved):
     gh = GH([{**pr(), "commits": count}])
     original = gh.get
     pages = []
@@ -1288,28 +1294,48 @@ def test_short_third_commit_page_does_not_prove_completeness(count):
             page = int(url.split("&page=")[1])
             pages.append(page)
             return [{"sha": str(i)} for i in range((page - 1) * 100, min(page * 100, 250))]
+        if moved and pages and url.endswith("/pulls/7"):
+            return {**original(url), "head": {"sha": HEAD2}}
         return original(url)
 
     gh.get = capped
     model = Model("openai", [PASS])
-    assert qa.run(ctx(gh, [model]))[0]["status"].startswith("deferred")
-    assert pages == [1, 2, 3] and not model.calls and not gh.all_bodies()
+    c = ctx(gh, [model])
+    status = qa.run(c)[0]["status"]
+    assert pages == [1, 2, 3]
+    if count == 250:
+        assert status == "reviewed: qa:pass" and len(model.calls) == 1
+    elif count == 251 and not moved:
+        assert status == "a person decides (too many commits to prove authorship)"
+        stop, = qa.records(gh, 7, LOGIN, SECRET)
+        assert stop["kind"] == "stop" and stop["head"] == HEAD1
+        assert "250 of the 251 commits" in gh.all_bodies()[0]
+        assert qa.run(c)[0]["status"] == "waiting for a person"
+        assert len(gh.all_bodies()) == 1 and not model.calls
+    else:
+        assert status.startswith("deferred") and not model.calls and not gh.all_bodies()
 
 
 @pytest.mark.parametrize("reason,billed", [(socket.gaierror(), False), (ConnectionRefusedError(), False),
                                            (ConnectionResetError(), True), (TimeoutError(), True)])
 def test_adapter_distinguishes_unsent_from_possibly_billed(reason, billed):
     from unittest.mock import Mock
+    from runtime.budget import Budget
     from runtime.providers import OpenAIProvider, ProviderError, RETRY_DELAYS
+    from runtime.store import Store
 
     transport = Mock(side_effect=urllib.error.URLError(reason))
-    provider = OpenAIProvider("synthetic", Mock(), api_key="synthetic", transport=transport, sleep=lambda _: None)
+    budget = Budget(Store(), prices={("openai", "synthetic"): (0, 50000)}, enabled=True, env={})
+    provider = OpenAIProvider("synthetic", budget, api_key="synthetic", transport=transport, sleep=lambda _: None)
     spend = qa.Spend(1.5)
     with pytest.raises(ProviderError) as caught:
-        qa._Counted(provider, lambda *_: 0.5, spend).chat("s", [{"role": "user", "content": "test"}])
+        qa._Counted(provider, lambda *_: 0.5, spend).chat("s", [{"role": "user", "content": "test"}], max_tokens=10)
     assert caught.value.possibly_billed is billed
     assert transport.call_count == (1 if billed else len(RETRY_DELAYS) + 1)
     assert spend.counted == (0.5 if billed else 0)
+    assert budget.spent(since=budget.store.clock() - 7 * 86400) == (0.5 if billed else 0)
+    row = budget.store.db.execute("SELECT status, reserved_usd FROM spend").fetchone()
+    assert tuple(row) == ("settled" if billed else "released", 0.5)
 
 
 def test_fixer_estimate_is_not_added_to_its_worst_case():
@@ -1337,3 +1363,18 @@ def test_raw_measurements_are_summed_separately_from_rounded_debits():
     spend.add(0.00011)
     assert spend.measured == 0.00022
     assert spend.counted == 0.0004
+
+
+@pytest.mark.parametrize("calls,expected", [((0.00011, 0.00011), 0.00022), ((0.1, 0.2), 0.3)])
+def test_signed_cost_rounds_only_at_serialisation(calls, expected):
+    gh = GH([pr()])
+    spend = qa.Spend(1.5)
+    for cost in calls:
+        spend.add(cost)
+    record = {"repo": REPO.lower(), "pr": 7, "kind": "fix", "cost_usd": spend.measured,
+              "counted_usd": spend.counted}
+    gh.write("POST", "/issues/7/comments", {"body": qa.seal(SECRET, record)})
+    saved, = qa.records(gh, 7, LOGIN, SECRET)
+    assert saved["cost_usd"] == expected
+    assert saved["counted_usd"] == spend.counted
+    assert record["cost_usd"] == spend.measured == qa._measured([], *calls) == calls[0] + calls[1]

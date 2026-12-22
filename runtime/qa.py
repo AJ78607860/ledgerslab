@@ -104,6 +104,10 @@ class QAError(Exception):
     """A step that could not be taken. Messages never contain secrets."""
 
 
+class CommitListCapped(QAError):
+    """GitHub cannot list enough commits to establish authorship on this head."""
+
+
 class Deferred(Exception):
     """Nothing could be done now (a stop switch, a budget refusal, an
     administrator control): nothing is recorded and a later pass tries again."""
@@ -229,6 +233,10 @@ def _mac(secret: bytes, payload: bytes) -> str:
 
 
 def seal(secret: bytes, record: dict) -> str:
+    # Remove binary addition noise only at the record boundary. Significant
+    # digits preserve small costs and leave the separate limit debit untouched.
+    if isinstance(record.get("cost_usd"), float):
+        record = {**record, "cost_usd": float(format(record["cost_usd"], ".15g"))}
     payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     encoded = base64.urlsafe_b64encode(payload).decode().rstrip("=")
     return f"<!-- qh-qa-v1 {encoded} {_mac(secret, payload)} -->"
@@ -296,6 +304,9 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     # GitHub caps this listing at 250 even when its last page is short.
     current = same_head(gh, pr, pr["head"]["sha"])
     expected = current.get("commits")
+    if complete and len(commits) == 250 and type(expected) is int and expected > 250:
+        raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
+                               "QA cannot prove authorship, so a person must review this head.")
     if not complete or type(expected) is not int or expected != len(commits):
         raise Deferred("cannot confirm the complete commit list for authorship")
     for commit in commits:
@@ -1114,7 +1125,10 @@ def step(ctx: Context, pr: dict) -> dict:
                                 "change is never reviewed in part.", ctx.secret,
                                 {**rec, "kind": "skip", "reason": str(exc)[:200]}))
         return {"pr": n, "status": "too large"}
-    authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
+    try:
+        authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
+    except CommitListCapped as exc:
+        return _stop(ctx, n, head, "a person decides", str(exc), "too many commits to prove authorship")
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
     sticky = next((r.get("qa_vendor") for r in reversed(reviews) if r.get("qa_vendor")), None)
@@ -1196,6 +1210,9 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     except QAError as exc:
         return _stop(ctx, n, head, "sign-off by a person", f"{safe(exc)}.", "too large")
     same_head(ctx.gh, pr, head)
+    if pick(ctx.providers, excluded) is None:
+        return _stop(ctx, n, head, "sign-off by a person", "No independent third vendor is available. "
+                     "A person gives the final sign-off.", "no third vendor")
     total, spend = _counted(history), Spend(UNKNOWN_USD)
     _reserve(ctx, n, head, "sign-off", spend, history)
     try:

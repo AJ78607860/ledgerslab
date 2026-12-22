@@ -219,6 +219,10 @@ class Provider:
             text, tin, tout = self._parse(data)
             truncated = self._truncated(data)
         except BaseException as exc:
+            # Only an explicit pre-send failure can release the weekly hold.
+            if isinstance(exc, ProviderError) and getattr(exc, "possibly_billed", None) is False:
+                self.budget.release(res)
+                raise
             # The request may have been billed; retain the reservation estimate,
             # and say so to callers that keep their own per-task limits.
             try:
