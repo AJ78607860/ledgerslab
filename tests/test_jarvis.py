@@ -958,3 +958,23 @@ def test_wake_word_is_quadrahelm_and_the_old_name_still_works():
     from runtime.jarvis_commands import WAKE
     for said in ("Quadrahelm, brief me", "hey quadra helm brief me", "Jarvis: brief me"):
         assert WAKE.sub("", said).strip() == "brief me"
+
+
+def test_guide_page_matches_the_runtime_it_describes():
+    """The dashboard guide must state the real labels, budgets and pause classes."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    js = (root / "runtime" / "tower_assets" / "jarvis.js").read_text(encoding="utf-8")
+    html = (root / "runtime" / "tower_assets" / "jarvis.html").read_text(encoding="utf-8")
+    assert 'data-route="guide"' in html
+    assert "PAGES.guide" in js
+    guide = js[js.index("PAGES.guide"):js.index("PAGES.missions")]
+    from runtime import qa, workforce
+    for label in ("agent-task", "ready", "priority", "needs-human"):
+        assert label in guide
+    for cls in ("budget", "stage-stalled", "builders-exhausted", "pr-mismatch", "runtime-error"):
+        assert cls in guide
+    assert "$1000" in guide and workforce.MAX_TASK_USD == 1000.0
+    sizes = {k: int(v) for k, v in workforce.TASK_BUDGETS.items()}
+    assert "$5 / $15 / $40" in guide and sizes == {"small": 5, "medium": 15, "large": 40}
+    assert f"${qa.PER_PR_USD:.0f} per pull request" in guide

@@ -1321,6 +1321,40 @@
     },
   };
 
+  // ---- Guide: how to run Quadrahelm, written for the person at the dashboard.
+  // Agents keep it in step with docs/writing-agent-tasks.md and docs/troubleshooting.md.
+  PAGES.guide = {
+    title: "Guide", nav: "guide", sub: "How to give the agents work, what runs on its own, and what each pause means",
+    mount(root) {
+      const repo = (((state || {}).projects || [])[0] || {}).repository || "AJ78607860/ledgerslab";
+      const doc = (name) => h("a", {href: `https://github.com/${repo}/blob/main/docs/${name}`, target: "_blank", rel: "noopener noreferrer", text: name});
+      const li = (head, ...rest) => h("li", {}, h("b", {text: head + " "}), ...rest);
+      const pause = (cls, what, fix) => h("tr", {}, h("td", {}, h("code", {text: cls})), h("td", {text: what}), h("td", {text: fix}));
+      root.append(
+        h("div", {class: "grid-2"},
+          panel("Give the agents work", {note: "a task is a GitHub issue the queue picks up"}, h("ol", {class: "steps-list"},
+            li("Write the issue.", "One small, testable change: name the files, the tests and how to tell it is done. Agents may only edit the Control Tower files, their tests and documentation, so anything else needs a person."),
+            li("Set the budget.", "A line on its own saying ", h("code", {text: "Budget: $5"}), " (capped at $1000), or a ", h("code", {text: "size:small"}), " / ", h("code", {text: "size:medium"}), " / ", h("code", {text: "size:large"}), " label ($5 / $15 / $40)."),
+            li("Release it.", "Add the labels ", h("code", {text: "agent-task"}), " and ", h("code", {text: "ready"}), ". The next sweep picks it up; ", h("code", {text: "priority"}), " jumps the queue, ", h("code", {text: "depends on #N"}), " in the body makes it wait."),
+            li("Stay out of the way.", "Editing the issue's title or body after work starts makes it a new task; to raise money, change only the Budget line's number."))),
+          panel("Or give a mission", {note: "plain words, no GitHub"}, h("p", {}, "On ", h("a", {href: link("projects"), text: "Projects"}), ", pick a connected repository and say what you want in a sentence. Quadrahelm plans the tasks, shows you the plan, and runs it when you press Go. Suggestions the agents make for themselves appear under ", h("a", {href: link("needs-you"), text: "Needs you"}), " → Proposed, where you approve or dismiss them."))),
+        h("div", {class: "grid-2"},
+          panel("What runs without you", {}, h("ul", {class: "plain"},
+            li("Build → review → red team → final check.", "Three model vendors, and no model ever reviews its own work. You merge; nothing reaches production without you."),
+            li("The QA agent.", "Once a pull request into staging has green tests, an independent vendor reviews it and posts a checklist; a different vendor fixes; a third signs off. It spends at most $3 per pull request, and every cent (known or reserved) is in a signed record on the pull request."),
+            li("Spending.", "Only code merged to main spends money, inside the weekly budget. Unknown is never zero: an unmeasured cost counts at its worst case."))),
+          panel("When something pauses", {note: "the pause comment names one of these; fix the cause, then remove the needs-human label"},
+            h("table", {class: "guide-table"}, h("thead", {}, h("tr", {}, h("th", {text: "Pause"}), h("th", {text: "What it means"}), h("th", {text: "What you do"}))), h("tbody", {},
+              pause("budget", "The task spent its budget.", "Raise the Budget: $N line, remove needs-human."),
+              pause("stage-stalled", "A reviewer, the red team or the final verifier could not finish and no independent vendor was left.", "If it names the budget, raise it; otherwise close the PR and start afresh, or narrow the issue."),
+              pause("builders-exhausted", "No builder finished with passing tests.", "Read the failed build records; usually the issue needs narrowing or a protected file blocks it."),
+              pause("pr-mismatch", "The task's pull request no longer matches its journal (often an edited issue).", "Close the stray PR or restore the issue text."),
+              pause("runtime-error", "Something broke mid-run.", "Read the pause comment; a later sweep retries on its own."))))),
+        panel("The fine print", {}, h("p", {class: "muted"}, "The full rules live in the repository: ", doc("writing-agent-tasks.md"), " (what agents can finish), ", doc("autonomous.md"), " (how the queue works), ", doc("troubleshooting.md"), " (every pause and code), and ", doc("quadrahelm-qa.md"), " (the QA agent). This page is a summary; where they disagree, the documents win.")));
+      return {update: () => {}};
+    },
+  };
+
   // ---- Missions
   PAGES.missions = {
     title: "Projects", nav: "projects", sub: "Missions: plan work on connected repositories",
