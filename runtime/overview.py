@@ -90,9 +90,16 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
     counts = {"queued": 0, "in_progress": 0, "completed_today": 0 if today else None, "blocked": 0}
     completed = 0
     week, workers_seen, stalled = [], [], []
+    # Worker telemetry comes from the run ledger. When the ledger could not be
+    # read, or the project is not authorised, the Tower still sends an empty
+    # placeholder list: that is "not observed", not "zero busy" (#182).
+    ledger_status = (snapshot.get("ledger") or {}).get("status")
+    ledger_read = "ledger" not in snapshot or ledger_status not in ("unavailable", None)
     for project in snapshot.get("projects", []):
         repo = project.get("repository") or project.get("name")
         workers = project.get("workers")
+        observed = (workers is not None and ledger_read
+                    and project.get("status") != "not authorised")
         workers_seen.extend(workers or [])
         stalled.extend(_stalled(repo, project.get("tasks", []), workers or []))
         busy_runs, busy_agents = 0, set()
@@ -105,8 +112,8 @@ def build_overview(snapshot, weekly_cap_usd=None, now=None):
                 agents.append({"agent": agent_id, "model": worker.get("model"),
                                "function": worker.get("function"), "task": worker.get("task")})
         workforce.append({"project": project.get("name") or repo,
-                          "busy_runs": busy_runs if workers is not None else None,
-                          "busy_agents": len(busy_agents) if workers is not None else None})
+                          "busy_runs": busy_runs if observed else None,
+                          "busy_agents": len(busy_agents) if observed else None})
         for task in project.get("tasks", []):
             status = task.get("status")
             if status == "queued":
