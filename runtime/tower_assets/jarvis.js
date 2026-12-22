@@ -1326,7 +1326,8 @@
   PAGES.guide = {
     title: "Guide", nav: "guide", sub: "How to give the agents work, what runs on its own, and what each pause means",
     mount(root) {
-      const repo = (((state || {}).projects || [])[0] || {}).repository || "AJ78607860/ledgerslab";
+      // Governing docs live in Ledger's Lab, not whichever connected project is listed first.
+      const repo = "AJ78607860/ledgerslab";
       const doc = (name) => h("a", {href: `https://github.com/${repo}/blob/main/docs/${name}`, target: "_blank", rel: "noopener noreferrer", text: name});
       const li = (head, ...rest) => h("li", {}, h("b", {text: head + " "}), ...rest);
       const pause = (cls, what, fix) => h("tr", {}, h("td", {}, h("code", {text: cls})), h("td", {text: what}), h("td", {text: fix}));
