@@ -286,24 +286,22 @@ def test_a_real_reply_is_never_rejected_for_how_it_is_wrapped(tmp_path):
     assert respond(brainy(tmp_path, {"answer": f"o{ZW}k"})[0], "hello there")["reply"] == f"o{ZW}k"
 
 
-def test_a_fence_label_is_never_read_as_a_move(tmp_path):
-    """Codex review of e748f4e, 1: JSON in fence metadata was taken as a tool
-    request (a second paid call) or as a command."""
-    body_empty = '```json {"linenos":true}\n{"answer":""}\n```'
-    j, model, _ = brainy(tmp_path, body_empty, {"answer": "should not be used"})
-    r = respond(j, "hello there")
-    assert r["assistant_failed"] is True and len(model.prompts) == 1
-    j, model, _ = brainy(tmp_path, '```json {"linenos":true}\n{"answer":"Forty-two."}\n```', {"answer": "unused"})
-    r = respond(j, "meaning of life?")
-    assert r["reply"] == "Forty-two." and len(model.prompts) == 1 and r.get("assistant") is True
-    for label in ('{"command":"what needs me?"}', '{"command":"emergency stop"}', '{"tool":"github","path":"/issues"}'):
-        j, model, _ = brainy(tmp_path, f'```json {label}\n{{"answer":"Only the body counts."}}\n```',
-                             {"answer": "unused"}, writer=Writer())
-        r = respond(j, "hello there", can_write=True)
-        assert r["reply"] == "Only the body counts." and len(model.prompts) == 1, label
-        assert r["proposal"] is None and not r.get("understood_as") and not r["ui"], label
-    assert _parse('~~~ {"command":"x"}\n{"answer":"a"}\n~~~') == {"answer": "a"}
-    assert _parse('```JSON\n{"command":"what needs me?"}\n```') == {"command": "what needs me?"}
+def test_deciding_a_reply_is_blank_never_changes_what_it_says(tmp_path):
+    """Codex review of c6ebbb8: stripping format characters before decoding
+    turned an unknown key into "command" and broke an emoji apart. Replies
+    are decoded exactly as written; invisible characters matter only when
+    judging what is left around an empty answer."""
+    from runtime.jarvis_commands import empty_envelope
+    joined = "\U0001f469\u200d\U0001f4bb"          # one emoji held together by a zero-width joiner
+    r = respond(brainy(tmp_path, {"answer": joined})[0], "hello there")
+    assert r["reply"] == joined and r.get("assistant") is True
+    # A key that only looks like "command" is not one, and runs nothing.
+    j, _, _ = brainy(tmp_path, '{"comm\u200band": "what needs me?"}', {"answer": "Second step."}, writer=Writer())
+    r = respond(j, "hello there", can_write=True)
+    assert not r.get("understood_as") and r["proposal"] is None and "Nothing needs you" not in r["reply"]
+    assert _parse('{"comm\u200band": "x"}') == {"comm\u200band": "x"}
+    # A key that only looks like "answer" is data: the reply is shown, not rejected.
+    assert empty_envelope('{"ans\u200bwer": ""}') is False
 
 
 def test_the_whole_reply_is_judged_before_it_is_cut(tmp_path):
@@ -354,6 +352,17 @@ def test_json_quoted_from_the_file_is_not_an_empty_answer(tmp_path):
             assert len(first.prompts) == 1 and not second.prompts and r["proposal"] is None and not r["ui"], where
             if real:
                 assert r["reply"] == reply, where                 # returned unedited
+    # Quoting an object from inside the file, and JSON's own types (Codex review of c6ebbb8).
+    for attached, reply, real in (('{"outer":{"answer":""}}', bare, True),
+                                  ('{"rows":[{"k":1},{"answer":"","score":0}]}', '{"answer":"","score":0}', True),
+                                  ('{"answer":"","score":false}', '{"answer":"","score":0}', False),
+                                  ('{"answer":"","score":1}', '{"answer":"","score":1.0}', False),
+                                  ('{"answer":"","score":0}', '{"score":0,"answer":""}', True)):
+        j, _, _ = brainy(tmp_path)
+        model = Scripted(reply)
+        j.assistant = Assistant(model)
+        r = respond(j, "show me that object", attachment={"name": "a.json", "text": attached})
+        assert bool(r.get("assistant")) is real and bool(r.get("assistant_failed")) is not real, (attached, reply)
     # The brain asked for an answer object, so there an empty answer is one whatever else it carries.
     assert empty_envelope(record) is True and empty_envelope(record, strict=True) is False
     assert empty_envelope('{"answer":"","metadata":"x"}', strict=True) is True

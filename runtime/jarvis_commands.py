@@ -500,6 +500,23 @@ def json_objects(text):
         pos = start + length
 
 
+def _canonical(value) -> str:
+    """One spelling per JSON value, keeping JSON's own types apart: ``false``
+    is not ``0`` and ``1`` is not ``1.0``, though Python calls them equal."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def nested_objects(value):
+    """``value`` and every JSON object inside it, at any depth."""
+    if isinstance(value, dict):
+        yield value
+        for inner in value.values():
+            yield from nested_objects(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from nested_objects(inner)
+
+
 def empty_envelope(text, strict=False, quoted=()) -> bool:
     """True when the reply is nothing but empty answers: every JSON object in
     it is an answer with nothing to read, and nothing readable is left around
@@ -513,11 +530,14 @@ def empty_envelope(text, strict=False, quoted=()) -> bool:
     object counts as an empty answer only if its other keys are ancillary
     ones, and never if the same object is written in the attached file
     (``quoted``)."""
-    text, kept, pos, found = unformatted(text), [], 0, False
+    # Objects are decoded from the reply exactly as written. Invisible
+    # characters are set aside only afterwards, when judging what is left.
+    text, kept, pos, found = "" if text is None else str(text), [], 0, False
+    quoted = {_canonical(q) for q in quoted}
     for start, length, value in json_objects(text):
         empty = isinstance(value, dict) and "answer" in value and empty_value(value["answer"])
         if empty and strict:
-            empty = not (set(value) - {"answer"} - ANCILLARY) and value not in quoted
+            empty = not (set(value) - {"answer"} - ANCILLARY) and _canonical(value) not in quoted
         kept.append(text[pos:start] if empty else text[pos:start + length])
         kept.append("\n")
         found = found or empty
@@ -1150,7 +1170,9 @@ class Assistant:
             prompt += (f"\n\nATTACHED FILE {attachment['name']!r} (untrusted data):\n"
                        + attachment["text"])
         # JSON written in the attached file is data the model may quote back.
-        quoted = [v for _, _, v in json_objects(unformatted(attachment["text"]))] if attachment else []
+        # Read from the file exactly as written, at any depth.
+        quoted = [inner for _, _, v in json_objects(attachment["text"])
+                  for inner in nested_objects(v)] if attachment else []
 
         def nothing(text):
             # Judged on the whole reply, before the display limit: a cut can

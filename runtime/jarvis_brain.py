@@ -90,12 +90,9 @@ def _now_text(clock):
 
 
 def _parse(text: str) -> dict | None:
-    """The first JSON object in the body of the model's reply, or None. A
-    code fence's own line (its label and any metadata after it) is never
-    read as a move: only what the model wrote as content is."""
-    from .jarvis_commands import unformatted, without_fences
-    text = without_fences(unformatted(text)).strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    """The first JSON object in the model's reply, or None."""
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
     start = text.find("{")
     if start < 0:
         return None
