@@ -232,12 +232,22 @@ INVISIBLE = [BOM, ZW, f"```\n{ZW}\n```", f"{BOM}```\n```", "~~~~\n~~~~", "```app
 EMPTY_ENVELOPES = [f'{BOM}```json\n{{"answer":""}}\n```', f'{{"answer":""}}{ZW}', {"answer": ZW}, {"answer": f" {BOM}{ZW} "},
                    '~~~~\n{"answer":""}\n~~~~', '```application/json\n{"answer":""}\n```',
                    '```json\n{"answer":""}\n```\n```json\n{"answer":""}\n```', '{"answer":""}{"answer":null}',
-                   '````JSON\n{"answer": "```\\n```"}\n````', f'{ZW}JSON{ZW}\n{{"answer":""}}']
+                   '````JSON\n{"answer": "```\\n```"}\n````', f'{ZW}JSON{ZW}\n{{"answer":""}}',
+                   # Fence metadata of any length is still a label (Codex review of 8550182).
+                   '```json linenos\n{"answer":""}\n```', '```python {.numberLines} title="x"\n{"answer": null}\n```',
+                   '~~~ json `inline` hl_lines="1 2"\n{"answer":""}\n~~~', '```json linenos\n```',
+                   # Empty however the value or the reply is shaped.
+                   {"answer": []}, {"answer": {}}, {"answer": ["", None, " "]}, {"answer": {"text": ""}},
+                   {"answer": "", "confidence": 0}, '[{"answer":""}, {"answer":null}]', '[{"answer":""}]']
 # Real replies that must never be rejected.
 REAL = ["```ok```", "`ok`", "```\nok\n```", "~~~\nok\n~~~", "```text\nok\n```", f"{BOM}ok", f"o{ZW}k", "0", "~", "…", "👍",
         "```ok``` and ```fine```", {"answer": "```ok```"}, {"answer": "0"}, {"answer": 0}, {"answer": False},
         {"answer": f"{ZW}yes"}, 'Here it is:\n```JSON\n{"answer":""}\n```', '{"answer":""}\n{"answer":"Forty-two."}',
-        'An empty reply looks like {"answer":""} and nothing more.', '{"answer":""} {"note":"kept"}']
+        'An empty reply looks like {"answer":""} and nothing more.', '{"answer":""} {"note":"kept"}',
+        # 0 and false are answers, also after an empty one (Codex review of 8550182).
+        '{"answer":""}\n{"answer":0}', '{"answer":""}\n{"answer":false}', '{"answer":""}\n{"answer":"0"}',
+        "``` here is my answer\nand it goes on", "```\n0\n```",
+        {"answer": [0]}, {"answer": ["", "yes"]}, {"answer": {"value": False}}, '[{"answer":""}, {"answer":0}]', "[]", ","]
 
 
 def _ask(tmp_path, reply):
@@ -246,7 +256,8 @@ def _ask(tmp_path, reply):
     from runtime.jarvis_commands import Assistant
     j, model, _ = brainy(tmp_path, reply, {"answer": "should not be used"})
     yield "brain", respond(j, "hello there"), model.prompts, []
-    if isinstance(reply, str):
+    reply = reply if isinstance(reply, str) else json.dumps(reply)
+    if True:
         j, model, _ = brainy(tmp_path, reply, "should not be used")
         yield "main", respond(j, "", attachment={"name": "a.txt", "text": "x"}), model.prompts, []
         j, _, _ = brainy(tmp_path)
@@ -258,8 +269,6 @@ def _ask(tmp_path, reply):
 def test_a_reply_nobody_could_read_is_a_failure_on_every_path(tmp_path):
     for reply in INVISIBLE + EMPTY_ENVELOPES:
         for path, r, calls, second in _ask(tmp_path, reply):
-            if path != "brain" and reply in EMPTY_ENVELOPES:
-                continue            # only the brain reads the answer envelope
             where = (path, reply)
             assert r.get("assistant_failed") is True and not r.get("assistant"), where
             assert "it answered with nothing I could use" in r["reply"], where
@@ -283,6 +292,10 @@ def test_substance_is_what_a_reader_would_see():
     assert substance("```ok```") == "ok" and substance("~~~~json\n~~~~") == ""
     assert substance(f"{BOM} a{ZW}b \n") == "ab" and substance("a ~ b ~~ c") == "a~b~~c"
     assert blank(None) and blank("") and blank(" \n\t") and not blank("0") and not blank("-")
+    assert not blank(0) and not blank(False) and not blank(0.0)
+    # An opening fence takes its whole line as a label; the block's content is kept.
+    assert substance("```json linenos\n```") == "" and substance("```py x=1\nprint(1)\n```") == "print(1)"
+    assert substance("````\n```\nkept\n```\n````") == "kept" and substance("~~~\n```ok```\n~~~") == "ok"
 
 
 def test_a_failed_call_leaves_the_days_cost_unknown(tmp_path):

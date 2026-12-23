@@ -408,10 +408,9 @@ class EmptyAnswer(Exception):
     """The model was reached and returned nothing usable."""
 
 
-# A code-fence line: a run of three or more backticks or tildes alone on its
-# line, with an optional language label after it and nothing else. Marks
-# followed by more text on the same line (```ok```) are not a fence line.
-_FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*[^\s`~]*[ \t]*$", re.MULTILINE)
+# The start of a code-fence line: three or more backticks or tildes, then
+# whatever follows on that line.
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _FENCE_MARKS = re.compile(r"`+|~{3,}")
 # Characters that are letters or symbols by category and still draw nothing.
 _DRAWS_NOTHING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
@@ -419,9 +418,32 @@ _DRAWS_NOTHING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
 
 def unformatted(text) -> str:
     """``text`` without format and control characters (a byte-order mark,
-    zero-width spaces and the like); line breaks and tabs are kept."""
-    return "".join(ch for ch in str(text or "")
+    zero-width spaces and the like); line breaks and tabs are kept. Only
+    ``None`` is nothing: ``0`` and ``False`` are text."""
+    return "".join(ch for ch in ("" if text is None else str(text))
                    if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc"))
+
+
+def _without_fences(text: str) -> str:
+    """``text`` without its code-fence lines, read the way Markdown reads
+    them. An opening fence is the marks and everything after them on that
+    line (its label and any other metadata, however many words); a backtick
+    fence's label holds no backtick, so ```ok``` on one line is not a fence.
+    A closing fence is the same marks, at least as many, alone on a line.
+    What lies between the two is content and is kept."""
+    kept, fence = [], None
+    for line in text.split("\n"):
+        found = _FENCE.match(line)
+        if fence is None:
+            if found and (found[1][0] == "~" or "`" not in found[2]):
+                fence = (found[1][0], len(found[1]))
+                continue
+        elif (found and found[1][0] == fence[0] and len(found[1]) >= fence[1]
+              and not found[2].strip()):
+            fence = None
+            continue
+        kept.append(line)
+    return "\n".join(kept)
 
 
 def substance(text) -> str:
@@ -429,7 +451,7 @@ def substance(text) -> str:
     punctuation and symbols. Fence lines, fence marks, white space, format
     and control characters and marks that draw nothing are left out. Used
     only to decide whether a reply says anything; the reply is never altered."""
-    text = _FENCE_MARKS.sub("", _FENCE_LINE.sub("", unformatted(text)))
+    text = _FENCE_MARKS.sub("", _without_fences(unformatted(text)))
     return "".join(ch for ch in text
                    if unicodedata.category(ch)[0] in "LNPS" and ch not in _DRAWS_NOTHING)
 
@@ -437,6 +459,55 @@ def substance(text) -> str:
 def blank(text) -> bool:
     """True when a model's text says nothing a reader could see."""
     return not substance(text)
+
+
+def empty_value(value) -> bool:
+    """True when an answer's value holds nothing to read. ``None``, blank
+    text, and lists or objects whose every part is empty. A number or a
+    boolean is always something: ``0`` and ``false`` are answers."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return blank(value)
+    if isinstance(value, dict):
+        return all(empty_value(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(empty_value(v) for v in value)
+    return False
+
+
+def empty_envelope(text) -> bool:
+    """True when the reply is nothing but empty answers: every JSON object in
+    it is an answer with nothing to read, and nothing readable is left around
+    them (fences, labels, a bare "json", list brackets, invisible characters). Prose around
+    an empty example, or any other object, makes it a real reply. Nothing in
+    the text is run or rewritten: it is only read."""
+    text, kept, pos, found = unformatted(text), [], 0, False
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            value, length = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            kept.append(text[pos:start + 1])
+            pos = start + 1
+            continue
+        empty = isinstance(value, dict) and "answer" in value and empty_value(value["answer"])
+        kept.append(text[pos:start] if empty else text[pos:start + length])
+        kept.append("\n")
+        found = found or empty
+        pos = start + length
+    kept.append(text[pos:])
+    # What is left may be a bare "json" label, or the brackets and commas of
+    # a list that held only empty answers.
+    left = substance("".join(kept)).lower().strip("[],")
+    return found and left in ("", "json")
+
+
+def unusable(text) -> bool:
+    """A reply with nothing to read: blank, or only empty answer objects."""
+    return blank(text) or empty_envelope(text)
 
 
 _HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
@@ -1061,7 +1132,7 @@ class Assistant:
                 done = self.cheap.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 text = (done.text or "").strip()
                 self._count(done, cheap=True)
-                if blank(text):
+                if unusable(text):
                     # Blank is a failure, not uncertainty: no second paid call.
                     raise EmptyAnswer()
                 if not UNSURE.search(text):
@@ -1074,7 +1145,7 @@ class Assistant:
         finally:
             CALL_ATTRIBUTION.reset(token)
         text = (done.text or "").strip()[:900]
-        if blank(text):
+        if unusable(text):
             # Reached, counted, and nothing usable came back: a failure, not an
             # answer. No second call is made for it.
             raise EmptyAnswer()
