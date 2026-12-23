@@ -864,7 +864,8 @@ def test_the_cheap_model_answers_first_and_escalates_only_when_unsure():
     assert a.answer("what's blocked?", STATE, {}) == "Two tasks are blocked." and not main.prompts
     cheap.reply = "I don't know from this state."
     assert a.answer("why did vendor x fail?", STATE, {}) == "Main answer." and len(main.prompts) == 1
-    assert a.usage() == {"calls": 3, "usd": 0.012, "cheap_calls": 2, "escalated": 1}
+    assert a.usage() == {"calls": 3, "usd": 0.012, "cheap_calls": 2, "escalated": 1,
+                         "unmeasured": 0, "failed": 0}
 
 
 def test_a_dropped_file_is_read_by_the_assistant_and_never_acted_on(tmp_path):
@@ -1242,6 +1243,7 @@ def test_guide_pause_advice_matches_discovery_and_journal_scope():
 
 def _task(**over):
     task = {"status": "blocked", "labels": ["agent-task", "hold"], "agent_task": True, "journal": [],
+            "journal_current": True, "job": None, "local_work": False,
             "prs": [], "blockers": ["Label: hold", "Ready label missing"],
             "phase": {"state": "not started", "rejections": 0}}
     return {**task, **over}
@@ -1262,6 +1264,14 @@ def test_only_an_untouched_hold_is_parked():
     assert warns(journal=[{"action": "start"}])
     assert warns(prs=[{"number": 9}])
     assert warns(phase={"state": "passed", "rejections": 0})
+    # "No work" must be known (Codex review of b1d3f39, 1): an empty journal that
+    # was not read, a running job or a local attempt is not proof of nothing.
+    assert warns(journal_current=False)
+    assert warns(job={"status": "in_progress", "issue": 34})
+    assert warns(local_work=True)
+    unread = _task()
+    del unread["journal_current"]
+    assert Jarvis._attention(unread)["level"] == "warning"
     # Something else blocks it too.
     assert warns(blockers=["Label: hold", "Dependency #7 incomplete or unknown"])
     assert warns(blockers=["Label: hold", "Runtime hold"])
@@ -1273,3 +1283,79 @@ def test_the_waiting_list_never_calls_a_held_task_waiting_to_start():
     from pathlib import Path
     script = Path("runtime/tower_assets/jarvis.js").read_text()
     assert 'onHold(t) ? "On hold"' in script and ".sort((a, b) => onHold(a) - onHold(b))" in script
+    # The six-row preview says what it leaves out (Codex review of b1d3f39, 6).
+    assert "const more = waiting.slice(6)" in script and "more in All work" in script
+
+
+def _held_dashboard(tmp_path, comments, running):
+    """One open agent task on hold, with no pull request. ``comments`` is the
+    journal read (an exception to fail it); ``running`` adds an Actions job."""
+    tmp_path.mkdir()
+    j, reader = make_jarvis(tmp_path, writer=Writer())
+    reader.issue = {**reader.issue, "labels": [{"name": "agent-task"}, {"name": "hold"}], "body": ""}
+    plain = reader.get
+
+    def get(path):
+        rel = path[len(f"/repos/{REPO}"):]
+        if rel.startswith("/pulls?"):
+            return []
+        if rel.startswith("/issues/34/comments"):
+            if isinstance(comments, Exception):
+                raise comments
+            return comments
+        if rel.startswith("/actions/runs?") and not running:
+            return {"workflow_runs": []}
+        return plain(path)
+    reader.get = get
+    state = j.poll()
+    return j.find_task(state, PROJECT, 34), state["summary"]["needs_you"]
+
+
+def test_a_held_task_is_parked_only_on_proof_that_nothing_happened(tmp_path):
+    """Codex review of b1d3f39, 1: with the journal read failing, or a job
+    running for the task, it was "parked" and the Needs you count was zero."""
+    task, count = _held_dashboard(tmp_path / "a", [], running=False)
+    assert task["journal_current"] is True and task["attention"]["level"] == "info" and count == 0
+    task, count = _held_dashboard(tmp_path / "b", OSError("read failed"), running=False)
+    assert task["journal_current"] is False
+    assert task["attention"] == {"level": "warning", "reason": "Label: hold; Ready label missing"} and count == 1
+    task, count = _held_dashboard(tmp_path / "c", [], running=True)
+    assert task["job"] and task["attention"]["level"] == "warning" and count == 1
+
+
+def test_what_needs_me_leaves_parked_backlog_out():
+    """Codex review of b1d3f39, 2: the count said zero while the answer listed the parked task."""
+    from runtime.jarvis_brain import _compact_state
+    from runtime.jarvis_commands import needing_you
+    parked = {"id": "task:p#34", "number": 34, "attention": {"level": "info", "reason": "On hold: parked until you release it"}}
+    stopped = {"id": "task:p#35", "number": 35, "attention": {"level": "critical", "reason": "Runtime asked for a human"}}
+    assert needing_you({"attention": [parked]}) == []
+    assert needing_you({"attention": [parked, stopped]}) == [stopped]
+    # Filtered before the cut: eleven parked tasks must not push a real one out.
+    seen = _compact_state({"attention": [parked] * 11 + [stopped]})["attention"]
+    assert [a["number"] for a in seen] == [35] and seen[0]["level"] == "critical"
+
+
+def test_the_spend_meter_never_shows_an_unknown_cost_as_zero():
+    """Codex review of b1d3f39, 4."""
+    import json as _json
+    import re as _re
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    from runtime.jarvis_commands import Assistant
+    a = Assistant(_Model("m", "An answer.", usd=None), clock=lambda: 1_800_000_000)
+    a.answer("hello?", STATE, {})
+    a.note_failure()
+    assert a.usage() == {"calls": 1, "usd": 0.0, "cheap_calls": 0, "escalated": 0, "unmeasured": 1, "failed": 1}
+    if not shutil.which("node"):
+        return
+    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    fn = _re.search(r"function assistantCost\(a\) \{.*?\n  \}\n", script, _re.DOTALL).group(0)
+    plural = _re.search(r"const plural = .*?;\n", script).group(0)
+    cases = [{"usd": 0, "unmeasured": 1, "failed": 1}, {"usd": 0.012}, {"usd": 0.012, "failed": 2}, {"usd": 0, "failed": 1}]
+    out = subprocess.run(["node", "-e", plural + fn + f"console.log(JSON.stringify({_json.dumps(cases)}.map(assistantCost)))"],
+                         capture_output=True, text=True, check=True).stdout
+    assert _json.loads(out) == ["cost unknown: 1 answer with no cost reported and 1 failed call", "$0.012",
+                                "$0.012 known, plus 2 failed calls", "cost unknown: 1 failed call"]

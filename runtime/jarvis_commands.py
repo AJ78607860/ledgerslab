@@ -395,26 +395,53 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
                     "body": body, "labels": labels, "proposal": found["key"]}, summary)
 
 
+def needing_you(state) -> list:
+    """The tasks that need the administrator: the same rule as the Needs you
+    count. Informational entries (parked backlog, not ready yet) are left out
+    before anything is cut or selected."""
+    return [t for t in state.get("attention") or []
+            if (t.get("attention") or {}).get("level") != "info"]
+
+
+class EmptyAnswer(Exception):
+    """The model was reached and returned nothing usable."""
+
+
 _HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
 _FAILURE_HINT = {
-    401: "it rejected my key; check AJ_LLM_LAYER_KEY against the Layer's AJ_LLM_GATEWAY_KEYS",
+    401: "it rejected my key",
     403: "it refused my key for this request",
-    404: "nothing answers at that address; check AJ_LLM_LAYER_URL",
+    404: "nothing answers at that address",
     408: "it timed out",
     429: "it is rate limiting me",
 }
+# Which setting to check, only where the adapter in use is known. Fixed words.
+_SETTING_HINT = {
+    ("layer", 401): "; check AJ_LLM_LAYER_KEY against the Layer's AJ_LLM_GATEWAY_KEYS",
+    ("layer", 404): "; check AJ_LLM_LAYER_URL",
+    ("openrouter", 401): "; check JARVIS_OPENROUTER_KEY",
+    ("openrouter", 404): "; check JARVIS_MODEL",
+}
 
 
-def assistant_failure(exc) -> str:
+def _adapter(assistant) -> str | None:
+    kind = type(getattr(assistant, "provider", None)).__name__
+    return {"AJLayerProvider": "layer", "OpenRouterProvider": "openrouter"}.get(kind)
+
+
+def assistant_failure(exc, adapter=None) -> str:
     """Why a model call failed, from fixed words only. The provider's own
-    message is never repeated: it can carry text the far end chose."""
+    message is never repeated: it can carry text the far end chose. A setting
+    is named only when ``adapter`` says which service was called."""
+    if isinstance(exc, EmptyAnswer):
+        return "it answered with nothing I could use"
     message = str(exc) if isinstance(exc, ProviderError) else ""
     found = _HTTP_STATUS.match(message)
     if found:
         status = int(found.group(1))
         hint = _FAILURE_HINT.get(status) or (
             "it did not accept my request" if status < 500 else "it had an error of its own")
-        return f"HTTP {status}: {hint}"
+        return f"HTTP {status}: {hint}{_SETTING_HINT.get((adapter, status), '')}"
     if message.endswith(" unreachable"):
         return "I could not reach it; it may be asleep or down"
     if message.endswith(" returned non-JSON"):
@@ -424,6 +451,18 @@ def assistant_failure(exc) -> str:
     if isinstance(exc, TimeoutError):
         return "it timed out"
     return "an internal error; the host log names it"
+
+
+def _failed(jarvis, exc) -> str:
+    """Record a failed model call on the meter and say why, in fixed words.
+    A request that was never sent (no key on this host) cost nothing; any
+    other failure may have been billed, so its cost is unknown, not zero."""
+    assistant = jarvis.assistant
+    sent = not (isinstance(exc, ProviderError) and str(exc).endswith(" not configured"))
+    note = getattr(assistant, "note_failure", None)
+    if sent and note and not isinstance(exc, EmptyAnswer):  # an empty answer was already counted
+        note()
+    return assistant_failure(exc, _adapter(assistant))
 
 
 def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None,
@@ -452,8 +491,12 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = f"My language model is held by the spend controls ({str(exc)[:120]})."
             out["assistant_refused"] = True
         except Exception as exc:
+            # No built-in fallback here: a file is only ever read by the model,
+            # and its text must never reach the command parser.
             log.warning("assistant failed: %s", type(exc).__name__)
-            out["reply"] = "I couldn't read that file just now. Try again, or paste the key lines."
+            out["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), so I "
+                            "couldn't read that file. Try again, or paste the key lines.")
+            out["assistant_failed"] = True
         return out
 
     def ui(kind, **kw):
@@ -502,7 +545,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             # and the reason was only in the host's log (22 Dec 2026).
             log.warning("brain failed: %s", type(exc).__name__)
             res = respond(jarvis, text, context, can_write, name, owner, _brain=False)
-            res["reply"] = (f"My language model did not answer ({assistant_failure(exc)}), "
+            res["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), "
                             "so I'm on built-in commands only. " + res.get("reply", ""))
             res["assistant_failed"] = True
             return res
@@ -816,7 +859,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             ui("select", id=sig[0]["task"])
         return out
     if re.search(r"\b(attention|needs me|need me|waiting on me|blocked|stuck|problems?)\b", low):
-        att = state["attention"]
+        att = needing_you(state)
         out["reply"] = ("Nothing needs you right now." if not att else
                         "Needing attention: " + "; ".join(f"#{t['number']}: {t['attention']['reason']}" for t in att[:5]) + ".")
         if att:
@@ -848,7 +891,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             return out
         except Exception as exc:
             log.warning("assistant failed: %s", type(exc).__name__)
-            out["reply"] = (f"My language model did not answer ({assistant_failure(exc)}), "
+            out["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), "
                             "so I can only answer built-in commands. " + HELP)
             out["assistant_failed"] = True
             return out
@@ -888,22 +931,40 @@ class Assistant:
         self.provider, self.cheap = provider, cheap
         self.model = provider.model
         self.clock = clock or _time.time
-        self.used: dict = {}   # day -> {"calls", "usd", "cheap_calls", "escalated"}
+        # day -> {"calls", "usd", "cheap_calls", "escalated", "unmeasured", "failed"}
+        self.used: dict = {}
 
     def usage(self) -> dict:
         """Today's assistant calls and their cost, for the spend meter."""
         import time as _time
         day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
-        return dict(self.used.get(day) or {"calls": 0, "usd": 0.0, "cheap_calls": 0, "escalated": 0})
+        return dict(self.used.get(day) or {"calls": 0, "usd": 0.0, "cheap_calls": 0, "escalated": 0,
+                                           "unmeasured": 0, "failed": 0})
 
     def _count(self, done, cheap=False, escalated=False):
+        """``usd`` is the sum of the costs that were reported. An answer that
+        came back with no cost, or only this side's estimate, is counted in
+        ``unmeasured``: its cost is unknown, never zero."""
         import time as _time
         day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
         today = self.usage()
         today["calls"] += 1
-        today["usd"] = round(today["usd"] + float(getattr(done, "cost_usd", 0) or 0), 6)
+        cost = getattr(done, "cost_usd", None)
+        if cost is None or getattr(done, "measured", True) is False:
+            today["unmeasured"] += 1
+        else:
+            today["usd"] = round(today["usd"] + float(cost), 6)
         today["cheap_calls"] += int(cheap)
         today["escalated"] += int(escalated)
+        self.used = {day: today}
+
+    def note_failure(self):
+        """A call that was sent and failed: it may have been billed, so the
+        day's total is no longer complete."""
+        import time as _time
+        day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
+        today = self.usage()
+        today["failed"] += 1
         self.used = {day: today}
 
     def __repr__(self):
@@ -971,9 +1032,14 @@ class Assistant:
                 self._count(done, cheap=True)
                 done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 self._count(done, escalated=True)
-                return done.text.strip()[:900]
-            done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
-            self._count(done)
+            else:
+                done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
+                self._count(done)
         finally:
             CALL_ATTRIBUTION.reset(token)
-        return done.text.strip()[:900]
+        text = (done.text or "").strip()[:900]
+        if not text:
+            # Reached, counted, and nothing usable came back: a failure, not an
+            # answer. No second call is made for it.
+            raise EmptyAnswer()
+        return text

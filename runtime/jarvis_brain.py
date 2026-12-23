@@ -112,8 +112,12 @@ def _compact_state(state) -> dict:
                   for t in state.get("tasks", [])[:60]],
         "agents": [{k: a.get(k) for k in ("name", "vendor", "availability", "completed", "rejected")}
                    for a in state.get("agents", [])],
-        "attention": [{"number": t.get("number"), "reason": (t.get("attention") or {}).get("reason")}
-                      for t in state.get("attention", [])[:10]],
+        # The same rule as the Needs you count: informational entries (parked
+        # backlog) are dropped before the cut, so they never pose as alerts.
+        "attention": [{"number": t.get("number"), "reason": (t.get("attention") or {}).get("reason"),
+                       "level": (t.get("attention") or {}).get("level")}
+                      for t in state.get("attention", [])
+                      if (t.get("attention") or {}).get("level") != "info"][:10],
         "signals": [s.get("text") for s in state.get("signals", [])[:8]],
     }
 
@@ -246,11 +250,19 @@ class Brain:
                 CALL_ATTRIBUTION.reset(token)
             assistant._count(done)
             move = _parse(done.text)
+            from .jarvis_commands import EmptyAnswer
             if move is None:
                 reply = (done.text or "").strip()
-                return {"reply": reply[:1200] or "Sorry, I lost my train of thought. Could you ask again?"}
+                if not reply:
+                    # Nothing usable came back: a failure the caller reports,
+                    # not an answer. No second call is made for it.
+                    raise EmptyAnswer()
+                return {"reply": reply[:1200]}
             if "answer" in move:
-                return {"reply": str(move["answer"]).strip()[:1200]}
+                reply = str(move["answer"] if move["answer"] is not None else "").strip()
+                if not reply:
+                    raise EmptyAnswer()
+                return {"reply": reply[:1200]}
             if "command" in move:
                 command = str(move["command"]).strip()[:2100]
                 result = run_command(command)

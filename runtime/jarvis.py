@@ -660,6 +660,8 @@ class Jarvis:
                     "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
                             for p in t["prs"]],
                     "agent_task": "agent-task" in t["labels"],
+                    # The local ledger's own evidence of work on this task.
+                    "local_work": bool(t.get("attempts") or t.get("worker")),
                 }
                 node["attention"] = self._attention(node)
                 # On the whole journal: the node keeps only the newest 30 records,
@@ -810,8 +812,13 @@ class Jarvis:
         is held by that label alone. Anything the runtime stopped, anything
         with a record, a pull request or an unmet dependency, is not parked."""
         held = set(task["labels"]) & set(HOLD_LABELS)
-        return (held == {"hold"} and task["phase"]["state"] == "not started"
-                and not task["journal"] and not task.get("prs")
+        # "No work" has to be known, not assumed: an empty journal also means
+        # the read failed or the task fell outside the journal limit. A job
+        # running for it, or an attempt or owner in the local ledger, is work.
+        untouched = (task.get("journal_current") is True and not task["journal"]
+                     and not task.get("prs") and not task.get("job")
+                     and not task.get("local_work"))
+        return (held == {"hold"} and task["phase"]["state"] == "not started" and untouched
                 and set(task["blockers"]) <= {"Label: hold", "Ready label missing"})
 
     @staticmethod
