@@ -1143,6 +1143,10 @@ def cmd_qa(args) -> int:
             raise ValueError("paid QA requires a filesystem ledger")
         budget = qa_budget(args.state, policy)
         providers = qa_providers(os.environ, budget)
+        from . import qa_repos as _qr
+        if _qr.provider_mode(os.environ) == "ajllm":
+            # The durable weekly ledger, not this runner's fresh qa.db (QA on #247, R3-F1).
+            qa_carry(os.environ, budget, gh, login, secret)
 
         def make_ws(branch):
             from .workspace import Workspace
@@ -1184,16 +1188,27 @@ def cmd_qa(args) -> int:
     except (ValueError, AppAuthError, ProviderError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
-    out = {"qa": report, "other_repositories": others, "events": ctx.events}
+    out, code = qa_outcome(report, others, ctx.events)
+    _emit(out)
+    return code
+
+
+def qa_outcome(report, others, events) -> tuple[dict, int]:
+    """The QA command's report and exit status."""
+    out = {"qa": report, "other_repositories": others, "events": events}
     unpriced = unpriced_deferrals(report, others)
     if unpriced:
         # A review the budget cannot price never runs: a configuration fault,
         # reported as one and not as a quiet deferral (QA on #247, F1).
         out["error"] = f"{unpriced} review(s) deferred: the budget has no price for the model"
-        _emit(out)
-        return 2
-    _emit(out)
-    return 0
+        return out, 2
+    failed = sweep_errors(others)
+    if failed:
+        # Every repository is still tried and reported; a sweep with any error is
+        # not reported as a success (QA on #247, R3-F4).
+        out["error"] = f"{failed} other-repository result(s) ended in an error"
+        return out, 2
+    return out, 0
 
 
 def qa_budget(state, policy):
@@ -1202,6 +1217,42 @@ def qa_budget(state, policy):
     from .budget import Budget
     from .store import Store
     return Budget(Store(state), policy, prices={})
+
+
+def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> float:
+    """Count what already spent this week against QA's weekly limit before
+    anything new is spent: QA's own signed records on Ledger's Lab (earlier
+    runs, whatever their runner) and the agents' OpenRouter key's own weekly
+    usage, which draws on the same weekly allowance. Fails closed: a week that
+    cannot be read whole spends nothing (QA on #247, R3-F1). The OpenRouter
+    route needs no carry: its key's weekly usage is checked before every call."""
+    import time as _time
+
+    from . import qa
+    from .pilot_spend import PilotOpenRouter, masked_key_matches, urllib_transport, weekly_aggregate
+    now = _time.time() if now is None else now
+    try:
+        earlier = qa.weekly_spent(gh, login, secret, now)
+    except qa.QAError as exc:
+        raise ValueError(f"QA's weekly spend could not be read: {exc}") from None
+    budget.carry(earlier, "qa:ledgerslab")
+    key, label = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY"), env.get("LEDGERSLAB_PILOT_KEY_LABEL")
+    agents = 0.0
+    if key:
+        if not label:
+            raise ValueError("the agents' OpenRouter key needs its label to count its weekly usage")
+        meta = PilotOpenRouter("openrouter/usage", budget, key, label, budget.policy.weekly_cap,
+                               transport or urllib_transport)
+        data = meta.metadata("/api/v1/key")
+        if (not isinstance(data, dict) or (label not in (data.get("label"), data.get("name"))
+                                           and not masked_key_matches(data.get("label"), key))):
+            raise ValueError("the agents' OpenRouter key does not match LEDGERSLAB_PILOT_KEY_LABEL")
+        try:
+            agents = float(weekly_aggregate(data))
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("the agents' OpenRouter weekly usage is missing") from None
+        budget.carry(agents, "agents:openrouter")
+    return round(earlier + agents, 4)
 
 
 def qa_providers(env, budget, transport=None):
@@ -1217,6 +1268,11 @@ def unpriced_deferrals(report, others) -> int:
     """How many pull requests were deferred because the budget had no price."""
     rows = list(report or []) + [r for rows in (others or {}).values() for r in (rows or [])]
     return sum(1 for r in rows if "no price for" in str(r.get("status", "")))
+
+
+def sweep_errors(others) -> int:
+    """How many results of the other-repository sweep ended in an error."""
+    return sum(1 for rows in (others or {}).values() for r in (rows or []) if r.get("status") == "error")
 
 
 def sweeps_other_repositories(args, env) -> bool:

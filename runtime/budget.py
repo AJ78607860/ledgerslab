@@ -230,6 +230,20 @@ class Budget:
             return Reservation(cur.lastrowid, provider, model, worst)
         return self.store._tx(fn)
 
+    def carry(self, usd: float, source: str) -> None:
+        """Spend made outside this process that counts against this budget's
+        total and weekly limits: a durable record read at the start of a run
+        (QA's signed records on GitHub, a provider key's own weekly usage), so
+        a fresh local ledger never means a fresh allowance (QA on #247, R3-F1)."""
+        if not isinstance(usd, (int, float)) or isinstance(usd, bool) or not math.isfinite(usd) or usd < 0:
+            raise ValueError("carried spend must be a finite amount of 0 or more")
+        if usd == 0:
+            return
+        clock, day = self.store.clock(), self._day()
+        self.store._tx(lambda db: db.execute(
+            "INSERT INTO spend(ts,day,provider,model,task,reserved_usd,actual_usd,status)"
+            " VALUES (?,?,?,?,?,?,?,'settled')", (clock, day, "carried", source[:80], None, usd, usd)))
+
     def settle(self, res: Reservation, input_tokens: int | None,
                output_tokens: int | None, *, response_model: str | None = None,
                duration: float | None = None, status: str = "success",

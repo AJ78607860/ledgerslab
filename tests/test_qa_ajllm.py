@@ -246,7 +246,7 @@ def test_the_repositorys_own_check_and_rules_are_used():
 
     def get(url):
         if "/contents/AGENTS.md" in url:
-            raise RuntimeError("no AGENTS.md here")
+            raise AppAuthError("GitHub GET returned HTTP 404", 404)     # confirmed absent
         if "/contents/CLAUDE.md" in url:
             seen.append("CLAUDE.md")
             return text_file("CALIBER-RULE-7f3a: control accounts only take subledger postings.")
@@ -590,3 +590,199 @@ def test_a_refused_reply_is_signed_and_said_at_its_reported_charge():
     assert attempt["cost_usd"] == pytest.approx(0.0421)
     body = next(b for b in gh.bodies() if "failed after the request was sent" in b)
     assert "the charge the service reported" in body and "worst case" not in body
+
+
+# ------------------------------------------------------------- round 3 ---
+
+def _rules_gh(agents):
+    gh = GH([pr()])
+    real = gh.get
+
+    def get(url):
+        if "/contents/AGENTS.md" in url:
+            if isinstance(agents, Exception):
+                raise agents
+            return agents
+        if "/contents/CLAUDE.md" in url:
+            return text_file("CLAUDE-RULE-5d1e: only when AGENTS.md does not exist.")
+        return real(url)
+    gh.get = get
+    return gh
+
+
+def test_an_empty_agents_md_is_kept_and_claude_md_is_not_swapped_in():
+    """R3-F5: an empty AGENTS.md is the repository's rules file, not an absence."""
+    t = Layer()
+    out = qa.run(private_ctx(_rules_gh(text_file("")), [layer(t, pin="openai", data_class="personal")]))
+    assert out[0]["status"] == "reviewed: qa:pass"
+    assert "CLAUDE-RULE-5d1e" not in t.calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("failure", [AppAuthError("GitHub GET returned HTTP 500", 500),
+                                     AppAuthError("GitHub GET returned HTTP 403", 403),
+                                     RuntimeError("connection reset"), OSError("timed out")])
+def test_a_failed_read_of_agents_md_defers_and_never_falls_back(failure):
+    """R3-F5: only a confirmed 404 falls back to CLAUDE.md; anything else waits."""
+    t = Layer()
+    out = qa.run(private_ctx(_rules_gh(failure), [layer(t, pin="openai", data_class="personal")]))
+    assert out[0]["status"].startswith("deferred: could not read AGENTS.md")
+    assert t.calls == []
+
+
+@pytest.mark.parametrize("run", [
+    {"app": None, "head_sha": "HEAD"}, {"head_sha": "HEAD"}, {"app": {}, "head_sha": "HEAD"},
+    {"app": {"slug": None}, "head_sha": "HEAD"},
+    {"app": {"slug": "github-actions"}}, {"app": {"slug": "github-actions"}, "head_sha": None},
+    {"app": {"slug": "github-actions"}, "head_sha": "e" * 40}])
+def test_a_check_run_must_name_its_app_and_the_exact_head(run):
+    """R3-F2: a same-named successful run that does not state its App or its
+    head (or states another head) never satisfies the gate."""
+    head = pr()["head"]["sha"]
+    r = {"name": "tests", "status": "completed", "conclusion": "success",
+         **{k: (head if v == "HEAD" else v) for k, v in run.items()}}
+
+    class One:
+        base = "/repos/x"
+
+        def get(self, url):
+            return {"check_runs": [r]}
+    assert qa.ci_state(One(), head) == "missing"
+    ok = {"name": "tests", "status": "completed", "conclusion": "success",
+          "app": {"slug": "github-actions"}, "head_sha": head}
+
+    class Good(One):
+        def get(self, url):
+            return {"check_runs": [ok]}
+    assert qa.ci_state(Good(), head) == "passed"
+
+
+def test_a_budget_refusal_gives_back_the_slot_for_the_next_pull_request():
+    """R3-F3: PR 7's review is refused by the budget before any request is sent;
+    with a one-slot limit, PR 8 is still reviewed in the same pass."""
+    from runtime.budget import BudgetRefused
+
+    class OnceRefused(Budget):
+        refused = False
+
+        def reserve(self, *a, **kw):
+            if not self.refused:
+                self.refused = True
+                raise BudgetRefused("weekly budget exhausted")
+            return super().reserve(*a, **kw)
+    b = OnceRefused(Store(), BudgetPolicy(total_usd=20.0), enabled=True, env={})
+    gh = GH([pr(7), pr(8)])
+    t = Layer()
+    ctx = private_ctx(gh, [layer(t, pin="openai", data_class="personal", budget=b)], max_prs=1)
+    out = qa.run(ctx)
+    assert out[0]["pr"] == 7 and out[0]["status"].startswith("deferred: budget")
+    assert out[1] == {"pr": 8, "status": "reviewed: qa:pass", "vendor": "openai"}
+    assert ctx.taken == {8} and len(t.calls) == 1
+
+
+def test_a_step_that_sent_a_call_keeps_its_slot():
+    spend = qa.Spend(0.5)
+    ctx = qa.Context(GH([pr()]), LOGIN, SECRET, [], {AJ}, max_prs=1)
+    ctx.taken.add(7)
+    spend.took_slot = True
+    spend.add(0.01)
+    qa._return_slot(ctx, 7, spend)
+    assert ctx.taken == {7}
+
+
+def test_a_sweep_with_any_error_exits_non_zero():
+    """R3-F4: every repository is tried and reported; any error fails the command."""
+    import runtime.__main__ as m
+    others = {"AJ78607860/Caliber": [{"pr": 3, "status": "reviewed: qa:pass", "vendor": "openai"}],
+              "AJ78607860/Arena": [{"status": "error", "error": "AppAuthError", "detail": "token refused"}]}
+    out, code = m.qa_outcome([], others, [])
+    assert code == 2 and "1 other-repository result(s) ended in an error" in out["error"]
+    assert out["other_repositories"] == others                    # both are still reported
+    out, code = m.qa_outcome([], {"AJ78607860/Caliber": others["AJ78607860/Caliber"]}, [])
+    assert code == 0 and "error" not in out
+
+
+# ----------------------------------------------- R3-F1: one weekly allowance ---
+
+def _week_budget(tmp_path, name, monkeypatch, weekly=5.0):
+    import runtime.__main__ as m
+    monkeypatch.setenv("LEDGERSLAB_PAID_CALLS", "enabled")
+    return m.qa_budget(str(tmp_path / name), BudgetPolicy(weekly_usd=weekly))
+
+
+class Pricey(Layer):
+    def __init__(self, cost):
+        super().__init__()
+        self.cost = cost
+
+    def __call__(self, *a):
+        status, raw = super().__call__(*a)
+        data = json.loads(raw)
+        data["cost_usd"] = self.cost
+        return status, json.dumps(data).encode()
+
+
+def test_a_second_run_is_refused_once_the_first_spent_the_week(tmp_path, monkeypatch):
+    """R3-F1: each run starts with a fresh runner-local qa.db. The week's signed
+    QA records on GitHub are the durable ledger: a second run, on a fresh
+    runner, is refused once the first exhausted the weekly allowance."""
+    import runtime.__main__ as m
+    gh = GH([pr(7)])
+    first = _week_budget(tmp_path, "run1.db", monkeypatch)
+    out = qa.run(qa.Context(gh, LOGIN, SECRET, m.qa_providers(ENV, first, transport=Pricey(4.999)), {AJ},
+                            per_pr_usd=10.0))
+    assert out[0]["status"] == "reviewed: qa:pass"
+    gh.prs[8] = pr(8)
+    del gh.prs[7]
+    # Without the durable ledger, a fresh runner would have the whole week again.
+    fresh = _week_budget(tmp_path, "run2-unaware.db", monkeypatch)
+    t = Layer()
+    probe = qa.run(qa.Context(GH([pr(8)]), LOGIN, SECRET, m.qa_providers(ENV, fresh, transport=t), {AJ}))
+    assert probe[0]["status"] == "reviewed: qa:pass"
+    # With it, the second run counts the first run's signed spend and is refused.
+    second = _week_budget(tmp_path, "run2.db", monkeypatch)
+    gh.prs[7] = pr(7)
+    carried = m.qa_carry({}, second, gh, LOGIN, SECRET)
+    assert carried >= 4.999
+    t2 = Layer()
+    out = qa.run(qa.Context(GH([pr(8)]), LOGIN, SECRET, m.qa_providers(ENV, second, transport=t2), {AJ}))
+    assert out[0]["status"].startswith("deferred: budget: weekly budget exhausted")
+    assert t2.calls == []
+
+
+def test_the_agents_openrouter_week_counts_against_the_same_allowance(tmp_path, monkeypatch):
+    import runtime.__main__ as m
+    b = _week_budget(tmp_path, "ledger.db", monkeypatch)
+    meta = {"label": "ledgerslab-pilot", "usage_weekly": 1.25, "byok_usage_weekly": 0.25,
+            "limit": 5.0, "limit_remaining": 3.5, "limit_reset": "weekly", "include_byok_in_limit": True}
+
+    def transport(method, url, headers, body, timeout):
+        assert method == "GET" and url.endswith("/api/v1/key")
+        return 200, json.dumps({"data": meta}).encode()
+    env = {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-" + "a" * 40, "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot"}
+    assert m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport) == 1.5
+    assert b.spent() == pytest.approx(1.5)
+    with pytest.raises(ValueError, match="does not match"):
+        m.qa_carry({**env, "LEDGERSLAB_PILOT_KEY_LABEL": "someone-else"}, b, GH([]), LOGIN, SECRET,
+                   transport=transport)
+    with pytest.raises(ValueError, match="needs its label"):
+        m.qa_carry({"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-x"}, b, GH([]), LOGIN, SECRET)
+
+
+def test_a_week_that_cannot_be_read_whole_spends_nothing(tmp_path, monkeypatch):
+    import runtime.__main__ as m
+    b = _week_budget(tmp_path, "ledger.db", monkeypatch)
+
+    class Broken(GH):
+        def get(self, url):
+            if url.split("?")[0].endswith("/pulls"):
+                return {"message": "Server Error"}
+            return super().get(url)
+    with pytest.raises(ValueError, match="weekly spend could not be read"):
+        m.qa_carry({}, b, Broken([pr()]), LOGIN, SECRET)
+
+
+def test_each_other_repository_counts_its_own_signed_week_first():
+    """R3-F1 on the external sweep: the repository's week is carried before its pass."""
+    import inspect
+    src = inspect.getsource(qa_repos.run_others)
+    assert src.index("budget.carry(qa.weekly_spent(") < src.index("out[t.repo] = qa.run(ctx, base=base)")

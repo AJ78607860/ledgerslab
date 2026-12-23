@@ -27,7 +27,9 @@ READ_SCOPES = ("metadata", "contents", "pull_requests", "issues", "checks", "sta
 
 
 class AppAuthError(Exception):
-    pass
+    def __init__(self, message: str = "", status: int | None = None):
+        super().__init__(message)
+        self.status = status       # the HTTP status, when GitHub answered with one
 
 
 def _b64(data: bytes) -> str:
@@ -233,7 +235,7 @@ class InstallationClient:
                    "User-Agent": "ledgerslab-runtime"}
         status, raw = self.transport("GET", API + path, headers, None, 30.0)
         if status >= 400:
-            raise AppAuthError(f"GitHub GET returned HTTP {status}")
+            raise AppAuthError(f"GitHub GET returned HTTP {status}", status)
         return json.loads(raw) if raw else None
 
     def get_text(self, path: str, accept: str) -> str:
@@ -241,7 +243,7 @@ class InstallationClient:
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime"}
         status, raw = self.transport("GET", API + path, headers, None, 30.0)
         if status >= 400:
-            raise AppAuthError(f"GitHub GET returned HTTP {status}")
+            raise AppAuthError(f"GitHub GET returned HTTP {status}", status)
         return raw.decode("utf-8", "replace")
 
     def repositories(self) -> list[dict]:
@@ -404,7 +406,7 @@ class WriteClient(InstallationClient):
         status, raw = self.transport(method, API + self.base + rel, headers,
                                      json.dumps(body).encode(), 30.0)
         if status >= 400:
-            raise AppAuthError(f"GitHub {method} returned HTTP {status}")
+            raise AppAuthError(f"GitHub {method} returned HTTP {status}", status)
         return json.loads(raw) if raw else {}
 
     def git_auth_header(self) -> str:

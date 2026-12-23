@@ -136,8 +136,11 @@ class Spend:
         self.last = 0.0          # what the latest request counts as, for its own signed record
         self.nonce = None        # this step's reservation, carried by each of its records
         self.posted = 0.0        # how much of `counted` this step's records have already carried
+        self.requests = 0        # paid requests this step sent (or that may have been billed)
+        self.took_slot = False   # whether this step took the pass's slot for its pull request
 
     def add(self, cost, worst=None) -> None:
+        self.requests += 1
         if cost is None:
             self.unknown += 1
             self.last = _ceil4(self.reserve(worst))     # against the limit, never rounded down
@@ -284,6 +287,41 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
     return out
 
 
+WEEK = 7 * 24 * 3600
+MAX_WEEK_PR_PAGES = 5
+
+
+def _updated(pr: dict) -> float:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(pr.get("updated_at") or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return float("inf")          # unreadable: counted, never skipped
+
+
+def weekly_spent(gh, login: str, secret: bytes, now: float) -> float:
+    """What QA's signed records on this repository count for the last week:
+    the durable ledger, read whole at the start of a run, so each run does
+    not start with a fresh weekly allowance (QA on #247, R3-F1). Every pull
+    request updated in the week is read; a record with no time counts. An
+    unresolved reservation counts in full, as on its pull request. Raises
+    QAError when the week cannot be read whole: nothing is then spent."""
+    cutoff, total = now - WEEK, 0.0
+    for page in range(1, MAX_WEEK_PR_PAGES + 1):
+        prs = gh.get(f"{gh.base}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}")
+        if not isinstance(prs, list):
+            raise QAError("the week's pull requests could not be read")
+        for pr in prs:
+            if _updated(pr) < cutoff:
+                return _ceil4(total)
+            recent = [r for r in records(gh, pr["number"], login, secret)
+                      if not isinstance(r.get("at"), (int, float)) or r["at"] >= cutoff]
+            total += _counted(recent)
+        if len(prs) < 100:
+            return _ceil4(total)
+    raise QAError("too many pull requests this week to read QA's spend whole")
+
+
 # ------------------------------------------------------------ authorship ---
 
 def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
@@ -356,9 +394,11 @@ def ci_state(gh, head: str, check: str = REQUIRED_CHECK, app: str = CI_APP) -> s
         return "pending"                   # more than 1,000 runs: not read whole, so not a pass
     # The check's source counts as well as its name: a same-named check from
     # another integration cannot satisfy the gate (QA on #247, R2-F5).
+    # Both must be stated: a run that does not name its App or its head
+    # cannot satisfy the gate (QA on #247, R3-F2).
     mine = [r for r in runs if r.get("name") == check
-            and (r.get("app") or {}).get("slug", CI_APP) == app
-            and r.get("head_sha", head) == head]
+            and isinstance(r.get("app"), dict) and r["app"].get("slug") == app
+            and r.get("head_sha") == head]
     if not mine:
         return "missing"
     suites: dict = {}
@@ -428,6 +468,33 @@ def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, list, list]:
     return numbers, "\n\n".join(blocks), ids, ignored
 
 
+def _rules_file(gh, path: str, ref: str) -> str | None:
+    """A rules file's text (possibly empty), or None only when GitHub confirms
+    it does not exist. Any other failure defers: an outage or a refused read
+    never silently swaps in different rules (QA on #247, R3-F5)."""
+    try:
+        data = gh.get(f"{gh.base}/contents/{path}?ref={ref}")
+    except Exception as exc:  # noqa: BLE001  only a confirmed absence falls through
+        if getattr(exc, "status", None) == 404:
+            return None
+        raise Deferred(f"could not read {path} ({type(exc).__name__}); a later pass tries again") from None
+    if not isinstance(data, dict) or data.get("type", "file") != "file" or data.get("encoding") != "base64":
+        raise Deferred(f"{path} is not a readable file; a later pass tries again")
+    try:
+        return base64.b64decode(data.get("content") or "").decode("utf-8")
+    except (binascii.Error, ValueError):
+        raise Deferred(f"{path} could not be decoded; a later pass tries again") from None
+
+
+def _rules(gh, base: str) -> str:
+    """AGENTS.md on the base branch, even when empty; CLAUDE.md only when
+    AGENTS.md does not exist; nothing when neither does."""
+    text = _rules_file(gh, "AGENTS.md", base)
+    if text is None:
+        text = _rules_file(gh, "CLAUDE.md", base)
+    return text or ""
+
+
 def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
     """The exact change and its context, bounded. Raises QAError when the
     change cannot be reviewed whole (it is never reviewed in part)."""
@@ -465,7 +532,7 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
     linked, accept, ids, ignored = criteria(gh, pr, trusted)
     return {"files": files, "names": [f["filename"] for f in files], "diff": diff,
             "context": "\n\n".join(context), "binary": binary,
-            "rules": (_content(gh, "AGENTS.md", base) or _content(gh, "CLAUDE.md", base) or "")[:12_000],
+            "rules": _rules(gh, base)[:12_000],
             "check": REQUIRED_CHECK,
             "title": pr.get("title") or "", "body": (pr.get("body") or "")[:6000],
             "linked": linked, "criteria": accept, "criteria_ids": ids, "criteria_count": len(ids),
@@ -962,8 +1029,18 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
     except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
         spend.nonce = None
         raise Deferred(f"could not write the reservation ({type(exc).__name__})") from None
-    if ctx.max_prs is not None:
+    if ctx.max_prs is not None and n not in ctx.taken:
         ctx.taken.add(n)
+        spend.took_slot = True
+
+
+def _return_slot(ctx: Context, n: int, spend: Spend, sent: bool | None = None) -> None:
+    """A step that ended without sending a paid call (a budget refusal, a stop,
+    an outage before any request) gives back the pass's slot it took, so a
+    later pull request whose request fits can still be reviewed (QA on #247, R3-F3)."""
+    if spend.took_slot and not (spend.requests > 0 if sent is None else sent):
+        ctx.taken.discard(n)
+        spend.took_slot = False
 
 
 def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
@@ -971,6 +1048,7 @@ def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
     step's records already carry (usually nothing), so a wait for a budget or
     an outage never eats the pull request's limit. If this cannot be posted,
     the reservation stays counted: conservative, never free."""
+    _return_slot(ctx, n, spend)
     if not spend.nonce:
         return
     with contextlib.suppress(Exception):
@@ -1356,6 +1434,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
                                     ctx.secret, {**base_record, "pushed": None, **charged(), "ok": False}))
             return {"pr": n, "status": "fix not pushed", "vendor": provider.vendor}
     except Deferred as exc:
+        _return_slot(ctx, n, spend, sent=incurred())
         # A stop switch or an administrator control during the fix: nothing is pushed.
         # What was already paid for stays in the signed history, with the attempted
         # round; the vendor is not blamed, and the fix waits for the stop to lift.
@@ -1386,6 +1465,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         from .budget import BudgetRefused
         from .providers import ProviderError
         if isinstance(exc, (BudgetRefused, ProviderError)) and not incurred():
+            _return_slot(ctx, n, spend, sent=False)
             # Refused or unreachable with nothing spent and nothing possibly billed:
             # nothing is charged, and a later pass tries again. The reservation, if
             # already posted, is resolved at zero so it cannot eat the limit.

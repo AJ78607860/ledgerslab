@@ -26,6 +26,8 @@ repositories"):
 """
 from __future__ import annotations
 
+import time
+
 import math
 import re
 from dataclasses import dataclass
@@ -184,7 +186,7 @@ def review_app(env) -> tuple[GitHubApp, dict]:
 
 
 def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, stopped, gate,
-               app=None, installation=None, redact=None, transport=None) -> dict:
+               app=None, installation=None, redact=None, transport=None, now=None) -> dict:
     """One QA pass over every repository in ``LEDGERSLAB_QA_REPOS``. Each
     repository's result is reported on its own; one failure never stops the rest."""
     from . import qa
@@ -212,6 +214,10 @@ def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, s
             ctx = qa.Context(gh, login, secret, layer_providers(env, budget, "personal", transport),
                              trusted, stopped=stopped, gate=gate, per_pr_usd=per_pr_usd,
                              required_check=t.check, check_app=t.app, private=True, max_prs=limit)
+            # This repository's signed QA spend this week counts before any new
+            # spend: the durable ledger, not this runner's qa.db (QA on #247, R3-F1).
+            budget.carry(qa.weekly_spent(gh, login, secret, time.time() if now is None else now),
+                         f"qa:{t.repo.lower()}")
             out[t.repo] = qa.run(ctx, base=base)
         except Exception as exc:  # noqa: BLE001  one repository never stops the others
             out[t.repo] = [{"status": "error", "error": type(exc).__name__, "detail": str(exc)[:160]}]
