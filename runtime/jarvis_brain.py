@@ -90,9 +90,12 @@ def _now_text(clock):
 
 
 def _parse(text: str) -> dict | None:
-    """The first JSON object in the model's reply, or None."""
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    """The first JSON object in the body of the model's reply, or None. A
+    code fence's own line (its label and any metadata after it) is never
+    read as a move: only what the model wrote as content is."""
+    from .jarvis_commands import unformatted, without_fences
+    text = without_fences(unformatted(text)).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
     start = text.find("{")
     if start < 0:
         return None
@@ -252,13 +255,14 @@ class Brain:
             move = _parse(done.text)
             from .jarvis_commands import (
                 EmptyAnswer,
+                blank,
                 empty_envelope,
                 empty_value,
                 unusable,
             )
             if move is None:
                 reply = (done.text or "").strip()
-                if unusable(reply):
+                if unusable(reply) or blank(reply[:1200]):
                     # Nothing usable came back: a failure the caller reports,
                     # not an answer. No second call is made for it.
                     raise EmptyAnswer()
@@ -266,10 +270,13 @@ class Brain:
             if "answer" in move:
                 reply = str(move["answer"] if move["answer"] is not None else "").strip()
                 if empty_value(move["answer"]):
-                    if not empty_envelope(done.text):
+                    prose = (done.text or "").strip()
+                    if not empty_envelope(prose) and not blank(prose[:1200]):
                         # Prose that merely contains an empty example object
                         # is a real answer: show the prose.
-                        return {"reply": (done.text or "").strip()[:1200]}
+                        return {"reply": prose[:1200]}
+                    raise EmptyAnswer()
+                if blank(reply[:1200]):
                     raise EmptyAnswer()
                 return {"reply": reply[:1200]}
             if "command" in move:

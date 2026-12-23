@@ -286,6 +286,79 @@ def test_a_real_reply_is_never_rejected_for_how_it_is_wrapped(tmp_path):
     assert respond(brainy(tmp_path, {"answer": f"o{ZW}k"})[0], "hello there")["reply"] == f"o{ZW}k"
 
 
+def test_a_fence_label_is_never_read_as_a_move(tmp_path):
+    """Codex review of e748f4e, 1: JSON in fence metadata was taken as a tool
+    request (a second paid call) or as a command."""
+    body_empty = '```json {"linenos":true}\n{"answer":""}\n```'
+    j, model, _ = brainy(tmp_path, body_empty, {"answer": "should not be used"})
+    r = respond(j, "hello there")
+    assert r["assistant_failed"] is True and len(model.prompts) == 1
+    j, model, _ = brainy(tmp_path, '```json {"linenos":true}\n{"answer":"Forty-two."}\n```', {"answer": "unused"})
+    r = respond(j, "meaning of life?")
+    assert r["reply"] == "Forty-two." and len(model.prompts) == 1 and r.get("assistant") is True
+    for label in ('{"command":"what needs me?"}', '{"command":"emergency stop"}', '{"tool":"github","path":"/issues"}'):
+        j, model, _ = brainy(tmp_path, f'```json {label}\n{{"answer":"Only the body counts."}}\n```',
+                             {"answer": "unused"}, writer=Writer())
+        r = respond(j, "hello there", can_write=True)
+        assert r["reply"] == "Only the body counts." and len(model.prompts) == 1, label
+        assert r["proposal"] is None and not r.get("understood_as") and not r["ui"], label
+    assert _parse('~~~ {"command":"x"}\n{"answer":"a"}\n~~~') == {"answer": "a"}
+    assert _parse('```JSON\n{"command":"what needs me?"}\n```') == {"command": "what needs me?"}
+
+
+def test_the_whole_reply_is_judged_before_it_is_cut(tmp_path):
+    """Codex review of e748f4e, 2: a long empty answer was cut to 900
+    characters first, stopped being JSON and was shown as a success."""
+    from runtime.jarvis_commands import Assistant
+    long_empty = json.dumps({"answer": "", "metadata": "x" * 950})
+    hidden = ZW * 1300 + "ok"            # real text, but nothing visible in what would be shown
+    for reply in (long_empty, hidden):
+        j, model, _ = brainy(tmp_path, reply, "unused")
+        r = respond(j, "", attachment={"name": "a.txt", "text": "x"})
+        assert r.get("assistant_failed") is True and len(model.prompts) == 1, reply[:20]
+        j, _, _ = brainy(tmp_path)
+        cheap, main = Scripted(reply), Scripted("unused")
+        j.assistant = Assistant(main, cheap=cheap)
+        r = respond(j, "", attachment={"name": "a.txt", "text": "x"})
+        assert r.get("assistant_failed") is True and len(cheap.prompts) == 1 and not main.prompts
+        j, model, _ = brainy(tmp_path, reply, {"answer": "unused"})
+        assert respond(j, "hello there").get("assistant_failed") is True and len(model.prompts) == 1
+    # A long real reply is still cut for display, and succeeds.
+    j, _, _ = brainy(tmp_path, "word " * 400)
+    r = respond(j, "", attachment={"name": "a.txt", "text": "x"})
+    assert r.get("assistant") is True and len(r["reply"]) <= 900
+
+
+def test_json_quoted_from_the_file_is_not_an_empty_answer(tmp_path):
+    """Codex review of e748f4e, 3: the exact contents of a JSON file were
+    rejected because one of its fields is called "answer" and is empty."""
+    from runtime.jarvis_commands import Assistant, empty_envelope
+    record = '{"answer":"","question":"Where?","id":7}'
+    bare = '{"answer":""}'
+    cases = [(record, record, True),                       # other fields: data, not an envelope
+             (record, f"```json\n{record}\n```", True),
+             (bare, bare, True),                           # the file itself says exactly this
+             (f"rows:\n{bare}\n{bare}", f"[{bare}, {bare}]", True),
+             ("plain notes", bare, False),                 # nothing to quote: an empty answer
+             ("plain notes", '{"answer":"","confidence":0}', False),
+             (record, bare, False),                        # not what the file says
+             ("plain notes", record, True)]                # unrelated fields are never discarded
+    for attached, reply, real in cases:
+        for use_cheap in (False, True):
+            j, _, _ = brainy(tmp_path)
+            first, second = Scripted(reply), Scripted("unused")
+            j.assistant = Assistant(second, cheap=first) if use_cheap else Assistant(first)
+            r = respond(j, "show me the exact file", can_write=True, attachment={"name": "a.json", "text": attached})
+            where = (attached, reply, use_cheap)
+            assert bool(r.get("assistant")) is real and bool(r.get("assistant_failed")) is not real, where
+            assert len(first.prompts) == 1 and not second.prompts and r["proposal"] is None and not r["ui"], where
+            if real:
+                assert r["reply"] == reply, where                 # returned unedited
+    # The brain asked for an answer object, so there an empty answer is one whatever else it carries.
+    assert empty_envelope(record) is True and empty_envelope(record, strict=True) is False
+    assert empty_envelope('{"answer":"","metadata":"x"}', strict=True) is True
+
+
 def test_substance_is_what_a_reader_would_see():
     from runtime.jarvis_commands import blank, substance
     assert substance("```python\nprint(1)\n```") == "print(1)"

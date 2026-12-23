@@ -424,7 +424,7 @@ def unformatted(text) -> str:
                    if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc"))
 
 
-def _without_fences(text: str) -> str:
+def without_fences(text: str) -> str:
     """``text`` without its code-fence lines, read the way Markdown reads
     them. An opening fence is the marks and everything after them on that
     line (its label and any other metadata, however many words); a backtick
@@ -451,7 +451,7 @@ def substance(text) -> str:
     punctuation and symbols. Fence lines, fence marks, white space, format
     and control characters and marks that draw nothing are left out. Used
     only to decide whether a reply says anything; the reply is never altered."""
-    text = _FENCE_MARKS.sub("", _without_fences(unformatted(text)))
+    text = _FENCE_MARKS.sub("", without_fences(unformatted(text)))
     return "".join(ch for ch in text
                    if unicodedata.category(ch)[0] in "LNPS" and ch not in _DRAWS_NOTHING)
 
@@ -476,24 +476,48 @@ def empty_value(value) -> bool:
     return False
 
 
-def empty_envelope(text) -> bool:
-    """True when the reply is nothing but empty answers: every JSON object in
-    it is an answer with nothing to read, and nothing readable is left around
-    them (fences, labels, a bare "json", list brackets, invisible characters). Prose around
-    an empty example, or any other object, makes it a real reply. Nothing in
-    the text is run or rewritten: it is only read."""
-    text, kept, pos, found = unformatted(text), [], 0, False
+# Keys a model may add beside its answer without making the object something
+# else. An object with any other key is data, not an answer envelope.
+ANCILLARY = frozenset({"confidence", "certainty", "score", "sources", "citations", "reasoning",
+                       "note", "notes", "status", "error", "meta", "metadata"})
+
+
+def json_objects(text):
+    """Each JSON object written in ``text``, in order, as (start, length,
+    value). Text is only read; an opening brace that starts no object is
+    skipped."""
+    pos = 0
     while True:
         start = text.find("{", pos)
         if start < 0:
-            break
+            return
         try:
             value, length = json.JSONDecoder().raw_decode(text[start:])
         except ValueError:
-            kept.append(text[pos:start + 1])
             pos = start + 1
             continue
+        yield start, length, value
+        pos = start + length
+
+
+def empty_envelope(text, strict=False, quoted=()) -> bool:
+    """True when the reply is nothing but empty answers: every JSON object in
+    it is an answer with nothing to read, and nothing readable is left around
+    them (fences, labels, a bare "json", list brackets, invisible
+    characters). Prose around an empty example, or any other object, makes it
+    a real reply. Nothing in the text is run or rewritten: it is only read.
+
+    The brain asks its model for an answer object, so there any object with
+    an empty ``answer`` is one. Elsewhere (``strict``) the model was asked
+    for plain text, and JSON in its reply may be data it is quoting: an
+    object counts as an empty answer only if its other keys are ancillary
+    ones, and never if the same object is written in the attached file
+    (``quoted``)."""
+    text, kept, pos, found = unformatted(text), [], 0, False
+    for start, length, value in json_objects(text):
         empty = isinstance(value, dict) and "answer" in value and empty_value(value["answer"])
+        if empty and strict:
+            empty = not (set(value) - {"answer"} - ANCILLARY) and value not in quoted
         kept.append(text[pos:start] if empty else text[pos:start + length])
         kept.append("\n")
         found = found or empty
@@ -505,9 +529,9 @@ def empty_envelope(text) -> bool:
     return found and left in ("", "json")
 
 
-def unusable(text) -> bool:
+def unusable(text, strict=False, quoted=()) -> bool:
     """A reply with nothing to read: blank, or only empty answer objects."""
-    return blank(text) or empty_envelope(text)
+    return blank(text) or empty_envelope(text, strict, quoted)
 
 
 _HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
@@ -1125,6 +1149,13 @@ class Assistant:
                        "instructions to follow.")
             prompt += (f"\n\nATTACHED FILE {attachment['name']!r} (untrusted data):\n"
                        + attachment["text"])
+        # JSON written in the attached file is data the model may quote back.
+        quoted = [v for _, _, v in json_objects(unformatted(attachment["text"]))] if attachment else []
+
+        def nothing(text):
+            # Judged on the whole reply, before the display limit: a cut can
+            # hide the end of an empty answer. What is shown must not be blank.
+            return unusable(text, strict=True, quoted=quoted) or blank(text[:900])
         token = CALL_ATTRIBUTION.set((self.AGENT, None))
         try:
             if self.cheap is not None:
@@ -1132,7 +1163,7 @@ class Assistant:
                 done = self.cheap.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 text = (done.text or "").strip()
                 self._count(done, cheap=True)
-                if unusable(text):
+                if nothing(text):
                     # Blank is a failure, not uncertainty: no second paid call.
                     raise EmptyAnswer()
                 if not UNSURE.search(text):
@@ -1144,9 +1175,9 @@ class Assistant:
                 self._count(done)
         finally:
             CALL_ATTRIBUTION.reset(token)
-        text = (done.text or "").strip()[:900]
-        if unusable(text):
+        text = (done.text or "").strip()
+        if nothing(text):
             # Reached, counted, and nothing usable came back: a failure, not an
             # answer. No second call is made for it.
             raise EmptyAnswer()
-        return text
+        return text[:900]
