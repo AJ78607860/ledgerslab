@@ -103,6 +103,16 @@ def _parse(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _standalone(text: str) -> bool:
+    """True when the reply is one JSON object and nothing else (code fences
+    aside), as opposed to prose that contains an object."""
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+    try:
+        return isinstance(json.loads(text), dict)
+    except ValueError:
+        return False
+
+
 def _compact_state(state) -> dict:
     return {
         "summary": state.get("summary"),
@@ -261,6 +271,10 @@ class Brain:
             if "answer" in move:
                 reply = str(move["answer"] if move["answer"] is not None else "").strip()
                 if not reply:
+                    if not _standalone(done.text):
+                        # Prose that merely contains an empty example object
+                        # is a real answer: show the prose.
+                        return {"reply": (done.text or "").strip()[:1200]}
                     raise EmptyAnswer()
                 return {"reply": reply[:1200]}
             if "command" in move:

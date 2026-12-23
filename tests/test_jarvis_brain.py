@@ -190,6 +190,16 @@ def test_an_empty_answer_is_a_failure_not_an_answer(tmp_path):
     j, model, _ = brainy(tmp_path, "  ", "unused")
     r = respond(j, "", attachment={"name": "a.txt", "text": "x"})
     assert r["assistant_failed"] is True and not r.get("assistant") and len(model.prompts) == 1
+    # Prose that contains an empty example object is a real answer (Codex review of 508eeb4).
+    for real in ('The example {"answer":""} represents an empty string.', {"answer": "0"}, {"answer": 0}):
+        j, model, _ = brainy(tmp_path, real)
+        r = respond(j, "what does an empty answer look like?")
+        assert r.get("assistant") is True and not r.get("assistant_failed"), real
+        assert r["reply"] and j.assistant.usage()["failed"] == 0
+    assert respond(brainy(tmp_path, 'The example {"answer":""} represents an empty string.')[0],
+                   "explain")["reply"].startswith("The example")
+    fenced = brainy(tmp_path, '```json\n{"answer": ""}\n```')[0]
+    assert respond(fenced, "hello there")["assistant_failed"] is True
 
 
 def test_a_failed_call_leaves_the_days_cost_unknown(tmp_path):
@@ -202,6 +212,18 @@ def test_a_failed_call_leaves_the_days_cost_unknown(tmp_path):
     j, _, _ = brainy(tmp_path, ProviderError("JARVIS_OPENROUTER_KEY not configured"))
     respond(j, "what's the meaning of life?")
     assert j.assistant.usage()["failed"] == 0
+    # Never sent: the provider says the connection never opened (Codex review of 508eeb4, 4).
+    unsent = ProviderError("openrouter unreachable")
+    unsent.possibly_billed = False
+    j, _, _ = brainy(tmp_path, unsent)
+    r = respond(j, "what's the meaning of life?")
+    assert j.assistant.usage()["failed"] == 0 and r["assistant_failed"] is True
+    assert "could not reach it" in r["reply"]
+    maybe = ProviderError("openrouter unreachable")
+    maybe.possibly_billed = True
+    j, _, _ = brainy(tmp_path, maybe)
+    respond(j, "what's the meaning of life?")
+    assert j.assistant.usage()["failed"] == 1
     # A successful answer with no cost reported is counted as unmeasured.
     j, _, _ = brainy(tmp_path, {"answer": "Forty-two."})
     respond(j, "what's the meaning of life?")

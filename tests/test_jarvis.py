@@ -1323,6 +1323,62 @@ def test_a_held_task_is_parked_only_on_proof_that_nothing_happened(tmp_path):
     assert task["job"] and task["attention"]["level"] == "warning" and count == 1
 
 
+def test_history_already_read_survives_newer_tasks_arriving(tmp_path):
+    """Codex review of 508eeb4, 1: a held task with seven records fell beyond
+    the journal limit, read as "parked" with none, then came back."""
+    j, reader = make_jarvis(tmp_path, writer=Writer())
+    reader.issue = {**reader.issue, "labels": [{"name": "agent-task"}, {"name": "hold"}], "body": ""}
+    plain, crowd = reader.get, []
+
+    def get(path):
+        rel = path[len(f"/repos/{REPO}"):]
+        if rel.startswith("/pulls?"):
+            return []
+        if rel.startswith("/issues?"):
+            return plain(path) + crowd
+        if rel.startswith("/issues/") and "/comments" in rel and not rel.startswith("/issues/34/"):
+            return []
+        if rel.startswith("/actions/runs?"):
+            return {"workflow_runs": []}
+        return plain(path)
+    reader.get = get
+
+    def look():
+        j.tower._cached.clear()                 # a fresh GitHub snapshot each time
+        state = j.poll()
+        task = j.find_task(state, PROJECT, 34)
+        return len(task["journal"]), task["attention"]["level"], task["journal_current"]
+    assert look() == (7, "warning", True)
+    crowd[:] = [{"number": 100 + n, "title": f"Newer {n}", "state": "open", "body": "",
+                 "labels": [{"name": "agent-task"}, {"name": "ready"}],
+                 "updated_at": f"2027-01-15T09:{n:02d}:00Z", "created_at": "2027-01-15T09:00:00Z"}
+                for n in range(25)]
+    assert look() == (7, "warning", True)       # beyond the limit: history kept, not parked
+    crowd.clear()
+    assert look() == (7, "warning", True)
+    # Beyond the limit and changed since it was read: unknown, so it still needs you.
+    crowd[:] = [{"number": 100 + n, "title": f"Newer {n}", "state": "open", "body": "",
+                 "labels": [{"name": "agent-task"}, {"name": "ready"}],
+                 "updated_at": f"2027-01-15T09:{n:02d}:00Z", "created_at": "2027-01-15T09:00:00Z"}
+                for n in range(25)]
+    reader.issue = {**reader.issue, "updated_at": "2027-01-15T08:07:00Z"}
+    reader.journal = []
+    assert look() == (0, "warning", False)
+
+
+def test_a_blank_cheap_answer_never_buys_a_second_call():
+    """Codex review of 508eeb4, 5: whitespace from the cheap model escalated to the main one."""
+    import pytest
+
+    from runtime.jarvis_commands import Assistant, EmptyAnswer
+    main, cheap = _Model("big", "Main answer.", 0.01), _Model("small", "   ")
+    a = Assistant(main, cheap=cheap, clock=lambda: 1_800_000_000)
+    with pytest.raises(EmptyAnswer):
+        a.answer("summarise", STATE, {}, {"name": "a.txt", "text": "x"})
+    assert len(cheap.prompts) == 1 and not main.prompts
+    assert a.usage()["calls"] == 1 and a.usage()["escalated"] == 0
+
+
 def test_what_needs_me_leaves_parked_backlog_out():
     """Codex review of b1d3f39, 2: the count said zero while the answer listed the parked task."""
     from runtime.jarvis_brain import _compact_state

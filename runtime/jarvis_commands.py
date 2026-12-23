@@ -455,10 +455,12 @@ def assistant_failure(exc, adapter=None) -> str:
 
 def _failed(jarvis, exc) -> str:
     """Record a failed model call on the meter and say why, in fixed words.
-    A request that was never sent (no key on this host) cost nothing; any
-    other failure may have been billed, so its cost is unknown, not zero."""
+    A request that was never sent (no key on this host, or a connection the
+    provider reports as never opened) cost nothing; any other failure may
+    have been billed, so its cost is unknown, not zero."""
     assistant = jarvis.assistant
-    sent = not (isinstance(exc, ProviderError) and str(exc).endswith(" not configured"))
+    sent = not (isinstance(exc, ProviderError) and (
+        str(exc).endswith(" not configured") or getattr(exc, "possibly_billed", None) is False))
     note = getattr(assistant, "note_failure", None)
     if sent and note and not isinstance(exc, EmptyAnswer):  # an empty answer was already counted
         note()
@@ -1025,11 +1027,13 @@ class Assistant:
             if self.cheap is not None:
                 # Cheap model first; the main model only when it cannot answer.
                 done = self.cheap.complete(system, prompt, max_tokens=self.MAX_TOKENS)
-                text = done.text.strip()
-                if text and not UNSURE.search(text):
-                    self._count(done, cheap=True)
-                    return text[:900]
+                text = (done.text or "").strip()
                 self._count(done, cheap=True)
+                if not text:
+                    # Blank is a failure, not uncertainty: no second paid call.
+                    raise EmptyAnswer()
+                if not UNSURE.search(text):
+                    return text[:900]
                 done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 self._count(done, escalated=True)
             else:

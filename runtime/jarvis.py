@@ -548,6 +548,13 @@ class Jarvis:
             except Exception:
                 if cached:
                     out[task["number"]] = cached[1]
+        for task in candidates[self.journal_limit:]:
+            # Beyond the read limit nothing is fetched, but history already read
+            # for this exact version of the issue is still true: keep it, so a
+            # task never loses its records because newer tasks arrived.
+            cached = self._journal_cache.get((project, task["number"]))
+            if cached and cached[0] == task.get("updated_at"):
+                out[task["number"]] = cached[1]
         return out
 
     def _actions(self, project):
@@ -654,7 +661,10 @@ class Jarvis:
                     "blockers": t["blockers"], "dependencies": t["dependencies"],
                     "updated_at": t.get("updated_at"), "created_at": t.get("created_at"),
                     "phase": phase, "job": job, "journal": records[-30:],
+                    # Current only when this poll carried the journal for this
+                    # version of the issue; a cache entry alone is not enough.
                     "journal_current": bool(t.get("updated_at") and
+                                            t["number"] in journals.get(name, {}) and
                                             self._journal_cache.get((name, t["number"]), (None,))[0]
                                             == t["updated_at"]),
                     "prs": [{k: p.get(k) for k in ("number", "title", "url", "state", "draft", "branch", "merged", "head")}
