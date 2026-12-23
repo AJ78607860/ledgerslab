@@ -1,6 +1,6 @@
 # EAMAOL elastic layer
 
-Status: built and tested offline (`runtime/elastic.py`, `tests/test_elastic.py`). It has not yet run a paid task. Issue #10, FB principles on human governance and independent review apply.
+Status: built and tested offline (`runtime/elastic.py`, `runtime/elastic_run.py`, `runtime/elastic_cli.py`, their tests). It has not yet run a paid task, and real runs are off until `LEDGERSLAB_ELASTIC=on`. Issue #10, FB principles on human governance and independent review apply.
 
 ## What it does
 
@@ -44,16 +44,26 @@ Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat.
 | Compare with a single-agent baseline, record cost and accepted quality | **Not yet**: run alongside the demo |
 | No claim of unlimited deployed capacity | Kept: capacity is whatever AJ provisions, and today GitHub's job limit |
 
-## Not built yet (next PR)
+## Real agents (part 2: `runtime/elastic_run.py`, `runtime/elastic_cli.py`, `.github/workflows/elastic.yml`)
 
-- **The live agent function.** `worker_loop` takes any `agent_fn`. Wiring it to the existing agent (`runtime/agent.py`, one isolated workspace and branch per sub-task, the signed journal per stage) is the next step; it changes paid behaviour, so it comes with its own review.
-- **The worker entry point on Render.** A `python -m runtime elastic work` loop for the pool, once AJ chooses the platform.
-- **Workflow wiring.** The `discover` job would call `size_team` and spread one task's sub-tasks across the matrix instead of one job per task.
+**Off until AJ sets `LEDGERSLAB_ELASTIC=on`.** With it unset every command refuses before any model call, and every job in `elastic.yml` is skipped.
+
+- **The agent behind each claim.** `make_agent_fn` runs the existing agent (`runtime/agent.py`) for the claim's role (build, improve, red team, verify) in its own checkout: the staging base for a build, the sub-task's branch for a check. The provider is wrapped so the lease is renewed and every stop switch is read before **each** model call; a stop or a lost lease ends the work before the next call and before any push. Each claim may spend at most its allowance (the sub-task's share over its four roles), which is also what a lost lease is counted at; a charge the provider does not report is recorded as unknown, never as zero. A passing build (or an improvement with edits) is pushed to `elastic/<task>/<sid>`, and every result is written to the issue's signed journal.
+- **GitHub fan-out.** Started by hand (`elastic` workflow, one issue number):
+  1. `plan` (no model calls): the same gates as the paid runtime (stop switches, the dedicated App installation, main's branch rules, the task open, trusted, not `hold` or `needs-human`), the task budget checked against what is left of the week, then the issue split into **lanes**: sub-tasks that depend on each other stay in one lane, so no job waits on another. Lanes are packed into at most `LEDGERSLAB_GHA_MAX_JOBS` jobs. The plan and the task's digest are signed.
+  2. `lane` × up to `LEDGERSLAB_GHA_MAX_JOBS`: each job re-checks the gates and refuses if the task changed since it was planned, then runs its sub-tasks through all four roles with every configured vendor taking turns. Its results are signed.
+  3. `merge`: every signature is checked; a sub-task reported twice, not in the plan, or done without three vendors other than its builder checking it is refused. The parts are merged into `elastic/<task>/combined` and **one** pull request is opened into staging, which then goes through the normal review, red team and Quadrahelm QA. Anything not done, or a conflict, means no pull request and the report says why. `main` never changes here.
+- **Worker pool.** `python -m runtime elastic enqueue --issue N` plans a task into a shared state file; `python -m runtime elastic worker --vendor V --agent NAME` is one long-lived worker (for example one Render background worker process) that leases sub-tasks with heartbeats until stopped. Workers share one SQLite state file, so they run as processes on one machine with one disk; spreading them over many machines needs a shared database, which is not built.
+- **Four vendors.** A builder never checks its own work and no vendor checks a sub-task twice, so review, red team and verify need three vendors besides the builder. Elastic runs refuse to start with fewer than four (`LEDGERSLAB_WORKFORCE_MODELS`).
+
+Tested with fakes only (`tests/test_elastic_run.py`, zero paid calls): a 25-item task over 20 matrix jobs through all four roles into one pull request on a real git repository; 20 pool workers on one queue; a crashed worker's lease taken over and its late result refused; a stop mid-run with no further model call and no push; budget exhaustion mid-run with no pull request; per-claim spending limits; unknown charges; every gate; signature tampering, duplicates and self-review at the merge job; lane packing; and the workflow staying off.
 
 ## What AJ decides and provisions
 
 1. **Where to run beyond 20 at once.** Either stay on GitHub Actions (about 20 concurrent jobs on the current plan) or provision a worker pool, for example Render background workers (a paid plan; AJ's confirmation). Nothing here creates a service.
 2. **Settings** (GitHub environment `ledgerslab-paid-dispatch`):
+   - `LEDGERSLAB_ELASTIC=on`: switches real elastic runs on. Off by default.
+   - `LEDGERSLAB_WORKFORCE_MODELS`: at least four models from different vendors (today's `LEDGERSLAB_PILOT_MODELS` has three).
    - `LEDGERSLAB_GHA_MAX_JOBS`: GitHub's concurrent-job limit for this account (default 20).
    - For a pool: `LEDGERSLAB_WORKER_POOL` (e.g. `render`) and `LEDGERSLAB_WORKER_POOL_MAX`; the pool's workers need the same secrets the agents use today, entered by AJ.
 3. **The first demo** (needs AJ's approval): one issue listing about 25 independent items (for example 25 small docs or test files), run with 20–25 agents at once on GitHub Actions.
