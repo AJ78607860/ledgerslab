@@ -118,7 +118,9 @@ def cost(prices: tuple[float, float], input_tokens: int, output_tokens: int) -> 
     return (input_tokens * prices[0] + output_tokens * prices[1]) / 1_000_000
 
 
-_SUM = ("COALESCE(SUM(CASE WHEN status='settled' THEN COALESCE(actual_usd,0)"
+# Carried spend (status 'carried', see Budget.carry) counts towards every
+# limit, but is not a call: usage_report keeps it out of call and token totals.
+_SUM = ("COALESCE(SUM(CASE WHEN status IN ('settled','carried') THEN COALESCE(actual_usd,0)"
         " WHEN status='reserved' THEN COALESCE(reserved_usd,0) ELSE 0 END),0)")
 
 
@@ -234,7 +236,11 @@ class Budget:
         """Spend made outside this process that counts against this budget's
         total and weekly limits: a durable record read at the start of a run
         (QA's signed records on GitHub, a provider key's own weekly usage), so
-        a fresh local ledger never means a fresh allowance (QA on #247, R3-F1)."""
+        a fresh local ledger never means a fresh allowance (QA on #247, R3-F1).
+
+        Stored as ``status='carried'``, apart from invocation records: it counts
+        towards every limit, never as a call or as tokens, and usage_report
+        shows it as carried spend (QA on #247, R4-F3)."""
         if not isinstance(usd, (int, float)) or isinstance(usd, bool) or not math.isfinite(usd) or usd < 0:
             raise ValueError("carried spend must be a finite amount of 0 or more")
         if usd == 0:
@@ -242,7 +248,7 @@ class Budget:
         clock, day = self.store.clock(), self._day()
         self.store._tx(lambda db: db.execute(
             "INSERT INTO spend(ts,day,provider,model,task,reserved_usd,actual_usd,status)"
-            " VALUES (?,?,?,?,?,?,?,'settled')", (clock, day, "carried", source[:80], None, usd, usd)))
+            " VALUES (?,?,?,?,?,?,?,'carried')", (clock, day, "carried", source[:80], None, usd, usd)))
 
     def settle(self, res: Reservation, input_tokens: int | None,
                output_tokens: int | None, *, response_model: str | None = None,
@@ -306,6 +312,9 @@ class Budget:
                 " COALESCE(SUM(actual_usd),0) AS usd, MIN(day) AS first, MAX(day) AS last"
                 " FROM spend WHERE status='settled' GROUP BY provider, model"
                 " ORDER BY provider, model").fetchall()
+            carried = self.store.db.execute(
+                "SELECT model AS source, COALESCE(SUM(actual_usd),0) AS usd FROM spend"
+                " WHERE status='carried' GROUP BY model ORDER BY model").fetchall()
         models = [{"provider": r["provider"], "model": r["model"], "calls": r["calls"],
                    "input_tokens": r["tin"], "output_tokens": r["tout"],
                    "unpriced_calls": r["unpriced"], "estimated_usd": round(r["usd"], 6),
@@ -318,4 +327,8 @@ class Budget:
                     "per_task_usd": self.policy.per_task_usd},
                 "models": models,
                 "total_calls": sum(m["calls"] for m in models),
-                "total_estimated_usd": round(sum(m["estimated_usd"] for m in models), 6)}
+                "total_estimated_usd": round(sum(m["estimated_usd"] for m in models), 6),
+                # Spend made elsewhere and counted towards the limits, not calls
+                # made here (QA on #247, R4-F3).
+                "carried": [{"source": r["source"], "usd": round(r["usd"], 6)} for r in carried],
+                "carried_usd": round(sum(r["usd"] for r in carried), 6)}

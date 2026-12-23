@@ -480,8 +480,15 @@ def _rules_file(gh, path: str, ref: str) -> str | None:
         raise Deferred(f"could not read {path} ({type(exc).__name__}); a later pass tries again") from None
     if not isinstance(data, dict) or data.get("type", "file") != "file" or data.get("encoding") != "base64":
         raise Deferred(f"{path} is not a readable file; a later pass tries again")
+    content = data.get("content")
+    if not isinstance(content, str):
+        # A missing or non-text content field is a malformed response, never an
+        # empty rules file (QA on #247, R4-F4).
+        raise Deferred(f"{path} came back without its content; a later pass tries again")
     try:
-        return base64.b64decode(data.get("content") or "").decode("utf-8")
+        # Only GitHub's own line wrapping is removed; anything else that is not
+        # base64 is refused, never silently dropped (validate=True).
+        return base64.b64decode(content.replace("\n", ""), validate=True).decode("utf-8")
     except (binascii.Error, ValueError):
         raise Deferred(f"{path} could not be decoded; a later pass tries again") from None
 

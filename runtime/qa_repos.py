@@ -185,10 +185,36 @@ def review_app(env) -> tuple[GitHubApp, dict]:
     return app, select_installation(app, env.get("LEDGERSLAB_QA_INSTALLATION_ID"))
 
 
+def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now=None) -> float:
+    """Every configured repository's signed QA spend this week, carried into
+    the budget before ANY paid QA call, whatever this run reviews (QA on #247,
+    R4-F1): the accounting scope is all of AJ's repositories even when only
+    Ledger's Lab is reviewed. Fails closed: a repository whose week cannot be
+    read whole raises ValueError, and nothing is spent."""
+    from . import qa
+    targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""))
+    if not targets:
+        return 0.0
+    try:
+        if app is None or installation is None:
+            app, installation = review_app(env)
+        verify_qa_installation(app, installation, targets)
+        login = app.app()["slug"] + "[bot]"
+        at, total = time.time() if now is None else now, 0.0
+        for t in targets:
+            spent = qa.weekly_spent(review_client(app, installation, t.repo), login, secret, at)
+            budget.carry(spent, f"qa:{t.repo.lower()}")
+            total += spent
+    except (AppAuthError, qa.QAError, KeyError, TypeError) as exc:
+        raise ValueError(f"the other repositories' weekly QA spend could not be read: {exc}") from None
+    return round(total, 4)
+
+
 def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, stopped, gate,
                app=None, installation=None, redact=None, transport=None, now=None) -> dict:
     """One QA pass over every repository in ``LEDGERSLAB_QA_REPOS``. Each
-    repository's result is reported on its own; one failure never stops the rest."""
+    repository's result is reported on its own; one failure never stops the rest.
+    Their weekly spend was carried before the run began (``carry_others``)."""
     from . import qa
     targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""))
     if not targets:
@@ -214,10 +240,6 @@ def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, s
             ctx = qa.Context(gh, login, secret, layer_providers(env, budget, "personal", transport),
                              trusted, stopped=stopped, gate=gate, per_pr_usd=per_pr_usd,
                              required_check=t.check, check_app=t.app, private=True, max_prs=limit)
-            # This repository's signed QA spend this week counts before any new
-            # spend: the durable ledger, not this runner's qa.db (QA on #247, R3-F1).
-            budget.carry(qa.weekly_spent(gh, login, secret, time.time() if now is None else now),
-                         f"qa:{t.repo.lower()}")
             out[t.repo] = qa.run(ctx, base=base)
         except Exception as exc:  # noqa: BLE001  one repository never stops the others
             out[t.repo] = [{"status": "error", "error": type(exc).__name__, "detail": str(exc)[:160]}]

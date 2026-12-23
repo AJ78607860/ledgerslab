@@ -759,8 +759,10 @@ def test_the_agents_openrouter_week_counts_against_the_same_allowance(tmp_path, 
         assert method == "GET" and url.endswith("/api/v1/key")
         return 200, json.dumps({"data": meta}).encode()
     env = {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-" + "a" * 40, "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot"}
-    assert m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport) == 1.5
-    assert b.spent() == pytest.approx(1.5)
+    # The agents' whole ceiling for the week, not a usage snapshot (R4-F2):
+    # 1.5 spent plus 3.5 their key may still spend.
+    assert m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport) == 5.0
+    assert b.spent() == pytest.approx(5.0)
     with pytest.raises(ValueError, match="does not match"):
         m.qa_carry({**env, "LEDGERSLAB_PILOT_KEY_LABEL": "someone-else"}, b, GH([]), LOGIN, SECRET,
                    transport=transport)
@@ -781,8 +783,176 @@ def test_a_week_that_cannot_be_read_whole_spends_nothing(tmp_path, monkeypatch):
         m.qa_carry({}, b, Broken([pr()]), LOGIN, SECRET)
 
 
-def test_each_other_repository_counts_its_own_signed_week_first():
-    """R3-F1 on the external sweep: the repository's week is carried before its pass."""
+def test_every_repository_is_carried_before_any_paid_call_whatever_is_reviewed():
+    """R3-F1 and R4-F1: every configured repository's week is counted before
+    the run spends anything, also when only Ledger's Lab is reviewed."""
     import inspect
-    src = inspect.getsource(qa_repos.run_others)
-    assert src.index("budget.carry(qa.weekly_spent(") < src.index("out[t.repo] = qa.run(ctx, base=base)")
+
+    import runtime.__main__ as m
+    src = inspect.getsource(m.cmd_qa)
+    assert src.index("qa_repos.carry_others(os.environ, budget, secret)") < src.index("report = qa.run(")
+    assert "if sweeps_other_repositories" not in src[:src.index("qa_repos.carry_others(")]
+    assert "budget.carry" not in inspect.getsource(qa_repos.run_others)
+
+
+# ------------------------------------------------------------- round 4 ---
+
+TWO = "AJ78607860/Caliber,AJ78607860/other"
+
+
+def test_prior_spend_on_a_later_repository_blocks_a_ledgers_lab_call(tmp_path, monkeypatch):
+    """R4-F1: spend recorded on the LAST configured repository is counted
+    before Ledger's Lab spends, on a run that reviews only Ledger's Lab."""
+    import runtime.__main__ as m
+    spent = {"AJ78607860/Caliber": 0.0, "AJ78607860/other": 4.99}
+    monkeypatch.setattr(qa, "weekly_spent", lambda gh, login, secret, now: spent[gh.repo])
+    b = _week_budget(tmp_path, "ledger.db", monkeypatch)
+    app = App(repos=("AJ78607860/Caliber", "AJ78607860/other"))
+    env = {**ENV, "LEDGERSLAB_QA_REPOS": TWO}
+    assert qa_repos.carry_others(env, b, SECRET, app=app, installation=app.installation()) == 4.99
+    t = Layer()
+    out = qa.run(qa.Context(GH([pr(8)]), LOGIN, SECRET, m.qa_providers(ENV, b, transport=t), {AJ}))
+    assert out[0]["status"].startswith("deferred: budget: weekly budget exhausted")
+    assert t.calls == []
+
+
+def test_a_repository_whose_week_cannot_be_read_spends_nothing(tmp_path, monkeypatch):
+    def weekly(gh, login, secret, now):
+        if gh.repo == "AJ78607860/other":
+            raise qa.QAError("the week's pull requests could not be read")
+        return 0.0
+    monkeypatch.setattr(qa, "weekly_spent", weekly)
+    b = _week_budget(tmp_path, "ledger.db", monkeypatch)
+    app = App(repos=("AJ78607860/Caliber", "AJ78607860/other"))
+    with pytest.raises(ValueError, match="could not be read"):
+        qa_repos.carry_others({**ENV, "LEDGERSLAB_QA_REPOS": TWO}, b, SECRET, app=app,
+                              installation=app.installation())
+    with pytest.raises(ValueError, match="could not be read"):          # no QA App: fails closed too
+        qa_repos.carry_others({**ENV, "LEDGERSLAB_QA_REPOS": TWO}, b, SECRET)
+    assert qa_repos.carry_others(ENV, b, SECRET) == 0.0                   # nothing configured, nothing read
+
+
+def _key(spent, limit, remaining):
+    return {"label": "ledgerslab-pilot", "usage_weekly": spent, "byok_usage_weekly": 0.0,
+            "limit": limit, "limit_remaining": remaining, "limit_reset": "weekly",
+            "include_byok_in_limit": True}
+
+
+def _carry(tmp_path, monkeypatch, name, key):
+    import runtime.__main__ as m
+    b = _week_budget(tmp_path, name, monkeypatch, weekly=5.0)
+
+    def transport(method, url, headers, body, timeout):
+        return 200, json.dumps({"data": key}).encode()
+    env = {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-" + "a" * 40,
+           "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot"}
+    m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport)
+    return b
+
+
+def _qa_spends(b, cost):
+    """Layer QA spends what it can: one review per pull request until refused."""
+    import runtime.__main__ as m
+    spent, n = 0.0, 0
+    while n < 20:
+        n += 1
+        out = qa.run(qa.Context(GH([pr(n)]), LOGIN, SECRET, m.qa_providers(ENV, b, transport=Pricey(cost)),
+                                {AJ}, per_pr_usd=10.0))
+        if not out[0]["status"].startswith("reviewed"):
+            break
+        spent += cost
+    return spent
+
+
+@pytest.mark.parametrize("order", ["qa-first", "agents-first"])
+def test_qa_and_the_agents_share_one_weekly_allowance_in_either_order(tmp_path, monkeypatch, order):
+    """R4-F2: Layer QA counts the agents' whole ceiling for the week (what their
+    key has spent plus what its provider-enforced limit still allows), so the
+    two together never pass the weekly budget, whichever spends first. Nothing
+    is raised: the agents keep their key's limit, QA gets the rest."""
+    from runtime.pilot_spend import weekly_remaining
+    cap, limit = 5.0, 3.0
+    if order == "qa-first":
+        b = _carry(tmp_path, monkeypatch, "qa-first.db", _key(0.0, limit, limit))
+        qa_spent = _qa_spends(b, 0.4)
+        # Then the agents: their key still allows its whole limit, no more.
+        agents_spent = weekly_remaining(_key(0.0, limit, limit), cap)
+    else:
+        agents_before = 2.5
+        b = _carry(tmp_path, monkeypatch, "agents-first.db", _key(agents_before, limit, limit - agents_before))
+        qa_spent = _qa_spends(b, 0.4)
+        agents_spent = agents_before + weekly_remaining(_key(agents_before, limit, limit - agents_before), cap)
+    assert 0 < qa_spent <= cap - limit
+    assert agents_spent <= limit
+    assert qa_spent + agents_spent <= cap
+
+
+def test_a_key_limit_equal_to_the_weekly_budget_leaves_layer_qa_nothing(tmp_path, monkeypatch):
+    """The share is AJ's to give: with the agents' key allowed the whole week,
+    Layer QA spends nothing rather than letting the two exceed the budget."""
+    b = _carry(tmp_path, monkeypatch, "full.db", _key(0.0, 5.0, 5.0))
+    assert _qa_spends(b, 0.01) == 0.0
+
+
+@pytest.mark.parametrize("key, match", [
+    ({**_key(0.0, 3.0, 3.0), "limit": None}, "needs a credit limit"),
+    ({**_key(0.0, 3.0, 3.0), "limit_remaining": None}, "needs a credit limit"),
+    ({**_key(0.0, 3.0, 3.0), "include_byok_in_limit": False, "byok_usage_weekly": 0.2}, "BYOK"),
+    ({**_key(0.0, 3.0, 3.0), "usage_weekly": None}, "weekly usage is missing")])
+def test_an_agents_key_that_cannot_bound_the_week_stops_qa(tmp_path, monkeypatch, key, match):
+    with pytest.raises(ValueError, match=match):
+        _carry(tmp_path, monkeypatch, "bad.db", key)
+
+
+def test_the_two_share_the_allowance_without_waiting_on_each_other():
+    """R4-F2's design needs no shared lock between the QA job and the agents'
+    jobs: each side's ceiling is fixed before either spends."""
+    text = open(".github/workflows/ledgerslab.yml").read()
+    assert "group: ledgerslab-qa" in text and "group: ledgerslab-task-" in text
+    doc = open("docs/quadrahelm-qa.md").read()
+    assert "R4-F2" in doc and "key's limit" in doc
+
+
+def test_carried_spend_counts_for_limits_but_is_never_a_call(tmp_path):
+    """R4-F3: carried amounts are kept apart from invocation records."""
+    b = Budget(Store(str(tmp_path / "c.db")), BudgetPolicy(weekly_usd=2.0), enabled=True, env={},
+               prices={("openai", "m"): (0.0, 1_000_000.0)})
+    b.carry(1.5, "qa:aj78607860/caliber")
+    b.carry(0.25, "agents:openrouter")
+    report = b.usage_report()
+    assert report["total_calls"] == 0 and report["models"] == []
+    assert report["carried_usd"] == pytest.approx(1.75)
+    assert {c["source"] for c in report["carried"]} == {"qa:aj78607860/caliber", "agents:openrouter"}
+    assert b.spent() == pytest.approx(1.75)
+    with pytest.raises(Exception, match="weekly budget exhausted"):
+        b.reserve("openai", "m", "x", 1)                    # 1 output token = $1: 1.75 + 1 > 2
+    res = b.reserve("openai", "m", "", 0)                   # a free call still fits
+    b.settle(res, 0, 0)
+    report = b.usage_report()
+    assert report["total_calls"] == 1 and report["carried_usd"] == pytest.approx(1.75)
+    assert report["total_estimated_usd"] == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("data", [
+    {"encoding": "base64"},                                          # no content field
+    {"encoding": "base64", "content": None},
+    {"encoding": "base64", "content": 42},
+    {"encoding": "base64", "content": "@@not*base64@@"},             # junk is refused, not dropped
+    {"encoding": "base64", "content": "QUdF TlRT"}])                  # a space is not GitHub's wrapping
+def test_a_malformed_rules_file_defers_without_a_model_call(data):
+    """R4-F4: only an explicitly empty file is an empty rules file."""
+    t = Layer()
+    out = qa.run(private_ctx(_rules_gh(data), [layer(t, pin="openai", data_class="personal")]))
+    assert out[0]["status"].startswith("deferred: AGENTS.md")
+    assert t.calls == []
+
+
+def test_githubs_line_wrapped_base64_is_read_whole():
+    import base64
+    raw = base64.b64encode(("AGENTS-RULE-9f3c " * 20).encode()).decode()
+    wrapped = "\n".join(raw[i:i + 60] for i in range(0, len(raw), 60)) + "\n"
+    t = Layer()
+    out = qa.run(private_ctx(_rules_gh({"encoding": "base64", "content": wrapped}),
+                             [layer(t, pin="openai", data_class="personal")]))
+    assert out[0]["status"] == "reviewed: qa:pass"
+    assert "AGENTS-RULE-9f3c" in t.calls[0]["messages"][0]["content"]
