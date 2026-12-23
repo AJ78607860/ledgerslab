@@ -88,18 +88,19 @@ AJ asked for Quadrahelm QA to cover his whole GitHub (Ledger's Lab, Caliber, AJ 
 - Each reviewer is **pinned** to its vendor: the Layer is asked to narrow to that one provider, and an answer from any other vendor, or from an unnamed one, is refused and counted as a billed call. So a reviewer is still never the author or the fixer.
 - The Layer has OpenAI and Anthropic models today. With two vendors there's no third vendor for a sign-off after fixes, so on Ledger's Lab a fixed pull request then waits for a person's sign-off. A third provider on the Layer removes that.
 
-**Other repositories.** `LEDGERSLAB_QA_REPOS` lists them, separated by commas: `owner/name`, `owner/name:base` or `owner/name:base:check`. The default base is the repository's default branch, and the default check is `tests`.
+**Other repositories.** `LEDGERSLAB_QA_REPOS` lists them, separated by commas: `owner/name`, `owner/name:base`, `owner/name:base:check` or `owner/name:base:check:app`. The default base is the repository's default branch, the default check is `tests`, and the default app is `github-actions`: the slug of the App that publishes the check. A check with the right name from any other App doesn't count.
 
 - **Through the Layer only.** If the provider isn't `ajllm`, they're refused, not sent to OpenRouter. Their code is marked personal data, so the Layer uses only the providers AJ has approved for personal data (`AJ_LLM_PERSONAL_DATA_PROVIDERS` on the Layer, `openai` by default).
 - **Review and comment only.** Nothing is fixed, pushed or merged, and nothing is written to Ledger's Lab's shared memory. The reviews follow that repository's own `AGENTS.md`, or `CLAUDE.md` where there's none.
 - **A separate review App.** It sees exactly the listed repositories. It may read contents, pull requests and checks, and write issues to comment. Anything more, or any other repository, and QA refuses to start. Each token is limited to one repository.
 - **Spend:** each pull request keeps the per-pull-request limit (`--per-pr-usd`, default $3). `LEDGERSLAB_QA_REPO_USD` (default $6) caps one pass per repository, so with the defaults two pull requests per repository get a paid step each pass. A slot is taken only when a paid step starts: a pull request still waiting for CI never uses one. The weekly budget covers everything.
-- **When:** the other repositories are reviewed only on scheduled runs and on a manual run with no pull request named (`qa --others`). A run started by one Ledger's Lab pull request's CI reviews that repository only.
+- **When:** the other repositories are reviewed only on scheduled runs and on a manual run with no pull request named (`qa --others`). A run started by one Ledger's Lab pull request's CI reviews that repository only, and so does the requeue job's automatic re-run.
+- **Prices:** on the Layer, each call is reserved at the Layer's tier price before it is sent. If a review is deferred because the budget has no price for its model, the QA command reports it as an error and exits with code 2.
 - **When it runs:** other repositories are reviewed on the hourly pass. The CI trigger only covers Ledger's Lab's own pull requests.
 
 **What AJ sets** (Settings → Environments → `ledgerslab-paid-dispatch`, or the repository's Actions variables):
 
-1. Create a GitHub App for QA under your account. Permissions: Contents read, Pull requests read, Issues read and write, Checks read (Metadata read is automatic). No webhook is needed. Install it on **only** the repositories to review, for example Caliber and AJ Assistant, not Ledger's Lab.
+1. Create a GitHub App for QA under your account. Permissions: Contents read, Pull requests read, Issues read and write, Checks read (Metadata read is automatic). Grant nothing else: an installation that also has Actions, commit statuses or any other permission is refused. No webhook is needed. Install it on **only** the repositories to review, for example Caliber and AJ Assistant, not Ledger's Lab.
 2. Secrets: `LEDGERSLAB_QA_APP_PRIVATE_KEY` (the App's private key) and `AJ_LLM_LAYER_KEY` (Ledger's Lab's app key on the Layer).
 3. Variables:
    - `LEDGERSLAB_QA_APP_ID` and `LEDGERSLAB_QA_INSTALLATION_ID`;

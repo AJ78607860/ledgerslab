@@ -339,7 +339,7 @@ def pick(providers: list, excluded: set, prefer: str | None = None):
 
 # --------------------------------------------------------------- evidence ---
 
-def ci_state(gh, head: str, check: str = REQUIRED_CHECK) -> str:
+def ci_state(gh, head: str, check: str = REQUIRED_CHECK, app: str = CI_APP) -> str:
     """passed, failed, pending or missing: GitHub Actions' required check on
     ``head``. Every run of it counts (the workflow runs it for the push and
     for the pull request): one failure is a failure, one unfinished run is
@@ -354,8 +354,10 @@ def ci_state(gh, head: str, check: str = REQUIRED_CHECK) -> str:
             break
     else:
         return "pending"                   # more than 1,000 runs: not read whole, so not a pass
+    # The check's source counts as well as its name: a same-named check from
+    # another integration cannot satisfy the gate (QA on #247, R2-F5).
     mine = [r for r in runs if r.get("name") == check
-            and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
+            and (r.get("app") or {}).get("slug", CI_APP) == app
             and r.get("head_sha", head) == head]
     if not mine:
         return "missing"
@@ -875,6 +877,7 @@ class Context:
     # Another of AJ's repositories (#220 follow-up, AJ 23 Dec 2026): its own
     # required check, reviewed through the AJ LLM Layer only, comments only.
     required_check: str = REQUIRED_CHECK
+    check_app: str = CI_APP      # the App that publishes the required check (its slug)
     private: bool = False
     max_prs: int | None = None    # pull requests given paid work per pass (the repository's dollar limit)
     # Pull requests that already took one of this pass's paid slots. A slot is
@@ -941,11 +944,12 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
     which resolves it; while unresolved it counts in full, so a paid call whose
     result could not be posted is never free (QA on #227, B1). If even this
     cannot be posted, nothing is spent."""
-    if ctx.max_prs is not None and n not in ctx.taken:
-        if len(ctx.taken) >= ctx.max_prs:
-            # The repository's dollar limit for one pass: nothing reserved, nothing spent.
-            raise Deferred("this repository's limit for one pass")
-        ctx.taken.add(n)
+    # Capacity is checked before posting, but the slot is taken only once the
+    # reservation is written: a failed write spends nothing and must not use up
+    # the slot a later pull request could have (QA on #247, R2-F3).
+    if ctx.max_prs is not None and n not in ctx.taken and len(ctx.taken) >= ctx.max_prs:
+        # The repository's dollar limit for one pass: nothing reserved, nothing spent.
+        raise Deferred("this repository's limit for one pass")
     spend.nonce = f"{head[:7]}-{step}-{int(ctx.clock())}-{secrets.token_hex(4)}"
     cap = max(round(ctx.per_pr_usd - _counted(history), 4), 0.0)
     try:
@@ -956,7 +960,10 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
                                              "kind": "reserve", "step": step, "nonce": spend.nonce,
                                              "counted_usd": cap, "at": ctx.clock()}))
     except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
+        spend.nonce = None
         raise Deferred(f"could not write the reservation ({type(exc).__name__})") from None
+    if ctx.max_prs is not None:
+        ctx.taken.add(n)
 
 
 def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
@@ -1063,15 +1070,23 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
             if getattr(exc, "possibly_billed", False):
                 # The request was sent, so it may have been billed: it counts at its
                 # worst case, in its own signed record (QA on #227, B3).
-                spend.add(getattr(exc, "billed_usd", None), worst)
+                # A charge the service reported is measured: it is signed and said as
+                # such; only an unknown one counts at its worst case (QA on #247, R2-F6).
+                billed = getattr(exc, "billed_usd", None)
+                if isinstance(billed, bool) or not isinstance(billed, (int, float)) \
+                        or not math.isfinite(billed) or billed < 0:
+                    billed = None
+                spend.add(billed, worst)
+                charge = (f"the call was billed {money(billed)} (the charge the service reported), "
+                          "which is what it counts" if billed is not None else
+                          "the call may have been billed, so it counts at its worst case")
                 ctx.say(n, note_comment(f"`{provider.vendor}` failed after the request was sent",
-                                        f"{type(exc).__name__}: the call may have been billed, so it counts "
-                                        "at its worst case. The next independent vendor reviews.",
+                                        f"{type(exc).__name__}: {charge}. The next independent vendor reviews.",
                                         ctx.secret, spend.note({"repo": ctx.gh.repo.lower(), "pr": n,
                                                                 "head": head, "kind": "attempt",
                                                                 "vendor": provider.vendor, "signoff": signoff,
                                                                 "error": type(exc).__name__,
-                                                                "cost_usd": None, "at": ctx.clock()})))
+                                                                "cost_usd": billed, "at": ctx.clock()})))
             continue
         spend.add(cost, worst)
         if result is not None:
@@ -1133,7 +1148,7 @@ def step(ctx: Context, pr: dict) -> dict:
         # A fix cut short by a stop switch says nothing against its vendor.
         failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
         return _fix(ctx, pr, last, len(fixes), failed, history)
-    ci = ci_state(ctx.gh, head, ctx.required_check)
+    ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
     try:
@@ -1222,7 +1237,7 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     fixers = {r.get("fixer_vendor") for r in history if r.get("kind") == "fix"}
     silent = {r.get("vendor") for r in history if r.get("kind") == "attempt" and r.get("head") == head}
     excluded = set(last.get("authors") or []) | reviewers | fixers | silent
-    ci = ci_state(ctx.gh, head, ctx.required_check)
+    ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci != "passed":
         return {"pr": n, "status": f"waiting for CI before sign-off ({ci})"}
     try:

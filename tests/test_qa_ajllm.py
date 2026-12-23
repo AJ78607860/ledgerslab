@@ -188,7 +188,7 @@ def test_repository_list():
                   qa_repos.Target("AJ78607860/aj-assistant", None, "ci tests"),
                   qa_repos.Target("x/y", "dev", "build")]
     assert qa_repos.parse_targets("") == []
-    for bad in ("AJ78607860/ledgerslab", "a/b,A/B", "nope", "a/b:c:d:e", "a/../b", "a/b:../x",
+    for bad in ("AJ78607860/ledgerslab", "a/b,A/B", "nope", "a/b:c:d:e:f", "a/../b", "a/b:../x",
                 ",".join(f"a/r{i}" for i in range(21))):
         with pytest.raises(ValueError):
             qa_repos.parse_targets(bad)
@@ -470,3 +470,123 @@ def test_workflow_passes_others_only_on_schedule_and_full_manual_runs():
     assert "github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == ''" in line
     assert "workflow_run" not in line
     assert '${QA_OTHERS:+--others}' in wf
+
+
+# --------------------------------------------------- QA on #247, round 2 ---
+
+def _prod_budget(tmp_path, monkeypatch):
+    """The QA command's budget exactly as production builds it: a weekly limit
+    and no prices of its own."""
+    import runtime.__main__ as m
+    monkeypatch.setenv("LEDGERSLAB_PAID_CALLS", "enabled")
+    return m.qa_budget(str(tmp_path / "ledger.db"), BudgetPolicy(weekly_usd=50.0))
+
+
+def test_the_production_qa_budget_prices_layer_reviews_for_ledgers_lab(tmp_path, monkeypatch):
+    """R2-F1 / Codex F1: the command built its budget with prices={}, so a
+    weekly limit refused every Layer call before it was sent."""
+    import runtime.__main__ as m
+    from runtime.budget import BudgetRefused
+    b = _prod_budget(tmp_path, monkeypatch)
+    with pytest.raises(BudgetRefused, match="no price for ajllm/standard"):
+        b.reserve("ajllm", "standard", "hi", 10)               # the defect, before the providers load
+    t = Layer()
+    providers = m.qa_providers(ENV, b, transport=t)
+    out = qa.run(qa.Context(GH([pr()]), LOGIN, SECRET, providers, {AJ}))
+    assert out[0]["status"] == "reviewed: qa:pass" and len(t.calls) == 1
+    assert b.spent() > 0
+
+
+def test_the_production_qa_budget_prices_layer_reviews_for_a_private_repository(tmp_path, monkeypatch):
+    b = _prod_budget(tmp_path, monkeypatch)
+    t = Layer()
+    ps = qa_repos.layer_providers(ENV, b, "personal", transport=t)
+    out = qa.run(private_ctx(GH([pr()]), ps, required_check="tests", max_prs=2))
+    assert out[0]["status"] == "reviewed: qa:pass" and len(t.calls) == 1
+
+
+def test_the_layer_tiers_do_not_change_openrouter_prices(tmp_path, monkeypatch):
+    b = _prod_budget(tmp_path, monkeypatch)
+    qa_repos.layer_providers(ENV, b, "non_personal", transport=Layer())
+    assert {k[0] for k in b.prices} == {"ajllm"}
+
+
+def test_reviews_deferred_for_no_price_are_reported_as_a_fault():
+    import runtime.__main__ as m
+    report = [{"pr": 7, "status": "deferred: budget: no price for ajllm/standard; cannot apply limits"}]
+    others = {"AJ78607860/Caliber": [{"pr": 3, "status": "deferred: budget: no price for ajllm/standard"}]}
+    assert m.unpriced_deferrals(report, others) == 2
+    assert m.unpriced_deferrals([{"status": "reviewed: qa:pass"}], {}) == 0
+
+
+def test_an_automatic_requeue_never_sweeps_the_other_repositories():
+    """R2-F2: the requeue job dispatches with a positive chain count."""
+    import pathlib
+    wf = pathlib.Path(".github/workflows/ledgerslab.yml").read_text()
+    line = next(l for l in wf.splitlines() if "QA_OTHERS:" in l)
+    assert "fromJSON(github.event.inputs.chain || '0') == 0" in line
+    assert 'NEXT=$((CHAIN + 1))' in wf and '-f chain="$NEXT"' in wf      # always 1 or more
+
+
+def test_a_failed_reservation_write_does_not_use_up_the_slot():
+    """R2-F3 / Codex F2: PR 7's reservation cannot be written; PR 8 still gets
+    the one slot and is reviewed."""
+    class Flaky(GH):
+        def write(self, method, rel, body):
+            if rel == "/issues/7/comments" and "paid review starting" in body["body"]:
+                raise OSError("GitHub refused the comment")
+            return super().write(method, rel, body)
+    gh = Flaky([pr(7), pr(8)])
+    t = Layer()
+    ctx = private_ctx(gh, [layer(t, pin="openai", data_class="personal")], max_prs=1)
+    out = qa.run(ctx)
+    assert out[0]["pr"] == 7 and "could not write the reservation" in out[0]["status"]
+    assert out[1] == {"pr": 8, "status": "reviewed: qa:pass", "vendor": "openai"}
+    assert ctx.taken == {8} and len(t.calls) == 1
+
+
+@pytest.mark.parametrize("extra", [{"actions": "read"}, {"statuses": "read"}])
+def test_the_review_app_refuses_actions_or_statuses(extra):
+    """R2-F4: only the documented permissions are accepted."""
+    ts = qa_repos.parse_targets("AJ78607860/Caliber")
+    bad = App(perms={**App().perms, **extra})
+    with pytest.raises(AppAuthError):
+        qa_repos.verify_qa_installation(bad, bad.installation(), ts)
+    with pytest.raises(AppAuthError):
+        qa_repos.review_client(App(token_perms={**App().perms, **extra}), App().installation(),
+                               "AJ78607860/Caliber")
+
+
+def test_a_repository_can_name_the_app_that_publishes_its_check():
+    """R2-F5: the configured App is accepted; a same-named check from another
+    App never satisfies the gate."""
+    t = qa_repos.parse_targets("AJ78607860/Caliber:main:build:circleci-checks")[0]
+    assert (t.check, t.app) == ("build", "circleci-checks")
+    assert qa_repos.parse_targets("AJ78607860/Caliber")[0].app == "github-actions"
+    with pytest.raises(ValueError):
+        qa_repos.parse_targets("AJ78607860/Caliber:main:build:Bad App!")
+    assert qa.ci_state(GH([pr()], ci_app="circleci-checks"), pr()["head"]["sha"], "tests",
+                       "circleci-checks") == "passed"
+    assert qa.ci_state(GH([pr()], ci_app="someone-else"), pr()["head"]["sha"], "tests",
+                       "circleci-checks") == "missing"
+    assert qa.ci_state(GH([pr()], ci_app="someone-else"), pr()["head"]["sha"], "tests") == "missing"
+
+
+def test_a_refused_reply_is_signed_and_said_at_its_reported_charge():
+    """R2-F6 / Codex F3: the attempt record carries the Layer's reported charge
+    (not None) and the comment says it was the reported charge, not a worst case."""
+    class Costly(Layer):
+        def __call__(self, *a):
+            status, raw = super().__call__(*a)
+            data = json.loads(raw)
+            data["cost_usd"] = 0.0421
+            return status, json.dumps(data).encode()
+    gh = GH([pr()])
+    wrong = layer(Costly(provider="anthropic"), pin="openai", data_class="personal")
+    good = layer(Layer(), pin="x-ai", data_class="personal")
+    out = qa.run(private_ctx(gh, [wrong, good], required_check="tests"))
+    assert out[0]["status"] == "reviewed: qa:pass"
+    attempt = next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "attempt")
+    assert attempt["cost_usd"] == pytest.approx(0.0421)
+    body = next(b for b in gh.bodies() if "failed after the request was sent" in b)
+    assert "the charge the service reported" in body and "worst case" not in body

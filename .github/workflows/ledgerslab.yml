@@ -258,8 +258,10 @@ jobs:
         env:
           QA_PR: ${{ github.event.inputs.qa_pr }}
           # AJ's other repositories only on a scheduled run or a full manual run,
-          # never on a run started by one pull request's CI (QA on #247, R1-F2).
-          QA_OTHERS: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == '')) && 'yes' || '' }}
+          # never on a run started by one pull request's CI (QA on #247, R1-F2),
+          # and never on the requeue job's automatic dispatch, which carries a
+          # positive chain count (QA on #247, R2-F2).
+          QA_OTHERS: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == '' && fromJSON(github.event.inputs.chain || '0') == 0)) && 'yes' || '' }}
           LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
           LEDGERSLAB_QA_RANKING: ${{ vars.LEDGERSLAB_QA_RANKING }}

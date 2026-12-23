@@ -1096,7 +1096,6 @@ def cmd_qa(args) -> int:
     from .caliber import open_flag
     from .github_app import select_installation, write_client
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
-    from .pilot_spend import pilot_providers
     from .projects import dispatch_project
     from . import qa, qa_repos
     if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
@@ -1142,12 +1141,8 @@ def cmd_qa(args) -> int:
             return 0
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
-        budget = Budget(Store(args.state), policy, prices={})
-        # OpenRouter as before, or AJ's own LLM Layer, one pinned vendor per reviewer.
-        if qa_repos.provider_mode(os.environ) == "ajllm":
-            providers = qa_repos.layer_providers(os.environ, budget, "non_personal")
-        else:
-            providers = pilot_providers(os.environ, budget)
+        budget = qa_budget(args.state, policy)
+        providers = qa_providers(os.environ, budget)
 
         def make_ws(branch):
             from .workspace import Workspace
@@ -1189,8 +1184,39 @@ def cmd_qa(args) -> int:
     except (ValueError, AppAuthError, ProviderError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
-    _emit({"qa": report, "other_repositories": others, "events": ctx.events})
+    out = {"qa": report, "other_repositories": others, "events": ctx.events}
+    unpriced = unpriced_deferrals(report, others)
+    if unpriced:
+        # A review the budget cannot price never runs: a configuration fault,
+        # reported as one and not as a quiet deferral (QA on #247, F1).
+        out["error"] = f"{unpriced} review(s) deferred: the budget has no price for the model"
+        _emit(out)
+        return 2
+    _emit(out)
     return 0
+
+
+def qa_budget(state, policy):
+    """The QA command's budget, as production builds it. Prices are loaded by
+    the provider path in use: OpenRouter's live list, or the Layer's tiers."""
+    from .budget import Budget
+    from .store import Store
+    return Budget(Store(state), policy, prices={})
+
+
+def qa_providers(env, budget, transport=None):
+    """OpenRouter as before, or AJ's own LLM Layer, one pinned vendor per reviewer."""
+    from . import qa_repos
+    if qa_repos.provider_mode(env) == "ajllm":
+        return qa_repos.layer_providers(env, budget, "non_personal", transport=transport)
+    from .pilot_spend import pilot_providers
+    return pilot_providers(env, budget)
+
+
+def unpriced_deferrals(report, others) -> int:
+    """How many pull requests were deferred because the budget had no price."""
+    rows = list(report or []) + [r for rows in (others or {}).values() for r in (rows or [])]
+    return sum(1 for r in rows if "no price for" in str(r.get("status", "")))
 
 
 def sweeps_other_repositories(args, env) -> bool:
