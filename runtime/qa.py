@@ -52,6 +52,7 @@ the pilot handover key); only the App's own, correctly signed records count.
 from __future__ import annotations
 
 import base64
+from urllib.parse import quote
 import binascii
 import contextlib
 import hashlib
@@ -299,14 +300,16 @@ def _updated(pr: dict) -> float:
         return float("inf")          # unreadable: counted, never skipped
 
 
-def weekly_spent(gh, login: str, secret: bytes, now: float) -> float:
+def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None = None) -> float:
     """What QA's signed records on this repository count for the last week:
     the durable ledger, read whole at the start of a run, so each run does
     not start with a fresh weekly allowance (QA on #247, R3-F1). Every pull
     request updated in the week is read; a record with no time counts. An
     unresolved reservation counts in full, as on its pull request. Raises
     QAError when the week cannot be read whole: nothing is then spent."""
-    cutoff, total = now - WEEK, 0.0
+    # The window: the last 7 days, or from ``since`` when the caller aligns it
+    # with the agents' key period (QA on #247, R5-F2).
+    cutoff, total = (now - WEEK if since is None else min(since, now)), 0.0
     for page in range(1, MAX_WEEK_PR_PAGES + 1):
         prs = gh.get(f"{gh.base}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}")
         if not isinstance(prs, list):
@@ -432,7 +435,7 @@ def same_head(gh, pr: dict, head: str) -> dict:
 
 def _content(gh, path: str, ref: str) -> str | None:
     try:
-        data = gh.get(f"{gh.base}/contents/{path}?ref={ref}")
+        data = gh.get(f"{gh.base}/contents/{path}?ref={quote(ref, safe='')}")
         if not isinstance(data, dict) or data.get("encoding") != "base64":
             return None
         return base64.b64decode(data.get("content") or "").decode("utf-8")
@@ -473,7 +476,7 @@ def _rules_file(gh, path: str, ref: str) -> str | None:
     it does not exist. Any other failure defers: an outage or a refused read
     never silently swaps in different rules (QA on #247, R3-F5)."""
     try:
-        data = gh.get(f"{gh.base}/contents/{path}?ref={ref}")
+        data = gh.get(f"{gh.base}/contents/{path}?ref={quote(ref, safe='')}")
     except Exception as exc:  # noqa: BLE001  only a confirmed absence falls through
         if getattr(exc, "status", None) == 404:
             return None
@@ -1584,7 +1587,7 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
         return [{"status": "stopped"}]
     private_route(ctx)
     prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
-           _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
+           _pages(ctx.gh, f"/pulls?state=open&base={quote(base, safe='')}", 2))
     out = []
     for pr in prs:
         if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base:

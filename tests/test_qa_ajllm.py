@@ -805,7 +805,7 @@ def test_prior_spend_on_a_later_repository_blocks_a_ledgers_lab_call(tmp_path, m
     before Ledger's Lab spends, on a run that reviews only Ledger's Lab."""
     import runtime.__main__ as m
     spent = {"AJ78607860/Caliber": 0.0, "AJ78607860/other": 4.99}
-    monkeypatch.setattr(qa, "weekly_spent", lambda gh, login, secret, now: spent[gh.repo])
+    monkeypatch.setattr(qa, "weekly_spent", lambda gh, login, secret, now, since=None: spent[gh.repo])
     b = _week_budget(tmp_path, "ledger.db", monkeypatch)
     app = App(repos=("AJ78607860/Caliber", "AJ78607860/other"))
     env = {**ENV, "LEDGERSLAB_QA_REPOS": TWO}
@@ -817,7 +817,7 @@ def test_prior_spend_on_a_later_repository_blocks_a_ledgers_lab_call(tmp_path, m
 
 
 def test_a_repository_whose_week_cannot_be_read_spends_nothing(tmp_path, monkeypatch):
-    def weekly(gh, login, secret, now):
+    def weekly(gh, login, secret, now, since=None):
         if gh.repo == "AJ78607860/other":
             raise qa.QAError("the week's pull requests could not be read")
         return 0.0
@@ -838,9 +838,9 @@ def _key(spent, limit, remaining):
             "include_byok_in_limit": True}
 
 
-def _carry(tmp_path, monkeypatch, name, key):
+def _carry(tmp_path, monkeypatch, name, key, weekly=5.0):
     import runtime.__main__ as m
-    b = _week_budget(tmp_path, name, monkeypatch, weekly=5.0)
+    b = _week_budget(tmp_path, name, monkeypatch, weekly=weekly)
 
     def transport(method, url, headers, body, timeout):
         return 200, json.dumps({"data": key}).encode()
@@ -854,10 +854,10 @@ def _qa_spends(b, cost):
     """Layer QA spends what it can: one review per pull request until refused."""
     import runtime.__main__ as m
     spent, n = 0.0, 0
-    while n < 20:
+    while n < 80:
         n += 1
         out = qa.run(qa.Context(GH([pr(n)]), LOGIN, SECRET, m.qa_providers(ENV, b, transport=Pricey(cost)),
-                                {AJ}, per_pr_usd=10.0))
+                                {AJ}, per_pr_usd=100.0))
         if not out[0]["status"].startswith("reviewed"):
             break
         spent += cost
@@ -871,15 +871,18 @@ def test_qa_and_the_agents_share_one_weekly_allowance_in_either_order(tmp_path, 
     two together never pass the weekly budget, whichever spends first. Nothing
     is raised: the agents keep their key's limit, QA gets the rest."""
     from runtime.pilot_spend import weekly_remaining
-    cap, limit = 5.0, 3.0
+    # Room for six worst-case Layer attempts per request (R5-F3) needs a share
+    # bigger than one review's six-fold bound, so the week here is $50.
+    cap, limit = 50.0, 30.0
     if order == "qa-first":
-        b = _carry(tmp_path, monkeypatch, "qa-first.db", _key(0.0, limit, limit))
+        b = _carry(tmp_path, monkeypatch, "qa-first.db", _key(0.0, limit, limit), weekly=cap)
         qa_spent = _qa_spends(b, 0.4)
         # Then the agents: their key still allows its whole limit, no more.
         agents_spent = weekly_remaining(_key(0.0, limit, limit), cap)
     else:
-        agents_before = 2.5
-        b = _carry(tmp_path, monkeypatch, "agents-first.db", _key(agents_before, limit, limit - agents_before))
+        agents_before = 25.0
+        b = _carry(tmp_path, monkeypatch, "agents-first.db", _key(agents_before, limit, limit - agents_before),
+                   weekly=cap)
         qa_spent = _qa_spends(b, 0.4)
         agents_spent = agents_before + weekly_remaining(_key(agents_before, limit, limit - agents_before), cap)
     assert 0 < qa_spent <= cap - limit
@@ -956,3 +959,121 @@ def test_githubs_line_wrapped_base64_is_read_whole():
                              [layer(t, pin="openai", data_class="personal")]))
     assert out[0]["status"] == "reviewed: qa:pass"
     assert "AGENTS-RULE-9f3c" in t.calls[0]["messages"][0]["content"]
+
+
+# ------------------------------------------------------- QA round 5 on #247 ---
+
+def _ajllm_budget(tmp_path, weekly):
+    from runtime import budget as bmod
+    return Budget(Store(str(tmp_path / "r5.db")), BudgetPolicy(weekly_usd=weekly), enabled=True, env={},
+                  prices=dict(bmod.DEFAULT_PRICES))
+
+
+def test_r5f3_a_layer_request_needs_room_for_every_attempt_it_may_bill(tmp_path):
+    from runtime import budget as bmod
+    worst = bmod.cost(bmod.DEFAULT_PRICES[("ajllm", "standard")], bmod.estimate_tokens("p" * 300), 1000)
+    room = worst * bmod.LAYER_MAX_BILLED_ATTEMPTS
+    b = _ajllm_budget(tmp_path, weekly=room * 1.5)
+    b.carry(room * 0.6, "qa:ledgerslab")                         # less than six attempts of room left
+    with pytest.raises(Exception, match="weekly budget exhausted"):
+        b.reserve("ajllm", "standard", "p" * 300, 1000)
+    # With room for six attempts, even a charge of six worst cases stays within the cap.
+    import os
+    os.makedirs(tmp_path / "b2", exist_ok=True)
+    b2 = Budget(Store(str(tmp_path / "b2" / "r5.db")), BudgetPolicy(weekly_usd=room * 1.01), enabled=True, env={},
+                prices=dict(bmod.DEFAULT_PRICES))
+    res = b2.reserve("ajllm", "standard", "p" * 300, 1000)
+    b2.settle(res, 100, 50, actual_usd=room)                      # the Layer billed all six attempts
+    assert b2.spent() <= room * 1.01
+    assert not b2.store.stopped("provider:ajllm")
+    with pytest.raises(Exception, match="weekly budget exhausted"):
+        b2.reserve("ajllm", "standard", "p" * 300, 1000)          # and nothing more fits
+
+
+def test_r5f3_a_charge_above_the_verified_bound_stops_the_layer_route(tmp_path):
+    from runtime import budget as bmod
+    b = _ajllm_budget(tmp_path, weekly=1000.0)
+    res = b.reserve("ajllm", "standard", "p" * 300, 1000)
+    b.settle(res, 100, 50, actual_usd=res.reserved_usd * bmod.LAYER_MAX_BILLED_ATTEMPTS * 2)
+    assert b.store.stopped("provider:ajllm")
+    with pytest.raises(Exception, match="stop switch"):
+        b.reserve("ajllm", "standard", "p", 10)
+
+
+def test_r5f2_the_agents_share_is_their_key_limit_not_usage_plus_what_is_left():
+    import runtime.__main__ as m
+    key = {**_key(10.0, 30.0, 25.0)}                             # renewed or not, usage + left = 35
+    assert m.agents_week_ceiling(key) == 30.0
+    assert m.agents_week_ceiling({**key, "usage_weekly": 0.0, "limit_remaining": 30.0}) == 30.0
+
+
+@pytest.mark.parametrize("change, match", [
+    ({"limit_reset": "daily"}, "reset weekly or never"),
+    ({"limit_reset": "monthly"}, "reset weekly or never"),
+    ({"include_byok_in_limit": False, "byok_usage_weekly": 0.0}, "BYOK")])
+def test_r5f2_a_key_that_cannot_bound_the_same_week_stops_layer_qa(change, match):
+    import runtime.__main__ as m
+    with pytest.raises(ValueError, match=match):
+        m.agents_week_ceiling({**_key(0.0, 3.0, 3.0), **change})
+
+
+def test_r5f2_layer_qa_counts_the_same_week_as_a_weekly_key():
+    import datetime as dt
+    import runtime.__main__ as m
+    wed = dt.datetime(2026, 12, 23, 15, 30, tzinfo=dt.timezone.utc).timestamp()
+    monday = dt.datetime(2026, 12, 21, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+    assert m.layer_week_start("weekly", wed) == monday
+    assert m.layer_week_start(None, wed) is None                  # a key that never resets: last 7 days
+
+
+def test_r5f2_a_key_renewing_mid_week_cannot_spend_layer_qas_share(tmp_path, monkeypatch):
+    """The key renews on Monday while last week's Layer spend is still inside
+    a rolling 7 days: the agents' share stays their limit, and Layer QA's week
+    is the key's week, so the two still fit the budget."""
+    import runtime.__main__ as m
+    seen = {}
+
+    def weekly(gh, login, secret, now, since=None):
+        seen["since"] = since
+        return 4.0
+    monkeypatch.setattr(qa, "weekly_spent", weekly)
+    b = _week_budget(tmp_path, "renew.db", monkeypatch, weekly=50.0)
+
+    def transport(method, url, headers, body, timeout):
+        return 200, json.dumps({"data": _key(0.0, 30.0, 30.0)}).encode()  # just renewed
+    env = {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-" + "a" * 40,
+           "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot"}
+    total = m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport)
+    assert total == 34.0 and seen["since"] is not None and b.week_start == seen["since"]
+
+
+def test_r5f1_switching_qa_between_providers_keeps_layer_spend_counted(tmp_path, monkeypatch):
+    """Layer QA spends, a run on OpenRouter follows (spending from the agents'
+    key, inside their share), then Layer QA again: the earlier Layer spend is
+    still counted against Layer QA's share, whatever the key's usage now."""
+    import runtime.__main__ as m
+    monkeypatch.setattr(qa, "weekly_spent", lambda gh, login, secret, now, since=None: 15.0)
+    b = _week_budget(tmp_path, "switch.db", monkeypatch, weekly=50.0)
+    after_openrouter = _key(29.0, 30.0, 1.0)                     # the OpenRouter run used the key
+
+    def transport(method, url, headers, body, timeout):
+        return 200, json.dumps({"data": after_openrouter}).encode()
+    env = {"LEDGERSLAB_PILOT_OPENROUTER_KEY": "sk-or-v1-" + "a" * 40,
+           "LEDGERSLAB_PILOT_KEY_LABEL": "ledgerslab-pilot"}
+    assert m.qa_carry(env, b, GH([]), LOGIN, SECRET, transport=transport) == 45.0
+    assert b.spent() == pytest.approx(45.0)                      # QA has 5 left of its 20 share
+
+
+def test_r5f4_branch_names_are_url_encoded_in_queries():
+    asked = []
+
+    class Plus(GH):
+        def get(self, url):
+            asked.append(url)
+            return super().get(url)
+    gh = Plus([dict(pr(), base={"ref": "release+stable"})])
+    qa.run(qa.Context(gh, LOGIN, SECRET, [], {AJ}), base="release+stable")
+    assert any("base=release%2Bstable" in u for u in asked)
+    assert not any("base=release+stable" in u for u in asked)
+    qa._rules_file(gh, "AGENTS.md", "release+stable") if hasattr(qa, "_rules_file") else None
+    assert any("ref=release%2Bstable" in u for u in asked)

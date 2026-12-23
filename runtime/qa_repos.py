@@ -185,7 +185,8 @@ def review_app(env) -> tuple[GitHubApp, dict]:
     return app, select_installation(app, env.get("LEDGERSLAB_QA_INSTALLATION_ID"))
 
 
-def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now=None) -> float:
+def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now=None,
+                 since=None) -> float:
     """Every configured repository's signed QA spend this week, carried into
     the budget before ANY paid QA call, whatever this run reviews (QA on #247,
     R4-F1): the accounting scope is all of AJ's repositories even when only
@@ -202,7 +203,9 @@ def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now
         login = app.app()["slug"] + "[bot]"
         at, total = time.time() if now is None else now, 0.0
         for t in targets:
-            spent = qa.weekly_spent(review_client(app, installation, t.repo), login, secret, at)
+            if since is None:
+                since = getattr(budget, "week_start", None)
+            spent = qa.weekly_spent(review_client(app, installation, t.repo), login, secret, at, since)
             budget.carry(spent, f"qa:{t.repo.lower()}")
             total += spent
     except (AppAuthError, qa.QAError, KeyError, TypeError) as exc:

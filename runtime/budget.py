@@ -39,6 +39,15 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("ajllm", "smart"): (12.00, 60.00),
 }
 
+# The most attempts the AJ LLM Layer can bill for one request: one retry per
+# model (RETRY_KINDS, attempt 1 and 2) and escalation only to a stronger tier,
+# of which there are three (fast, standard, smart). See AJ-LLM-Layer
+# aj_llm_layer/gateway/router.py. The total, weekly and daily limits are checked
+# with this many worst-case attempts of headroom, so one Layer request can
+# never take spend past a limit, whatever it escalates to (QA on #247, R5-F3).
+LAYER_MAX_BILLED_ATTEMPTS = 6
+HEADROOM = {"ajllm": LAYER_MAX_BILLED_ATTEMPTS}
+
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
 WEEK_SECONDS = 7 * 24 * 3600
 
@@ -207,16 +216,19 @@ class Budget:
                                            self.store.clock())
             if policy is not None and worst is not None:
                 # Read inside the write transaction so concurrent reservations
-                # cannot jointly exceed an optional limit.
-                if policy.total_usd is not None and total("1=1", ()) + worst > policy.total_usd:
+                # cannot jointly exceed an optional limit. A provider that may
+                # bill several attempts for one request needs that many
+                # worst cases of room (HEADROOM), so its charge cannot pass a limit.
+                room = worst * HEADROOM.get(provider, 1)
+                if policy.total_usd is not None and total("1=1", ()) + room > policy.total_usd:
                     raise BudgetRefused("total budget exhausted")
                 if (policy.weekly_usd is not None
-                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + worst
+                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + room
                         > policy.weekly_usd):
                     raise BudgetRefused("weekly budget exhausted")
                 limit = policy.per_provider_daily_usd.get(provider)
                 if limit is not None and total("provider=? AND day=?",
-                                               (provider, day)) + worst > limit:
+                                               (provider, day)) + room > limit:
                     raise BudgetRefused(f"daily budget for {provider} exhausted")
                 if (task is not None and policy.per_task_usd is not None
                         and total("task=?", (task,)) + worst > policy.per_task_usd):
@@ -262,6 +274,12 @@ class Budget:
             # The service's own figure: a success, or a reply that was billed and
             # then refused by the caller (providers.AJLayerProvider).
             actual = float(actual_usd)
+            bound = (res.reserved_usd or 0.0) * HEADROOM.get(res.provider, 1)
+            if res.reserved_usd is not None and actual > bound + 1e-9:
+                # Above the verified bound the limits were checked against: the
+                # charge is recorded, and this provider takes no further call
+                # until a person looks (fail closed, QA on #247, R5-F3).
+                self.store.stop("provider:" + res.provider, "charge above the verified per-request bound")
         elif input_tokens is None or output_tokens is None:
             actual = res.reserved_usd
         elif prices is None:

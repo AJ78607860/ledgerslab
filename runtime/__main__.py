@@ -1233,24 +1233,23 @@ def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> flo
     One weekly allowance, held in both directions (QA on #247, R4-F2): the
     agents spend only through their OpenRouter key, whose credit limit
     OpenRouter enforces atomically and which is never above the weekly budget
-    (``pilot_spend.weekly_remaining``). So Layer QA counts the agents' whole
-    ceiling for the week, what they have spent plus what their key may still
-    spend, not a snapshot of their usage. Agents can then never take QA's
-    share, QA can never take theirs, and neither needs to wait for the other.
+    (``pilot_spend.weekly_remaining``). The agents' share is that limit, a fixed
+    allocation (R5-F2), and Layer QA's share is the weekly budget minus it,
+    over the same week as the key (Monday 00:00 UTC for a weekly key). Neither
+    share depends on the other's usage or on when the key renews, so QA and the
+    agents never pass the weekly budget together, in either order, and neither
+    waits for the other. Switching QA between providers changes nothing (R5-F1):
+    QA on OpenRouter spends from the agents' key, inside their share, and Layer
+    spend is always counted against Layer QA's share from its signed records.
     Nothing is raised: with the key's limit equal to the weekly budget, Layer
-    QA has no allowance until AJ lowers the key's limit to make room."""
+    QA has no allowance."""
     import time as _time
 
     from . import qa
     from .pilot_spend import PilotOpenRouter, masked_key_matches, urllib_transport
     now = _time.time() if now is None else now
-    try:
-        earlier = qa.weekly_spent(gh, login, secret, now)
-    except qa.QAError as exc:
-        raise ValueError(f"QA's weekly spend could not be read: {exc}") from None
-    budget.carry(earlier, "qa:ledgerslab")
     key, label = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY"), env.get("LEDGERSLAB_PILOT_KEY_LABEL")
-    agents = 0.0
+    agents, data = 0.0, None
     if key:
         if not label:
             raise ValueError("the agents' OpenRouter key needs its label to count its weekly usage")
@@ -1261,16 +1260,28 @@ def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> flo
                                            and not masked_key_matches(data.get("label"), key))):
             raise ValueError("the agents' OpenRouter key does not match LEDGERSLAB_PILOT_KEY_LABEL")
         agents = agents_week_ceiling(data)
+    # Layer QA's week: the key's week when it resets weekly, else 7 days.
+    budget.week_start = layer_week_start((data or {}).get("limit_reset"), now)
+    try:
+        earlier = qa.weekly_spent(gh, login, secret, now, budget.week_start)
+    except qa.QAError as exc:
+        raise ValueError(f"QA's weekly spend could not be read: {exc}") from None
+    budget.carry(earlier, "qa:ledgerslab")
+    if agents:
         budget.carry(agents, "agents:openrouter")
     return round(earlier + agents, 4)
 
 
 def agents_week_ceiling(data) -> float:
-    """The most the agents' OpenRouter key can spend this week: what it has
-    spent plus what its provider-enforced limit still allows (QA on #247,
-    R4-F2). Raises ValueError when the key cannot bound the agents' week."""
-    from .pilot_spend import weekly_aggregate
+    """The agents' fixed share of the weekly budget: their OpenRouter key's
+    credit limit, which OpenRouter enforces atomically per key period. It is a
+    static allocation, not usage plus what is left (QA on #247, R5-F2): a key
+    that renews mid-window can never spend Layer QA's share, and Layer QA's
+    share (the weekly budget minus this) never depends on the key's usage.
 
+    Only a key whose limit never resets, or resets weekly (Monday 00:00 UTC,
+    OpenRouter), bounds one week; BYOK charges must count inside that limit.
+    Raises ValueError when the key cannot bound the agents' week."""
     def amount(v):
         return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
     if not isinstance(data, dict):
@@ -1280,9 +1291,23 @@ def agents_week_ceiling(data) -> float:
         raise ValueError("the agents' OpenRouter key needs a credit limit to share the weekly budget")
     if not (amount(data.get("usage_weekly")) and amount(data.get("byok_usage_weekly"))):
         raise ValueError("the agents' OpenRouter weekly usage is missing")
-    if data.get("include_byok_in_limit") is not True and data["byok_usage_weekly"] > 0:
+    if data.get("include_byok_in_limit") is not True:
         raise ValueError("BYOK charges are outside the agents' key limit; the week cannot be bounded")
-    return round(float(weekly_aggregate(data)) + float(left), 4)
+    if "limit_reset" not in data or data.get("limit_reset") not in (None, "weekly"):
+        raise ValueError("the agents' key limit must reset weekly or never to share a weekly budget")
+    return round(float(limit), 4)
+
+
+def layer_week_start(reset, now: float) -> float | None:
+    """Where Layer QA's week starts: with a weekly key, the same week as the
+    key (Monday 00:00 UTC), so the agents' limit and Layer QA's share cover
+    the same period; otherwise the last 7 days (None)."""
+    if reset != "weekly":
+        return None
+    import datetime as _dt
+    day = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+    monday = (day - _dt.timedelta(days=day.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return monday.timestamp()
 
 
 def qa_providers(env, budget, transport=None):
