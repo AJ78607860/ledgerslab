@@ -71,7 +71,9 @@ def provider_mode(env) -> str:
 def layer_providers(env, budget, data_class: str, transport=None) -> list:
     """One reviewer per vendor, each pinned to it, on the AJ LLM Layer."""
     raw = (env.get("LEDGERSLAB_QA_VENDORS") or ",".join(DEFAULT_VENDORS))
-    vendors = [v.strip().lower() for v in raw.split(",") if v.strip()]
+    from .providers import AJLayerProvider
+    # One spelling per vendor (xai = x-ai) before the duplicate check (QA on #247, R1-F4).
+    vendors = [AJLayerProvider.canonical(v.strip().lower()) for v in raw.split(",") if v.strip()]
     if len(vendors) < 2 or len(set(vendors)) != len(vendors) or not all(_VENDOR.fullmatch(v) for v in vendors):
         raise ValueError("LEDGERSLAB_QA_VENDORS: at least two distinct vendor names, such as openai,anthropic")
     tier = (env.get("LEDGERSLAB_QA_TIER") or "standard").strip().lower()

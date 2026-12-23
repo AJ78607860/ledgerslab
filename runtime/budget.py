@@ -238,7 +238,9 @@ class Budget:
         (``actual_usd``) wins; otherwise missing usage is charged at the
         reservation estimate (or left unpriced)."""
         prices = self.price(res.provider, res.model)
-        if actual_usd is not None and status == "success":
+        if actual_usd is not None:
+            # The service's own figure: a success, or a reply that was billed and
+            # then refused by the caller (providers.AJLayerProvider).
             actual = float(actual_usd)
         elif input_tokens is None or output_tokens is None:
             actual = res.reserved_usd

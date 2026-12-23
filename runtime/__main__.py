@@ -1180,7 +1180,7 @@ def cmd_qa(args) -> int:
                                   if v.strip()])
         report = qa.run(ctx, only=args.pr or None)
         others = {}
-        if not args.pr and os.environ.get("LEDGERSLAB_QA_REPOS", "").strip():
+        if sweeps_other_repositories(args, os.environ):
             # AJ's other repositories: review and comment only, through the AJ LLM Layer only.
             others = qa_repos.run_others(
                 os.environ, budget=budget, trusted=trusted, secret=secret, per_pr_usd=args.per_pr_usd,
@@ -1191,6 +1191,15 @@ def cmd_qa(args) -> int:
         return 2
     _emit({"qa": report, "other_repositories": others, "events": ctx.events})
     return 0
+
+
+def sweeps_other_repositories(args, env) -> bool:
+    """AJ's other repositories are swept only when asked for explicitly
+    (``--others``: the workflow passes it on scheduled runs and on a manual run
+    with no pull request named), never on a run started by one pull request's
+    CI, and never with ``--pr`` (QA on #247, R1-F2)."""
+    return bool(getattr(args, "others", False) and not args.pr
+                and (env.get("LEDGERSLAB_QA_REPOS") or "").strip())
 
 
 def cmd_watchdog(args) -> int:
@@ -1519,6 +1528,8 @@ def main(argv=None) -> int:
     s.add_argument("--pr", type=int, default=0, help="only this pull request")
     s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--per-pr-usd", type=float, default=3.0)
+    s.add_argument("--others", action="store_true",
+                   help="also review AJ's other repositories (LEDGERSLAB_QA_REPOS); scheduled and full manual runs only")
     s.set_defaults(fn=cmd_qa)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",

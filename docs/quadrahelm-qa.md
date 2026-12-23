@@ -93,7 +93,8 @@ AJ asked for Quadrahelm QA to cover his whole GitHub (Ledger's Lab, Caliber, AJ 
 - **Through the Layer only.** If the provider isn't `ajllm`, they're refused, not sent to OpenRouter. Their code is marked personal data, so the Layer uses only the providers AJ has approved for personal data (`AJ_LLM_PERSONAL_DATA_PROVIDERS` on the Layer, `openai` by default).
 - **Review and comment only.** Nothing is fixed, pushed or merged, and nothing is written to Ledger's Lab's shared memory. The reviews follow that repository's own `AGENTS.md`, or `CLAUDE.md` where there's none.
 - **A separate review App.** It sees exactly the listed repositories. It may read contents, pull requests and checks, and write issues to comment. Anything more, or any other repository, and QA refuses to start. Each token is limited to one repository.
-- **Spend:** each pull request keeps the per-pull-request limit (`--per-pr-usd`, default $3). `LEDGERSLAB_QA_REPO_USD` (default $6) caps one pass per repository, so with the defaults two pull requests per repository get a step each pass. The weekly budget covers everything.
+- **Spend:** each pull request keeps the per-pull-request limit (`--per-pr-usd`, default $3). `LEDGERSLAB_QA_REPO_USD` (default $6) caps one pass per repository, so with the defaults two pull requests per repository get a paid step each pass. A slot is taken only when a paid step starts: a pull request still waiting for CI never uses one. The weekly budget covers everything.
+- **When:** the other repositories are reviewed only on scheduled runs and on a manual run with no pull request named (`qa --others`). A run started by one Ledger's Lab pull request's CI reviews that repository only.
 - **When it runs:** other repositories are reviewed on the hourly pass. The CI trigger only covers Ledger's Lab's own pull requests.
 
 **What AJ sets** (Settings → Environments → `ledgerslab-paid-dispatch`, or the repository's Actions variables):

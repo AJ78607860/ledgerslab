@@ -81,6 +81,61 @@ def test_vendor_names_are_translated_both_ways():
     assert t.calls[0]["providers"] == ["xai"] and p.vendor == "x-ai"
 
 
+def test_a_refused_reply_settles_at_the_charge_the_layer_reported():
+    """QA on #247, R1-F3: a wrong-vendor reply is refused, but its reported
+    charge (different from the estimate) is what the ledger and QA count."""
+    class Costly(Layer):
+        def __call__(self, *a):
+            status, raw = super().__call__(*a)
+            data = json.loads(raw)
+            data["cost_usd"] = 0.0421
+            return status, json.dumps(data).encode()
+    b = budget()
+    p = layer(Costly(provider="anthropic"), pin="openai", budget=b)
+    with pytest.raises(ProviderError) as e:
+        p.complete("s", "hi")
+    assert e.value.possibly_billed is True and e.value.billed_usd == 0.0421
+    assert b.spent() == pytest.approx(0.0421)                  # not the reservation estimate
+
+
+def test_a_refused_reply_with_no_reported_charge_keeps_the_estimate():
+    class NoCost(Layer):
+        def __call__(self, *a):
+            status, raw = super().__call__(*a)
+            data = json.loads(raw)
+            data.pop("cost_usd")
+            return status, json.dumps(data).encode()
+    b = budget()
+    with pytest.raises(ProviderError) as e:
+        layer(NoCost(provider="anthropic"), pin="openai", budget=b).complete("s", "hi")
+    assert e.value.billed_usd is None and b.spent() > 0
+
+
+def test_qa_counts_a_refused_reply_at_its_reported_charge():
+    spend = qa.Spend(qa.UNKNOWN_USD)
+    err = ProviderError("wrong vendor")
+    err.possibly_billed, err.billed_usd = True, 0.0421
+    spend.add(getattr(err, "billed_usd", None), None)
+    assert spend.unknown == 0 and spend.known == pytest.approx(0.0421)
+
+
+@pytest.mark.parametrize("spelling", ["xai", "x-ai"])
+def test_either_spelling_of_xai_pins_the_same_vendor(spelling):
+    """QA on #247, R1-F4: a pin of xai used to reject every correct xai answer."""
+    t = Layer()
+    p = layer(t, pin=spelling)
+    assert p.pin == "x-ai" and p.vendor == "x-ai"
+    done = p.complete("s", "hi")                              # the Layer answers as "xai"
+    assert t.calls[0]["providers"] == ["xai"] and done.vendor == "x-ai"
+
+
+def test_xai_and_x_ai_are_one_vendor_in_the_reviewer_list():
+    ps = qa_repos.layer_providers({**ENV, "LEDGERSLAB_QA_VENDORS": "openai,xai"}, budget(), "personal")
+    assert [p.vendor for p in ps] == ["openai", "x-ai"]
+    with pytest.raises(ValueError):
+        qa_repos.layer_providers({**ENV, "LEDGERSLAB_QA_VENDORS": "xai,x-ai"}, budget(), "personal")
+
+
 def test_model_pin_is_sent_and_enforced():
     t = Layer(model="gpt-6.2-sol")
     layer(t, pin="openai", model_pin="gpt-6.2-sol").complete("s", "hi")
@@ -194,6 +249,7 @@ def test_the_repositorys_own_check_and_rules_are_used():
             raise RuntimeError("no AGENTS.md here")
         if "/contents/CLAUDE.md" in url:
             seen.append("CLAUDE.md")
+            return text_file("CALIBER-RULE-7f3a: control accounts only take subledger postings.")
         return real(url)
     gh.get = get
     t = Layer()
@@ -201,7 +257,32 @@ def test_the_repositorys_own_check_and_rules_are_used():
     assert out[0]["status"] == "waiting for CI (missing)"          # GH's runs are called "tests", not "build"
     out = qa.run(private_ctx(gh, [layer(t, pin="openai", data_class="personal")]))
     assert out[0]["status"] == "reviewed: qa:pass" and seen == ["CLAUDE.md"]
-    assert "REQUIRED CI CHECK `tests`" in t.calls[0]["messages"][0]["content"]
+    prompt = t.calls[0]["messages"][0]["content"]
+    assert "REQUIRED CI CHECK `tests`" in prompt
+    # QA on #247, R1-F5: the fetched rules reach the reviewer, not just the fetch.
+    assert "CALIBER-RULE-7f3a" in prompt
+
+
+def text_file(text):
+    import base64
+    return {"encoding": "base64", "content": base64.b64encode(text.encode()).decode()}
+
+
+def test_agents_md_wins_over_claude_md_and_reaches_the_reviewer():
+    gh = GH([pr()])
+    real = gh.get
+
+    def get(url):
+        if "/contents/AGENTS.md" in url:
+            return text_file("AGENTS-RULE-91c2: unknown is not zero.")
+        if "/contents/CLAUDE.md" in url:
+            return text_file("CLAUDE-RULE-44be: must not be used when AGENTS.md exists.")
+        return real(url)
+    gh.get = get
+    t = Layer()
+    assert qa.run(private_ctx(gh, [layer(t, pin="openai", data_class="personal")]))[0]["status"] == "reviewed: qa:pass"
+    prompt = t.calls[0]["messages"][0]["content"]
+    assert "AGENTS-RULE-91c2" in prompt and "CLAUDE-RULE-44be" not in prompt
 
 
 def test_the_pass_takes_at_most_its_limit_of_pull_requests():
@@ -209,6 +290,35 @@ def test_the_pass_takes_at_most_its_limit_of_pull_requests():
     out = qa.run(private_ctx(gh, [layer(Layer(), pin="openai", data_class="personal")], max_prs=1))
     assert [o["status"] for o in out] == ["reviewed: qa:pass", "deferred: this repository's limit for one pass",
                                           "deferred: this repository's limit for one pass"]
+
+
+def test_pull_requests_with_no_paid_work_never_use_up_the_pass():
+    """QA on #247, R1-F1: two pull requests waiting for a missing check, ahead of
+    a ready one, used both slots on every pass and starved the ready one."""
+    waiting = {"c" * 40, "d" * 40}
+
+    class Mixed(GH):
+        def get(self, url):
+            if "/check-runs" in url and any(h in url for h in waiting):
+                return {"check_runs": []}                       # the check never started
+            return super().get(url)
+    gh = Mixed([pr(7, head="c" * 40), pr(8, head="d" * 40), pr(9)])
+    t = Layer()
+    out = qa.run(private_ctx(gh, [layer(t, pin="openai", data_class="personal")], max_prs=2))
+    assert [o["status"] for o in out] == ["waiting for CI (missing)", "waiting for CI (missing)",
+                                          "reviewed: qa:pass"]
+    assert len(t.calls) == 1
+
+
+def test_the_pass_limit_is_taken_at_the_paid_reservation():
+    gh = GH([pr(n) for n in (7, 8, 9)])
+    t = Layer()
+    ctx = private_ctx(gh, [layer(t, pin="openai", data_class="personal")], max_prs=2)
+    out = qa.run(ctx)
+    assert [o["status"] for o in out][:2] == ["reviewed: qa:pass", "reviewed: qa:pass"]
+    assert out[2]["status"] == "deferred: this repository's limit for one pass"
+    assert ctx.taken == {7, 8} and len(t.calls) == 2
+    assert not any("paid review starting" in b for b in gh.comments.get(9, []) for b in [b["body"]])
 
 
 # --------------------------------------------------------- the review App ---
@@ -324,3 +434,39 @@ def test_workflow_passes_the_settings_and_keeps_the_key_secret():
         assert f"{secret}: ${{{{ secrets.{secret} }}}}" in text
     from runtime.__main__ import SECRET_ENVS
     assert "LEDGERSLAB_QA_APP_PRIVATE_KEY" in SECRET_ENVS and "AJ_LLM_LAYER_KEY" in SECRET_ENVS
+
+
+# ------------------------------------------------- when the others are swept ---
+
+def _qa_args(others=False, pr=0):
+    from types import SimpleNamespace
+    return SimpleNamespace(others=others, pr=pr)
+
+
+def test_other_repositories_are_swept_only_when_asked_for():
+    """QA on #247, R1-F2: a run started by one pull request's CI never sweeps
+    AJ's other repositories; only --others does, and never with --pr."""
+    from runtime.__main__ import sweeps_other_repositories
+    env = {"LEDGERSLAB_QA_REPOS": "AJ78607860/Caliber"}
+    assert sweeps_other_repositories(_qa_args(), env) is False                  # a CI-triggered run
+    assert sweeps_other_repositories(_qa_args(others=True), env) is True
+    assert sweeps_other_repositories(_qa_args(others=True, pr=5), env) is False
+    assert sweeps_other_repositories(_qa_args(others=True), {}) is False
+
+
+def test_the_qa_command_accepts_others(monkeypatch):
+    import runtime.__main__ as m
+    seen = {}
+    monkeypatch.setattr(m, "cmd_qa", lambda args: seen.setdefault("others", args.others) and 0 or 0)
+    m.main(["qa", "--others"])
+    assert seen["others"] is True
+
+
+def test_workflow_passes_others_only_on_schedule_and_full_manual_runs():
+    import pathlib
+    wf = pathlib.Path(".github/workflows/ledgerslab.yml").read_text()
+    line = next(l for l in wf.splitlines() if "QA_OTHERS:" in l)
+    assert "github.event_name == 'schedule'" in line
+    assert "github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == ''" in line
+    assert "workflow_run" not in line
+    assert '${QA_OTHERS:+--others}' in wf

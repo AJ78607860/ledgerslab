@@ -876,7 +876,11 @@ class Context:
     # required check, reviewed through the AJ LLM Layer only, comments only.
     required_check: str = REQUIRED_CHECK
     private: bool = False
-    max_prs: int | None = None    # pull requests taken a step per pass (the repository's dollar limit)
+    max_prs: int | None = None    # pull requests given paid work per pass (the repository's dollar limit)
+    # Pull requests that already took one of this pass's paid slots. A slot is
+    # taken only when a paid step is reserved, never for a pull request that
+    # has no paid work yet (waiting for CI, a missing check): QA on #247, R1-F1.
+    taken: set = field(default_factory=set)
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -937,6 +941,11 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
     which resolves it; while unresolved it counts in full, so a paid call whose
     result could not be posted is never free (QA on #227, B1). If even this
     cannot be posted, nothing is spent."""
+    if ctx.max_prs is not None and n not in ctx.taken:
+        if len(ctx.taken) >= ctx.max_prs:
+            # The repository's dollar limit for one pass: nothing reserved, nothing spent.
+            raise Deferred("this repository's limit for one pass")
+        ctx.taken.add(n)
     spend.nonce = f"{head[:7]}-{step}-{int(ctx.clock())}-{secrets.token_hex(4)}"
     cap = max(round(ctx.per_pr_usd - _counted(history), 4), 0.0)
     try:
@@ -1054,7 +1063,7 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
             if getattr(exc, "possibly_billed", False):
                 # The request was sent, so it may have been billed: it counts at its
                 # worst case, in its own signed record (QA on #227, B3).
-                spend.add(None, worst)
+                spend.add(getattr(exc, "billed_usd", None), worst)
                 ctx.say(n, note_comment(f"`{provider.vendor}` failed after the request was sent",
                                         f"{type(exc).__name__}: the call may have been billed, so it counts "
                                         "at its worst case. The next independent vendor reviews.",
@@ -1413,7 +1422,7 @@ class _Counted:
             if self._spend is not None and getattr(exc, "possibly_billed", False):
                 # Sent, so possibly billed: it counts at its worst case even if the
                 # agent retries or gives up (QA on #227, B3).
-                self._spend.add(None, worst)
+                self._spend.add(getattr(exc, "billed_usd", None), worst)
             raise
         self.completed += 1
         if self._spend is not None:
@@ -1474,7 +1483,7 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
     private_route(ctx)
     prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
            _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
-    out, taken = [], 0
+    out = []
     for pr in prs:
         if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base:
             continue
@@ -1485,11 +1494,6 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             # Paid reviews only for this repository's own trusted authors.
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
-        if ctx.max_prs is not None and taken >= ctx.max_prs:
-            # The repository's dollar limit for one pass: the rest wait for the next pass.
-            out.append({"pr": pr["number"], "status": "deferred: this repository's limit for one pass"})
-            continue
-        taken += 1
         try:
             out.append(step(ctx, pr))
         except Deferred as exc:

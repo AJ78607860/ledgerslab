@@ -229,8 +229,13 @@ class Provider:
                 exc.possibly_billed = getattr(exc, "possibly_billed", True)
             except Exception:  # noqa: BLE001, S110  an exception that refuses attributes
                 pass
+            # A charge the service reported for a reply that was then refused
+            # (a Layer answer from the wrong vendor) is known: it settles at that
+            # figure, not at the estimate (QA on #247, R1-F3).
+            billed = getattr(exc, "billed_usd", None)
             self.budget.settle(res, None, None, response_model=exact_model,
-                               duration=time.monotonic() - started, status="error", usage=usage)
+                               duration=time.monotonic() - started, status="error", usage=usage,
+                               actual_usd=billed)
             raise
         actual = self._actual_cost()
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
@@ -352,6 +357,9 @@ class AJLayerProvider(Provider):
         ``model_pin``: one exact model of that vendor, when wanted."""
         if pin is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pin):
             raise ValueError("the vendor pin must be a vendor name such as openai")
+        # One spelling per vendor (``xai`` and ``x-ai`` are the same company), so
+        # the pin matches the normalised reply and duplicates are seen (QA on #247, R1-F4).
+        pin = self.canonical(pin)
         if model_pin is not None and (pin is None
                                       or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,100}", model_pin)):
             raise ValueError("a model pin needs a vendor pin and a plain model ID")
@@ -378,6 +386,11 @@ class AJLayerProvider(Provider):
         if kw.get("transport", urllib_transport) is urllib_transport:
             kw["transport"] = no_redirect_transport
         super().__init__(tier, budget, **kw)
+
+    @classmethod
+    def canonical(cls, vendor: str | None) -> str | None:
+        """Ledger's Lab's name for a vendor, whichever spelling was given."""
+        return None if vendor is None else cls.VENDOR_NAMES.get(vendor, vendor)
 
     @property
     def vendor(self) -> str:
@@ -412,13 +425,20 @@ class AJLayerProvider(Provider):
         vendor = data.get("provider")
         if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
             self._last.vendor = self.VENDOR_NAMES.get(vendor, vendor)
+        refused = None
         if self.pin and getattr(self._last, "vendor", None) != self.pin:
             # Fail closed: the call was made (and may be billed), but an answer
             # from another vendor, or from an unnamed one, is never used.
-            raise ProviderError(f"the Layer answered from {self._last.vendor or 'an unnamed provider'}, "
-                                f"not the pinned {self.pin}")
-        if self.model_pin and data.get("model") != self.model_pin:
-            raise ProviderError(f"the Layer answered from another model, not the pinned {self.model_pin}")
+            refused = ProviderError(f"the Layer answered from {self._last.vendor or 'an unnamed provider'}, "
+                                    f"not the pinned {self.pin}")
+        elif self.model_pin and data.get("model") != self.model_pin:
+            refused = ProviderError(f"the Layer answered from another model, not the pinned {self.model_pin}")
+        if refused is not None:
+            # Billed and refused: the reported charge (already checked by
+            # _plausible_cost) travels with the error; None when unknown.
+            refused.possibly_billed = True
+            refused.billed_usd = self._last.cost
+            raise refused
         return (data.get("text") or ""), tin, tout
 
     def _actual_cost(self):
