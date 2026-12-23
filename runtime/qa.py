@@ -1480,6 +1480,12 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
                 publish(ctx, pr, res)
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
+            if ctx.publish_status:
+                from .pr_status import publish
+                try:
+                    publish(ctx, pr, {"status": "waiting for CI"})
+                except Exception:  # noqa: BLE001  publication is best effort
+                    pass
             if str(exc) == "stopped":
                 break
         except Exception as exc:  # noqa: BLE001  one pull request never stops the others

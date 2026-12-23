@@ -368,10 +368,11 @@ class WriteClient(InstallationClient):
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
 
-    def __init__(self, token, permissions, transport, repo_full):
+    def __init__(self, token, permissions, transport, repo_full, bot_login=None):
         super().__init__(token, permissions, transport)
         self.repo = repo_full
         self.base = self.repo_path(repo_full)
+        self.bot_login = bot_login
 
     def __repr__(self):
         return "WriteClient(<redacted>)"
