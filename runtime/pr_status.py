@@ -17,6 +17,13 @@ from __future__ import annotations
 from urllib.parse import quote
 
 CONTEXT = "Quadrahelm QA"
+
+
+def context_for(n: int) -> str:
+    """The commit status name for one pull request. GitHub keys a status by
+    commit and name, so a per-pull-request name stops two pull requests that
+    share a head commit from overwriting each other's verdict."""
+    return f"{CONTEXT} (#{int(n)})"
 BLOCK = "<!-- quadrahelm-status v1 -->"
 HEAD_MARK = "<!-- quadrahelm-status-head {head} human={human} -->"
 
@@ -201,7 +208,15 @@ def _qa_applied_needs_human(gh, n: int, login: str) -> bool:
     return bool(applied) and (applied[-1].get("actor") or {}).get("login") == login
 
 
-def publish(ctx, pr: dict, result: dict) -> dict | None:
+def _repending(ctx, pr: dict, depth: int):
+    """The head moved while publishing: publish the new head as pending, once."""
+    if depth >= 2:
+        ctx.events.append({"pr": pr["number"], "status_publish": "head kept moving"})
+        return None
+    return publish(ctx, pr, {"status": "head moved during publication"}, _depth=depth + 1)
+
+
+def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
     """Make the pull request show the state the step left it in. Best effort.
 
     The pull request is read again first: the step may have pushed a fix or
@@ -232,6 +247,13 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
             ci = qa.ci_state(ctx.gh, head)
         except Exception:  # noqa: BLE001
             ci = "unknown"
+        # The reads above take time: a push in between would let a verdict land
+        # on a head that was never reviewed. Read the head again right before
+        # changing anything, and start over (as pending) if it moved.
+        fresh = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or live
+        if ((fresh.get("head") or {}).get("sha") or head) != head:
+            return _repending(ctx, pr, _depth)
+        live = fresh
         want = STATES[state][0]
         have = {(lb or {}).get("name") for lb in live.get("labels") or []}
         for lb in QA_LABELS:
@@ -246,8 +268,11 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
         if want not in have:
             ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
             added = True
-        # QA owns needs-human only when it added the label itself on this head.
-        owns = (state == "human" and added) or (state == "human" and old_human and old_head == head)
+        # QA owns needs-human when it added the label itself, or when the label
+        # it set before is still in place and QA made its latest application.
+        # Ownership carries across heads, so a later pass can clear QA's stop.
+        owns = state == "human" and (added or (old_human and "needs-human" in have
+                                               and (old_head == head or _qa_applied_needs_human(ctx.gh, n, ctx.login))))
         body = _block(live, head, state, info, ci, human=owns,
                       why=_why(result, history, head) if state == "human" else None)
         if block and block.get("id"):
@@ -255,8 +280,14 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
         else:
             ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
         _label, status, desc, _nxt = STATES[state]
-        ctx.gh.write("POST", f"/statuses/{head}", {"state": status, "context": CONTEXT,
+        ctx.gh.write("POST", f"/statuses/{head}", {"state": status, "context": context_for(n),
                                                   "description": desc[:140]})
+        # A push during publication: the label just written belongs to the old
+        # head. Show the new head as pending instead (the SHA-bound record stays
+        # the authority either way).
+        after = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or live
+        if ((after.get("head") or {}).get("sha") or head) != head:
+            return _repending(ctx, pr, _depth)
         return {"pr": n, "state": state, "label": want}
     except Exception as exc:  # noqa: BLE001  status is a view; QA itself never fails on it
         ctx.events.append({"pr": n, "status_publish": "failed", "error": type(exc).__name__})

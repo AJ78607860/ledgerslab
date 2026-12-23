@@ -417,7 +417,7 @@ class WriteClient(InstallationClient):
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
-        if rel.startswith("/statuses/") and (body.get("context") != "Quadrahelm QA" or body.get("state") not in
+        if rel.startswith("/statuses/") and (not re.fullmatch(r"Quadrahelm QA \(#[0-9]{1,9}\)", str(body.get("context") or "")) or body.get("state") not in
                                              ("pending", "success", "failure", "error")):
             raise AppAuthError("agents may only set the Quadrahelm QA commit status")
         if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
