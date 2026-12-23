@@ -71,6 +71,12 @@ MARK = re.compile(r"<!-- qh-qa-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ROUNDS = 3              # fixes per pull request before a person decides
 FIX_FALLBACKS_PER_PASS = 1  # when a fixer gives up, another vendor may try in the same pass
 FIX_GAVE_UP = ("fix failed", "fix not pushed", "fix error")
+# A step that leaves paid work ready for the next step on the same head: the
+# pass carries on (review -> fix, review -> sign-off) instead of waiting for the
+# next run. Every step still checks stop switches, limits and rounds itself.
+CONTINUE = ("reviewed: qa:changes", "reviewed: qa:pass")
+MAX_CHAIN = 2               # extra steps per pull request per pass (the live command)
+AUTOMERGE_BASE = "staging"  # the only branch QA may ever merge into
 PER_PR_USD = 3.0            # all reviews, fixes and sign-offs on one pull request
 MAX_FILES = 60
 MAX_PATCH_CHARS = 120_000
@@ -872,6 +878,8 @@ class Context:
     events: list = field(default_factory=list)
     publish_status: bool = False   # labels, commit status and a live status comment (runtime/pr_status.py)
     fix_fallbacks: int = 0         # the live command uses FIX_FALLBACKS_PER_PASS
+    automerge: bool = False        # LEDGERSLAB_QA_AUTOMERGE=staging: merge a qa:pass head into staging
+    chain: int = 0                 # extra steps per pull request per pass; the live command uses MAX_CHAIN
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -1447,6 +1455,86 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
 
 
+def _advance(ctx: Context, pr: dict) -> dict:
+    """Take one pull request as far as it can go in this pass, with no person
+    in between: review, then fix (or sign off) at once, and when a fixer gives
+    up, the next vendor. A pushed fix ends the pass for this pull request: its
+    new head is reviewed when CI finishes on it, which starts the next run."""
+    res = step(ctx, pr)
+    chained = tries = 0
+    while True:
+        status = res.get("status")
+        if status in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
+            # A fixer that gives up says nothing against the next vendor. step()
+            # leaves out vendors that already failed on this head.
+            tries += 1
+        elif status in CONTINUE and chained < ctx.chain and (
+                status == "reviewed: qa:changes" or res.get("signoff")):
+            chained += 1
+        else:
+            return res
+        res = step(ctx, pr)
+
+
+def automerge_enabled(env) -> bool:
+    """Off unless a person sets ``LEDGERSLAB_QA_AUTOMERGE`` to exactly
+    ``staging``. No other value turns it on, and nothing makes it merge into main."""
+    return (env.get("LEDGERSLAB_QA_AUTOMERGE") or "").strip() == AUTOMERGE_BASE
+
+
+def signed_pass(history: list, head: str) -> bool:
+    """QA's own signed records say this exact head passed: an approval that
+    needs no sign-off, or a third vendor's sign-off."""
+    here = [r for r in history if r.get("head") == head]
+    if any(r.get("kind") in ("stop", "skip") for r in here):
+        return False
+    signoffs = [r for r in here if r.get("kind") == "signoff"]
+    if signoffs:
+        return signoffs[-1].get("verdict") == "pass"
+    reviews = [r for r in here if r.get("kind") == "review"]
+    return bool(reviews) and reviews[-1].get("verdict") == "pass" and not reviews[-1].get("needs_signoff") \
+        and reviews[-1].get("authors_known") is not False
+
+
+def automerge(ctx: Context, pr: dict, result: dict) -> dict | None:
+    """Merge into staging, never anywhere else, only when every condition holds
+    on the exact head: QA's signed pass, CI passed, mergeable, no needs-human,
+    base staging. The merge is pinned to that head (``sha``), so a later push
+    makes GitHub refuse it. Anything missing: no merge, said in the events."""
+    n, head = pr["number"], pr["head"]["sha"]
+    if str(result.get("status") or "") not in ("approved", "signed off: qa:pass", "reviewed: qa:pass"):
+        return None
+    why = None
+    try:
+        current = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}")
+        labels = {(lb or {}).get("name") for lb in current.get("labels") or []}
+        if (current.get("base") or {}).get("ref") != AUTOMERGE_BASE:
+            why = "base is not staging"
+        elif (current.get("head") or {}).get("sha") != head or current.get("state") != "open":
+            why = "the head moved"
+        elif current.get("draft"):
+            why = "draft"
+        elif "needs-human" in labels:
+            why = "needs-human"
+        elif current.get("mergeable") is not True:
+            why = "not mergeable"
+        elif ci_state(ctx.gh, head) != "passed":
+            why = "CI has not passed on this head"
+        elif not signed_pass(records(ctx.gh, n, ctx.login, ctx.secret), head):
+            why = "no signed qa:pass on this head"
+        if why is None:
+            if ctx.stopped and ctx.stopped():
+                why = "stopped"
+            else:
+                ctx.gh.write("PUT", f"/pulls/{n}/merge", {"sha": head, "merge_method": "merge"})
+                ctx.events.append({"pr": n, "automerge": "merged", "head": head})
+                return {"pr": n, "status": "merged into staging", "sha": head}
+    except Exception as exc:  # noqa: BLE001  a refused merge is left for a person, never retried blind
+        why = f"merge refused ({type(exc).__name__})"
+    ctx.events.append({"pr": n, "automerge": "not merged", "why": why})
+    return None
+
+
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
@@ -1465,19 +1553,15 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
         try:
-            res = step(ctx, pr)
-            # A fixer that gives up says nothing against the next vendor: let one
-            # more try in this pass rather than waiting for the next run. step()
-            # leaves out vendors that already failed on this head, and every
-            # paid step still checks the pull request's limit and rounds.
-            tries = 0
-            while res.get("status") in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
-                tries += 1
-                res = step(ctx, pr)
+            res = _advance(ctx, pr)
             out.append(res)
             if ctx.publish_status:
                 from .pr_status import publish
                 publish(ctx, pr, res)
+            if ctx.automerge and base == AUTOMERGE_BASE:
+                merged = automerge(ctx, pr, res)
+                if merged:
+                    out.append(merged)
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
             if str(exc) == "stopped":

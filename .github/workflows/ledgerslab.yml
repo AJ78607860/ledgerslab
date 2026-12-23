@@ -214,8 +214,10 @@ jobs:
   # into staging, whoever wrote it. Blocking findings go to a fixer from a
   # different vendor (never the reviewer), then the same independent reviewer
   # checks the new head, until qa:pass or 3 rounds. Wakes when CI finishes on
-  # a pull request, hourly, and by hand. Off unless the repository variable
-  # LEDGERSLAB_QA is "on". It never merges anything.
+  # any pull request (whatever its branch, so a pushed fix is re-reviewed as soon
+  # as its CI finishes), hourly, and by hand. Off unless the repository variable
+  # LEDGERSLAB_QA is "on". It merges nothing unless LEDGERSLAB_QA_AUTOMERGE is
+  # "staging", and then only a qa:pass head into staging, never main.
   qa:
     if: >-
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' &&
@@ -261,6 +263,8 @@ jobs:
           LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
           LEDGERSLAB_QA_STATUS: ${{ vars.LEDGERSLAB_QA_STATUS }}
           LEDGERSLAB_QA_RANKING: ${{ vars.LEDGERSLAB_QA_RANKING }}
+          LEDGERSLAB_QA_MODELS: ${{ vars.LEDGERSLAB_QA_MODELS }}
+          LEDGERSLAB_QA_AUTOMERGE: ${{ vars.LEDGERSLAB_QA_AUTOMERGE }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
           LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}

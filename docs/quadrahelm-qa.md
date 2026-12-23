@@ -85,10 +85,28 @@ Every pull request into staging shows where it stands in QA, in the pull request
 - The label and status are set the moment a pull request opens or gets new commits (`.github/workflows/qa-pending.yml`), then moved on by QA after each step (`runtime/pr_status.py`).
 - One comment on the pull request, edited in place, shows the round, the last verdict, the open findings, the spend against the limit, CI and the next step.
 - New commits clear the old `qa:*` label. `needs-human` is removed by QA only when QA itself set it for an older head; one a person added stays until a person removes it.
-- When a fixer gives up, one more vendor (never the author, reviewer or a vendor that already failed on this head) tries in the same pass, within the pull request's limit.
+- When a fixer gives up, the next vendor (never the author, a reviewer or sign-off vendor, or a vendor that already failed on this head) tries in the same pass, within the pull request's limit.
 - Because the status is a commit status on the head, **`Quadrahelm QA`** can be made a required check for `staging` (Settings → Rules) once it has run for a while.
 - To switch the status off: repository variable `LEDGERSLAB_QA_STATUS` = `off`.
 - The Quadrahelm App needs **Commit statuses: Read and write** to set the status. Without it, labels and the status comment still work and QA carries on.
+
+## Hands-off loop
+
+- **Every pull request into `staging`** is picked up when its CI finishes, whatever its branch (not only agent tasks). A fix QA pushes starts CI on the new head, and that CI finishing starts the re-review: no person passes anything on.
+- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most two extra steps per pull request per pass. Every step still checks the stop switches, the limit and the rounds.
+- **More companies:** QA may use its own longer list, **`LEDGERSLAB_QA_MODELS`** (3 to 8 explicit models from different companies, same format as `LEDGERSLAB_PILOT_MODELS`). Without it, QA uses the agents' list. The agents' own list is not changed. Every company that is neither a reviewer nor already tried may fix in the same pass.
+- **When the companies run out,** the pull request gets `needs-human` and the status comment says why (no fixer left, no independent reviewer left, rounds used up, or the limit reached).
+- The vendor that reviews or signs off a pull request never fixes it, in any round.
+
+## Automatic merge into staging (off until AJ switches it on)
+
+Set the repository variable **`LEDGERSLAB_QA_AUTOMERGE`** to exactly `staging` to let QA merge a pull request into `staging` itself. No other value turns it on, and nothing in it can merge into `main`. It replaces Claude merging into staging by hand, under the same rule. QA merges only when all of these hold on the exact head:
+
+- QA's own signed `qa:pass` on that head (an approval that needs no sign-off, or a third vendor's sign-off);
+- CI (`tests`) passed on that head;
+- the pull request is open, not a draft, its base is `staging`, GitHub says it is mergeable, and it has no `needs-human` label.
+
+The merge is pinned to the head (`sha`), so a push in between makes GitHub refuse it. A refused merge is left for a person and noted in the run's events. Production (`main`) still changes only when a person merges the promotion.
 
 ## Switching it on (AJ)
 

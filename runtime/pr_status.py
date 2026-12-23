@@ -35,6 +35,30 @@ STATES = {
     "human":     ("needs-human",  "failure", "A person decides",
                   "A person reviews this pull request; QA makes no further paid request on this head."),
 }
+# Why QA handed a pull request to a person, in words for the status comment.
+REASONS = {
+    "no fixer": ("Every vendor that may fix it is used up: the reviewers and sign-off vendors never fix, "
+                 "and the fixers that tried gave up. Add a model from another company to "
+                 "`LEDGERSLAB_QA_MODELS`, or a person fixes it."),
+    "no vendor": ("No vendor is left that neither wrote nor fixed this change, so no independent review is "
+                  "possible. Add a model from another company to `LEDGERSLAB_QA_MODELS`, or a person reviews it."),
+    "rounds": "The fix rounds ran out without `qa:pass`. A person reads the checklist and decides.",
+    "limit": "This pull request's QA spending limit is reached. A person decides whether to spend more.",
+}
+
+
+def reason(result: dict) -> str | None:
+    """The person-readable reason behind ``a person decides (...)``, if any."""
+    s = str(result.get("status") or "")
+    if not s.startswith("a person decides"):
+        return None
+    key = s[s.find("(") + 1:s.rfind(")")] if "(" in s else ""
+    for k, text in REASONS.items():
+        if key.startswith(k):
+            return text
+    return key or None
+
+
 QA_LABELS = tuple(sorted({v[0] for k, v in STATES.items() if k != "human"}))
 
 
@@ -84,7 +108,18 @@ def summary(history: list, head: str, limit: float, counted: float) -> dict:
                       "signed": names(r.get("qa_vendor") for r in history if r.get("kind") == "signoff")}}
 
 
-def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool) -> str:
+def _why(result: dict, history: list, head: str) -> str | None:
+    """The reason from this step, or from QA's own signed stop record on this
+    head (a later pass only says "waiting for a person")."""
+    found = reason(result)
+    if found:
+        return found
+    stops = [r for r in history if r.get("head") == head and r.get("kind") == "stop" and r.get("reason")]
+    return reason({"status": f"a person decides ({stops[-1]['reason']})"}) if stops else None
+
+
+def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool,
+           why: str | None = None) -> str:
     label, _status, desc, nxt = STATES[state]
     lines = [BLOCK, HEAD_MARK.format(head=head, human="1" if human else "0"),
              f"### Quadrahelm QA status: `{label}`", "",
@@ -100,6 +135,8 @@ def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool) ->
              f"| Fixed by | {info['roles']['fixed']} |",
              f"| Signed off by | {info['roles']['signed']} |",
              f"| Next step | {nxt} |"]
+    if why:
+        lines.insert(lines.index(f"| State | {desc} |") + 1, f"| Why | {why} |")
     if info["open"]:
         lines += ["", "**Open findings**", ""]
         for i in info["open"][:12]:
@@ -162,7 +199,8 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
             ctx.gh.write("DELETE", f"/issues/{n}/labels/needs-human", {})
         if want not in have:
             ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
-        body = _block(pr, head, state, info, ci, human=state == "human" or (old_human and old_head == head))
+        body = _block(pr, head, state, info, ci, human=state == "human" or (old_human and old_head == head),
+                      why=_why(result, history, head) if state == "human" else None)
         if block and block.get("id"):
             ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
         else:
