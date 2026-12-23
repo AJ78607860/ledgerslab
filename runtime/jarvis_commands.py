@@ -407,6 +407,15 @@ class EmptyAnswer(Exception):
     """The model was reached and returned nothing usable."""
 
 
+_WRAPPING = re.compile(r"(?:```|~~~)[A-Za-z0-9_+-]*|`")
+
+
+def blank(text) -> bool:
+    """True when a model's text says nothing: empty, white space, or only
+    code-fence markers and backticks around nothing."""
+    return not _WRAPPING.sub("", str(text or "")).strip()
+
+
 _HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
 _FAILURE_HINT = {
     401: "it rejected my key",
@@ -1029,7 +1038,7 @@ class Assistant:
                 done = self.cheap.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 text = (done.text or "").strip()
                 self._count(done, cheap=True)
-                if not text:
+                if blank(text):
                     # Blank is a failure, not uncertainty: no second paid call.
                     raise EmptyAnswer()
                 if not UNSURE.search(text):
@@ -1042,7 +1051,7 @@ class Assistant:
         finally:
             CALL_ATTRIBUTION.reset(token)
         text = (done.text or "").strip()[:900]
-        if not text:
+        if blank(text):
             # Reached, counted, and nothing usable came back: a failure, not an
             # answer. No second call is made for it.
             raise EmptyAnswer()

@@ -198,8 +198,30 @@ def test_an_empty_answer_is_a_failure_not_an_answer(tmp_path):
         assert r["reply"] and j.assistant.usage()["failed"] == 0
     assert respond(brainy(tmp_path, 'The example {"answer":""} represents an empty string.')[0],
                    "explain")["reply"].startswith("The example")
-    fenced = brainy(tmp_path, '```json\n{"answer": ""}\n```')[0]
-    assert respond(fenced, "hello there")["assistant_failed"] is True
+    # An empty answer object is a failure however it is wrapped (Codex review of 5fc70e7):
+    # the fence label in any case, tildes, no label, backticks or a bare "json".
+    for wrapped in ('```json\n{"answer": ""}\n```', '```JSON\n{"answer":""}\n```', '```Json\n{"answer": null}\n```',
+                    '```\n{"answer":""}\n```', '~~~JSON\n{"answer":""}\n~~~', '`{"answer":""}`',
+                    'JSON\n{"answer":""}', '  ```jsonc\n{"answer": "  "}\n```  '):
+        j, model, _ = brainy(tmp_path, wrapped, {"answer": "should not be used"})
+        r = respond(j, "hello there")
+        assert r["assistant_failed"] is True and not r.get("assistant"), wrapped
+        assert "```" not in r["reply"] and len(model.prompts) == 1, wrapped
+    # Fence markers around nothing are nothing, with or without the envelope.
+    for nothing in ("```\n```", "```JSON\n```", "~~~\n~~~", "``", {"answer": "```\n```"}):
+        j, model, _ = brainy(tmp_path, nothing, {"answer": "should not be used"})
+        r = respond(j, "hello there")
+        assert r["assistant_failed"] is True and len(model.prompts) == 1, nothing
+        j, model, _ = brainy(tmp_path, nothing if isinstance(nothing, str) else "```\n```", "unused")
+        r = respond(j, "", attachment={"name": "a.txt", "text": "x"})
+        assert r["assistant_failed"] is True and len(model.prompts) == 1, nothing
+    # ... and words around it make it prose again, fenced or not.
+    for prose in ('Here it is:\n```JSON\n{"answer":""}\n```', '```JSON\n{"answer":""}\n```\nThat is empty.'):
+        r = respond(brainy(tmp_path, prose)[0], "show me an empty answer")
+        assert r.get("assistant") is True and not r.get("assistant_failed"), prose
+    # A real answer or command in an upper-case fence still works as before.
+    r = respond(brainy(tmp_path, '```JSON\n{"answer":"Forty-two."}\n```')[0], "meaning of life?")
+    assert r["reply"] == "Forty-two." and r.get("assistant") is True
 
 
 def test_a_failed_call_leaves_the_days_cost_unknown(tmp_path):

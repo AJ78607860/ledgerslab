@@ -103,14 +103,24 @@ def _parse(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+_FENCE = re.compile(r"(?:```|~~~)[A-Za-z0-9_+-]*")
+
+
 def _standalone(text: str) -> bool:
-    """True when the reply is one JSON object and nothing else (code fences
-    aside), as opposed to prose that contains an object."""
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+    """True when the reply is one JSON object and nothing else, as opposed to
+    prose that contains an object. Judged by what is left once the object
+    ``_parse`` found is taken out: only code-fence markers with any language
+    label in any case, backticks, a bare "json" label and white space."""
+    text = (text or "").strip()
+    start = text.find("{")
+    if start < 0:
+        return False
     try:
-        return isinstance(json.loads(text), dict)
+        _, length = json.JSONDecoder().raw_decode(text[start:])
     except ValueError:
         return False
+    rest = _FENCE.sub("", text[:start] + " " + text[start + length:])
+    return rest.replace("`", "").strip().lower() in ("", "json")
 
 
 def _compact_state(state) -> dict:
@@ -260,17 +270,17 @@ class Brain:
                 CALL_ATTRIBUTION.reset(token)
             assistant._count(done)
             move = _parse(done.text)
-            from .jarvis_commands import EmptyAnswer
+            from .jarvis_commands import EmptyAnswer, blank
             if move is None:
                 reply = (done.text or "").strip()
-                if not reply:
+                if blank(reply):
                     # Nothing usable came back: a failure the caller reports,
                     # not an answer. No second call is made for it.
                     raise EmptyAnswer()
                 return {"reply": reply[:1200]}
             if "answer" in move:
                 reply = str(move["answer"] if move["answer"] is not None else "").strip()
-                if not reply:
+                if blank(reply):
                     if not _standalone(done.text):
                         # Prose that merely contains an empty example object
                         # is a real answer: show the prose.
