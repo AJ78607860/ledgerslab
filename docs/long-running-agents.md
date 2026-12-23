@@ -141,13 +141,14 @@ Acceptance criteria:
 
 ### Proposal 2: Give agents the maintained repository map
 
-The Scale phase in [agent-economics.md](agent-economics.md) already names a
-maintained map of each repository; this proposal extends it. Agents spend
-steps finding the same files and test commands. Keep a short, versioned map
-of entry points, key directories and relevant tests. Review map updates with
-the changes they describe, and give agents the map for their checkout before
-they explore. It should guide reads, not replace them. A first version is
-not yet in the runtime, so the existing discovery path stays the fallback.
+[Agent economics](agent-economics.md) already names a maintained map of each
+repository in its Scale phase. That map is not yet in the runtime. Agents
+spend steps finding the same files and test commands. This proposal is how
+to build the map that phase already lists, not a second map. Keep a short,
+versioned map of entry points, key directories and relevant tests. Review map
+updates with the changes they describe, and give agents the map for their
+checkout before they explore. It should guide reads, not replace them. Until
+that first version exists, the existing discovery path stays the fallback.
 
 Acceptance criteria:
 
