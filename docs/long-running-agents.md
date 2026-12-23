@@ -139,12 +139,15 @@ Acceptance criteria:
 - If a summary fails or would exceed the spend limit, the run uses the existing
   shortening rules without an extra paid retry.
 
-### Proposal 2: Give agents a maintained repository map
+### Proposal 2: Give agents the maintained repository map
 
-Agents spend steps finding the same files and test commands. Keep a short,
-versioned map of entry points, key directories and relevant tests. Review map
-updates with the changes they describe, and give agents the map for their
-checkout before they explore. It should guide reads, not replace them.
+The Scale phase in [agent-economics.md](agent-economics.md) already names a
+maintained map of each repository; this proposal extends it. Agents spend
+steps finding the same files and test commands. Keep a short, versioned map
+of entry points, key directories and relevant tests. Review map updates with
+the changes they describe, and give agents the map for their checkout before
+they explore. It should guide reads, not replace them. A first version is
+not yet in the runtime, so the existing discovery path stays the fallback.
 
 Acceptance criteria:
 
