@@ -69,6 +69,27 @@ QA uses the signed collective memory (`runtime/memory.py`):
 - **It never merges.** Merging, approving, labels and settings stay with people.
 - **Fixing privileged code:** on a pull request a person will merge, the fixer may change runtime code that autonomous agents can't change alone, because the person's review and merge still gate it. It can never change `.github/`, `.git/`, the governance and instruction files (`AGENTS.md`, `CLAUDE.md`, `docs/collaborators.md`, `README.md` and the like) or dotfiles.
 
+## Status on every pull request
+
+Every pull request into staging shows where it stands in QA, in the pull request list itself:
+
+| Label | Commit status `Quadrahelm QA` | Meaning | What happens next |
+|---|---|---|---|
+| `qa:pending` | pending | Opened or new commits; waiting for CI | QA reviews once CI finishes |
+| `qa:changes` | failure | QA asked for changes | A fixer from another vendor works through the checklist |
+| `qa:fixing` | pending | A fix was pushed | QA re-reviews the new head |
+| `qa:reviewing` | pending | Passed after fixes; a third vendor signs off | Sign-off |
+| `qa:pass` | success | Independent QA passed this exact head | A person may merge into staging once CI is green |
+| `needs-human` | failure | A person decides (limit, rounds, no independent vendor, too large) | A person |
+
+- The label and status are set the moment a pull request opens or gets new commits (`.github/workflows/qa-pending.yml`), then moved on by QA after each step (`runtime/pr_status.py`).
+- One comment on the pull request, edited in place, shows the round, the last verdict, the open findings, the spend against the limit, CI and the next step.
+- New commits clear the old `qa:*` label. `needs-human` is removed by QA only when QA itself set it for an older head; one a person added stays until a person removes it.
+- When a fixer gives up, one more vendor (never the author, reviewer or a vendor that already failed on this head) tries in the same pass, within the pull request's limit.
+- Because the status is a commit status on the head, **`Quadrahelm QA`** can be made a required check for `staging` (Settings → Rules) once it has run for a while.
+- To switch the status off: repository variable `LEDGERSLAB_QA_STATUS` = `off`.
+- The Quadrahelm App needs **Commit statuses: Read and write** to set the status. Without it, labels and the status comment still work and QA carries on.
+
 ## Switching it on (AJ)
 
 1. Merge this to `staging`, then promote to `main`.

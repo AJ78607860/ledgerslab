@@ -359,6 +359,11 @@ class WriteClient(InstallationClient):
         ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
         # Clearing the hold once a task's agent PR has been merged.
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
+        # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
+        # labels, one commit status and its own status comment, edited in place.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass)$")),
+        ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
+        ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
@@ -385,9 +390,19 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may only restore an agent branch to a verified commit")
+        elif method == "PATCH" and rel.startswith("/issues/comments/"):
+            if set(body) != {"body"} or "<!-- quadrahelm-status v1 -->" not in str(body.get("body")):
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
+            own = self.get(f"{self.base}{rel}")
+            if not str((own.get("user") or {}).get("login") or "").endswith("[bot]") or \
+                    "<!-- quadrahelm-status v1 -->" not in str(own.get("body") or ""):
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
+        if rel.startswith("/statuses/") and (body.get("context") != "Quadrahelm QA" or body.get("state") not in
+                                             ("pending", "success", "failure", "error")):
+            raise AppAuthError("agents may only set the Quadrahelm QA commit status")
         if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
                                  or body.get("title") != "Ledger's Lab collective memory"):
             raise AppAuthError("agents may only open the collective-memory issue")
