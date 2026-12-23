@@ -107,16 +107,22 @@ def review_incidents(outcomes) -> list[dict]:
         if not broken_model(_stage_code(item)):
             continue
         stage, vendor, head = item.get("stage"), item.get("vendor"), item.get("head")
-        if stage not in _STAGES or vendor not in VENDORS or not _HEAD.fullmatch(head or ""):
+        if not isinstance(stage, str) or stage not in _STAGES:
             continue
-        key = (stage, vendor, head)
+        if not isinstance(vendor, str) or vendor not in VENDORS:
+            continue
+        if not isinstance(head, str) or not _HEAD.fullmatch(head):
+            continue
+        issue = item.get("issue")
+        issue_no = issue if type(issue) is int and issue > 0 else None
+        key = (issue_no, stage, vendor, head)
         if key not in grouped:
             order.append(key)
             grouped[key] = []
         grouped[key].append(item)
     candidates = []
-    for stage, vendor, head in order:
-        broken = grouped[(stage, vendor, head)]
+    for issue_no, stage, vendor, head in order:
+        broken = grouped[(issue_no, stage, vendor, head)]
         costs = [_signed_usd(item.get("usd")) for item in broken]
         priced = [c for c in costs if c is not None]
         if len(priced) == len(costs) and priced:
@@ -136,12 +142,11 @@ def review_incidents(outcomes) -> list[dict]:
             if type(evidence_id) is int:
                 ref["id"] = evidence_id
             references.append(ref)
-            count = item.get("empty_replies")
+            counts = item.get("unreadable")
+            count = counts.get("empty") if isinstance(counts, dict) else None
             if type(count) is int and 0 <= count <= 100:
                 reply_counts.append(count)
         word = "attempt" if len(broken) == 1 else "attempts"
-        issue = broken[0].get("issue")
-        issue_no = issue if type(issue) is int and issue > 0 else None
         who = f"Task #{issue_no} " if issue_no else "A check "
         text = (f"{who}at {head[:12]} had {len(broken)} failed {_STAGES[stage]} "
                 f"{word} with unreadable replies from {vendor}. "
