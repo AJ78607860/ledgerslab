@@ -1236,3 +1236,40 @@ def test_guide_pause_advice_matches_discovery_and_journal_scope():
     assert "If no eligible builder remains, narrow or split the work." in exhausted
     assert "With no branch or PR, edit the issue and remove needs-human to start a new journal" in exhausted
     assert "Otherwise leave needs-human in place and open a new issue" in exhausted
+
+
+# -- parked work is backlog, not an alert (AJ, 23 Dec 2026) ----------------------------
+
+def _task(**over):
+    task = {"status": "blocked", "labels": ["agent-task", "hold"], "agent_task": True, "journal": [],
+            "prs": [], "blockers": ["Label: hold", "Ready label missing"],
+            "phase": {"state": "not started", "rejections": 0}}
+    return {**task, **over}
+
+
+def test_a_task_parked_on_hold_does_not_count_as_needing_you():
+    """17 untouched tasks on `hold` read as "17 things need you" on the home page."""
+    att = Jarvis._attention(_task())
+    assert att == {"level": "info", "reason": "On hold: parked until you release it"}
+
+
+def test_only_an_untouched_hold_is_parked():
+    warns = lambda **over: Jarvis._attention(_task(**over))["level"] in ("warning", "critical")
+    # The runtime stopped it, or a person is asked for: that still needs you.
+    assert warns(labels=["agent-task", "hold", "needs-human"], blockers=["Label: hold", "Label: needs-human"])
+    assert warns(labels=["agent-task", "hold", "needs-aj"], blockers=["Label: hold", "Label: needs-aj"])
+    # Work has happened on it.
+    assert warns(journal=[{"action": "start"}])
+    assert warns(prs=[{"number": 9}])
+    assert warns(phase={"state": "passed", "rejections": 0})
+    # Something else blocks it too.
+    assert warns(blockers=["Label: hold", "Dependency #7 incomplete or unknown"])
+    assert warns(blockers=["Label: hold", "Runtime hold"])
+    # A hold with the ready label is still parked: only the label holds it.
+    assert Jarvis._attention(_task(labels=["agent-task", "hold", "ready"], blockers=["Label: hold"]))["level"] == "info"
+
+
+def test_the_waiting_list_never_calls_a_held_task_waiting_to_start():
+    from pathlib import Path
+    script = Path("runtime/tower_assets/jarvis.js").read_text()
+    assert 'onHold(t) ? "On hold"' in script and ".sort((a, b) => onHold(a) - onHold(b))" in script

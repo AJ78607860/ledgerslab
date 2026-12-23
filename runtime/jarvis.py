@@ -805,6 +805,16 @@ class Jarvis:
                 "deepseek": "DeepSeek peer", "qwen": "Qwen peer", "mistralai": "Mistral AI peer"}.get(base.lower(), _safe(peer, 60))
 
     @staticmethod
+    def _parked(task):
+        """An agent task that was put on hold before any agent touched it and
+        is held by that label alone. Anything the runtime stopped, anything
+        with a record, a pull request or an unmet dependency, is not parked."""
+        held = set(task["labels"]) & set(HOLD_LABELS)
+        return (held == {"hold"} and task["phase"]["state"] == "not started"
+                and not task["journal"] and not task.get("prs")
+                and set(task["blockers"]) <= {"Label: hold", "Ready label missing"})
+
+    @staticmethod
     def _attention(task):
         phase = task["phase"]
         if task["status"] in ("merged", "closed"):
@@ -833,6 +843,10 @@ class Jarvis:
         if task["status"] == "awaiting approval":
             return {"level": "warning", "reason": "Verified work awaiting your approval"}
         if task["status"] == "blocked" and task["agent_task"]:
+            if Jarvis._parked(task):
+                # AJ's own backlog, not an alert: he parked it and nothing has
+                # happened to it since. It stays listed, outside Needs you.
+                return {"level": "info", "reason": "On hold: parked until you release it"}
             return {"level": "warning", "reason": "; ".join(task["blockers"][:2]) or "Blocked"}
         if task["agent_task"] and "ready" not in task["labels"]:
             return {"level": "info", "reason": "Labelled agent-task but not ready"}

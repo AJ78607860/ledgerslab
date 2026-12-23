@@ -16,6 +16,7 @@ import re
 import time
 from datetime import datetime, timezone
 from .budget import BudgetRefused
+from .providers import ProviderError
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
@@ -394,6 +395,37 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
                     "body": body, "labels": labels, "proposal": found["key"]}, summary)
 
 
+_HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
+_FAILURE_HINT = {
+    401: "it rejected my key; check AJ_LLM_LAYER_KEY against the Layer's AJ_LLM_GATEWAY_KEYS",
+    403: "it refused my key for this request",
+    404: "nothing answers at that address; check AJ_LLM_LAYER_URL",
+    408: "it timed out",
+    429: "it is rate limiting me",
+}
+
+
+def assistant_failure(exc) -> str:
+    """Why a model call failed, from fixed words only. The provider's own
+    message is never repeated: it can carry text the far end chose."""
+    message = str(exc) if isinstance(exc, ProviderError) else ""
+    found = _HTTP_STATUS.match(message)
+    if found:
+        status = int(found.group(1))
+        hint = _FAILURE_HINT.get(status) or (
+            "it did not accept my request" if status < 500 else "it had an error of its own")
+        return f"HTTP {status}: {hint}"
+    if message.endswith(" unreachable"):
+        return "I could not reach it; it may be asleep or down"
+    if message.endswith(" returned non-JSON"):
+        return "its answer was not readable"
+    if message.endswith(" not configured"):
+        return "its key is not set on this host"
+    if isinstance(exc, TimeoutError):
+        return "it timed out"
+    return "an internal error; the host log names it"
+
+
 def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None,
             _brain=True):
     context = context or {}
@@ -466,8 +498,14 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             res["assistant_refused"] = True
             return res
         except Exception as exc:
+            # Say so: a silent fall-back reads as "the model answered badly",
+            # and the reason was only in the host's log (22 Dec 2026).
             log.warning("brain failed: %s", type(exc).__name__)
-            return respond(jarvis, text, context, can_write, name, owner, _brain=False)
+            res = respond(jarvis, text, context, can_write, name, owner, _brain=False)
+            res["reply"] = (f"My language model did not answer ({assistant_failure(exc)}), "
+                            "so I'm on built-in commands only. " + res.get("reply", ""))
+            res["assistant_failed"] = True
+            return res
 
     # -- navigation ---------------------------------------------------------
     for pattern, view in ((r"dependenc", "dependencies"), (r"collaborat", "collaboration"),
@@ -810,6 +848,10 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             return out
         except Exception as exc:
             log.warning("assistant failed: %s", type(exc).__name__)
+            out["reply"] = (f"My language model did not answer ({assistant_failure(exc)}), "
+                            "so I can only answer built-in commands. " + HELP)
+            out["assistant_failed"] = True
+            return out
     out["reply"] = ("I didn't recognise an instruction I can carry out. " + HELP)
     return out
 
