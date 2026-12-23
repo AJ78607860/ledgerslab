@@ -78,8 +78,38 @@ It uses the existing Quadrahelm App, model team and budget, so there's nothing e
 
 Optional: after a benchmark run, set **`LEDGERSLAB_QA_RANKING`** to the vendors in order of review catch rate (for example `anthropic,openai,x-ai`).
 
+## AJ LLM Layer and other repositories (AJ, 23 Dec 2026)
+
+AJ asked for Quadrahelm QA to cover his whole GitHub (Ledger's Lab, Caliber, AJ Assistant and the rest), and for private code never to go through OpenRouter. Code: [`runtime/qa_repos.py`](../runtime/qa_repos.py).
+
+**On the AJ LLM Layer.** With `LEDGERSLAB_QA_PROVIDER=ajllm`, QA asks AJ's own [LLM Layer](https://github.com/AJ78607860/aj-llm-layer) instead of OpenRouter. The OpenRouter path is unchanged and stays the default.
+
+- There's one reviewer per vendor in `LEDGERSLAB_QA_VENDORS` (default `openai,anthropic`).
+- Each reviewer is **pinned** to its vendor: the Layer is asked to narrow to that one provider, and an answer from any other vendor, or from an unnamed one, is refused and counted as a billed call. So a reviewer is still never the author or the fixer.
+- The Layer has OpenAI and Anthropic models today. With two vendors there's no third vendor for a sign-off after fixes, so on Ledger's Lab a fixed pull request then waits for a person's sign-off. A third provider on the Layer removes that.
+
+**Other repositories.** `LEDGERSLAB_QA_REPOS` lists them, separated by commas: `owner/name`, `owner/name:base` or `owner/name:base:check`. The default base is the repository's default branch, and the default check is `tests`.
+
+- **Through the Layer only.** If the provider isn't `ajllm`, they're refused, not sent to OpenRouter. Their code is marked personal data, so the Layer uses only the providers AJ has approved for personal data (`AJ_LLM_PERSONAL_DATA_PROVIDERS` on the Layer, `openai` by default).
+- **Review and comment only.** Nothing is fixed, pushed or merged, and nothing is written to Ledger's Lab's shared memory. The reviews follow that repository's own `AGENTS.md`, or `CLAUDE.md` where there's none.
+- **A separate review App.** It sees exactly the listed repositories. It may read contents, pull requests and checks, and write issues to comment. Anything more, or any other repository, and QA refuses to start. Each token is limited to one repository.
+- **Spend:** each pull request keeps the per-pull-request limit (`--per-pr-usd`, default $3). `LEDGERSLAB_QA_REPO_USD` (default $6) caps one pass per repository, so with the defaults two pull requests per repository get a step each pass. The weekly budget covers everything.
+- **When it runs:** other repositories are reviewed on the hourly pass. The CI trigger only covers Ledger's Lab's own pull requests.
+
+**What AJ sets** (Settings → Environments → `ledgerslab-paid-dispatch`, or the repository's Actions variables):
+
+1. Create a GitHub App for QA under your account. Permissions: Contents read, Pull requests read, Issues read and write, Checks read (Metadata read is automatic). No webhook is needed. Install it on **only** the repositories to review, for example Caliber and AJ Assistant, not Ledger's Lab.
+2. Secrets: `LEDGERSLAB_QA_APP_PRIVATE_KEY` (the App's private key) and `AJ_LLM_LAYER_KEY` (Ledger's Lab's app key on the Layer).
+3. Variables:
+   - `LEDGERSLAB_QA_APP_ID` and `LEDGERSLAB_QA_INSTALLATION_ID`;
+   - `AJ_LLM_LAYER_URL` (the Layer's `https://` address);
+   - `LEDGERSLAB_QA_PROVIDER` = `ajllm`;
+   - `LEDGERSLAB_QA_REPOS`, for example `AJ78607860/Caliber:main,AJ78607860/<AJ Assistant repo>`, each with its base branch and CI check name if they're not the default branch and `tests`.
+   - Optional: `LEDGERSLAB_QA_VENDORS`, `LEDGERSLAB_QA_TIER` (`fast`, `standard` or `smart`) and `LEDGERSLAB_QA_REPO_USD`.
+4. On the Layer service, if private repositories should also be reviewed by Anthropic, add it to `AJ_LLM_PERSONAL_DATA_PROVIDERS`. Otherwise only OpenAI sees them, and pull requests written by Codex (OpenAI) get no independent reviewer: a person reviews those.
+
 ## Not yet
 
 - **Showing it in Quadrahelm:** QA verdicts, cost and lessons per pull request.
 - **Setting the ranking automatically from each benchmark run.**
-- **A separate read-and-comment App:** before any client repository.
+- **Fixes on other repositories:** for now they're review and comment only.

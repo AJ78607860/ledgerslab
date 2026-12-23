@@ -337,9 +337,25 @@ class AJLayerProvider(Provider):
     """
     name, key_env = "ajllm", "AJ_LLM_LAYER_KEY"
     TIERS = ("fast", "standard", "smart")
+    # Ledger's Lab's vendor names (what independence is judged on) and the
+    # Layer's provider names, where they differ.
+    LAYER_NAMES = {"x-ai": "xai"}
+    VENDOR_NAMES = {"xai": "x-ai"}
 
     def __init__(self, base_url: str, budget: Budget, tier: str = "standard",
-                 data_class: str = "personal", purpose: str = "quadrahelm", **kw):
+                 data_class: str = "personal", purpose: str = "quadrahelm",
+                 pin: str | None = None, model_pin: str | None = None, **kw):
+        """``pin``: answer only from this vendor (Ledger's Lab's name, such as
+        ``openai`` or ``anthropic``). The Layer is asked to narrow to it, and a
+        reply from any other vendor is refused, so a reviewer's independence
+        from the author holds whatever the Layer would have chosen.
+        ``model_pin``: one exact model of that vendor, when wanted."""
+        if pin is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pin):
+            raise ValueError("the vendor pin must be a vendor name such as openai")
+        if model_pin is not None and (pin is None
+                                      or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,100}", model_pin)):
+            raise ValueError("a model pin needs a vendor pin and a plain model ID")
+        self.pin, self.model_pin = pin, model_pin
         parts = urlsplit((base_url or "").strip())
         if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
             raise ValueError("AJ_LLM_LAYER_URL must be an https:// address")
@@ -365,7 +381,11 @@ class AJLayerProvider(Provider):
 
     @property
     def vendor(self) -> str:
-        # Unknown until the Layer answers; then the provider it actually used, for this thread.
+        # Pinned: always the pin (a reply from anyone else is refused in _parse).
+        # Otherwise unknown until the Layer answers; then the provider it actually
+        # used, for this thread.
+        if self.pin:
+            return self.pin
         return getattr(self._last, "vendor", None) or "ajllm"
 
     def _url(self, path):
@@ -373,13 +393,17 @@ class AJLayerProvider(Provider):
 
     def _request(self, system, messages, max_tokens):
         self._last.cost, self._last.vendor = None, None
+        payload = {"system": system, "messages": messages, "tier": self.model,
+                   "data_class": self.data_class, "purpose": self.purpose,
+                   "max_tokens": max_tokens,
+                   "timeout_seconds": max(1.0, min(self.timeout - 2.0, 600.0))}
+        if self.pin:
+            payload["providers"] = [self.LAYER_NAMES.get(self.pin, self.pin)]
+            if self.model_pin:
+                payload["model"] = self.model_pin
         return self._post("/v1/complete",
                           {"Authorization": f"Bearer {self._key}",
-                           "Content-Type": "application/json"},
-                          {"system": system, "messages": messages, "tier": self.model,
-                           "data_class": self.data_class, "purpose": self.purpose,
-                           "max_tokens": max_tokens,
-                           "timeout_seconds": max(1.0, min(self.timeout - 2.0, 600.0))})
+                           "Content-Type": "application/json"}, payload)
 
     def _parse(self, data):
         usage = data.get("usage") or {}
@@ -387,7 +411,14 @@ class AJLayerProvider(Provider):
         self._last.cost = _plausible_cost(data.get("cost_usd"), tin, tout)
         vendor = data.get("provider")
         if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
-            self._last.vendor = vendor
+            self._last.vendor = self.VENDOR_NAMES.get(vendor, vendor)
+        if self.pin and getattr(self._last, "vendor", None) != self.pin:
+            # Fail closed: the call was made (and may be billed), but an answer
+            # from another vendor, or from an unnamed one, is never used.
+            raise ProviderError(f"the Layer answered from {self._last.vendor or 'an unnamed provider'}, "
+                                f"not the pinned {self.pin}")
+        if self.model_pin and data.get("model") != self.model_pin:
+            raise ProviderError(f"the Layer answered from another model, not the pinned {self.model_pin}")
         return (data.get("text") or ""), tin, tout
 
     def _actual_cost(self):

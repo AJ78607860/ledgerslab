@@ -339,7 +339,7 @@ def pick(providers: list, excluded: set, prefer: str | None = None):
 
 # --------------------------------------------------------------- evidence ---
 
-def ci_state(gh, head: str) -> str:
+def ci_state(gh, head: str, check: str = REQUIRED_CHECK) -> str:
     """passed, failed, pending or missing: GitHub Actions' required check on
     ``head``. Every run of it counts (the workflow runs it for the push and
     for the pull request): one failure is a failure, one unfinished run is
@@ -354,7 +354,7 @@ def ci_state(gh, head: str) -> str:
             break
     else:
         return "pending"                   # more than 1,000 runs: not read whole, so not a pass
-    mine = [r for r in runs if r.get("name") == REQUIRED_CHECK
+    mine = [r for r in runs if r.get("name") == check
             and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
             and r.get("head_sha", head) == head]
     if not mine:
@@ -463,7 +463,8 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
     linked, accept, ids, ignored = criteria(gh, pr, trusted)
     return {"files": files, "names": [f["filename"] for f in files], "diff": diff,
             "context": "\n\n".join(context), "binary": binary,
-            "rules": (_content(gh, "AGENTS.md", base) or "")[:12_000],
+            "rules": (_content(gh, "AGENTS.md", base) or _content(gh, "CLAUDE.md", base) or "")[:12_000],
+            "check": REQUIRED_CHECK,
             "title": pr.get("title") or "", "body": (pr.get("body") or "")[:6000],
             "linked": linked, "criteria": accept, "criteria_ids": ids, "criteria_count": len(ids),
             "ignored_issues": ignored}
@@ -493,8 +494,9 @@ SIGNOFF = ("\n\nThis is the FINAL SIGN-OFF. Earlier rounds were reviewed and fix
 
 
 def prompt(m: dict, ci: str, lessons: str, author_known: bool, previous: list) -> str:
-    parts = [f"REQUIRED CI CHECK `{REQUIRED_CHECK}` ON THIS HEAD: {ci}.",
-             "REPOSITORY RULES (AGENTS.md on the base branch, trusted):\n" + m["rules"]]
+    parts = [f"REQUIRED CI CHECK `{m.get('check') or REQUIRED_CHECK}` ON THIS HEAD: {ci}.",
+             "REPOSITORY RULES (AGENTS.md on the base branch, or CLAUDE.md where there is none; "
+             "trusted):\n" + m["rules"]]
     if m["criteria"]:
         parts.append("ACCEPTANCE CRITERIA OF THE LINKED ISSUE (written by a trusted maintainer; answer "
                      "each by its id in square brackets):\n" + m["criteria"])
@@ -709,7 +711,8 @@ def review(provider, m: dict, ci: str, lessons: str, author_known: bool, previou
     if ci == "failed":
         result.verdict = "changes"
         result.findings.insert(0, {"severity": "blocker", "file": "", "line": None,
-                                   "problem": f"The required `{REQUIRED_CHECK}` check failed on this head.",
+                                   "problem": f"The required `{m.get('check') or REQUIRED_CHECK}` check "
+                                              "failed on this head.",
                                    "fix": "Make the test suite pass."})
     return result, cost
 
@@ -734,17 +737,18 @@ def costs(measured: float | None, counted: float, limit: float) -> str:
 
 def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measured: float | None,
                    secret: bytes, record: dict, limit: float = PER_PR_USD, signoff: bool = False,
-                   mut: dict | None = None, chosen_by: str = "", counted: float | None = None) -> str:
+                   mut: dict | None = None, chosen_by: str = "", counted: float | None = None,
+                   check: str = REQUIRED_CHECK) -> str:
     model = r.model.split("/")[-1]
     verdict = "pass" if r.verdict == "pass" else "changes"
     kind = "Final sign-off by a third vendor" if signoff else "Independent QA review"
     lines = [f"## {kind} (Quadrahelm QA · `{safe(r.vendor)}/{safe(model)}`, not the author) of {head}", "",
-             (f"**Verdict: `qa:{verdict}`** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · "
+             (f"**Verdict: `qa:{verdict}`** · round {rnd} · CI `{safe(check)}`: {ci} · "
               f"author: {author}" + (f" · reviewer chosen by {chosen_by}" if chosen_by else "")),
              "", safe(r.summary)]
     if record.get("verdict") == "advisory":
         lines[0] = f"## Advisory QA review (Quadrahelm QA · `{safe(r.vendor)}/{safe(model)}`) of {head}"
-        lines[2] = f"**Advisory only** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · author: {author}"
+        lines[2] = f"**Advisory only** · round {rnd} · CI `{safe(check)}`: {ci} · author: {author}"
     if r.previous:
         lines += ["", "**Checklist from the last round**", ""]
         lines += [f"- [{'x' if i['status'] == 'resolved' else ' '}] `{i['id']}` {safe(i['problem'])}"
@@ -868,6 +872,11 @@ class Context:
     max_rounds: int = MAX_ROUNDS
     clock: object = time.time
     events: list = field(default_factory=list)
+    # Another of AJ's repositories (#220 follow-up, AJ 23 Dec 2026): its own
+    # required check, reviewed through the AJ LLM Layer only, comments only.
+    required_check: str = REQUIRED_CHECK
+    private: bool = False
+    max_prs: int | None = None    # pull requests taken a step per pass (the repository's dollar limit)
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -1115,11 +1124,12 @@ def step(ctx: Context, pr: dict) -> dict:
         # A fix cut short by a stop switch says nothing against its vendor.
         failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
         return _fix(ctx, pr, last, len(fixes), failed, history)
-    ci = ci_state(ctx.gh, head)
+    ci = ci_state(ctx.gh, head, ctx.required_check)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
+        m["check"] = ctx.required_check
     except QAError as exc:
         ctx.say(n, note_comment(f"not reviewed {head[:7]}", f"{safe(exc)}. A person reviews this head; the "
                                 "change is never reviewed in part.", ctx.secret,
@@ -1185,7 +1195,8 @@ def step(ctx: Context, pr: dict) -> dict:
     spend.note(record)
     ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
                               record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
-                              chosen_by="benchmark catch rate" if ctx.ranking else ""))
+                              chosen_by="benchmark catch rate" if ctx.ranking else "",
+                              check=ctx.required_check))
     if record["verdict"] == "advisory":
         return {"pr": n, "status": "a person decides (authorship unknown)"}
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
@@ -1202,11 +1213,12 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     fixers = {r.get("fixer_vendor") for r in history if r.get("kind") == "fix"}
     silent = {r.get("vendor") for r in history if r.get("kind") == "attempt" and r.get("head") == head}
     excluded = set(last.get("authors") or []) | reviewers | fixers | silent
-    ci = ci_state(ctx.gh, head)
+    ci = ci_state(ctx.gh, head, ctx.required_check)
     if ci != "passed":
         return {"pr": n, "status": f"waiting for CI before sign-off ({ci})"}
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
+        m["check"] = ctx.required_check
     except QAError as exc:
         return _stop(ctx, n, head, "sign-off by a person", f"{safe(exc)}.", "too large")
     same_head(ctx.gh, pr, head)
@@ -1237,7 +1249,8 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     spend.note(record, remainder=True)
     ctx.say(n, review_comment(result, head, rnd, ci, ", ".join(last.get("authors") or []) or "unknown",
                               _measured(history, spend.measured), ctx.secret, record, ctx.per_pr_usd,
-                              signoff=True, counted=round(total + spend.counted, 4)))
+                              signoff=True, counted=round(total + spend.counted, 4),
+                              check=ctx.required_check))
     if result.verdict == "pass":
         _learn(ctx, pr, [r for r in history if r.get("kind") == "review"],
                [r for r in history if r.get("kind") == "fix"])
@@ -1439,13 +1452,29 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
 
 
+def private_route(ctx: Context) -> None:
+    """Another of AJ's repositories (Caliber, AJ Assistant, ...) is private: its
+    code goes to models only through the AJ LLM Layer, each reviewer pinned to
+    one vendor, as personal data. Nothing from it is pushed, fixed or written
+    to Ledger's Lab's memory. Raises QAError otherwise: refused, never degraded."""
+    if not ctx.private:
+        return
+    if not ctx.providers or any(getattr(p, "name", "") != "ajllm" or not getattr(p, "pin", None)
+                                or getattr(p, "data_class", "") != "personal" for p in ctx.providers):
+        raise QAError("a private repository is reviewed only through the AJ LLM Layer, "
+                      "one pinned vendor per reviewer, as personal data")
+    if ctx.make_ws is not None or ctx.make_agent is not None or ctx.memory is not None:
+        raise QAError("a private repository is reviewed and commented on only: no fixes, no shared memory")
+
+
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
         return [{"status": "stopped"}]
+    private_route(ctx)
     prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
            _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
-    out = []
+    out, taken = [], 0
     for pr in prs:
         if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base:
             continue
@@ -1456,6 +1485,11 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             # Paid reviews only for this repository's own trusted authors.
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
+        if ctx.max_prs is not None and taken >= ctx.max_prs:
+            # The repository's dollar limit for one pass: the rest wait for the next pass.
+            out.append({"pr": pr["number"], "status": "deferred: this repository's limit for one pass"})
+            continue
+        taken += 1
         try:
             out.append(step(ctx, pr))
         except Deferred as exc:

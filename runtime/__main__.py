@@ -42,7 +42,8 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
                "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_ADMIN_TOKEN_SHA256", "LEDGERSLAB_TOWER_INGEST_SECRET",
-               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET")
+               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET",
+               "LEDGERSLAB_QA_APP_PRIVATE_KEY")
 
 
 def _setup_logging():
@@ -1097,7 +1098,7 @@ def cmd_qa(args) -> int:
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
     from .pilot_spend import pilot_providers
     from .projects import dispatch_project
-    from . import qa
+    from . import qa, qa_repos
     if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
         _emit({"qa": "off", "hint": "set the repository variable LEDGERSLAB_QA to on"})
         return 0
@@ -1142,7 +1143,11 @@ def cmd_qa(args) -> int:
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
         budget = Budget(Store(args.state), policy, prices={})
-        providers = pilot_providers(os.environ, budget)
+        # OpenRouter as before, or AJ's own LLM Layer, one pinned vendor per reviewer.
+        if qa_repos.provider_mode(os.environ) == "ajllm":
+            providers = qa_repos.layer_providers(os.environ, budget, "non_personal")
+        else:
+            providers = pilot_providers(os.environ, budget)
 
         def make_ws(branch):
             from .workspace import Workspace
@@ -1174,10 +1179,17 @@ def cmd_qa(args) -> int:
                          ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")
                                   if v.strip()])
         report = qa.run(ctx, only=args.pr or None)
+        others = {}
+        if not args.pr and os.environ.get("LEDGERSLAB_QA_REPOS", "").strip():
+            # AJ's other repositories: review and comment only, through the AJ LLM Layer only.
+            others = qa_repos.run_others(
+                os.environ, budget=budget, trusted=trusted, secret=secret, per_pr_usd=args.per_pr_usd,
+                stopped=lambda: _env_stop() or open_flag(gh, "team:stop"), gate=budget.control,
+                redact=lambda values: logging.getLogger().handlers[0].addFilter(Redactor(values)))
     except (ValueError, AppAuthError, ProviderError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
-    _emit({"qa": report, "events": ctx.events})
+    _emit({"qa": report, "other_repositories": others, "events": ctx.events})
     return 0
 
 
