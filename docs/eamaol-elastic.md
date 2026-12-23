@@ -21,7 +21,7 @@ One task becomes many sub-tasks, and as many agents work on it at once as its co
 | GitHub Actions matrix (today) | Capped by GitHub's concurrent-job limit, `LEDGERSLAB_GHA_MAX_JOBS` (default 20). Demand beyond it is queued for the next run. | Works now |
 | Worker pool (`WorkerPoolRunner`) | Up to `LEDGERSLAB_WORKER_POOL_MAX`; grows at once to the work available and shrinks by at most half a step, never below the workers holding leases. | Code and tests ready; needs AJ to provision |
 
-Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat. Because claims go through one database with `BEGIN IMMEDIATE`, tens or thousands of workers can share it without two holding the same lease (tested with 30 real threads on one file and 1,000 simulated workers).
+Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat. Because claims go through one database (`BEGIN IMMEDIATE` on the local SQLite file, or one advisory lock on a shared Postgres: see Many machines below), tens or thousands of workers can share it without two holding the same lease (tested with 30 real threads on one file and 1,000 simulated workers).
 
 ## Tested (zero paid calls)
 
@@ -57,6 +57,22 @@ Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat.
 - **Four vendors.** A builder never checks its own work and no vendor checks a sub-task twice, so review, red team and verify need three vendors besides the builder. Elastic runs refuse to start with fewer than four (`LEDGERSLAB_WORKFORCE_MODELS`).
 
 Tested with fakes only (`tests/test_elastic_run.py`, zero paid calls): a 25-item task over 20 matrix jobs through all four roles into one pull request on a real git repository; 20 pool workers on one queue; a crashed worker's lease taken over and its late result refused; a stop mid-run with no further model call and no push; budget exhaustion mid-run with no pull request; per-claim spending limits; unknown charges; every gate; signature tampering, duplicates and self-review at the merge job; lane packing; and the workflow staying off.
+
+## Many machines (part 3: `runtime/elastic_db.py`)
+
+The worker pool above shares one SQLite file, so its workers run on one machine. Set `LEDGERSLAB_ELASTIC_DB_URL` to a Postgres database and the queue, its stop switches and a weekly spending ledger move there, so workers on any number of machines pull from one queue. Unset, nothing changes: the local SQLite file is used exactly as before.
+
+- **Same rules on both.** Every queue transaction on Postgres first takes one transaction-scoped advisory lock, which serialises queue changes across all machines just as `BEGIN IMMEDIATE` does on one. The claim, fencing, lease expiry and takeover, late-result refusal, idempotent completion, cancellation, stop switches and vendor independence run the same code on both backends, and one set of contract tests passes on both (`tests/test_elastic_db.py`, run against a real Postgres 16).
+- **Why not `SELECT … FOR UPDATE SKIP LOCKED`.** A claim's checks read other rows too: which vendors built or checked the sub-task, which dependencies are done, the stop switches. Locking only the candidate rows would let two machines read the same history and both pass a check only one should. The whole-queue lock keeps the guarantees identical; each transaction holds it for a few milliseconds (room for hundreds of claims a second), while an agent spends minutes per claim, so thousands of workers fit. If it ever becomes the limit, it can be split per task.
+- **A crashed machine never wedges the queue.** Postgres releases the lock when the session ends; the crashed worker's lease expires and another worker takes it over, and its late result is refused.
+- **The weekly ledger.** Before every claim, the agent's whole allowance is reserved against the weekly ceiling (`weekly_usd` in `LEDGERSLAB_PILOT_BUDGET`) in one locked transaction; a claim that doesn't fit is refused. A known charge settles the reservation; an unknown charge, or a lost lease, stays counted at the full allowance. However many machines run, elastic agents together never commit more than the ceiling. Weeks start Monday 00:00 UTC, like the agents' OpenRouter key; a lowered ceiling applies at once, a raised one only from the next week. The OpenRouter key's own limit remains the hard outer stop for all spending.
+- **What stays per machine.** Each worker keeps its own per-call spend records in its local state file; the signed journal on GitHub is unchanged.
+
+### To run workers on many machines (AJ provisions; nothing here creates a service)
+
+1. **A Postgres database**, for example Render Postgres (a paid plan: AJ's confirmation). A small instance is enough to start.
+2. **Its URL as a secret**, `LEDGERSLAB_ELASTIC_DB_URL` (`postgresql://…`), entered by AJ on each worker service. Never in chat, commits or logs.
+3. **Workers:** `pip install -r requirements.txt -r requirements-pool.txt`, then `python -m runtime elastic worker --agent <unique name> --vendor <vendor>` per worker, with `LEDGERSLAB_WORKER_POOL` set and the same secrets the agents use today. Start with 4 workers (one per vendor), then scale; `LEDGERSLAB_WORKER_POOL_MAX` caps the pool.
 
 ## What AJ decides and provisions
 

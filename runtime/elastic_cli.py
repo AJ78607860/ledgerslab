@@ -21,6 +21,7 @@ import re
 import signal
 import sys
 
+from .elastic_db import open_queue
 from .elastic import (BUILD, MIN_AGENT_RESERVE_USD, ROLES, ElasticQueue, GithubMatrixRunner,
                       WorkerPoolRunner, size_team, worker_loop)
 from .elastic_run import (ElasticRefused, check_budget, check_issue, finish, import_results,
@@ -255,7 +256,7 @@ def enqueue(args, env=os.environ) -> int:
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=pool.max_workers,
                      weekly_remaining_usd=weekly_left)
     check_budget(plan, weekly_left)
-    added = ElasticQueue(store).enqueue(plan)
+    added = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env).enqueue(plan)
     _out({"task": plan.task, "added": added, "agents": plan.agents, "limited_by": plan.limited_by})
     return 0
 
@@ -266,14 +267,17 @@ def worker(args, env=os.environ) -> int:
     ctx = setup(env)
     if WorkerPoolRunner.from_env(env) is None:
         raise ElasticRefused("no worker pool is configured (LEDGERSLAB_WORKER_POOL)")
-    store = Store(args.state)
-    queue = ElasticQueue(store)
+    store = Store(args.state)          # this machine's own spend records
+    # The queue, its stop switches and the weekly ledger: shared by every
+    # machine when LEDGERSLAB_ELASTIC_DB_URL is set, else the same local file.
+    queue = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env)
+    shared = queue.store
 
     def stopped(*_):
-        store.stop("peer:" + args.agent, "SIGTERM", "runner")
+        shared.stop("peer:" + args.agent, "SIGTERM", "runner")
     signal.signal(signal.SIGTERM, stopped)
     stats_total: dict = {}
-    while not store.stopped("global", "elastic", "peer:" + args.agent):
+    while not shared.stopped("global", "elastic", "peer:" + args.agent):
         task = args.task or _next_task(queue)
         if task is None:
             if args.once:

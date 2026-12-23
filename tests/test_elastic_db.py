@@ -1,0 +1,344 @@
+"""Shared elastic queue (runtime/elastic_db.py): the same contract on SQLite and
+on Postgres, so workers on many machines behave exactly like workers on one.
+
+The Postgres half runs when LEDGERSLAB_TEST_PG_URL names a throwaway database
+(its tables are dropped and recreated); without it those cases are skipped.
+No model calls, no network beyond that database.
+"""
+from __future__ import annotations
+
+import os
+import threading
+
+import pytest
+
+from runtime import elastic_db as edb
+from runtime.elastic import (BUILD, CANCELLED, CHECK_ROLES, DONE, PASS, REDTEAM, REJECT, REVIEW,
+                             ROLES, VERIFY, ElasticQueue, size_team, worker_loop)
+from runtime.elastic_db import LedgeredQueue, PgStore, WeeklyLedger, open_queue, translate, week_of
+from runtime.store import StaleLease, Store
+
+PG_URL = os.environ.get("LEDGERSLAB_TEST_PG_URL")
+TABLES = ("elastic_subtasks", "elastic_touches", "elastic_agents", "elastic_week",
+          "elastic_reservations", "stops", "audit", "worker_runs")
+BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.skipif(
+    not PG_URL, reason="set LEDGERSLAB_TEST_PG_URL to a throwaway Postgres database"))]
+
+
+class Clock:
+    def __init__(self, t=1_800_000_000.0):  # a Friday: weeks start on Monday
+        self.t = t
+        self._lock = threading.Lock()
+
+    def __call__(self):
+        with self._lock:
+            return self.t
+
+    def advance(self, s):
+        with self._lock:
+            self.t += s
+
+
+def issue(items, budget=8):
+    return {"title": "t", "body": f"Budget: ${budget}\n" + "\n".join(f"- {i}" for i in items),
+            "labels": []}
+
+
+def plan_for(n, budget=8, task="T"):
+    return size_team(issue([f"item {i} in `a/f{i}.py`" for i in range(1, n + 1)], budget),
+                     task_key=task, slots=50, weekly_remaining_usd=None,
+                     reserve_per_agent_usd=0.1)
+
+
+class Backend:
+    """Opens stores on one shared database, one per simulated machine."""
+
+    def __init__(self, kind, tmp_path, clock):
+        self.kind, self.clock = kind, clock
+        self.path = str(tmp_path / "elastic.db")
+        if kind == "postgres":
+            import psycopg
+            with psycopg.connect(PG_URL, autocommit=True) as c:
+                for t in TABLES:
+                    c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
+
+    def store(self, ttl=60):
+        if self.kind == "sqlite":
+            return Store(self.path, clock=self.clock, lease_ttl=ttl)
+        return PgStore(PG_URL, clock=self.clock, lease_ttl=ttl)
+
+    def queue(self, ttl=60, attempts=3, cap=None):
+        store = self.store(ttl)
+        if cap is None:
+            return ElasticQueue(store, max_attempts=attempts)
+        return LedgeredQueue(store, WeeklyLedger(store, cap), max_attempts=attempts)
+
+
+@pytest.fixture(params=BACKENDS)
+def backend(request, tmp_path):
+    return Backend(request.param, tmp_path, Clock())
+
+
+def drive(q, task="T", vendors=("v1", "v2", "v3", "v4"), spent=0.01):
+    for role, vendor in zip(ROLES, vendors):
+        c = q.claim("a-" + vendor, vendor, vendor + "/m", task=task, reserve_usd=0.1)
+        assert c and c.role == role
+        q.complete(c, PASS, spent_usd=spent, branch="b")
+
+
+# -- the dialect ---------------------------------------------------------------
+def test_sqlite_statements_are_spelt_for_postgres():
+    assert translate("SELECT 1 FROM stops WHERE scope IN (?,?)") == \
+        "SELECT 1 FROM stops WHERE scope IN (%s,%s)"
+    assert translate("SELECT scope FROM stops WHERE scope LIKE 'task:%'") == \
+        "SELECT scope FROM stops WHERE scope LIKE 'task:%%'"
+    s = translate("INSERT OR IGNORE INTO elastic_subtasks(task) VALUES (?)")
+    assert s == "INSERT INTO elastic_subtasks(task) VALUES (%s) ON CONFLICT DO NOTHING"
+    s = translate("INSERT OR REPLACE INTO stops(scope,reason,ts) VALUES (?,?,?)")
+    assert s.endswith("ON CONFLICT (scope) DO UPDATE SET reason=EXCLUDED.reason, ts=EXCLUDED.ts")
+    assert translate("INSERT INTO worker_runs (task) VALUES (?)").endswith("RETURNING id")
+    assert "DOUBLE PRECISION" in translate("lease_expires REAL NOT NULL")
+    assert "BIGSERIAL PRIMARY KEY" in translate("id INTEGER PRIMARY KEY AUTOINCREMENT")
+
+
+def test_rows_read_by_name_and_position_like_sqlite():
+    r = edb.Row(["task", "sid"], ("T", "s1"))
+    assert r[0] == "T" and r["sid"] == "s1" and dict(r) == {"task": "T", "sid": "s1"}
+    with pytest.raises(IndexError):
+        r["nope"]
+
+
+def test_without_a_database_url_the_queue_is_todays_sqlite_queue():
+    store = Store(":memory:")
+    q = open_queue(store, weekly_cap_usd=100.0, env={})
+    assert type(q) is ElasticQueue and q.store is store
+
+
+def test_a_database_url_must_be_postgres():
+    with pytest.raises(ValueError):
+        open_queue(Store(":memory:"), weekly_cap_usd=100.0,
+                   env={edb.DB_URL_ENV: "mysql://x"})
+
+
+def test_the_ledger_needs_a_positive_ceiling():
+    with pytest.raises(ValueError):
+        WeeklyLedger(Store(":memory:"), 0)
+
+
+def test_weeks_start_on_monday_utc_like_the_openrouter_key():
+    assert week_of(1_800_000_000.0) == "2027-01-11"          # Friday 15 Jan 2027
+    assert week_of(1_800_000_000.0 + 3 * 86400) == "2027-01-18"
+
+
+# -- the contract, on both backends -------------------------------------------
+def test_one_lease_per_subtask_with_fencing(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1))
+    assert q.enqueue(plan_for(1)) == 0                 # idempotent
+    a = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert a and a.role == BUILD and a.fence == 1
+    assert q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1) is None
+
+
+def test_four_roles_by_four_vendors_and_no_vendor_checks_twice(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1))
+    b = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b")
+    assert q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1) is None   # builder never checks
+    for role, vendor in ((REVIEW, "v2"), (REDTEAM, "v3")):
+        c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+        assert c.role == role
+        q.complete(c, PASS, spent_usd=0.01)
+        assert q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1) is None
+    c = q.claim("a4", "v4", "v4/m", task="T", reserve_usd=0.1)
+    assert c.role == VERIFY
+    assert q.complete(c, PASS, spent_usd=0.01) == DONE
+
+
+def test_an_expired_lease_is_taken_over_and_its_late_result_refused(backend):
+    q = backend.queue(ttl=30)
+    q.enqueue(plan_for(1))
+    lost = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    backend.clock.advance(31)
+    new = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1)
+    assert new and new.fence == lost.fence + 1
+    with pytest.raises(StaleLease):
+        q.complete(lost, PASS, spent_usd=0.01)
+    with pytest.raises(StaleLease):
+        q.heartbeat(lost)
+    row = q.subtasks("T")[0]
+    assert row["unknown_calls"] == 1 and row["unknown_usd"] == pytest.approx(0.1)
+
+
+def test_the_same_result_twice_is_recorded_once(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1))
+    c = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert q.complete(c, PASS, spent_usd=0.02) == REVIEW
+    assert q.complete(c, PASS, spent_usd=0.02) == REVIEW
+    assert q.subtasks("T")[0]["spent_usd"] == pytest.approx(0.02)
+
+
+def test_a_rejection_sends_it_back_to_build(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1))
+    b = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01)
+    r = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1)
+    assert q.complete(r, REJECT, spent_usd=0.01) == BUILD
+
+
+def test_cancel_and_stop_switches_refuse_new_claims(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(2))
+    c = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.cancel("T", "enough")
+    assert q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1) is None
+    assert q.complete(c, PASS, spent_usd=0.03) == CANCELLED
+    assert {r["stage"] for r in q.subtasks("T")} == {CANCELLED}
+    q2 = backend.queue()                       # another machine sees the same stop
+    assert q2.store.stopped("task:T")
+    q2.enqueue(plan_for(1, task="U"))
+    q2.store.stop("elastic", "maintenance")
+    assert q.claim("a3", "v3", "v3/m", task="U", reserve_usd=0.1) is None
+
+
+def test_a_subtask_budget_is_never_exceeded(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1, budget=1))        # 0.75 for the one sub-task
+    for _ in range(6):
+        c = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.25)
+        if c is None:
+            break
+        q.complete(c, "error", spent_usd=None)     # unknown: worst case 0.25 each
+    row = q.subtasks("T")[0]
+    assert row["spent_usd"] + row["unknown_usd"] <= row["budget_usd"] + 1e-9
+
+
+def test_agents_show_in_worker_runs_on_every_backend(backend):
+    q = backend.queue()
+    q.enqueue(plan_for(1))
+    c = q.claim("a1", "v1", "openai/gpt", task="T", reserve_usd=0.1)
+    q.heartbeat(c)
+    q.complete(c, PASS, spent_usd=None)
+    with q.store._lock:
+        runs = [dict(r) for r in q.store.db.execute("SELECT * FROM worker_runs")]
+    assert len(runs) == 1 and runs[0]["task"] == "T#s1" and runs[0]["outcome"] == PASS
+    assert runs[0]["finished_at"] is not None
+
+
+def _fake_agent(claim, beat):
+    beat()
+    return {"outcome": PASS, "spent_usd": 0.01, "branch": f"b/{claim.sid}", "head_sha": "abc"}
+
+
+def test_thirty_machines_drain_one_queue_without_a_double_lease(backend):
+    """Thirty workers, each with its own connection (on Postgres, its own
+    session, as a separate machine would have), drain 20 sub-tasks."""
+    seed = backend.queue()
+    seed.enqueue(plan_for(20, budget=40))
+    errors, stats = [], []
+    vendors = ("v1", "v2", "v3", "v4", "v5")
+
+    def run(i):
+        try:
+            q = backend.queue()
+            stats.append(worker_loop(q, _fake_agent, agent=f"w{i}", vendor=vendors[i % 5],
+                                     model="m", task="T", reserve_usd=0.1, idle_exit=True))
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(repr(exc))
+
+    for _round in range(6):
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(30)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if seed.finished("T"):
+            break
+    assert not errors
+    rows = seed.subtasks("T")
+    assert {r["stage"] for r in rows} == {DONE}
+    with seed.store._lock:
+        agents = [dict(r) for r in seed.store.db.execute(
+            "SELECT task, sid, fence, role, vendor FROM elastic_agents")]
+        touches = [dict(r) for r in seed.store.db.execute(
+            "SELECT sid, role, vendor FROM elastic_touches")]
+    keys = [(a["task"], a["sid"], a["fence"]) for a in agents]
+    assert len(keys) == len(set(keys))          # one agent per lease, never two
+    for r in rows:
+        mine = [t for t in touches if t["sid"] == r["sid"]]
+        builders = {t["vendor"] for t in mine if t["role"] == BUILD}
+        checkers = [t["vendor"] for t in mine if t["role"] in CHECK_ROLES]
+        assert not builders & set(checkers) and len(checkers) == len(set(checkers)) == 3
+
+
+# -- the shared weekly ledger ---------------------------------------------------
+def test_many_machines_never_commit_more_than_the_weekly_ceiling(backend):
+    seed = backend.queue(cap=1.0)
+    seed.enqueue(plan_for(30, budget=100))
+    claims, lock = [], threading.Lock()
+
+    def grab(i):
+        q = backend.queue(cap=1.0)
+        c = q.claim(f"w{i}", f"v{i}", "m", task="T", reserve_usd=0.25)
+        if c:
+            with lock:
+                claims.append(c)
+
+    threads = [threading.Thread(target=grab, args=(i,)) for i in range(30)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(claims) == 4                     # 4 x 0.25 = the whole ceiling
+    tot = seed.ledger.totals()
+    assert tot["reserved_usd"] == pytest.approx(1.0)
+    assert seed.claim("late", "vz", "m", task="T", reserve_usd=0.25) is None
+
+
+def test_a_known_charge_frees_the_rest_and_an_unknown_one_keeps_it(backend):
+    q = backend.queue(cap=0.5)
+    q.enqueue(plan_for(3, budget=20))
+    a = q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
+    b = q.claim("b", "v2", "m", task="T", reserve_usd=0.25)
+    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
+    q.complete(a, PASS, spent_usd=0.05)
+    q.complete(a, PASS, spent_usd=0.05)         # settled once
+    q.complete(b, "error", spent_usd=None)
+    tot = q.ledger.totals()
+    assert tot["spent_usd"] == pytest.approx(0.05) and tot["unknown_usd"] == pytest.approx(0.25)
+    assert tot["reserved_usd"] == pytest.approx(0.0)
+    # 0.5 - 0.05 known - 0.25 unknown leaves 0.2
+    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
+    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.2) is not None
+
+
+def test_a_lost_agents_allowance_stays_counted(backend):
+    q = backend.queue(ttl=30, cap=0.5)
+    q.enqueue(plan_for(1, budget=20))
+    q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
+    backend.clock.advance(31)
+    assert q.claim("b", "v2", "m", task="T", reserve_usd=0.25) is not None
+    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None     # 0.5 held
+    assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.5)
+
+
+def test_no_work_gives_the_reservation_back(backend):
+    q = backend.queue(cap=0.5)
+    assert q.claim("a", "v1", "m", task="T", reserve_usd=0.25) is None
+    assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.0)
+
+
+def test_a_new_week_starts_clean_and_a_lower_ceiling_applies_at_once(backend):
+    q = backend.queue(cap=0.5)
+    q.enqueue(plan_for(4, budget=40))
+    q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
+    q.claim("b", "v2", "m", task="T", reserve_usd=0.25)
+    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
+    backend.clock.advance(7 * 86400)
+    low = backend.queue(cap=0.25)                    # someone lowered the ceiling
+    assert low.claim("c", "v3", "m", task="T", reserve_usd=0.25) is not None
+    high = backend.queue(cap=10.0)                   # raising it mid-week does not loosen it
+    assert high.claim("d", "v4", "m", task="T", reserve_usd=0.25) is None
