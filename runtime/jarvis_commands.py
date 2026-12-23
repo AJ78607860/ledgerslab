@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timezone
 from .budget import BudgetRefused
 from .providers import ProviderError
@@ -407,13 +408,35 @@ class EmptyAnswer(Exception):
     """The model was reached and returned nothing usable."""
 
 
-_WRAPPING = re.compile(r"(?:```|~~~)[A-Za-z0-9_+-]*|`")
+# A code-fence line: a run of three or more backticks or tildes alone on its
+# line, with an optional language label after it and nothing else. Marks
+# followed by more text on the same line (```ok```) are not a fence line.
+_FENCE_LINE = re.compile(r"^[ \t]*(?:`{3,}|~{3,})[ \t]*[^\s`~]*[ \t]*$", re.MULTILINE)
+_FENCE_MARKS = re.compile(r"`+|~{3,}")
+# Characters that are letters or symbols by category and still draw nothing.
+_DRAWS_NOTHING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+def unformatted(text) -> str:
+    """``text`` without format and control characters (a byte-order mark,
+    zero-width spaces and the like); line breaks and tabs are kept."""
+    return "".join(ch for ch in str(text or "")
+                   if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc"))
+
+
+def substance(text) -> str:
+    """What a reader would actually see in ``text``: its letters, digits,
+    punctuation and symbols. Fence lines, fence marks, white space, format
+    and control characters and marks that draw nothing are left out. Used
+    only to decide whether a reply says anything; the reply is never altered."""
+    text = _FENCE_MARKS.sub("", _FENCE_LINE.sub("", unformatted(text)))
+    return "".join(ch for ch in text
+                   if unicodedata.category(ch)[0] in "LNPS" and ch not in _DRAWS_NOTHING)
 
 
 def blank(text) -> bool:
-    """True when a model's text says nothing: empty, white space, or only
-    code-fence markers and backticks around nothing."""
-    return not _WRAPPING.sub("", str(text or "")).strip()
+    """True when a model's text says nothing a reader could see."""
+    return not substance(text)
 
 
 _HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")

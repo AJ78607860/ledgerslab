@@ -224,6 +224,67 @@ def test_an_empty_answer_is_a_failure_not_an_answer(tmp_path):
     assert r["reply"] == "Forty-two." and r.get("assistant") is True
 
 
+BOM, ZW, WJ = "\ufeff", "\u200b", "\u2060"
+# Replies with nothing a reader could see (Codex review of 364e417).
+INVISIBLE = [BOM, ZW, f"```\n{ZW}\n```", f"{BOM}```\n```", "~~~~\n~~~~", "```application/json\n```",
+             f" {WJ}\u00a0{ZW} ", "\u3164", "\u2800", "``` ```", "`` ``"]
+# Empty answer objects, however they are wrapped.
+EMPTY_ENVELOPES = [f'{BOM}```json\n{{"answer":""}}\n```', f'{{"answer":""}}{ZW}', {"answer": ZW}, {"answer": f" {BOM}{ZW} "},
+                   '~~~~\n{"answer":""}\n~~~~', '```application/json\n{"answer":""}\n```',
+                   '```json\n{"answer":""}\n```\n```json\n{"answer":""}\n```', '{"answer":""}{"answer":null}',
+                   '````JSON\n{"answer": "```\\n```"}\n````', f'{ZW}JSON{ZW}\n{{"answer":""}}']
+# Real replies that must never be rejected.
+REAL = ["```ok```", "`ok`", "```\nok\n```", "~~~\nok\n~~~", "```text\nok\n```", f"{BOM}ok", f"o{ZW}k", "0", "~", "…", "👍",
+        "```ok``` and ```fine```", {"answer": "```ok```"}, {"answer": "0"}, {"answer": 0}, {"answer": False},
+        {"answer": f"{ZW}yes"}, 'Here it is:\n```JSON\n{"answer":""}\n```', '{"answer":""}\n{"answer":"Forty-two."}',
+        'An empty reply looks like {"answer":""} and nothing more.', '{"answer":""} {"note":"kept"}']
+
+
+def _ask(tmp_path, reply):
+    """One reply through each of the three paths: the brain, the main model
+    reading a file, and the cheap model reading a file."""
+    from runtime.jarvis_commands import Assistant
+    j, model, _ = brainy(tmp_path, reply, {"answer": "should not be used"})
+    yield "brain", respond(j, "hello there"), model.prompts, []
+    if isinstance(reply, str):
+        j, model, _ = brainy(tmp_path, reply, "should not be used")
+        yield "main", respond(j, "", attachment={"name": "a.txt", "text": "x"}), model.prompts, []
+        j, _, _ = brainy(tmp_path)
+        cheap, main = Scripted(reply), Scripted("should not be used")
+        j.assistant = Assistant(main, cheap=cheap)
+        yield "cheap", respond(j, "", attachment={"name": "a.txt", "text": "x"}), cheap.prompts, main.prompts
+
+
+def test_a_reply_nobody_could_read_is_a_failure_on_every_path(tmp_path):
+    for reply in INVISIBLE + EMPTY_ENVELOPES:
+        for path, r, calls, second in _ask(tmp_path, reply):
+            if path != "brain" and reply in EMPTY_ENVELOPES:
+                continue            # only the brain reads the answer envelope
+            where = (path, reply)
+            assert r.get("assistant_failed") is True and not r.get("assistant"), where
+            assert "it answered with nothing I could use" in r["reply"], where
+            assert len(calls) == 1 and not second, where
+
+
+def test_a_real_reply_is_never_rejected_for_how_it_is_wrapped(tmp_path):
+    for reply in REAL:
+        for path, r, calls, second in _ask(tmp_path, reply):
+            where = (path, reply)
+            assert r.get("assistant") is True and not r.get("assistant_failed"), where
+            assert r["reply"] and len(calls) == 1 and not second, where
+    # The text is shown as it came: deciding whether it is blank never edits it.
+    assert respond(brainy(tmp_path, "```ok```")[0], "hello there")["reply"] == "```ok```"
+    assert respond(brainy(tmp_path, {"answer": f"o{ZW}k"})[0], "hello there")["reply"] == f"o{ZW}k"
+
+
+def test_substance_is_what_a_reader_would_see():
+    from runtime.jarvis_commands import blank, substance
+    assert substance("```python\nprint(1)\n```") == "print(1)"
+    assert substance("```ok```") == "ok" and substance("~~~~json\n~~~~") == ""
+    assert substance(f"{BOM} a{ZW}b \n") == "ab" and substance("a ~ b ~~ c") == "a~b~~c"
+    assert blank(None) and blank("") and blank(" \n\t") and not blank("0") and not blank("-")
+
+
 def test_a_failed_call_leaves_the_days_cost_unknown(tmp_path):
     """Codex review of b1d3f39, 4: a call that was sent and failed may have been billed."""
     from runtime.providers import ProviderError

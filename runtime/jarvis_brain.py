@@ -103,24 +103,31 @@ def _parse(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-_FENCE = re.compile(r"(?:```|~~~)[A-Za-z0-9_+-]*")
-
-
-def _standalone(text: str) -> bool:
-    """True when the reply is one JSON object and nothing else, as opposed to
-    prose that contains an object. Judged by what is left once the object
-    ``_parse`` found is taken out: only code-fence markers with any language
-    label in any case, backticks, a bare "json" label and white space."""
-    text = (text or "").strip()
-    start = text.find("{")
-    if start < 0:
-        return False
-    try:
-        _, length = json.JSONDecoder().raw_decode(text[start:])
-    except ValueError:
-        return False
-    rest = _FENCE.sub("", text[:start] + " " + text[start + length:])
-    return rest.replace("`", "").strip().lower() in ("", "json")
+def _empty_envelope(text: str) -> bool:
+    """True when the reply is nothing but empty answers: every JSON object in
+    it is an answer with nothing to read, and nothing readable is left around
+    them (fences, labels, a bare "json", invisible characters). Prose around
+    an empty example, or any other object, makes it a real reply."""
+    from .jarvis_commands import blank, substance, unformatted
+    text, kept, pos, found = unformatted(text), [], 0, False
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            break
+        try:
+            value, length = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            kept.append(text[pos:start + 1])
+            pos = start + 1
+            continue
+        empty = (isinstance(value, dict) and "answer" in value and
+                 blank("" if value["answer"] is None else value["answer"]))
+        kept.append(text[pos:start] if empty else text[pos:start + length])
+        kept.append("\n")
+        found = found or empty
+        pos = start + length
+    kept.append(text[pos:])
+    return found and substance("".join(kept)).lower() in ("", "json")
 
 
 def _compact_state(state) -> dict:
@@ -281,7 +288,7 @@ class Brain:
             if "answer" in move:
                 reply = str(move["answer"] if move["answer"] is not None else "").strip()
                 if blank(reply):
-                    if not _standalone(done.text):
+                    if not _empty_envelope(done.text):
                         # Prose that merely contains an empty example object
                         # is a real answer: show the prose.
                         return {"reply": (done.text or "").strip()[:1200]}
