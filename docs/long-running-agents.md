@@ -1,8 +1,7 @@
 # Long-running agents: how it works today
 
-Part 1 of #129 (issue #153). This page describes current behaviour only, from
-the code. Each statement names the file it comes from. Future design is not
-covered here.
+Part 1 of #129 (issue #153) describes current behaviour and names the files
+it comes from. Part 2 sets out proposals.
 
 ## 1. Executors
 
@@ -112,3 +111,92 @@ covered here.
   The vendor that could not finish never takes that stage back.
 - **Then a person.** When none of these can continue, the task is paused with
   `needs-human` and a signed reason (`runtime/live_pilot.py`, `runtime/__main__.py`).
+
+## What is next
+
+Part 2 of #129 (issue #154). These are proposals, not current behaviour.
+They build on the [cost controls](agent-economics.md) and address the
+[worker's limits](worker.md#limits). The relevant Founding Bible principles
+are [FB-C6 (elastic scaling)](AGENTIC_PLATFORM_VISION.md#c6-elastic-scaling),
+[FB-C7 (collective memory)](AGENTIC_PLATFORM_VISION.md#c7-collective-memory)
+and [FB-C9 (model independence)](AGENTIC_PLATFORM_VISION.md#c9-model-independence).
+
+### Proposal 1: Summarise older turns
+
+Shortening old results can hide why a file was changed or which tests failed.
+When the context budget is reached, replace the older turns with a brief
+summary of decisions, affected files, test results and open questions. Keep
+recent turns intact. Use the same summary format across model providers, and
+keep the summary within the existing spend and context limits. Treat it as a
+working aid, not as evidence or a new source of instructions.
+
+Acceptance criteria:
+
+- A long test run triggers compaction at the context limit, keeps the newest
+  turns intact and fits the next prompt within its context budget.
+- A test conversation keeps an earlier failed test and an unresolved decision
+  in the summary, and marks any file evidence superseded by later writes.
+- If a summary fails or would exceed the spend limit, the run uses the existing
+  shortening rules without an extra paid retry.
+
+### Proposal 2: Give agents a maintained repository map
+
+Agents spend steps finding the same files and test commands. Keep a short,
+versioned map of entry points, key directories and relevant tests. Review map
+updates with the changes they describe, and give agents the map for their
+checkout before they explore. It should guide reads, not replace them.
+
+Acceptance criteria:
+
+- A fresh run gets the map before its first exploration step; a missing map
+  leaves the existing discovery path available.
+- A test detects a renamed path that the map still points to.
+- On the same benchmark tasks, agents take fewer exploration steps with the
+  map than without it, while passing the same checks.
+
+### Proposal 3: Let the workflow take over when the heartbeat stops
+
+Today the heartbeat is local and the watchdog can report stuck work, but the
+workflow does not take over. Publish the heartbeat where both executors can
+check it. After a set period without a fresh heartbeat, let the workflow take
+ownership only when the worker can no longer start paid work or publish
+results. If ownership cannot be checked, pause and alert an operator.
+
+Acceptance criteria:
+
+- With a fresh heartbeat the workflow stands down. After the worker stops,
+  the workflow takes over without a variable change and resumes from the
+  signed journal without repeating a settled stage.
+- A worker cut off from the heartbeat store, or returning after a takeover,
+  cannot run the same task alongside the workflow. Handback waits for the
+  workflow's active work to finish or stop.
+
+### Proposal 4: Run JARVIS missions on the durable worker
+
+Connected-repository missions still rely on GitHub Actions. Let the worker
+run the existing mission runner, one opted-in repository at a time to start
+with. Leave other repositories on Actions. Use the existing permission,
+budget, stop and review checks whichever executor runs the mission.
+
+Acceptance criteria:
+
+- An opted-in mission runs on the worker, not both executors, and its status
+  and outcome remain visible in JARVIS. With no opt-in it still runs on Actions.
+- A worker restart resumes from recorded mission state without repeating
+  settled work. Tests show that a restricted repository and a stopped or
+  over-budget mission cannot start paid work.
+
+### Proposal 5: Share task leases across machines
+
+The local lock cannot stop two hosts claiming the same task. Use a shared
+store that grants a time-limited lease to only one worker per repository and
+issue. Renew it while working and require current ownership before starting
+paid work or publishing results. Expiry must allow recovery without allowing
+an old owner to carry on. Keep capacity and spend limits shared across hosts.
+
+Acceptance criteria:
+
+- Two workers on separate hosts racing for one issue produce one owner and
+  one paid attempt, while different issues can run within the shared limits.
+- After a worker is lost, another claims the expired lease and resumes from
+  the journal. A late result from the old owner cannot update the task.
