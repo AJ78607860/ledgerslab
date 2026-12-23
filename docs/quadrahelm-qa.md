@@ -82,13 +82,15 @@ Every pull request into staging shows where it stands in QA, in the pull request
 | `qa:pass` | success | Independent QA passed this exact head | A person may merge into staging once CI is green |
 | `needs-human` | failure | A person decides (limit, rounds, no independent vendor, too large) | A person |
 
-- The label and status are set the moment a pull request opens or gets new commits (`.github/workflows/qa-pending.yml`), then moved on by QA after each step (`runtime/pr_status.py`).
-- One comment on the pull request, edited in place, shows the round, the last verdict, the open findings, the spend against the limit, CI and the next step.
-- New commits clear the old `qa:*` label. `needs-human` is removed by QA only when QA itself set it for an older head; one a person added stays until a person removes it.
+- QA is the only writer of these labels, the status and the status comment (`runtime/pr_status.py`). A pull request gets `qa:pending` the first time QA sees it (when its CI finishes, or on the hourly run) and whenever its head has moved since QA's last status. There is no separate pending job, so no other job can race a verdict or reset a label.
+- Finding IDs, severities and file paths in the status comment are rendered inert (QA's comment rules, and no backtick can break a code span).
+- One comment on the pull request, edited in place, shows the round, the last verdict, the open findings, the amount counted against the QA limit (which includes open reservations and allowances for unknown costs, so it is not measured spend), CI and the next step. Only QA's own App may edit it: the author must be exactly that App's account.
+- New commits clear the old `qa:*` label. `needs-human` is removed by QA only when QA itself added it for an older head and the pull request's history shows QA made the latest application; one a person added stays until a person removes it.
+- Every verdict is bound to the exact commit it was reached on (the pushed head for a fix, the evaluated head for a review or sign-off). Publication reads the pull request again and shows the verdict only if that commit is still the head; otherwise the verdict is discarded and the new head is shown as `qa:pending`. A deferred run reloads it too, and resets the state only when the head has moved.
 - When a fixer gives up, the next vendor (never the author, a reviewer or sign-off vendor, or a vendor that already failed on this head) tries in the same pass, within the pull request's limit.
-- Because the status is a commit status on the head, **`Quadrahelm QA`** can be made a required check for `staging` (Settings → Rules) once it has run for a while.
-- To switch the status off: repository variable `LEDGERSLAB_QA_STATUS` = `off`.
-- The Quadrahelm App needs **Commit statuses: Read and write** to set the status. Without it, labels and the status comment still work and QA carries on.
+- **The commit status is informational, not a gate.** GitHub keys a commit status by commit and name, not by pull request, so two pull requests that share a head commit share it: a pass on one would show on the other. Do not make `Quadrahelm QA` a required check until the gate checks a verdict bound to both the pull request and its exact head (QA's signed record does this).
+- To switch the status off: repository variable `LEDGERSLAB_QA_STATUS` = `off`. This stops the runtime's publication; with `LEDGERSLAB_QA` not `on`, QA (and so its publication) does not run at all.
+- The Quadrahelm App needs **Commit statuses: Read and write** to set the status; QA's token then asks for status write, and only while `LEDGERSLAB_QA` is `on` and publication is not switched off; every other token asks for status read, and a token carrying more than its request is refused. Without it, the token asks for read only, labels and the status comment still work, and QA carries on.
 
 ## Hands-off loop
 

@@ -1557,13 +1557,21 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             out.append(res)
             if ctx.publish_status:
                 from .pr_status import publish
-                publish(ctx, pr, res)
+                publish(ctx, pr, res)      # pr is the snapshot step() evaluated: its head binds the verdict
             if ctx.automerge and base == AUTOMERGE_BASE:
                 merged = automerge(ctx, pr, res)
                 if merged:
                     out.append(merged)
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
+            if ctx.publish_status:
+                from .pr_status import publish
+                try:
+                    # Neutral: publication reloads the pull request and resets the
+                    # state only when the head has moved since the last status.
+                    publish(ctx, pr, {"status": "deferred"})
+                except Exception:  # noqa: BLE001  publication is best effort
+                    pass
             if str(exc) == "stopped":
                 break
         except Exception as exc:  # noqa: BLE001  one pull request never stops the others

@@ -1129,9 +1129,12 @@ def cmd_qa(args) -> int:
                         os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
         installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
         verify_pilot_installation(app, installation, project.repository)
-        gh = write_client(app, installation, project.repository)
+        gh = write_client(app, installation, project.repository,
+                          statuses_write=(os.environ.get("LEDGERSLAB_QA", "").strip().lower() == "on"
+                                          and os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off"))
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        gh.bot_login = login            # the status comment may be edited only when QA wrote it
         # The same gates as the agents' unattended dispatch, before anything is
         # spent: production (main) keeps its human merge gate with no bypass, and
         # the paid environment deploys only from the base branch.
