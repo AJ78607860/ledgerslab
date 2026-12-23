@@ -160,12 +160,25 @@ def test_reasons_are_given_for_each_way_qa_hands_over():
 
 # -------------------------------------------- 3. optional merge into staging
 
+RULE = {"type": "pull_request", "ruleset_id": 5,
+        "parameters": {"required_approving_review_count": 1, "require_last_push_approval": True}}
+
+
 class MergeGH(StatusGH):
-    def __init__(self, prs, mergeable=True, **kw):
+    def __init__(self, prs, mergeable=True, boundary=True, **kw):
         super().__init__(prs, **kw)
         self.merges = []
+        self.boundary = boundary
         for p in prs:
             p.setdefault("mergeable", mergeable)
+
+    def get(self, url):
+        path = url.split("?")[0]
+        if "/rules/branches/" in path:
+            return [RULE] if self.boundary else []
+        if path.endswith("/rulesets/5"):
+            return {"enforcement": "active", "current_user_can_bypass": "never"}
+        return super().get(url)
 
     def write(self, method, rel, body):
         if method == "PUT" and rel.endswith("/merge"):
@@ -175,20 +188,29 @@ class MergeGH(StatusGH):
 
 
 def _merge_ctx(gh, providers=None):
-    c = status_ctx(gh, providers or [Model("anthropic"), Model("x-ai", [PASS]), Model("openai")])
+    # anthropic built it; x-ai reviews (pass, after a fix so a sign-off is due) and
+    # openai signs off: two independent signed passes.
+    c = status_ctx(gh, providers or [Model("anthropic"), Model("x-ai", [PASS]), Model("openai", [PASS])])
     c.automerge = True
     return c
 
 
-@pytest.mark.parametrize("value,on", [("staging", True), (" staging ", True), ("", False), ("on", False),
+@pytest.mark.parametrize("value,on", [("staging", True), (" staging ", False), ("staging\n", False), ("", False), ("on", False),
                                       ("main", False), ("true", False), ("Staging", False)])
 def test_automerge_is_off_unless_set_to_exactly_staging(value, on):
     assert qa.automerge_enabled({"LEDGERSLAB_QA_AUTOMERGE": value}) is on
     assert qa.automerge_enabled({}) is False
 
 
+def _two_passes(gh):
+    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
+                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
+            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
+
+
 def test_a_qa_pass_with_green_ci_is_merged_into_staging_pinned_to_its_head():
     gh = MergeGH([pr()])
+    _two_passes(gh)                              # a review and a third vendor's sign-off on HEAD1
     out = qa.run(_merge_ctx(gh))
     assert gh.merges == [(7, {"sha": HEAD1, "merge_method": "merge"})]
     assert any(o.get("status") == "merged into staging" for o in out)
@@ -205,8 +227,10 @@ def test_automerge_is_off_by_default():
 @pytest.mark.parametrize("change", ["needs-human", "unmergeable", "moved", "ci", "draft"])
 def test_no_merge_unless_every_condition_holds(change):
     gh = MergeGH([pr()])
+    _two_passes(gh)
     c = _merge_ctx(gh)
     qa.run(c)                                   # QA passes and merges in the normal case...
+    assert gh.merges                            # (so each broken condition below is what stops it)
     gh.merges.clear()
     # ...now the same pull request, already passed, with one condition broken.
     p = gh.prs[7]
@@ -257,9 +281,10 @@ def test_a_refused_merge_is_left_for_a_person_and_does_not_break_qa():
                 raise RuntimeError("405 not mergeable")
             return super().write(method, rel, body)
     gh = Refusing([pr()])
+    _two_passes(gh)
     c = _merge_ctx(gh)
     out = qa.run(c)
-    assert out[0]["status"].startswith("reviewed")
+    assert out[0]["status"] == "signed off: qa:pass"
     assert c.events[-1]["why"].startswith("merge refused")
 
 
@@ -280,3 +305,63 @@ def test_one_pass_takes_at_most_max_chain_extra_steps(monkeypatch):
     c = ctx(GH([pr()]), [Model("anthropic")])
     qa._advance(c, pr())
     assert len(calls) == 1 + qa.MAX_CHAIN
+
+
+# ---------------------------------- QA round 1 on #249 (R1-F1, R1-F2, R1-F7)
+
+def _signed(gh, *recs):
+    for rec in recs:
+        gh.comments.setdefault(7, []).append({"id": 800 + len(gh.comments.get(7, [])), "user": {"login": LOGIN},
+                                              "body": qa.note_comment("r", "x", SECRET,
+                                                                      {"repo": gh.repo.lower(), "pr": 7, **rec})})
+
+
+def test_r1f1_one_signed_pass_is_not_enough_to_merge():
+    gh = MergeGH([pr()])
+    c = _merge_ctx(gh)
+    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
+                 "authors": ["anthropic"], "at": 1.0, "cost_usd": 0.01})
+    assert qa.signed_pass(qa.records(gh, 7, LOGIN, SECRET), HEAD1)          # QA's own approval...
+    assert qa.automerge(c, gh.prs[7], {"status": "approved"}) is None        # ...is one review, not two
+    assert gh.merges == [] and c.events[-1]["why"].startswith("fewer than two independent")
+
+
+def test_r1f1_two_independent_passes_on_the_exact_head_merge():
+    gh = MergeGH([pr()])
+    c = _merge_ctx(gh)
+    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
+                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
+            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
+    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"})
+    assert gh.merges == [(7, {"sha": HEAD1, "merge_method": "merge"})]
+
+
+def test_r1f1_an_authors_own_pass_never_counts():
+    hist = [{"kind": "review", "verdict": "pass", "qa_vendor": "anthropic", "head": HEAD1, "authors": ["anthropic"]},
+            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1}]
+    assert not qa.two_independent_passes(hist, HEAD1)
+
+
+def test_r1f2_no_merge_unless_a_ruleset_stops_qa_merging_anywhere_but_staging():
+    gh = MergeGH([pr()], boundary=False)
+    c = _merge_ctx(gh)
+    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
+                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
+            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
+    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
+    assert gh.merges == [] and c.events[-1]["why"].startswith("staging-only boundary not verified")
+
+
+def test_r1f7_chaining_and_fixer_fallbacks_share_one_cap(monkeypatch):
+    seq = iter(["reviewed: qa:changes", "fix failed", "fix failed", "fix failed",
+                "reviewed: qa:changes", "fix failed", "fix failed", "fix failed"])
+    calls = []
+
+    def fake_step(ctx, pr):
+        calls.append(1)
+        return {"pr": 7, "status": next(seq)}
+    monkeypatch.setattr(qa, "step", fake_step)
+    c = ctx(GH([pr()]), [Model("anthropic")])
+    c.fix_fallbacks = 2
+    qa._advance(c, pr())
+    assert len(calls) - 1 <= c.chain + c.fix_fallbacks

@@ -95,16 +95,17 @@ Every pull request into staging shows where it stands in QA, in the pull request
 ## Hands-off loop
 
 - **Every pull request into `staging`** is picked up when its CI finishes, whatever its branch (not only agent tasks). A fix QA pushes starts CI on the new head, and that CI finishing starts the re-review: no person passes anything on.
-- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most two extra steps per pull request per pass. Every step still checks the stop switches, the limit and the rounds.
+- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most `MAX_CHAIN` (2) chained steps plus the fixer fallbacks, counted against one cap: never more than chain + fallbacks extra steps per pull request per pass. Every step still checks the stop switches, the limit and the rounds.
 - **More companies:** QA may use its own longer list, **`LEDGERSLAB_QA_MODELS`** (3 to 8 explicit models from different companies, same format as `LEDGERSLAB_PILOT_MODELS`). Without it, QA uses the agents' list. The agents' own list is not changed. Every company that is neither a reviewer nor already tried may fix in the same pass.
 - **When the companies run out,** the pull request gets `needs-human` and the status comment says why (no fixer left, no independent reviewer left, rounds used up, or the limit reached).
 - The vendor that reviews or signs off a pull request never fixes it, in any round.
 
 ## Automatic merge into staging (off until AJ switches it on)
 
-Set the repository variable **`LEDGERSLAB_QA_AUTOMERGE`** to exactly `staging` to let QA merge a pull request into `staging` itself. No other value turns it on, and nothing in it can merge into `main`. It replaces Claude merging into staging by hand, under the same rule. QA merges only when all of these hold on the exact head:
+Set the repository variable **`LEDGERSLAB_QA_AUTOMERGE`** to exactly `staging` (no spaces, lower case) to let QA merge a pull request into `staging` itself. No other value turns it on, and nothing in it can merge into `main`. It replaces Claude merging into staging by hand, under the same rule. QA merges only when all of these hold on the exact head:
 
-- QA's own signed `qa:pass` on that head (an approval that needs no sign-off, or a third vendor's sign-off);
+- QA's own signed `qa:pass` on that head, and the merge gate's **two independent AI reviews**: signed passing judgments on that exact head from at least two different vendors, neither an author of the change (a single approval is not enough, so QA merges only after a review and a third vendor's sign-off);
+- the **staging-only boundary is verified server-side**: an active ruleset covering every other branch (main included) requires a person's approval of the latest push, and QA's App can never bypass it, so a pull request retargeted after QA's checks still cannot be merged by QA anywhere else. AJ adds this as a ruleset on all branches except `staging`; without it QA does not merge;
 - CI (`tests`) passed on that head;
 - the pull request is open, not a draft, its base is `staging`, GitHub says it is mergeable, and it has no `needs-human` label.
 

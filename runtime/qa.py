@@ -1462,7 +1462,9 @@ def _advance(ctx: Context, pr: dict) -> dict:
     new head is reviewed when CI finishes on it, which starts the next run."""
     res = step(ctx, pr)
     chained = tries = 0
-    while True:
+    # One cap for every extra step in this pass, whatever started it.
+    cap = max(0, ctx.chain) + max(0, ctx.fix_fallbacks)
+    while chained + tries < cap:
         status = res.get("status")
         if status in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
             # A fixer that gives up says nothing against the next vendor. step()
@@ -1474,12 +1476,60 @@ def _advance(ctx: Context, pr: dict) -> dict:
         else:
             return res
         res = step(ctx, pr)
+    return res
 
 
 def automerge_enabled(env) -> bool:
     """Off unless a person sets ``LEDGERSLAB_QA_AUTOMERGE`` to exactly
     ``staging``. No other value turns it on, and nothing makes it merge into main."""
-    return (env.get("LEDGERSLAB_QA_AUTOMERGE") or "").strip() == AUTOMERGE_BASE
+    return env.get("LEDGERSLAB_QA_AUTOMERGE") == AUTOMERGE_BASE    # exactly: no padding, no case folding
+
+
+def two_independent_passes(history: list, head: str) -> bool:
+    """The merge gate's two independent AI reviews, both signed on this exact
+    head: passing judgments (review and sign-off) from at least two different
+    vendors, neither of them an author of the change, and nothing since that
+    stops or skips it. One signed pass is never enough to merge."""
+    here = [r for r in history if r.get("head") == head]
+    if any(r.get("kind") in ("stop", "skip") for r in here):
+        return False
+    judged = [r for r in here if r.get("kind") in ("review", "signoff")]
+    if not judged or judged[-1].get("verdict") != "pass":
+        return False
+    authors = set()
+    for r in history:
+        if r.get("kind") == "review":
+            if r.get("authors_known") is False:
+                return False
+            authors |= {str(a) for a in (r.get("authors") or [])}
+    vendors = {str(r.get("qa_vendor")) for r in judged if r.get("verdict") == "pass" and r.get("qa_vendor")}
+    return len(vendors - authors) >= 2 and not (vendors & authors)
+
+
+def merge_boundary_verified(gh) -> bool:
+    """Server-side proof that QA can merge into staging and nowhere else: any
+    other branch, main included, is covered by an active ruleset that requires
+    a person's approval of the latest push and that QA's identity can never
+    bypass. A pull request retargeted after QA's checks then still cannot be
+    merged by QA anywhere but staging. Unverifiable: no automatic merge."""
+    from urllib.parse import quote as _q
+    for branch in ("main", "qa-automerge-boundary-probe"):
+        try:
+            rules = gh.get(f"{gh.base}/rules/branches/{_q(branch, safe='')}") or []
+            reviews = [r for r in rules if r.get("type") == "pull_request"
+                       and (r.get("parameters") or {}).get("required_approving_review_count", 0) >= 1
+                       and (r.get("parameters") or {}).get("require_last_push_approval") is True]
+            if not reviews:
+                return False
+            for rid in {r.get("ruleset_id") for r in reviews}:
+                if not rid:
+                    return False
+                rs = gh.get(f"{gh.base}/rulesets/{rid}") or {}
+                if rs.get("enforcement") != "active" or rs.get("current_user_can_bypass") != "never":
+                    return False
+        except Exception:  # noqa: BLE001  unverifiable is refused
+            return False
+    return True
 
 
 def signed_pass(history: list, head: str) -> bool:
@@ -1522,6 +1572,10 @@ def automerge(ctx: Context, pr: dict, result: dict) -> dict | None:
             why = "CI has not passed on this head"
         elif not signed_pass(records(ctx.gh, n, ctx.login, ctx.secret), head):
             why = "no signed qa:pass on this head"
+        elif not two_independent_passes(records(ctx.gh, n, ctx.login, ctx.secret), head):
+            why = "fewer than two independent signed AI reviews on this head"
+        elif not merge_boundary_verified(ctx.gh):
+            why = "staging-only boundary not verified (no ruleset stops QA merging elsewhere)"
         if why is None:
             if ctx.stopped and ctx.stopped():
                 why = "stopped"
