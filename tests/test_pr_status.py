@@ -88,7 +88,7 @@ def test_a_review_with_changes_shows_label_failing_status_and_one_live_block():
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
     qa.run(c)
     assert gh.labels() == ["qa:changes"]
-    assert gh.statuses[-1] == (HEAD1, "failure", "Quadrahelm QA")
+    assert gh.statuses[-1] == (HEAD1, "failure", "Quadrahelm QA (#7)")
     [block] = gh.blocks()
     assert "`qa:changes`" in block and "R1-F1" in block and "of $3.00" in block and "Round | 1" in block
     # Next pass: the fix fails, then the only other vendor is the reviewer, so a person decides.
@@ -103,7 +103,7 @@ def test_a_pass_shows_success_and_clears_stale_labels():
     gh.prs[7]["labels"] = [{"name": "qa:changes"}, {"name": "qa:pending"}]
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])], ws_kw={"test_code": 1})
     qa.run(c)
-    assert gh.labels() == ["qa:pass"] and gh.statuses[-1] == (HEAD1, "success", "Quadrahelm QA")
+    assert gh.labels() == ["qa:pass"] and gh.statuses[-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
 
 
 def test_waiting_for_ci_is_pending():
@@ -120,7 +120,7 @@ def test_a_new_head_clears_the_old_state_even_when_qa_defers():
     assert gh.labels() == ["qa:changes"]
     gh.prs[7]["head"]["sha"] = HEAD2
     pr_status.publish(c, gh.prs[7], {"pr": 7, "status": "deferred: stopped"})
-    assert gh.labels() == ["qa:pending"] and gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA")
+    assert gh.labels() == ["qa:pending"] and gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA (#7)")
     assert f"`{HEAD2[:7]}`" in gh.blocks()[0]
 
 
@@ -196,7 +196,9 @@ def _client(own=None):
 
 @pytest.mark.parametrize("method,rel,body", [
     ("POST", f"/statuses/{HEAD1}", {"state": "success", "context": "CI"}),
-    ("POST", f"/statuses/{HEAD1}", {"state": "approved", "context": "Quadrahelm QA"}),
+    ("POST", f"/statuses/{HEAD1}", {"state": "approved", "context": "Quadrahelm QA (#7)"}),
+    ("POST", f"/statuses/{HEAD1}", {"state": "success", "context": "Quadrahelm QA"}),
+    ("POST", f"/statuses/{HEAD1}", {"state": "success", "context": "Quadrahelm QA (#7) x"}),
     ("PATCH", "/issues/comments/5", {"body": "anything"}),
     ("DELETE", "/issues/7/labels/qa%3Aother", {}),
     ("DELETE", "/issues/7/labels/hold", {}),
@@ -216,7 +218,7 @@ def test_the_write_client_permits_qas_own_status_writes():
     sent = []
     w = _client()
     w.transport = lambda method, url, headers, data, timeout: (sent.append((method, url)) or (200, b"{}"))
-    w.write("POST", f"/statuses/{HEAD1}", {"state": "pending", "context": "Quadrahelm QA", "description": "x"})
+    w.write("POST", f"/statuses/{HEAD1}", {"state": "pending", "context": "Quadrahelm QA (#7)", "description": "x"})
     w.write("DELETE", "/issues/7/labels/qa%3Achanges", {})
     w.write("PATCH", "/issues/comments/5", {"body": "<!-- quadrahelm-status v1 --> updated"})
     assert [m for m, _ in sent] == ["POST", "DELETE", "PATCH"]
@@ -301,7 +303,7 @@ def test_r2f2_a_pushed_fix_is_shown_on_the_pushed_head_not_the_rejected_one():
     qa.run(c)                                      # openai: changes on HEAD1
     out = qa.run(c)                                # a fixer pushes HEAD2
     assert out[0]["status"] == "fix pushed" and out[0]["sha"] == HEAD2
-    assert gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA")
+    assert gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA (#7)")
     assert not any(sha == HEAD1 and st == "pending" for sha, st, _ in gh.statuses[1:])
     assert gh.labels() == ["qa:fixing"] and f"`{HEAD2[:7]}`" in gh.blocks()[0]
 
@@ -376,7 +378,7 @@ def test_r2f7_a_deferral_after_the_head_moved_refreshes_to_the_new_head():
         qa.run(c, only=7)
     finally:
         qa.step = original
-    assert gh.labels() == ["qa:pending"] and gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA")
+    assert gh.labels() == ["qa:pending"] and gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA (#7)")
     assert f"`{HEAD2[:7]}`" in gh.blocks()[0]
 
 
@@ -514,3 +516,80 @@ def test_r3f6_finding_fields_render_inert_in_the_status_comment():
     line = [ln for ln in body.splitlines() if ln.startswith("- ")][0]
     assert line.count("`") == 4                     # two closed code spans, nothing broken out
     assert "@someone" not in line and "<b>" not in line and "|y" not in line.replace("\\|", "")
+
+
+# ---- QA round 4 on #248 ----------------------------------------------------
+
+class MovingGH(StatusGH):
+    """Moves pull request 7's head to HEAD2 the n-th time the PR is read."""
+
+    def __init__(self, prs, move_on, **kw):
+        super().__init__(prs, **kw)
+        self.reads, self.move_on = 0, move_on
+
+    def get(self, url):
+        if url.split("?")[0].endswith("/pulls/7"):
+            self.reads += 1
+            if self.reads == self.move_on:
+                self.prs[7]["head"]["sha"] = HEAD2
+        return super().get(url)
+
+
+@pytest.mark.parametrize("move_on", [2, 3])
+def test_r4f1_a_push_during_publication_never_leaves_a_verdict_on_the_new_head(move_on):
+    """Head moves after the first reload (before the label write, move_on=2) or
+    right after the writes (move_on=3): the new head ends as qa:pending."""
+    gh = MovingGH([pr()], move_on)
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pending"]
+    blocks = gh.blocks()
+    assert len(blocks) == 1 and f"quadrahelm-status-head {HEAD2}" in blocks[0]
+    assert gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA (#7)")
+
+
+@pytest.mark.parametrize("order", [(7, 8), (8, 7)])
+def test_r4f2_two_pull_requests_on_one_commit_keep_their_own_status(order):
+    gh = StatusGH([pr(7), pr(8)])
+    gh.prs[8]["head"]["sha"] = gh.prs[7]["head"]["sha"]
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    verdict = {7: {"status": "approved", "evaluated": HEAD1}, 8: {"status": "reviewed: qa:changes", "evaluated": HEAD1}}
+    for n in order:
+        pr_status.publish(c, gh.prs[n], verdict[n])
+    latest = {ctxname: state for _sha, state, ctxname in gh.statuses}
+    assert latest == {"Quadrahelm QA (#7)": "success", "Quadrahelm QA (#8)": "failure"}
+
+
+def test_r4f3_qa_keeps_ownership_of_its_needs_human_across_heads_and_clears_it_on_a_pass():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD1})
+    assert "needs-human" in gh.labels() and "human=1" in gh.blocks()[0]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD2})
+    assert "needs-human" in gh.labels() and "human=1" in gh.blocks()[0]
+    head3 = "c" * 40
+    gh.prs[7]["head"]["sha"] = head3
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": head3})
+    assert gh.labels() == ["qa:pass"]
+
+
+def test_r4f3_a_persons_needs_human_is_never_taken_over():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD1})
+    gh.events[7].append({"event": "labeled", "label": {"name": "needs-human"}, "actor": {"login": "AJ78607860"}})
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD2})
+    assert "human=0" in gh.blocks()[0]
+    head3 = "c" * 40
+    gh.prs[7]["head"]["sha"] = head3
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": head3})
+    assert "needs-human" in gh.labels()
+
+
+def test_r4f4_and_f5_docs_say_publication_is_delayed_and_who_may_fix():
+    from pathlib import Path
+    doc = (Path(__file__).resolve().parents[1] / "docs/quadrahelm-qa.md").read_text()
+    assert "Publication is delayed, not immediate" in doc and "skipping `qa:pending`" in doc
+    assert "it may be the change's own author" in doc
