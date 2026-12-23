@@ -177,7 +177,7 @@ class GitHubApp:
 
 WRITE_REQUIRED = ("contents", "pull_requests", "issues")
 WRITE_SCOPES = {"metadata": "read", "contents": "write", "pull_requests": "write",
-                "issues": "write", "checks": "read", "statuses": "read"}
+                "issues": "write", "checks": "read", "statuses": "write"}
 
 
 def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
@@ -199,7 +199,11 @@ def write_client(app: "GitHubApp", installation: dict, repo_full: str) -> "Write
     missing = [k for k in WRITE_REQUIRED if granted.get(k) != "write"]
     if missing:
         raise AppAuthError("App lacks write permission: " + ", ".join(sorted(missing)))
-    wanted = {k: v for k, v in WRITE_SCOPES.items() if k in granted}
+    # Optional write scopes (statuses, for Quadrahelm QA's commit status) are
+    # asked for only at the level the App was granted, so an App without
+    # status write still gets a working token and QA falls back to labels.
+    wanted = {k: (v if v != "write" or granted.get(k) == "write" else "read")
+              for k, v in WRITE_SCOPES.items() if k in granted}
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
                      app._jwt(), body={"permissions": wanted,
                                        "repositories": [repo_full.split("/", 1)[1]]})
@@ -394,8 +398,12 @@ class WriteClient(InstallationClient):
         elif method == "PATCH" and rel.startswith("/issues/comments/"):
             if set(body) != {"body"} or "<!-- quadrahelm-status v1 -->" not in str(body.get("body")):
                 raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
+            # Exact author match with the authenticated App's identity: another
+            # bot's marked comment is not QA's. No identity: refused.
+            if not self.bot_login:
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
             own = self.get(f"{self.base}{rel}")
-            if not str((own.get("user") or {}).get("login") or "").endswith("[bot]") or \
+            if str((own.get("user") or {}).get("login") or "") != self.bot_login or \
                     "<!-- quadrahelm-status v1 -->" not in str(own.get("body") or ""):
                 raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}

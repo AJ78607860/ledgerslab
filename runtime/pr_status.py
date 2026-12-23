@@ -94,7 +94,7 @@ def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool) ->
              f"| Round | {info['round'] or '–'} |",
              f"| Last verdict on this head | {('`qa:' + info['verdict'] + '`') if info['verdict'] else 'none yet'} |",
              f"| CI | {ci} |",
-             f"| QA spend | ${info['counted']:.2f} of ${info['limit']:.2f} |",
+             f"| Counted against the QA limit | ${info['counted']:.2f} of ${info['limit']:.2f} |",
              f"| Built by | {info['roles']['built']} |",
              f"| Reviewed by | {info['roles']['reviewed']} |",
              f"| Fixed by | {info['roles']['fixed']} |",
@@ -133,14 +133,42 @@ def _block_head(block: dict | None) -> tuple[str | None, bool]:
     return (parts[2] if len(parts) > 2 else None), "human=1" in body[start:start + 120]
 
 
-def publish(ctx, pr: dict, result: dict) -> dict | None:
-    """Make the pull request show the state the step left it in. Best effort."""
-    from . import qa
-    n, head = pr["number"], pr["head"]["sha"]
+def _qa_applied_needs_human(gh, n: int, login: str) -> bool:
+    """True only when the latest application of needs-human on this pull
+    request was QA's own. Unreadable history fails closed (False)."""
     try:
+        events = []
+        page = 1
+        while page <= 10:
+            batch = gh.get(f"{gh.base}/issues/{n}/events?per_page=100&page={page}") or []
+            events.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        else:
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    applied = [e for e in events if e.get("event") == "labeled"
+               and (e.get("label") or {}).get("name") == "needs-human"]
+    return bool(applied) and (applied[-1].get("actor") or {}).get("login") == login
+
+
+def publish(ctx, pr: dict, result: dict) -> dict | None:
+    """Make the pull request show the state the step left it in. Best effort.
+
+    The pull request is read again first: the step may have pushed a fix or
+    the head may have moved, and labels may have changed since the snapshot."""
+    from . import qa
+    n = pr["number"]
+    try:
+        live = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or pr
+        head = (live.get("head") or {}).get("sha") or pr["head"]["sha"]
         block = _find_block(ctx.gh, n, ctx.login)
         old_head, old_human = _block_head(block)
         state = classify(result)
+        if state == "fixing" and result.get("sha") != head:
+            state = None                       # the pushed head is not the live head: say nothing about it
         if state is None:
             if old_head in (None, head):
                 return None                    # nothing new to say about this head
@@ -152,17 +180,22 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
         except Exception:  # noqa: BLE001
             ci = "unknown"
         want = STATES[state][0]
-        have = {(lb or {}).get("name") for lb in pr.get("labels") or []}
+        have = {(lb or {}).get("name") for lb in live.get("labels") or []}
         for lb in QA_LABELS:
             if lb in have and lb != want:
                 ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
-        # needs-human is cleared only when QA itself set it for an older head:
-        # a person's own needs-human stays until a person removes it.
-        if "needs-human" in have and want != "needs-human" and old_human and old_head not in (None, head):
+        # needs-human is cleared only when QA itself set it for an older head,
+        # and only if QA made the latest application: a person's hold stays.
+        if ("needs-human" in have and want != "needs-human" and old_human and old_head not in (None, head)
+                and _qa_applied_needs_human(ctx.gh, n, ctx.login)):
             ctx.gh.write("DELETE", f"/issues/{n}/labels/needs-human", {})
+        added = False
         if want not in have:
             ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
-        body = _block(pr, head, state, info, ci, human=state == "human" or (old_human and old_head == head))
+            added = True
+        # QA owns needs-human only when it added the label itself on this head.
+        owns = (state == "human" and added) or (state == "human" and old_human and old_head == head)
+        body = _block(live, head, state, info, ci, human=owns)
         if block and block.get("id"):
             ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
         else:

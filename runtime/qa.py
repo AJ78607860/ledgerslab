@@ -1483,7 +1483,9 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             if ctx.publish_status:
                 from .pr_status import publish
                 try:
-                    publish(ctx, pr, {"status": "waiting for CI"})
+                    # Neutral: publication reloads the pull request and resets the
+                    # state only when the head has moved since the last status.
+                    publish(ctx, pr, {"status": "deferred"})
                 except Exception:  # noqa: BLE001  publication is best effort
                     pass
             if str(exc) == "stopped":

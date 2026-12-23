@@ -1132,6 +1132,7 @@ def cmd_qa(args) -> int:
         gh = write_client(app, installation, project.repository)
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        gh.bot_login = login            # the status comment may be edited only when QA wrote it
         # The same gates as the agents' unattended dispatch, before anything is
         # spent: production (main) keeps its human merge gate with no bypass, and
         # the paid environment deploys only from the base branch.
