@@ -84,6 +84,13 @@ def summary(history: list, head: str, limit: float, counted: float) -> dict:
                       "signed": names(r.get("qa_vendor") for r in history if r.get("kind") == "signoff")}}
 
 
+def _code(text) -> str:
+    """An inline code span that stays inert: QA's comment rules (no mentions,
+    HTML, links or table breaks) and no backtick can close the span early."""
+    from .qa import safe
+    return "`" + safe(text).replace("`", "\u02cb") + "`"
+
+
 def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool) -> str:
     label, _status, desc, nxt = STATES[state]
     lines = [BLOCK, HEAD_MARK.format(head=head, human="1" if human else "0"),
@@ -103,8 +110,11 @@ def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool) ->
     if info["open"]:
         lines += ["", "**Open findings**", ""]
         for i in info["open"][:12]:
-            where = f"`{i.get('file')}`" + (f":{i.get('line')}" if i.get("line") else "") if i.get("file") else ""
-            lines.append(f"- `{i.get('id', '?')}` {i.get('severity', '')} {where}".rstrip())
+            from .qa import safe
+            line = i.get("line")
+            where = (_code(i.get("file")) + (f":{int(line)}" if isinstance(line, int) and not isinstance(line, bool) else "")
+                     if i.get("file") else "")
+            lines.append(f"- {_code(i.get('id', '?'))} {safe(i.get('severity', ''))} {where}".rstrip())
         if len(info["open"]) > 12:
             lines.append(f"- and {len(info['open']) - 12} more in the latest review")
     lines += ["", "_This comment is kept up to date by Quadrahelm QA and edited in place._"]
@@ -167,12 +177,18 @@ def publish(ctx, pr: dict, result: dict) -> dict | None:
         block = _find_block(ctx.gh, n, ctx.login)
         old_head, old_human = _block_head(block)
         state = classify(result)
-        if state == "fixing" and result.get("sha") != head:
-            state = None                       # the pushed head is not the live head: say nothing about it
+        # A verdict is about the exact commit it was reached on: the fixer's
+        # pushed head for a fix, the evaluated head for everything else. If the
+        # live head is anything else, the verdict is discarded, never moved on.
+        evaluated = result.get("sha") if state == "fixing" else (result.get("evaluated") or pr["head"]["sha"])
+        if state is not None and evaluated != head:
+            state = None
         if state is None:
-            if old_head in (None, head):
+            if old_head == head:
                 return None                    # nothing new to say about this head
-            state = "pending"                  # new commits: the old state no longer applies
+            # No status yet, or new commits: this head waits for QA. QA is the
+            # only writer of these labels and the status, so nothing races it.
+            state = "pending"
         history = qa.records(ctx.gh, n, ctx.login, ctx.secret)
         info = summary(history, head, ctx.per_pr_usd, qa._counted(history))
         try:

@@ -268,7 +268,8 @@ def test_r2f1_the_write_token_asks_for_status_write_when_granted_and_accepts_it(
         return call
     base = {"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"}
     w = write_client(GitHubApp("1", PEM, transport=api("write")),
-                     {"id": 1, "permissions": {**base, "statuses": "write"}}, "AJ78607860/ledgerslab")
+                     {"id": 1, "permissions": {**base, "statuses": "write"}}, "AJ78607860/ledgerslab",
+                     statuses_write=True)
     assert asked[-1] == "write" and w.permissions["statuses"] == "write"
     write_client(GitHubApp("1", PEM, transport=api("read")),
                  {"id": 1, "permissions": {**base, "statuses": "read"}}, "AJ78607860/ledgerslab")
@@ -308,8 +309,10 @@ def test_r2f2_a_pushed_fix_is_shown_on_the_pushed_head_not_the_rejected_one():
 def test_r2f2_a_push_that_is_not_the_live_head_says_nothing_about_it():
     gh = StatusGH([pr()])
     c = status_ctx(gh, [Model("anthropic")])
-    assert pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2}) is None
-    assert gh.statuses == [] and gh.labels() == []
+    out = pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2})
+    # Nothing is said about HEAD2; the live head QA has not marked yet waits for QA.
+    assert out and out["state"] == "pending"
+    assert all(sha != HEAD2 for sha, _st, _cx in gh.statuses) and gh.labels() == ["qa:pending"]
 
 
 def test_r2f3_a_persons_hold_through_a_human_outcome_survives_a_head_change():
@@ -409,12 +412,105 @@ def test_r2f9_earlier_reviewers_and_sign_off_vendors_are_never_chosen_as_fixer()
     assert fixes and {f["fixer_vendor"] for f in fixes} == {"mistral"}
 
 
-def test_r2f4_r2f5_the_pending_job_respects_the_switch_and_never_overwrites_a_verdict():
+def test_r3f2_r3f3_r3f4_there_is_no_separate_pending_job():
+    """QA is the only writer of labels and the status, so no job can race a
+    verdict, skip a pull request that shares a head, or run with QA off."""
     from pathlib import Path
-    wf = Path(__file__).resolve().parents[1].joinpath(".github/workflows/qa-pending.yml").read_text()
-    assert "vars.LEDGERSLAB_QA_STATUS != 'off'" in wf
-    run = wf.split("run: |", 1)[1]
-    # The live head and existing Quadrahelm QA statuses are checked before any write.
-    first_write = min(run.index("-X POST"), run.index("-X DELETE"))
-    assert run.index("pulls/$PR") < first_write and run.index("/statuses?per_page") < first_write
-    assert 'select(.context == "Quadrahelm QA")' in run
+    root = Path(__file__).resolve().parents[1]
+    assert not root.joinpath(".github/workflows/qa-pending.yml").exists()
+    for wf in root.joinpath(".github/workflows").glob("*.yml"):
+        text = wf.read_text()
+        if "statuses: write" in text or "labels[]=qa:" in text:
+            assert wf.name == "ledgerslab.yml", wf.name
+
+
+def test_r3f3_two_pull_requests_on_one_head_each_get_their_own_pending_label():
+    gh = StatusGH([pr(7), pr(8)], ci="pending")
+    gh.prs[8]["head"]["sha"] = gh.prs[7]["head"]["sha"]
+    gh.statuses.append((gh.prs[7]["head"]["sha"], "success", pr_status.CONTEXT))   # another PR's status
+    c = status_ctx(gh, [Model("x-ai"), Model("openai"), Model("google")])
+    qa.run(c)
+    assert gh.labels(7) == ["qa:pending"] and gh.labels(8) == ["qa:pending"]
+    assert len(gh.blocks(7)) == 1 and len(gh.blocks(8)) == 1
+
+
+def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
+    gh = StatusGH([pr(7)])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai"), Model("google")])
+    import copy
+    snapshot = copy.deepcopy(gh.prs[7])
+    gh.prs[7]["head"]["sha"] = HEAD2                       # a push lands after the step, before publication
+    out = pr_status.publish(c, snapshot, {"pr": 7, "status": "approved", "evaluated": HEAD1})
+    assert out and out["state"] == "pending"
+    assert "qa:pass" not in gh.labels(7)
+    assert all(not (sha == HEAD2 and state == "success") for sha, state, _ in gh.statuses)
+    assert HEAD2[:7] in gh.blocks(7)[0] and "`qa:pending`" in gh.blocks(7)[0]
+    # Same head: the verdict stands.
+    gh2 = StatusGH([pr(7)])
+    c2 = status_ctx(gh2, [Model("x-ai"), Model("openai"), Model("google")])
+    head = gh2.prs[7]["head"]["sha"]
+    out2 = pr_status.publish(c2, gh2.prs[7], {"pr": 7, "status": "approved", "evaluated": head})
+    assert out2["state"] == "pass" and gh2.labels(7) == ["qa:pass"]
+
+
+def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over():
+    gh = StatusGH([pr(7)])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai")])
+    real = qa.step
+
+    def step_then_push(ctx, p):
+        res = real(ctx, p)
+        import copy
+        moved = copy.deepcopy(gh.prs[7])                # the live PR, not the snapshot step() saw
+        moved["head"]["sha"] = HEAD2                    # a push lands before publication
+        gh.prs[7] = moved
+        return res
+    qa.step = step_then_push
+    try:
+        out = qa.run(c)
+    finally:
+        qa.step = real
+    assert pr_status.classify(out[0]) is not None          # a real verdict on HEAD1 ...
+    assert gh.labels() == ["qa:pending"]                    # ... is not shown on HEAD2
+    assert all(sha != HEAD2 or st == "pending" for sha, st, _cx in gh.statuses)
+
+def test_r3f5_status_write_is_opt_in_and_an_over_scoped_token_is_refused():
+    import json
+    from runtime.github_app import GitHubApp, write_client
+    from tests.fake_github import PEM
+    asked = []
+
+    def api(extra=None):
+        def call(method, url, headers, body, timeout):
+            req = json.loads(body)
+            asked.append(req["permissions"].get("statuses"))
+            perms = {**req["permissions"], **(extra or {})}
+            return 201, json.dumps({"token": "tok" * 10, "permissions": perms,
+                                    "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
+        return call
+    inst = {"id": 1, "permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
+                                     "metadata": "read", "statuses": "write"}}
+    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab")
+    assert asked[-1] == "read"                     # default: read, even when the App may write
+    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab", statuses_write=True)
+    assert asked[-1] == "write"                    # the enabled publisher opts in
+    with pytest.raises(AppAuthError):
+        write_client(GitHubApp("1", PEM, transport=api({"statuses": "write"})), inst, "AJ78607860/ledgerslab")
+
+
+def test_r3f5_only_the_enabled_qa_publisher_asks_for_status_write():
+    from pathlib import Path
+    main = Path(__file__).resolve().parents[1].joinpath("runtime/__main__.py").read_text()
+    assert main.count("statuses_write=") == 1
+    seg = main.split("statuses_write=", 1)[1][:200]
+    assert 'LEDGERSLAB_QA"' in seg and "LEDGERSLAB_QA_STATUS" in seg
+
+
+def test_r3f6_finding_fields_render_inert_in_the_status_comment():
+    item = {"id": "R1-F1`x", "severity": "major <b>", "file": "a`b`/@someone/x|y.py", "line": 3}
+    info = {"round": 1, "verdict": "changes", "open": [item], "counted": 0.1, "limit": 3.0,
+            "roles": {"built": "a", "reviewed": "b", "fixed": "–", "signed": "–"}}
+    body = pr_status._block({"number": 7}, HEAD1, "changes", info, "passed", human=False)
+    line = [ln for ln in body.splitlines() if ln.startswith("- ")][0]
+    assert line.count("`") == 4                     # two closed code spans, nothing broken out
+    assert "@someone" not in line and "<b>" not in line and "|y" not in line.replace("\\|", "")

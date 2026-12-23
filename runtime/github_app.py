@@ -191,7 +191,8 @@ def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
     return chosen[0]
 
 
-def write_client(app: "GitHubApp", installation: dict, repo_full: str) -> "WriteClient":
+def write_client(app: "GitHubApp", installation: dict, repo_full: str,
+                 statuses_write: bool = False) -> "WriteClient":
     """Token scoped to one repository with only the write permissions the
     agents need. Workflow, administration and secret permissions are never
     requested and the token is refused if it carries any of them."""
@@ -202,14 +203,21 @@ def write_client(app: "GitHubApp", installation: dict, repo_full: str) -> "Write
     # Optional write scopes (statuses, for Quadrahelm QA's commit status) are
     # asked for only at the level the App was granted, so an App without
     # status write still gets a working token and QA falls back to labels.
-    wanted = {k: (v if v != "write" or granted.get(k) == "write" else "read")
-              for k, v in WRITE_SCOPES.items() if k in granted}
+    # Status write is opt-in: only the enabled QA publisher asks for it, and
+    # only when the App was granted it. Everyone else gets status read.
+    def level(k, v):
+        if k == "statuses":
+            return "write" if statuses_write and granted.get(k) == "write" else "read"
+        return v if v != "write" or granted.get(k) == "write" else "read"
+    wanted = {k: level(k, v) for k, v in WRITE_SCOPES.items() if k in granted}
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
                      app._jwt(), body={"permissions": wanted,
                                        "repositories": [repo_full.split("/", 1)[1]]})
     perms = resp.get("permissions") or {}
+    # Nothing beyond the exact request: a write the request did not ask for
+    # (status write on a read request included) refuses the token.
     extra = sorted(k for k, v in perms.items()
-                   if v not in READ_LEVELS and WRITE_SCOPES.get(k) != "write")
+                   if v not in READ_LEVELS and wanted.get(k) != "write")
     if extra:
         raise AppAuthError("token carries unexpected write permissions: " + ", ".join(extra))
     repos = resp.get("repositories")
