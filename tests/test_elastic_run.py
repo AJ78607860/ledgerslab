@@ -52,7 +52,7 @@ class Chat:
         self.calls += 1
         if self.on_call:
             self.on_call(self.calls)
-        return types.SimpleNamespace(cost_usd=self.cost, text="{}")
+        return types.SimpleNamespace(cost_usd=self.cost, text="{}", measured=self.cost is not None)
 
 
 def git(repo, *args):
@@ -104,10 +104,18 @@ def fake_agent(repo, chats, calls, *, verdicts=None):
     return run_agent, push, providers
 
 
+def at(claim, row):
+    """A fake checkout that is on the commit it was asked for."""
+    return {"head": row["head_sha"]}
+
+
+FAKE = {"workspace": at, "head_of": lambda ws: ws["head"], "replay": lambda ws, clean: ("held", "held")}
+
+
 def agent_fn(queue, iss, repo, chats, calls, journal=None, **kw):
     run_agent, push, providers = fake_agent(repo, chats, calls, **kw)
-    return er.make_agent_fn(queue, iss, providers=providers, workspace=lambda c, r: {},
-                            run_agent=run_agent, push=push, journal=journal)
+    return er.make_agent_fn(queue, iss, providers=providers, run_agent=run_agent, push=push,
+                            journal=journal, **FAKE)
 
 
 # -- end to end ---------------------------------------------------------------
@@ -136,10 +144,15 @@ def test_a_25_item_task_runs_on_20_matrix_jobs_and_merges_into_one_pull_request(
     er.import_results(merge_q, plan, [er.verify_results(SECRET, s, plan.task) for s in signed])
     prs = []
     report = er.finish(merge_q, plan, str(repo), "staging", push_branch=lambda b: git(repo, "rev-parse", b),
+                       journal=journal.append,
                        open_pr=lambda b, h, r: prs.append((b, h)) or 101)
     assert report["pr"] == 101 and len(prs) == 1
     assert report["done"] == 25 and report["unknown_charges"] == 0
     assert report["spent_known_usd"] == pytest.approx(25 * 4 * 0.01)
+    signed_authors = journal[-1]                  # who wrote it is signed before the PR opens
+    assert signed_authors["action"] == "combined" and signed_authors["head"] == prs[0][1]
+    wrote = {r["vendor"] for r in journal[:-1] if r["role"] in (BUILD, REVIEW)}
+    assert set(signed_authors["authors"]) == wrote and wrote
     files = git(repo, "ls-tree", "-r", "--name-only", prs[0][0]).split()
     assert all(f"pkg/s{i}.py" in files for i in range(1, 26))
     assert report["spent_worst_case_usd"] <= plan.budget_usd
@@ -218,7 +231,7 @@ def test_budget_exhaustion_mid_run_stops_claims_and_opens_no_pull_request(repo):
     rows = q.subtasks(plan.task)
     assert all(r["stage"] == REDTEAM for r in rows)   # built and reviewed, then out of money
     assert all(r["spent_usd"] <= r["budget_usd"] + 1e-9 for r in rows)
-    report = er.finish(q, plan, str(repo), "staging", push_branch=lambda b: "x",
+    report = er.finish(q, plan, str(repo), "staging", push_branch=lambda b: "x", journal=lambda r: pytest.fail("nothing to sign"),
                        open_pr=lambda *a: pytest.fail("no PR without every part done"))
     assert report["pr"] is None
 
@@ -306,17 +319,21 @@ def test_a_tampered_or_foreign_result_is_refused():
 
 
 def _done(sid, touches):
-    return {"sid": sid, "stage": DONE, "branch": "b", "head_sha": "h", "spent_usd": 0.0,
+    return {"sid": sid, "stage": DONE, "branch": "b", "head_sha": "a" * 40, "spent_usd": 0.0,
             "unknown_calls": 0, "unknown_usd": 0.0, "touches": touches}
 
 
 def test_the_merge_job_refuses_self_review_duplicates_and_unknown_parts():
     plan = plan_for(issue(2))
     q = lambda: ElasticQueue(Store(":memory:", clock=Clock()))
-    good = [["build", "a"], ["review", "b"], ["redteam", "c"], ["verify", "d"]]
+    good = [["build", "a", "a/m"], ["review", "b", "b/m"], ["redteam", "c", "c/m"], ["verify", "d", "d/m"]]
     er.import_results(q(), plan, [{"results": [_done("s1", good)]}])
     with pytest.raises(er.ElasticRefused, match="three other vendors"):
-        er.import_results(q(), plan, [{"results": [_done("s1", good[:3] + [["verify", "a"]])]}])
+        er.import_results(q(), plan, [{"results": [_done("s1", good[:3] + [["verify", "a", "a/m"]])]}])
+    with pytest.raises(er.ElasticRefused, match="which model"):    # one model under two names
+        er.import_results(q(), plan, [{"results": [_done("s1", good[:3] + [["verify", "d", "a/m"]])]}])
+    with pytest.raises(er.ElasticRefused, match="no verified commit"):
+        er.import_results(q(), plan, [{"results": [{**_done("s1", good), "head_sha": None}]}])
     with pytest.raises(er.ElasticRefused, match="two jobs"):
         er.import_results(q(), plan, [{"results": [_done("s1", good)]}, {"results": [_done("s1", good)]}])
     with pytest.raises(er.ElasticRefused, match="unknown sub-task"):
@@ -368,7 +385,7 @@ def test_a_checker_that_edits_never_changes_the_verified_commit(repo):
         if mode != "build":
             out.edits = 2                                   # the reviewer changed files
         return out
-    fn = er.make_agent_fn(q, iss, providers=providers, workspace=lambda c, r: {},
+    fn = er.make_agent_fn(q, iss, providers=providers, **FAKE,
                           run_agent=editing_reviewer, push=lambda *a: pushed.append(a) or push(*a))
     b = q.claim("a", "openai", "openai/m", task=plan.task, reserve_usd=0.05)
     res = fn(b, lambda: b)
@@ -378,3 +395,205 @@ def test_a_checker_that_edits_never_changes_the_verified_commit(repo):
     res = fn(r, lambda: r)
     assert res["outcome"] == er.REJECT and len(pushed) == 1          # only the build pushed
     assert res["head_sha"] == built
+
+
+# ---- independent review of e5af401 on #251 ---------------------------------
+
+def _built(q, plan, head="a" * 40):
+    q.enqueue(plan)
+    c = q.claim("b", "openai", "openai/m", task=plan.task, reserve_usd=0.25)
+    q.complete(c, PASS, spent_usd=0.01, branch="elastic/issue-77/s1", head_sha=head)
+
+
+def _check(q, plan, vendor):
+    return q.claim("c-" + vendor, vendor, vendor + "/m", task=plan.task, reserve_usd=0.25)
+
+
+def _says(status, edits=0):
+    def run_agent(provider, ws, mode, text, task_key):
+        provider.chat("s", [], 100, task_key)
+        return types.SimpleNamespace(status=status, tests_passed=True, summary=status, edits=edits)
+    return run_agent
+
+
+def test_a_check_on_another_commit_is_never_credited_and_costs_nothing():
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    plan = plan_for(iss)
+    _built(q, plan)
+    chat = Chat()
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: chat, run_agent=_says("pass"),
+                          **{**FAKE, "workspace": lambda c, r: {"head": "b" * 40}})
+    c = _check(q, plan, "anthropic")
+    out = fn(c, lambda: c)
+    assert out["outcome"] == ERROR and out["spent_usd"] == 0.0 and chat.calls == 0
+
+    def moves(provider, ws, mode, text, task_key):           # the checkout moves under the check
+        ws["head"] = "b" * 40
+        return _says("pass")(provider, ws, mode, text, task_key)
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: chat, run_agent=moves, **FAKE)
+    assert fn(c, lambda: c)["outcome"] == ERROR
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: chat, run_agent=_says("pass"), **FAKE)
+    out = fn(c, lambda: c)
+    assert out["outcome"] == PASS and out["head_sha"] == "a" * 40
+
+
+def test_detach_checks_out_the_recorded_commit_not_the_branch_tip(repo, tmp_path):
+    from runtime.elastic_cli import detach
+    from runtime.workspace import Workspace
+    git(repo, "checkout", "-q", "-b", "part")
+    first = git(repo, "rev-parse", "HEAD")
+    (repo / "later.txt").write_text("not checked\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "later")
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    ws = Workspace.clone(str(repo), "part", None, [], parent=tmp_path, allow_local=True)
+    assert ws.head() != first
+    detach(ws, first)
+    assert ws.head() == first and not (ws.root / "later.txt").exists()
+    with pytest.raises(er.ElasticRefused):
+        detach(ws, None)
+
+
+@pytest.mark.parametrize("code,says,want", [("x = 2\n", "held", PASS), ("x = 1\n", "broken", REJECT),
+                                            ("x = 1\n", "held", REJECT)])
+def test_the_red_teams_attack_is_replayed_on_the_unchanged_candidate(tmp_path, repo, code, says, want):
+    from runtime.redteam import write
+    from runtime.workspace import Workspace
+    (repo / "mod.py").write_text(code)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "candidate")
+    head = git(repo, "rev-parse", "HEAD")
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    plan = plan_for(iss)
+    _built(q, plan, head)
+    r = _check(q, plan, "anthropic")
+    q.complete(r, PASS, spent_usd=0.01, head_sha=head)
+
+    def attacks(provider, ws, mode, text, task_key):
+        write(ws, "tests/redteam/test_x.py", "def test_x():\n    import mod\n    assert mod.x == 2\n")
+        return _says(says, edits=1)(provider, ws, mode, text, task_key)
+
+    def workspace(claim, row):
+        return Workspace.clone(str(repo), "staging", None, [], parent=tmp_path, allow_local=True)
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: Chat(), workspace=workspace, run_agent=attacks)
+    c = _check(q, plan, "x-ai")
+    assert c.role == REDTEAM
+    out = fn(c, lambda: c)
+    assert out["outcome"] == want and out["head_sha"] == head
+
+    def cheats(provider, ws, mode, text, task_key):          # changes the code under test as well
+        (ws.root / "mod.py").write_text("x = 2\n# changed\n")
+        return attacks(provider, ws, mode, text, task_key)
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: Chat(), workspace=workspace, run_agent=cheats)
+    out = fn(c, lambda: c)
+    assert out["outcome"] == ERROR and "only add new test files" in out["summary"]
+
+
+def test_a_rejected_parts_builder_is_told_why():
+    row = {"sid": "s1", "title": "t", "paths": "[]", "stage": BUILD,
+           "last_result": json.dumps({"role": REDTEAM, "outcome": REJECT, "summary": "test_x fails"})}
+    assert "rejected at redteam" in er.brief(issue(1), row) and "test_x fails" in er.brief(issue(1), row)
+    assert "rejected" not in er.brief(issue(1), {**row, "stage": REVIEW})
+
+
+def test_an_unmeasured_completion_is_unknown_even_at_zero_and_carries_the_allowance():
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    plan = plan_for(iss)
+    q.enqueue(plan)
+
+    class Unmeasured(Chat):
+        def chat(self, *a, **k):
+            return types.SimpleNamespace(cost_usd=0.0, text="{}", measured=False)
+    journal = []
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: Unmeasured(), run_agent=_says("abandoned"),
+                          journal=journal.append, **FAKE)
+    worker_loop(q, fn, agent="w", vendor="openai", model="openai/m", task=plan.task, max_claims=1,
+                reserve_usd=0.4)
+    row = er.export(q, plan.task)[0]
+    assert row["unknown_calls"] == 1 and row["unknown_usd"] == pytest.approx(0.4)
+    assert row["spend_known"] is False and journal[0]["usd"] is None and journal[0]["usd_known"] is False
+
+
+def test_a_call_the_budget_refused_costs_nothing():
+    from runtime.budget import BudgetRefused
+
+    class Refuses:
+        def chat(self, *a, **k):
+            raise BudgetRefused("per-task budget exhausted")
+    p = er.BeatingProvider(Refuses(), lambda: None)
+    with pytest.raises(BudgetRefused):
+        p.chat("s", [])
+    assert p.spent_usd == 0.0
+
+
+def _cli(monkeypatch, per_task=None, control=None):
+    """elastic_cli._providers with fake OpenRouter providers and a real budget."""
+    from runtime import elastic_cli, pilot_spend
+    from runtime.budget import BudgetPolicy
+
+    class P:
+        name = "openrouter"
+
+        def __init__(self, model, budget):
+            self.model, self.budget = model, budget
+
+        def verify_cap(self):
+            return 100.0
+
+        def chat(self, system, messages, max_tokens, task):
+            res = self.budget.reserve(self.name, self.model, "x" * 300, max_tokens, task)
+            self.budget.settle(res, 100, max_tokens)
+            return types.SimpleNamespace(cost_usd=0.1, text="{}", measured=True)
+
+    def pilot(env, budget, workforce=False):
+        budget.control = control
+        for _, m in TEAM:
+            budget.prices[("openrouter", m)] = (0.0, 100.0)     # $0.10 for 1,000 output tokens
+        return [P(m, budget) for _, m in TEAM]
+    monkeypatch.setattr(pilot_spend, "pilot_providers", pilot)
+    ctx = types.SimpleNamespace(policy=BudgetPolicy(weekly_usd=300, per_task_usd=per_task))
+    store = Store(":memory:", clock=Clock())
+    return elastic_cli, elastic_cli._providers(ctx, store, 0.25, {"LEDGERSLAB_PAID_CALLS": "enabled"})
+
+
+def test_every_call_is_held_to_the_claims_own_allowance(monkeypatch):
+    from runtime.budget import BudgetRefused
+    _, (providers, _, _, ceiling) = _cli(monkeypatch)
+    assert ceiling is None
+    p = providers("openai", "openai/m", "issue#77#s1:build:1", 0.15)
+    p.chat("s", [], 1000, "issue#77#s1:build:1")                       # $0.10 of $0.15
+    with pytest.raises(BudgetRefused, match="per-task"):
+        p.chat("s", [], 1000, "issue#77#s1:build:1")                   # would be $0.20
+    other = providers("openai", "openai/m", "issue#77#s2:build:1", 0.25)
+    other.chat("s", [], 1000, "issue#77#s2:build:1")                   # another claim, its own allowance
+    for cap in (0.26, 0, -1):
+        with pytest.raises(er.ElasticRefused):
+            providers("openai", "openai/m", "k", cap)
+
+
+def test_the_administrators_task_limit_covers_the_whole_elastic_task(monkeypatch):
+    control = types.SimpleNamespace(state=lambda: (1, {"limits": {"per_task_usd": 3.0}}))
+    cli, (_, _, _, ceiling) = _cli(monkeypatch, per_task=0.10, control=control)
+    assert ceiling == 0.10
+    plan = size_team(issue(1, budget=40), task_key="issue#77", slots=5, weekly_remaining_usd=300,
+                     ceiling_usd=ceiling)
+    assert plan.budget_usd == 0.10 and sum(plan.shares_usd) + plan.integration_usd == pytest.approx(0.10)
+    with pytest.raises(er.ElasticRefused, match="no agent can start"):
+        er.check_budget(plan, 300)
+    assert _cli(monkeypatch, per_task=5.0, control=control)[1][3] == 3.0       # the lower of the two
+    plan = size_team(issue(2, budget=40), task_key="issue#77", slots=5, weekly_remaining_usd=300, ceiling_usd=3.0)
+    assert plan.budget_usd == 3.0
+    cli._check_ceiling(plan.budget_usd, 3.0)
+    with pytest.raises(er.ElasticRefused, match="plan it again"):              # lowered after planning
+        cli._check_ceiling(plan.budget_usd, 2.0)
+    q = ElasticQueue(Store(":memory:", clock=Clock()))
+    q.enqueue(plan)
+    assert q.budget_usd("issue#77") == 3.0
+
+
+def test_a_lane_leases_at_the_allowance_its_providers_enforce():
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    plan = plan_for(iss)
+    er.run_lane(q, plan, ["s1"], lambda c, beat: {"outcome": ERROR, "spent_usd": 0.0}, TEAM, reserve_usd=0.7)
+    leases = {r[0] for r in q.store.db.execute("SELECT reserve_usd FROM elastic_agents")}
+    assert leases == {0.7}

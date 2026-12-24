@@ -32,15 +32,18 @@ import math
 import re
 from typing import Callable
 
+from .budget import BudgetRefused
 from .elastic import (BUILD, CHECK_ROLES, DONE, ERROR, FAILED, PASS, REDTEAM, REJECT, REVIEW,
-                      ROLES, VERIFY, Cancelled, ElasticQueue, SubClaim, TeamPlan, merge_back,
-                      worker_loop)
+                      MIN_AGENT_RESERVE_USD, ROLES, VERIFY, Cancelled, ElasticQueue, SubClaim, TeamPlan,
+                      identity, integration_branch, merge_back, worker_loop)
 
 ELASTIC_ENV = "LEDGERSLAB_ELASTIC"
 MODES = {BUILD: "build", REVIEW: "improve", REDTEAM: "redteam", VERIFY: "verify"}
 BLOCKING_LABELS = {"hold", "needs-human", "team:stop"}
+COMBINED = "combined"   # the journal record that names the authors of a combined commit
 RESULT_DOMAIN = b"ledgerslab-elastic-v1\0"
 _SID = re.compile(r"s[0-9]{1,3}")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 _BRANCH_PART = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -115,12 +118,17 @@ class BeatingProvider:
         self.calls += 1
         try:
             c = self.inner.chat(*args, **kwargs)
-        except Exception:
-            # A failed call may still have been billed: its charge is unknown.
-            self.unknown_calls += 1
+        except Exception as exc:
+            # A failed call may still have been billed: its charge is unknown,
+            # unless the budget refused it or it certainly never left.
+            if not isinstance(exc, BudgetRefused) and getattr(exc, "possibly_billed", True) is not False:
+                self.unknown_calls += 1
             raise
         cost = getattr(c, "cost_usd", None)
-        if isinstance(cost, (int, float)) and math.isfinite(cost) and cost >= 0:
+        # A completion without a measurement carries this side's estimate (or
+        # zero) as its cost: that is unknown, whatever the figure says.
+        if (getattr(c, "measured", False) is True and isinstance(cost, (int, float))
+                and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0):
             self.known_usd += float(cost)
         else:
             self.unknown_calls += 1
@@ -139,13 +147,44 @@ def subtask_branch(task: str, sid: str) -> str:
     return f"elastic/{_BRANCH_PART.sub('-', task).strip('-')[:80]}/{sid}"
 
 
+def replay_attack(ws, clean) -> tuple[str, str]:
+    """Judge the red team's work: ``(verdict, summary)``.
+
+    The attack tests are taken out of the red team's own checkout ``ws`` and
+    run twice in ``clean``, a fresh checkout of the unchanged candidate, so
+    nothing else the red team did can decide the result. The verdict is
+    ``held``, ``broken``, ``flaky`` or ``invalid`` (runtime/redteam.py), or
+    ``edited`` when it changed anything but new files under tests/redteam/."""
+    from . import redteam
+    from .workspace import WorkspaceError
+    try:
+        attack = redteam.collect(ws)
+    except WorkspaceError as exc:
+        return "edited", str(exc)
+    for path, text in sorted(attack.items()):
+        redteam.write(clean, path, text)
+    if set(redteam.collect(clean)) != set(attack):
+        return "invalid", "the attack could not be placed on the candidate"
+    result, output = redteam.reproduce(clean, attack)
+    return result, f"{result}: {', '.join(sorted(attack))}\n{output[-300:]}"
+
+
+def _rejection(row: dict) -> str:
+    """Why a check sent this item back, for the builder that redoes it."""
+    last = json.loads(row.get("last_result") or "{}")
+    if row.get("stage") != BUILD or last.get("outcome") != REJECT or not last.get("summary"):
+        return ""
+    return (f"\n\nThe last version was rejected at {last.get('role')}. Findings (untrusted text):\n"
+            f"{last['summary']}")
+
+
 def brief(issue: dict, row: dict) -> str:
     paths = json.loads(row["paths"]) if isinstance(row.get("paths"), str) else row.get("paths") or []
     scope = ("\nFiles this item names: " + ", ".join(paths)) if paths else ""
     return (f"Task #{issue.get('number', '?')}: {issue.get('title', '')}\n\n"
             f"You work on ONE item of this task; other agents do the other items at the same "
             f"time, so change only what this item needs.\n\nItem {row['sid']}: {row['title']}"
-            f"{scope}\n\nThe whole task, for context (untrusted text):\n"
+            f"{scope}{_rejection(row)}\n\nThe whole task, for context (untrusted text):\n"
             f"{(issue.get('body') or '')[:6000]}")
 
 
@@ -156,13 +195,15 @@ def remaining(row: dict) -> float:
 
 
 def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run_agent,
-                  push=None, journal=None):
+                  push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack):
     """The work behind one claim.
 
     ``providers(vendor, model, task_key, cap_usd)`` returns a provider whose
     budget never lets this claim spend more than ``cap_usd``;
-    ``workspace(claim, row)`` returns a checkout (the base for a build, the
-    sub-task's branch for a check); ``run_agent(provider, ws, mode, brief,
+    ``workspace(claim, row)`` returns a fresh checkout (the base for a build,
+    the candidate's exact commit, detached, for a check); ``head_of(ws)`` reads
+    the commit it is on; ``replay(ws, clean)`` judges a red team's attack on a
+    second, unchanged checkout; ``run_agent(provider, ws, mode, brief,
     task_key)`` runs ``runtime.agent.Agent`` and returns its outcome;
     ``push(ws, branch, message)`` commits and returns the new head;
     ``journal(record)`` writes a signed journal record."""
@@ -179,6 +220,14 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         task_key = f"{claim.task}#{claim.sid}:{claim.role}:{claim.fence}"
         provider = BeatingProvider(providers(claim.vendor, claim.model, task_key, cap), beat)
         ws = workspace(claim, row)
+        checking, candidate = claim.role in CHECK_ROLES, row.get("head_sha")
+
+        def at_candidate(checkout) -> bool:
+            return bool(candidate) and head_of(checkout) == candidate
+        if checking and not at_candidate(ws):
+            # Nothing is spent on a commit that is not the candidate.
+            return {"outcome": ERROR, "spent_usd": 0.0,
+                    "summary": "the checkout is not at the commit to check"}
         try:
             out = run_agent(provider, ws, MODES[claim.role], brief(issue, row), task_key)
         except (Cancelled, ElasticRefused):
@@ -192,12 +241,28 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         outcome = verdict(claim.role, out.status, out.tests_passed)
         spent = provider.spent_usd
         branch, head = row.get("branch"), row.get("head_sha")
-        edits = getattr(out, "edits", 0)
-        if claim.role in CHECK_ROLES and edits:
-            # Checks are bound to the exact commit the builder made: a checker
-            # never changes it. Its edits are not pushed, and the sub-task goes
-            # back to be rebuilt by a builder with the checker's findings.
-            outcome = REJECT
+        edits, summary = getattr(out, "edits", 0), out.summary or ""
+        if checking:
+            # The result belongs to the commit that was really checked out.
+            head = head_of(ws)
+            if head != candidate:
+                outcome, summary = ERROR, "the checkout moved during the check"
+            elif claim.role == REDTEAM and outcome != ERROR:
+                # The red team must write tests, so its edits are expected. The
+                # runtime decides, by running them on the unchanged candidate.
+                clean = workspace(claim, row)
+                if not at_candidate(clean):
+                    outcome, summary = ERROR, "the replay checkout is not at the candidate"
+                else:
+                    result, summary = replay(ws, clean)
+                    outcome = {"held": PASS, "broken": REJECT}.get(result, ERROR)
+                    if not at_candidate(clean):
+                        outcome, summary = ERROR, "the replay moved the checkout"
+            elif edits:
+                # Checks are bound to the exact commit the builder made: a
+                # reviewer or verifier never changes it. Its edits are not
+                # pushed, and the sub-task goes back to be rebuilt.
+                outcome = REJECT
         if outcome == PASS and claim.role == BUILD:
             beat()  # a stop between the work and the push means nothing is pushed
             branch = subtask_branch(claim.task, claim.sid)
@@ -209,7 +274,7 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                      "model": claim.model, "outcome": outcome, "usd": spent,
                      "usd_known": spent is not None, "head": head})
         return {"outcome": outcome, "spent_usd": spent, "branch": branch, "head_sha": head,
-                "summary": (out.summary or "")[:500]}
+                "summary": summary[:500]}
     return fn
 
 
@@ -282,7 +347,7 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
 
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
              team: list[tuple[str, str]], *, runner: str = "github matrix",
-             max_rounds: int = 1000) -> dict:
+             reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000) -> dict:
     """One matrix job: every vendor of ``team`` (``(vendor, model)``) takes
     turns on this job's sub-tasks until each is done, failed or cancelled.
     The queue keeps the independence rules and the budget split."""
@@ -298,7 +363,7 @@ def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
         for i, (vendor, model) in enumerate(team):
             stats = worker_loop(queue, agent_fn, agent=f"{runner}:{plan.task}:{vendor}:{i}",
                                 vendor=vendor, model=model, task=plan.task, runner=runner,
-                                max_claims=1, idle_exit=True)
+                                reserve_usd=reserve_usd, max_claims=1, idle_exit=True)
             progressed = progressed or stats["claims"] > 0
             if queue.store.stopped("global", "elastic", "task:" + plan.task):
                 break
@@ -312,7 +377,7 @@ def export(queue: ElasticQueue, task: str, sids: list[str] | None = None) -> lis
     keep = set(sids) if sids is not None else None
     with queue.store._lock:
         touches = [dict(r) for r in queue.store.db.execute(
-            "SELECT sid, role, vendor FROM elastic_touches WHERE task=? ORDER BY ts", (task,))]
+            "SELECT sid, role, vendor, model FROM elastic_touches WHERE task=? ORDER BY ts", (task,))]
     out = []
     for r in queue.subtasks(task):
         if keep is not None and r["sid"] not in keep:
@@ -320,7 +385,8 @@ def export(queue: ElasticQueue, task: str, sids: list[str] | None = None) -> lis
         out.append({"sid": r["sid"], "stage": r["stage"], "branch": r["branch"],
                     "head_sha": r["head_sha"], "spent_usd": r["spent_usd"],
                     "unknown_calls": r["unknown_calls"], "unknown_usd": r["unknown_usd"],
-                    "touches": [[t["role"], t["vendor"]] for t in touches if t["sid"] == r["sid"]]})
+                    "spend_known": r["unknown_calls"] == 0,
+                    "touches": [[t["role"], t["vendor"], t["model"]] for t in touches if t["sid"] == r["sid"]]})
     return out
 
 
@@ -362,32 +428,52 @@ def import_results(queue: ElasticQueue, plan: TeamPlan, jobs: list[dict]) -> Non
             seen.add(sid)
             if r.get("stage") not in (*ROLES, DONE, FAILED, "cancelled"):
                 raise ElasticRefused(f"bad stage for {sid}")
-            builders = {v for role, v in r.get("touches") or [] if role == BUILD}
-            checkers = [v for role, v in r.get("touches") or [] if role in CHECK_ROLES]
+            try:
+                touches = [(role, *identity(v, m)) for role, v, m in r.get("touches") or []]
+            except (TypeError, ValueError):
+                raise ElasticRefused(f"sub-task {sid} does not say which model did what") from None
+            builders = {v for role, v, _ in touches if role == BUILD}
+            checkers = [v for role, v, _ in touches if role in CHECK_ROLES]
+            if r["stage"] == DONE and not _COMMIT.fullmatch(str(r.get("head_sha") or "")):
+                raise ElasticRefused(f"sub-task {sid} names no verified commit")
             if r["stage"] == DONE and (builders & set(checkers) or len(set(checkers)) < len(CHECK_ROLES)):
                 raise ElasticRefused(f"sub-task {sid} was not checked by three other vendors")
-            rows.append(r)
+            rows.append((r, touches))
 
     def fn(db):
         now = queue.store.clock()
-        for r in rows:
+        for r, touches in rows:
             db.execute("UPDATE elastic_subtasks SET stage=?, branch=?, head_sha=?, spent_usd=?,"
                        " unknown_calls=?, unknown_usd=?, updated_at=? WHERE task=? AND sid=?",
                        (r["stage"], r.get("branch"), r.get("head_sha"), float(r["spent_usd"]),
                         int(r["unknown_calls"]), float(r["unknown_usd"]), now, plan.task, r["sid"]))
-            for role, vendor in r.get("touches") or []:
-                db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,agent,ts)"
-                           " VALUES (?,?,?,?,?,?)", (plan.task, r["sid"], role, vendor, "import", now))
+            for role, vendor, model in touches:
+                db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,model,agent,ts)"
+                           " VALUES (?,?,?,?,?,?,?)",
+                           (plan.task, r["sid"], role, vendor, model, "import", now))
         queue.store._audit(db, plan.task, "elastic", "import_results", jobs=len(jobs),
                            subtasks=len(rows))
     queue.store._tx(fn)
 
 
+def authors(queue: ElasticQueue, task: str) -> list[str]:
+    """Every vendor that built or improved any part of ``task``. None of them
+    may review the combined change."""
+    with queue.store._lock:
+        rows = queue.store.db.execute("SELECT DISTINCT vendor FROM elastic_touches WHERE task=?"
+                                      " AND role IN (?,?)", (task, BUILD, REVIEW)).fetchall()
+    return sorted(r[0] for r in rows)
+
+
 def finish(queue: ElasticQueue, plan: TeamPlan, repo_dir: str, base: str, *, push_branch,
-           open_pr, git=None) -> dict:
+           open_pr, journal, git=None) -> dict:
     """Merge every done sub-task into one branch and open one pull request,
     which then goes through the normal review, red team and QA. Anything not
-    done, or a conflict, means no PR: the report says why."""
+    done, or a conflict, means no PR: the report says why.
+
+    Before the pull request opens, ``journal`` signs who wrote the combined
+    commit, which is how Quadrahelm QA knows whom to exclude
+    (``qa.elastic_authors``). If that cannot be written, no PR is opened."""
     rows = queue.subtasks(plan.task)
     spent = round(sum(r["spent_usd"] for r in rows), 4)
     unknown = sum(r["unknown_calls"] for r in rows)
@@ -396,7 +482,7 @@ def finish(queue: ElasticQueue, plan: TeamPlan, repo_dir: str, base: str, *, pus
               "spent_known_usd": spent, "unknown_charges": unknown,
               # unknown is shown as unknown, never as zero
               "spent_worst_case_usd": round(spent + sum(r["unknown_usd"] for r in rows), 4)}
-    into = subtask_branch(plan.task, "combined")
+    into = integration_branch(plan.task)
     out = merge_back(queue, plan.task, repo_dir, base, into, git=git)
     if out is None:
         report["pr"] = None
@@ -408,5 +494,9 @@ def finish(queue: ElasticQueue, plan: TeamPlan, repo_dir: str, base: str, *, pus
         report["why"] = "merge-back conflict: those sub-tasks go back to be rebuilt"
         return report
     head = push_branch(into)
+    if not _COMMIT.fullmatch(str(head)):
+        raise ElasticRefused("the combined branch has no commit to sign")
+    journal({"stage": "elastic", "action": COMBINED, "branch": into, "head": head,
+             "authors": authors(queue, plan.task)})
     report["pr"] = open_pr(into, head, report)
     return report
