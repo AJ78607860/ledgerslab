@@ -1169,14 +1169,10 @@ def cmd_qa(args) -> int:
             if not ws.test_image:
                 ws.remove()
                 raise ValueError("the fixer runs tests only in the isolated test container")
-            from .workspace import GOVERNANCE_FILES, in_protected_zone
-            # On a pull request a person merges, the fixer may change runtime code (the
-            # person's review and merge gate it), never the governance files, dotfiles or
-            # what judges the agents (RSI-1).
-            instructions = GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
-            ws.governance = lambda path: (path.strip("/") in instructions
-                                          or path.startswith(".") or "/." in path
-                                          or in_protected_zone(path))
+            from .bench import is_held_out_path
+            from .workspace import is_fixer_safeguard
+            ws.governance = is_fixer_safeguard
+            ws.hidden = is_held_out_path
             return ws
 
         def make_agent(provider, ws):
@@ -1256,8 +1252,17 @@ def cmd_economics(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """The benchmark set (docs/benchmarks.md): run it, or compare two runs."""
+    """The benchmark set (docs/benchmarks.md): run it, compare two runs, or
+    verify that it is what was frozen."""
     from . import bench
+    if args.bench_cmd == "verify":
+        try:
+            bench.verify_freeze()
+        except ValueError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit({"ok": True, "version": bench.manifest()["version"]})
+        return 0
     if args.bench_cmd == "compare":
         try:
             base = json.loads(Path(args.base).read_text())
@@ -1466,6 +1471,8 @@ def main(argv=None) -> int:
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
     b.add_argument("--list", action="store_true", help="list the tasks and stop")
     b.add_argument("--out", default="", help="write the full results here (JSON)")
+    bsub.add_parser("verify", help="check every task and review case, held-out ones too, against "
+                                   "bench/manifest.json and the commits it names (free; full clone)")
     b = bsub.add_parser("compare", help="fail (exit 1) if a candidate run is worse than a base run")
     b.add_argument("base")
     b.add_argument("candidate")

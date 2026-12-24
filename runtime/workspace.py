@@ -43,7 +43,7 @@ GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTI
 # The protected zone of self-improvement (RSI-1): what judges the agents and
 # what limits them. A proposed improvement that touches any of it is refused
 # before it is scored (runtime/rsi.py).
-PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/")
+PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/", "tests/bench_wrong/")
 PROTECTED_ZONE_FILES = frozenset({
     "runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py",
     "tests/test_rsi.py", "tests/test_bench.py", "tests/test_agent_definition.py",
@@ -85,6 +85,22 @@ def is_safeguard(path: str) -> bool:
     if in_protected_zone(path) or (path + "/").startswith("agents/"):
         return True
     return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
+
+
+def is_fixer_safeguard(path: str) -> bool:
+    """True for a path the QA fixer may not change. It works on pull requests a
+    person merges, so it may change runtime code (that review gates it), but
+    never the governance files, dotfiles, the agent definition or what judges
+    the agents (RSI-1)."""
+    path = path.strip("/")
+    return (path in GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
+            or path.startswith(".") or "/." in path
+            or in_protected_zone(path) or (path + "/").startswith("agents/"))
+
+
+# Set in the test container when held-out files were left out of it, so the
+# suite can tell "withheld from an agent" from "missing".
+WITHHELD_ENV = "LEDGERSLAB_HELD_OUT_WITHHELD"
 
 
 MAX_FILE_BYTES = 400_000
@@ -228,6 +244,9 @@ class Workspace:
         env = {k: v for k, v in os.environ.items()
                if not any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
         env["CI"] = "true"
+        if not self.test_image and self._holds_hidden():
+            raise WorkspaceError("this repository holds withheld files: its tests run only in "
+                                 "the isolated container")
         if self.test_image:
             return self._run_isolated(command, env, timeout)
         try:
@@ -238,11 +257,23 @@ class Workspace:
         except subprocess.TimeoutExpired:
             return 124, "test command timed out"
 
+    def _holds_hidden(self) -> bool:
+        return bool(self.hidden) and any(
+            self.hidden(p.relative_to(self.root).as_posix()) for p in self.root.rglob("*"))
+
+    def _left_out(self, folder: str, names: list[str]) -> set[str]:
+        """What the test container never gets: git's own data, and files hidden
+        from agents, which their test code could otherwise open and print."""
+        rel = Path(folder).relative_to(self.root)
+        return {name for name in names if name == ".git"
+                or self.hidden and self.hidden((rel / name).as_posix())}
+
     def _run_isolated(self, command: str, env: dict, timeout: int) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="ll-test-") as tmp:
             cidfile = Path(tmp) / "container"
             source = Path(tmp) / "source"
-            shutil.copytree(self.root, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            shutil.copytree(self.root, source, symlinks=True, ignore=self._left_out)
+            withheld = ["-e", f"{WITHHELD_ENV}=1"] if self._holds_hidden() else []
             source.chmod(0o755)
             for path in source.rglob("*"):
                 if not path.is_symlink():
@@ -256,6 +287,7 @@ class Workspace:
                     "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
                     "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,size=512m",
                     "-e", "CI=true", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                    *withheld,
                     "--mount", f"type=bind,source={source},target=/src,readonly",
                     "--workdir", "/src", "--entrypoint", "/bin/sh", self.test_image,
                     "-c", command]

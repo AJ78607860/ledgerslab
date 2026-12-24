@@ -80,22 +80,31 @@ def test_moving_prompts_into_files_changed_no_prompt():
         assert sha(agent.system(mode)) == expected, name
 
 
-def test_moving_settings_into_files_changed_no_setting():
-    expected = SETTINGS[current().version]
-    assert current().harness == expected["harness"] and current().routing == expected["routing"]
-    assert Agent(None, Code(), "t").max_steps == 30 and Agent(None, Code(), "t").max_tokens == 16_000
-    assert agent_mod.MAX_FREE_RETRIES == 6 and router.EXPLORE_EVERY == 5 and router.WINDOW == 30
+def expected():
+    """The running version's settings, as recorded here when it was tagged."""
+    return SETTINGS[current().version]
 
 
-@pytest.mark.parametrize("command,steps", [
-    (["agent"], 30), (["dispatch", "--issue", "1", "--approved-digest", "x"], 20),
-    (["run", "--discover"], 40), (["worker", "--once"], 40), (["missions", "--discover"], 40),
-    (["bench", "run", "--list"], 30), (["run", "--discover", "--max-steps", "7"], 7)])
-def test_each_command_keeps_its_step_limit(command, steps, monkeypatch):
+def test_the_running_version_has_its_recorded_settings():
+    harness, routing = expected()["harness"], expected()["routing"]
+    assert current().harness == harness and current().routing == routing
+    agent = Agent(None, Code(), "t")
+    assert agent.max_steps == harness["max_steps"] and agent.max_tokens == harness["max_tokens"]
+    assert agent_mod.MAX_FREE_RETRIES == harness["max_free_retries"]
+    assert router.EXPLORE_EVERY == routing["explore_every"] and router.WINDOW == routing["window"]
+
+
+@pytest.mark.parametrize("command,setting", [
+    (["agent"], "max_steps"), (["dispatch", "--issue", "1", "--approved-digest", "x"], "max_steps_pilot"),
+    (["run", "--discover"], "max_steps_autonomous"), (["worker", "--once"], "max_steps_autonomous"),
+    (["missions", "--discover"], "max_steps_autonomous"), (["bench", "run", "--list"], "max_steps"),
+    (["run", "--discover", "--max-steps", "7"], None)])
+def test_each_command_keeps_its_step_limit(command, setting, monkeypatch):
     from runtime import __main__ as cli
     seen = []
     monkeypatch.setattr(cli, f"cmd_{command[0]}", lambda args: seen.append(args.max_steps) or 0)
-    assert cli.main(["--state", ":memory:", *command]) == 0 and seen == [steps]
+    assert cli.main(["--state", ":memory:", *command]) == 0
+    assert seen == [expected()["harness"][setting] if setting else 7]
 
 
 @pytest.fixture

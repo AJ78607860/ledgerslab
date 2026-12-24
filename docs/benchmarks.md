@@ -38,7 +38,7 @@ The tests prove that each task is meaningful:
 
 Add a task the same way: a folder in `bench/tasks/`, its reference solution
 in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
-plausible wrong answer in `tests/test_bench.py`.
+plausible wrong answer in `tests/bench_wrong/<id>/`.
 
 ## Frozen: pins, the public set and the held-out set
 
@@ -51,8 +51,14 @@ tests, and pins every review case. A run refuses to start if anything differs.
 - **Held-out set** (3 tasks and their 2 review cases): kept for the
   evaluator, which comes in a separate change. The manifest, logs, ledgers and scorecards hold a hash of
   each id, never the id (RSI-4). `bench run` refuses a held-out task without
-  naming it, and autonomous agents working in this repository can neither
-  read, list nor search those folders.
+  naming it. Autonomous agents and the QA fixer can neither read, list nor
+  search those folders, and the container their tests run in does not hold
+  them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there tells the suite so).
+
+`python -m runtime bench verify` checks the whole set, held-out items included,
+against the pins **and** against the content of each commit they name. It is
+free and needs a full clone. CI's checkout has no history, so run it whenever a
+version is frozen.
 
 **This is not secrecy.** The repository is public and the held-out tasks' files
 are in it, so anyone can hash the folder names and see which they are, and a
