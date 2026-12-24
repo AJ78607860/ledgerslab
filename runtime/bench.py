@@ -61,9 +61,13 @@ class BenchTask:
     root: Path
 
 
-def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None) -> list[BenchTask]:
+def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None,
+               among: set[str] | None = None) -> list[BenchTask]:
+    """The tasks in ``root``. With ``among``, no other task's files are opened."""
     tasks = []
     for spec in sorted(root.glob("*/task.json")):
+        if among is not None and spec.parent.name not in among:
+            continue
         data = json.loads(spec.read_text())
         task = BenchTask(data["id"], data.get("size", "small"), data.get("kind", ""),
                          data["brief"], data["test"], data["accept"], spec.parent)
@@ -212,26 +216,36 @@ def is_held_out_path(path: str) -> bool:
             }.get("/".join(parts[:2]), lambda x: False)(parts[2])
 
 
+def _pinned(root: Path, split: str, kind: str, pinned) -> set[str] | None:
+    """The folders of one split, chosen by name and checked against their pins
+    before anything in them is parsed; None when they do not match."""
+    pins = manifest()[split][kind]
+    key = id_hash if split == "held_out" else str
+    found = {key(p.name): p for p in root.iterdir() if p.is_dir() and key(p.name) in pins}
+    if set(found) != set(pins) or not all(
+            _holds(p, pinned, _expected(pins[k])) for k, p in found.items()):
+        return None
+    return {p.name for p in found.values()}
+
+
 def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
     """The ``public`` or ``held_out`` tasks, each checked against its pins.
     Errors never name a task: the name could be a held-out one."""
-    pins = manifest()[split]["tasks"]
-    key = id_hash if split == "held_out" else str
-    tasks = [t for t in load_tasks() if key(t.id) in pins]
-    if len(tasks) != len(pins) or any(
-            task_pins(t.root) != _expected(pins[key(t.id)]) for t in tasks):
+    names = _pinned(BENCH_DIR, split, "tasks", task_pins)
+    if names is None:
         raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
-    if only and not set(only) <= {t.id for t in tasks}:
+    tasks = load_tasks(BENCH_DIR, among=names)
+    if only and not set(only) <= names:
         raise ValueError("a requested task is not in the public benchmark set")
     return [t for t in tasks if not only or t.id in only]
 
 
 def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
-    pins = manifest()["public"]["reviews"]
-    cases = [c for c in load_reviews() if c.id in pins]
-    if len(cases) != len(pins) or any(tree_digest(c.root) != pins[c.id]["case"] for c in cases):
+    names = _pinned(REVIEW_DIR, "public", "reviews", review_pins)
+    if names is None:
         raise ValueError("the public review cases do not match bench/manifest.json")
-    if only and not set(only) <= {c.id for c in cases}:
+    cases = load_reviews(REVIEW_DIR, among=names)
+    if only and not set(only) <= names:
         raise ValueError("a requested review case is not in the public benchmark set")
     return [c for c in cases if not only or c.id in only]
 
@@ -297,9 +311,12 @@ class ReviewCase:
     root: Path
 
 
-def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None) -> list[ReviewCase]:
+def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None,
+                 among: set[str] | None = None) -> list[ReviewCase]:
     cases = []
     for spec in sorted(root.glob("*/case.json")):
+        if among is not None and spec.parent.name not in among:
+            continue
         data = json.loads(spec.read_text())
         case = ReviewCase(data["id"], data["task"], data["expect"], data.get("note", ""), spec.parent)
         if case.id != spec.parent.name or case.expect not in ("pass", "reject") \
@@ -441,7 +458,8 @@ def run_suite(tasks: list[BenchTask], providers: list, max_steps: int = 30,
         if stopped:
             break
     if reviews and not stopped:
-        review_results = run_review_suite(reviews, {t.id: t for t in load_tasks()}, providers,
+        review_results = run_review_suite(reviews, {t.id: t for t in
+                                                    load_tasks(among={c.task for c in reviews})}, providers,
                                           min(max_steps, 20), test_image)
         if review_results and review_results[-1]["failure"] == "BudgetRefused":
             stopped = "the benchmark's spending cap was reached"

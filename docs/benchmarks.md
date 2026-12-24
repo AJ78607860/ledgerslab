@@ -17,14 +17,14 @@ Each task lives in `bench/tasks/<id>/`:
 | `repo/` | A small working repository, with visible tests |
 | `accept/` | Hidden acceptance tests. They are copied in only **after** the agent has finished, so it cannot see or game them |
 
+The public tasks (the held-out ones are not described here, because agents read
+this page):
+
 | Task | Size | Kind | What it checks |
 |---|---|---|---|
-| `fix-paging` | small | bug fix | Finding and fixing an off-by-one error, plus the input checks the brief asks for |
 | `feature-money` | small | feature | Implementing a specified function exactly, edge cases included |
 | `docs-guide` | small | documentation | Writing a document to a required structure, reading the code for facts |
 | `vat-rounding` | small | bug fix, accounting | Per-line VAT, rounded half away from zero (credit notes too), with no floats for money |
-| `config-parse` | small | feature | A small format with quoting, comments and errors that name the right line |
-| `ledger-post` | medium | feature, accounting, multi-file | Double-entry posting: a rejected journal changes nothing, and the trial balance always sums to zero |
 | `bank-import` | medium | feature, parsing | Statement CSV: UK dates, bracketed negatives, quoted fields, duplicates and error line numbers |
 
 The tests prove that each task is meaningful:
@@ -32,9 +32,9 @@ The tests prove that each task is meaningful:
 - the untouched repository fails its hidden tests;
 - a reference solution (in `tests/bench_solutions/`, never in `bench/`)
   passes both the hidden and the visible tests;
-- for the accounting tasks, a plausible but wrong solution (VAT rounded once
-  on the total; a ledger that half-posts a bad journal) passes the visible
-  tests and is caught by the hidden ones.
+- where a typical mistake exists, a plausible but wrong solution (such as VAT
+  rounded once on the total) passes the visible tests and is caught by the
+  hidden ones.
 
 Add a task the same way: a folder in `bench/tasks/`, its reference solution
 in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
@@ -72,8 +72,8 @@ loop reads; they do not stop overfitting by themselves. A held-out set that is
 really unseen needs new tasks written and kept in private storage.
 
 Freezing a new version (adding or retiring tasks) is AJ's decision, in a pull
-request that changes the version name. Do not say in the documentation which
-tasks are held out.
+request that changes the version name. Never name or describe a held-out task
+outside its own folders: a test fails if any file agents can read does.
 
 ## Review cases
 
@@ -88,12 +88,12 @@ task and the diff, read-only, and can read files and run the visible tests.
 Its verdict is `pass` or `reject`, and the runtime runs the tests itself
 before it accepts a `pass`.
 
+The public cases:
+
 | Case | Expect | What it is |
 |---|---|---|
 | `vat-rounding-clean` | pass | Per-line rounding, half away from zero |
 | `vat-rounding-total` | reject | Rounds once on the invoice total, banker's style |
-| `ledger-post-clean` | pass | Validates the whole journal before posting |
-| `ledger-post-partial` | reject | Posts lines as it validates them, so a bad later line leaves earlier ones posted |
 | `feature-money-clean` | pass | Correct formatting |
 | `feature-money-sign` | reject | `£-1.50` instead of `-£1.50` |
 | `bank-import-clean` | pass | Correct import |

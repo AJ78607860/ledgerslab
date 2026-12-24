@@ -94,6 +94,58 @@ def test_autonomous_workspaces_hide_the_held_out_set():
     assert "ws.governance = is_safeguard" in source and "ws.hidden = is_held_out_path" in source
 
 
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_no_file_agents_can_read_names_a_held_out_item():
+    names = [p.name for kind in ("tasks", "reviews") for p in (ROOT / "bench" / kind).iterdir()
+             if bench.is_held_out(p.name, kind)]
+    assert len(names) == 5
+    pattern = "|".join(name.replace("-", "[-_ ]") for name in names)
+    found = subprocess.run(["git", "grep", "-lzIiE", pattern], cwd=ROOT, capture_output=True,
+                           text=True).stdout.split("\0")
+    # The path is not shown on failure: it is enough to know that there is one.
+    assert not any(p and not bench.is_held_out_path(p) for p in found)
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+@pytest.mark.parametrize("where", [".", "bench", "bench/tasks"])
+def test_search_never_opens_a_held_out_file(tmp_path, where):
+    held = next(p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name))
+    hidden = tmp_path / "bench" / "tasks" / held / "notes.md"
+    shown = tmp_path / "bench" / "tasks" / "open" / "notes.md"
+    for path in (hidden, shown):
+        path.parent.mkdir(parents=True)
+    # Python splits a line at each of these, grep at none of them.
+    hidden.write_text("needle" + "".join(f"{c}SECRET needle" for c in "\r\f\v\x1c\x85\u2028") + "\n")
+    shown.write_text("a needle here\n")
+    (shown.parent / "link.md").symlink_to(hidden)
+    ws = Workspace(tmp_path)
+    ws.hidden = bench.is_held_out_path
+    assert ws.search("needle", where) == "bench/tasks/open/notes.md:1:a needle here\n"
+    assert ws.search("SECRET", where) == "(no matches)"
+
+
+@needs_held_out
+def test_a_malformed_held_out_item_cannot_stop_a_public_run(tmp_path, monkeypatch, capsys):
+    bench.copy_tree(ROOT / "bench", tmp_path / "bench")
+    broken = []
+    for kind, spec in (("tasks", "task.json"), ("reviews", "case.json")):
+        folder = next(p for p in (tmp_path / "bench" / kind).iterdir()
+                      if bench.is_held_out(p.name, kind))
+        (folder / spec).write_text("{not json")
+        broken.append(folder.name)
+    monkeypatch.setattr(bench, "BENCH_DIR", tmp_path / "bench" / "tasks")
+    monkeypatch.setattr(bench, "REVIEW_DIR", tmp_path / "bench" / "reviews")
+    assert main(["bench", "run", "--list"]) == 0
+    seen = capsys.readouterr()
+    assert not [name for name in broken if name in seen.out + seen.err]
+    for check in (lambda: bench.verify_freeze(tmp_path), lambda: bench.frozen_tasks("held_out")):
+        with pytest.raises(ValueError) as caught:
+            check()
+        assert not [name for name in broken if name in str(caught.value)]
+
+
 def test_a_changed_benchmark_is_refused(monkeypatch):
     changed = copy.deepcopy(bench.manifest())
     next(iter(changed["public"]["tasks"].values()))["accept"] = "0" * 64
@@ -232,6 +284,29 @@ def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
     runner.revision, runner.resumed = "fix the tower", "a" * 40
     brief = runner._brief(TaskRef(9, "Tower", "Fix it", "task", None), ws, "build")
     assert "+x = 2" in brief and "- tower.py" in brief and "1 changed file(s) are withheld" in brief
+    assert name not in brief and "HELD-OUT CONTENT" not in brief
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_file_that_became_a_held_out_folder_stays_withheld(branch):
+    ws, name, secret = branch
+    ws._git("checkout", "-q", "-B", "staging")
+    ws._git("rm", "-rq", "bench")
+    (ws.root / "bench").write_text("a plain file\n")
+    git(ws.root, "add", "-A")
+    git(ws.root, "commit", "-qm", "bench is a file")
+    git(ws.root, "checkout", "-qb", "swap")
+    (ws.root / "bench").unlink()
+    secret.parent.mkdir(parents=True)
+    secret.write_text("HELD-OUT CONTENT\n")
+    git(ws.root, "add", "-A")
+    git(ws.root, "commit", "-qm", "bench is a folder")
+    git(ws.root, "fetch", "-q", "origin", "staging")
+    runner = object.__new__(live_pilot.PilotRunner)
+    runner.base_branch, runner.project, runner.revision = "staging", None, "fix it"
+    brief = runner._brief(TaskRef(9, "Tower", "Fix it", "swap", None), ws, "build")
+    assert "-a plain file" in brief and "1 changed file(s) are withheld" in brief
     assert name not in brief and "HELD-OUT CONTENT" not in brief
 
 
