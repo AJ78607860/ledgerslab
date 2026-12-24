@@ -85,7 +85,7 @@ def drive(q, task="T", vendors=("v1", "v2", "v3", "v4"), spent=0.01):
         c = q.claim("a-" + vendor, vendor, vendor + "/m", task=task, reserve_usd=0.1)
         assert c and c.role == role
         q.complete(c, PASS, spent_usd=spent, branch="b",
-                   head_sha=SHA if role == BUILD else None)
+                   head_sha=SHA)
 
 
 # -- the dialect ---------------------------------------------------------------
@@ -151,11 +151,11 @@ def test_four_roles_by_four_vendors_and_no_vendor_checks_twice(backend):
     for role, vendor in ((REVIEW, "v2"), (REDTEAM, "v3")):
         c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
         assert c.role == role
-        q.complete(c, PASS, spent_usd=0.01)
+        q.complete(c, PASS, spent_usd=0.01, head_sha=SHA)
         assert q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1) is None
     c = q.claim("a4", "v4", "v4/m", task="T", reserve_usd=0.1)
     assert c.role == VERIFY
-    assert q.complete(c, PASS, spent_usd=0.01) == DONE
+    assert q.complete(c, PASS, spent_usd=0.01, head_sha=SHA) == DONE
 
 
 def test_an_expired_lease_is_taken_over_and_its_late_result_refused(backend):
@@ -221,7 +221,7 @@ def test_a_subtask_budget_is_never_exceeded(backend):
 def test_agents_show_in_worker_runs_on_every_backend(backend):
     q = backend.queue()
     q.enqueue(plan_for(1))
-    c = q.claim("a1", "v1", "openai/gpt", task="T", reserve_usd=0.1)
+    c = q.claim("a1", "openai", "openai/gpt", task="T", reserve_usd=0.1)
     q.heartbeat(c)
     q.complete(c, PASS, spent_usd=None, branch="b", head_sha=SHA)
     with q.store._lock:
@@ -233,7 +233,7 @@ def test_agents_show_in_worker_runs_on_every_backend(backend):
 def _fake_agent(claim, beat):
     beat()
     return {"outcome": PASS, "spent_usd": 0.01, "branch": f"b/{claim.sid}",
-            "head_sha": SHA if claim.role == BUILD else None}
+            "head_sha": SHA}
 
 
 def test_thirty_machines_drain_one_queue_without_a_double_lease(backend):
@@ -248,7 +248,7 @@ def test_thirty_machines_drain_one_queue_without_a_double_lease(backend):
         try:
             q = backend.queue()
             stats.append(worker_loop(q, _fake_agent, agent=f"w{i}", vendor=vendors[i % 5],
-                                     model="m", task="T", reserve_usd=0.1, idle_exit=True))
+                                     model=vendors[i % 5] + "/m", task="T", reserve_usd=0.1, idle_exit=True))
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(repr(exc))
 
@@ -285,7 +285,7 @@ def test_many_machines_never_commit_more_than_the_weekly_ceiling(backend):
 
     def grab(i):
         q = backend.queue(cap=1.0)
-        c = q.claim(f"w{i}", f"v{i}", "m", task="T", reserve_usd=0.25)
+        c = q.claim(f"w{i}", f"v{i}", f"v{i}/m", task="T", reserve_usd=0.25)
         if c:
             with lock:
                 claims.append(c)
@@ -298,15 +298,15 @@ def test_many_machines_never_commit_more_than_the_weekly_ceiling(backend):
     assert len(claims) == 4                     # 4 x 0.25 = the whole ceiling
     tot = seed.ledger.totals()
     assert tot["reserved_usd"] == pytest.approx(1.0)
-    assert seed.claim("late", "vz", "m", task="T", reserve_usd=0.25) is None
+    assert seed.claim("late", "vz", "vz/m", task="T", reserve_usd=0.25) is None
 
 
 def test_a_known_charge_frees_the_rest_and_an_unknown_one_keeps_it(backend):
     q = backend.queue(cap=0.5)
     q.enqueue(plan_for(3, budget=20))
-    a = q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
-    b = q.claim("b", "v2", "m", task="T", reserve_usd=0.25)
-    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
+    a = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.25)
+    b = q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.25)
+    assert q.claim("c", "v3", "v3/m", task="T", reserve_usd=0.25) is None
     q.complete(a, PASS, spent_usd=0.05)
     q.complete(a, PASS, spent_usd=0.05)         # settled once
     q.complete(b, "error", spent_usd=None)
@@ -314,37 +314,37 @@ def test_a_known_charge_frees_the_rest_and_an_unknown_one_keeps_it(backend):
     assert tot["spent_usd"] == pytest.approx(0.05) and tot["unknown_usd"] == pytest.approx(0.25)
     assert tot["reserved_usd"] == pytest.approx(0.0)
     # 0.5 - 0.05 known - 0.25 unknown leaves 0.2
-    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
-    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.2) is not None
+    assert q.claim("c", "v3", "v3/m", task="T", reserve_usd=0.25) is None
+    assert q.claim("c", "v3", "v3/m", task="T", reserve_usd=0.2) is not None
 
 
 def test_a_lost_agents_allowance_stays_counted(backend):
     q = backend.queue(ttl=30, cap=0.5)
     q.enqueue(plan_for(1, budget=20))
-    q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
+    q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.25)
     backend.clock.advance(31)
-    assert q.claim("b", "v2", "m", task="T", reserve_usd=0.25) is not None
-    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None     # 0.5 held
+    assert q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.25) is not None
+    assert q.claim("c", "v3", "v3/m", task="T", reserve_usd=0.25) is None     # 0.5 held
     assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.5)
 
 
 def test_no_work_gives_the_reservation_back(backend):
     q = backend.queue(cap=0.5)
-    assert q.claim("a", "v1", "m", task="T", reserve_usd=0.25) is None
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.25) is None
     assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.0)
 
 
 def test_a_new_week_starts_clean_and_a_lower_ceiling_applies_at_once(backend):
     q = backend.queue(cap=0.5)
     q.enqueue(plan_for(4, budget=40))
-    q.claim("a", "v1", "m", task="T", reserve_usd=0.25)
-    q.claim("b", "v2", "m", task="T", reserve_usd=0.25)
-    assert q.claim("c", "v3", "m", task="T", reserve_usd=0.25) is None
+    q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.25)
+    q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.25)
+    assert q.claim("c", "v3", "v3/m", task="T", reserve_usd=0.25) is None
     backend.clock.advance(7 * 86400)
     low = backend.queue(cap=0.25)                    # someone lowered the ceiling
-    assert low.claim("c", "v3", "m", task="T", reserve_usd=0.25) is not None
+    assert low.claim("c", "v3", "v3/m", task="T", reserve_usd=0.25) is not None
     high = backend.queue(cap=10.0)                   # raising it mid-week does not loosen it
-    assert high.claim("d", "v4", "m", task="T", reserve_usd=0.25) is None
+    assert high.claim("d", "v4", "v4/m", task="T", reserve_usd=0.25) is None
 
 
 def test_an_abandoned_lease_settles_its_weekly_reservation(backend):
@@ -359,3 +359,103 @@ def test_an_abandoned_lease_settles_its_weekly_reservation(backend):
     t = q.ledger.totals()
     assert t["spent_usd"] == pytest.approx(0.1)
     assert t["unknown_usd"] == pytest.approx(0.5) and t["reserved_usd"] == pytest.approx(0.0)
+
+
+# -- independent review of e7f23a0 on #252 ------------------------------------
+MONDAY = 1_800_000_000.0 + 3 * 86400 - (1_800_000_000.0 % 86400)      # 18 Jan 2027, 00:00 UTC
+
+
+def _ledger_rows(q):
+    with q.store._lock:
+        return [dict(r) for r in q.store.db.execute("SELECT * FROM elastic_reservations ORDER BY created_at, id")]
+
+
+@pytest.mark.parametrize("usd", [-0.5, 0, float("nan"), float("inf"), True])
+def test_a_reservation_must_be_finite_and_positive(backend, usd):
+    q = backend.queue(cap=0.5)
+    q.enqueue(plan_for(2, budget=20))
+    with pytest.raises(ValueError):
+        q.ledger.reserve("direct", usd)
+    with pytest.raises(ValueError):
+        q.claim("a", "v1", "v1/m", task="T", reserve_usd=usd)
+    assert _ledger_rows(q) == [] and q.ledger.totals()["reserved_usd"] == 0
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.75) is None      # no capacity was made
+
+
+def test_the_database_itself_refuses_a_negative_reservation(backend):
+    q = backend.queue(cap=0.5)
+    for sql, args in (("INSERT INTO elastic_reservations(id,week,usd,state,created_at) VALUES (?,?,?,?,?)",
+                       ("x", "2027-01-11", -0.5, "open", 1.0)),
+                      ("INSERT INTO elastic_week(week,cap_usd,reserved_usd) VALUES (?,?,?)",
+                       ("2027-01-11", 0.5, -0.5))):
+        with pytest.raises(Exception, match="(?i)check"):
+            q.store._tx(lambda db: db.execute(sql, args))
+    assert _ledger_rows(q) == []
+
+
+def test_a_lease_that_runs_into_a_new_week_is_held_there_before_its_next_call(backend):
+    q = backend.queue(ttl=3600, cap=0.5)
+    q.enqueue(plan_for(2, budget=20))
+    backend.clock.t = MONDAY - 60
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.5)
+    old = q.ledger.totals()["week"]
+    assert q.heartbeat(c) and len(_ledger_rows(q)) == 1                 # same week: nothing moves
+    backend.clock.t = MONDAY + 60
+    c = q.heartbeat(c)                                                  # before the next paid call
+    new = q.ledger.totals()
+    assert new["week"] != old and new["reserved_usd"] == pytest.approx(0.5)
+    assert q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.5) is None    # the new week is full
+    before = q.ledger.totals(MONDAY - 60)
+    assert before["reserved_usd"] == pytest.approx(0) and before["unknown_usd"] == pytest.approx(0.5)
+    q.heartbeat(c)
+    assert len(_ledger_rows(q)) == 2                                    # carried once
+    q.complete(c, PASS, spent_usd=0.1, branch="b", head_sha=SHA)
+    new = q.ledger.totals()
+    assert new["spent_usd"] == pytest.approx(0.1) and new["reserved_usd"] == pytest.approx(0)
+
+
+def test_a_lease_that_does_not_fit_the_new_week_stops_before_spending(backend):
+    q = backend.queue(ttl=3600, cap=0.5)
+    q.enqueue(plan_for(3, budget=20))
+    backend.clock.t = MONDAY - 60
+    paid = []
+
+    def agent(claim, beat):
+        beat()
+        paid.append("before midnight")
+        backend.clock.t = MONDAY + 60
+        assert backend.queue(ttl=3600, cap=0.5).claim("b", "v2", "v2/m", task="T", reserve_usd=0.5)
+        beat()
+        paid.append("after midnight")
+        return {"outcome": PASS, "spent_usd": 0.2, "branch": "b", "head_sha": SHA}
+    stats = worker_loop(q, agent, agent="a", vendor="v1", model="v1/m", task="T", reserve_usd=0.5,
+                        max_claims=1)
+    assert paid == ["before midnight"] and stats["cancelled"] == 1
+    assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.5)      # only the other machine's
+    assert q.ledger.totals(MONDAY - 60)["unknown_usd"] == pytest.approx(0.5)
+
+
+def test_the_pool_worker_keeps_using_the_shared_queue(monkeypatch):
+    """The worker learns its models after it has opened the queue: it must say
+    so to that queue, never open a second, local one."""
+    import types
+    from runtime import elastic_cli as cli
+    shared = LedgeredQueue(Store(":memory:"), WeeklyLedger(Store(":memory:"), 5.0))
+    shared.ledger = WeeklyLedger(shared.store, 5.0)
+    shared.enqueue(plan_for(1, task="issue#7"))
+    team = [(v, v + "/m") for v in ("v1", "v2", "v3", "v4")]
+    used = []
+    monkeypatch.setenv("LEDGERSLAB_WORKER_POOL", "render")
+    monkeypatch.setattr(cli, "setup", lambda env: types.SimpleNamespace(
+        policy=types.SimpleNamespace(weekly_cap=5.0)))
+    monkeypatch.setattr(cli, "_issue", lambda ctx, n: {"number": n})
+    monkeypatch.setattr(cli, "_providers", lambda *a: (None, team, 5.0, None))
+    monkeypatch.setattr(cli, "open_queue", lambda *a, **k: shared)
+    monkeypatch.setattr(cli, "_agent_fn", lambda ctx, queue, *a: used.append(queue) or (
+        lambda c, beat: {"outcome": PASS, "spent_usd": 0.01, "branch": "b", "head_sha": SHA}))
+    monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
+    env = {"LEDGERSLAB_WORKER_POOL": "render", "LEDGERSLAB_WORKER_POOL_MAX": "4"}
+    assert cli.worker(types.SimpleNamespace(state=":memory:", agent="w", vendor="v1", task=None,
+                                            once=True, poll=0), env) == 0
+    assert used == [shared] and shared.models == {m for _, m in team}
+    assert shared.ledger.totals()["spent_usd"] == pytest.approx(0.01)

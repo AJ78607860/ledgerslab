@@ -19,7 +19,8 @@ processes on one machine, not across machines. This module adds:
   does not fit. A known charge settles the reservation; an unknown one, or a
   lost lease, stays counted at the full allowance (unknown is never zero).
   However many machines run, elastic agents together never commit more than
-  the ceiling.
+  the ceiling. A lease that runs into a new week must fit that week too before
+  its next paid call, or it stops.
 * ``open_queue``: picks the backend. ``LEDGERSLAB_ELASTIC_DB_URL`` set means
   Postgres plus the ledger; unset means today's SQLite file, unchanged.
 
@@ -44,7 +45,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from .elastic import ElasticQueue, SubClaim
+from .elastic import Cancelled, ElasticQueue, SubClaim, allowance
 
 DB_URL_ENV = "LEDGERSLAB_ELASTIC_DB_URL"
 # One advisory lock key for the whole elastic queue ("LLELASTC").
@@ -68,11 +69,14 @@ CREATE TABLE IF NOT EXISTS worker_runs (
 
 LEDGER_SCHEMA = """
 CREATE TABLE IF NOT EXISTS elastic_week (
-  week TEXT PRIMARY KEY, cap_usd REAL NOT NULL, reserved_usd REAL NOT NULL DEFAULT 0,
-  spent_usd REAL NOT NULL DEFAULT 0, unknown_usd REAL NOT NULL DEFAULT 0
+  week TEXT PRIMARY KEY, cap_usd REAL NOT NULL CHECK (cap_usd > 0),
+  reserved_usd REAL NOT NULL DEFAULT 0 CHECK (reserved_usd > -0.000001),
+  spent_usd REAL NOT NULL DEFAULT 0 CHECK (spent_usd >= 0),
+  unknown_usd REAL NOT NULL DEFAULT 0 CHECK (unknown_usd >= 0)
 );
 CREATE TABLE IF NOT EXISTS elastic_reservations (
-  id TEXT PRIMARY KEY, week TEXT NOT NULL, usd REAL NOT NULL, task TEXT, sid TEXT,
+  id TEXT PRIMARY KEY, week TEXT NOT NULL,
+  usd REAL NOT NULL CHECK (usd > 0 AND usd < 1e9), task TEXT, sid TEXT,
   fence INTEGER, state TEXT NOT NULL, created_at REAL NOT NULL, settled_at REAL
 );
 CREATE INDEX IF NOT EXISTS elastic_reservations_claim ON elastic_reservations(task, sid, fence);
@@ -251,19 +255,51 @@ class WeeklyLedger:
                    (self.cap_usd, week, self.cap_usd))
         return db.execute("SELECT * FROM elastic_week WHERE week=?", (week,)).fetchone()
 
+    def _hold(self, db, rid: str, usd: float, now: float) -> bool:
+        week = week_of(now)
+        row = self._week(db, week)
+        committed = row["reserved_usd"] + row["spent_usd"] + row["unknown_usd"]
+        if committed + usd > row["cap_usd"] + 1e-9:
+            self.store._audit(db, None, "elastic", "weekly_ceiling", week=week,
+                              committed=round(committed, 4), asked=usd, cap=row["cap_usd"])
+            return False
+        db.execute("UPDATE elastic_week SET reserved_usd=reserved_usd+? WHERE week=?", (usd, week))
+        db.execute("INSERT INTO elastic_reservations(id,week,usd,state,created_at)"
+                   " VALUES (?,?,?,?,?)", (rid, week, usd, "open", now))
+        return True
+
     def reserve(self, rid: str, usd: float) -> bool:
+        """Hold ``usd``, a finite amount above zero (ValueError otherwise, with
+        nothing written), against this week's ceiling."""
+        usd = allowance(usd)
+        return self.store._tx(lambda db: self._hold(db, rid, usd, self.store.clock()))
+
+    def carry(self, claim: SubClaim) -> bool:
+        """Before a paid call: is this lease's allowance held in the week the
+        call is made in? A lease from an earlier week is held again, in full,
+        in the new one, and stays counted in full in the old one, because what
+        it spent on each side of midnight is not known. False when it does not
+        fit (or has no reservation): nothing more may be spent on it."""
         def fn(db):
             now = self.store.clock()
-            week = week_of(now)
-            row = self._week(db, week)
-            committed = row["reserved_usd"] + row["spent_usd"] + row["unknown_usd"]
-            if committed + usd > row["cap_usd"] + 1e-9:
-                self.store._audit(db, None, "elastic", "weekly_ceiling", week=week,
-                                  committed=round(committed, 4), asked=usd, cap=row["cap_usd"])
+            row = db.execute("SELECT * FROM elastic_reservations WHERE task=? AND sid=? AND fence=?"
+                             " AND state='open'", (claim.task, claim.sid, claim.fence)).fetchone()
+            if row is None:
                 return False
-            db.execute("UPDATE elastic_week SET reserved_usd=reserved_usd+? WHERE week=?", (usd, week))
-            db.execute("INSERT INTO elastic_reservations(id,week,usd,state,created_at)"
-                       " VALUES (?,?,?,?,?)", (rid, week, usd, "open", now))
+            week = week_of(now)
+            if row["week"] == week:
+                return True
+            rid = f"{row['id']}@{week}"
+            if not self._hold(db, rid, row["usd"], now):
+                return False
+            db.execute("UPDATE elastic_reservations SET task=?, sid=?, fence=? WHERE id=?",
+                       (claim.task, claim.sid, claim.fence, rid))
+            db.execute("UPDATE elastic_week SET reserved_usd=reserved_usd-?, unknown_usd=unknown_usd+?"
+                       " WHERE week=?", (row["usd"], row["usd"], row["week"]))
+            db.execute("UPDATE elastic_reservations SET state='carried', settled_at=? WHERE id=?",
+                       (now, row["id"]))
+            self.store._audit(db, claim.task, claim.agent, "weekly_carry", sid=claim.sid,
+                              fence=claim.fence, usd=row["usd"], old=row["week"], new=week)
             return True
         return self.store._tx(fn)
 
@@ -289,6 +325,9 @@ class WeeklyLedger:
     def settle(self, claim: SubClaim, spent_usd: float | None) -> None:
         """Idempotent: a claim's reservation settles once. A known charge
         replaces the reservation; an unknown one keeps the whole allowance."""
+        if spent_usd is not None and (not math.isfinite(spent_usd) or spent_usd < 0):
+            raise ValueError("spent_usd must be a known non-negative amount or None")
+
         def fn(db):
             row = db.execute("SELECT * FROM elastic_reservations WHERE task=? AND sid=? AND fence=?"
                              " AND state='open'", (claim.task, claim.sid, claim.fence)).fetchone()
@@ -347,6 +386,15 @@ class LedgeredQueue(ElasticQueue):
             return None
         self.ledger.attach(rid, claim)
         return claim
+
+    def heartbeat(self, claim):
+        """Every worker beats before each paid call, so this is also where a
+        lease that has run into a new week is held against that week's ceiling,
+        or stopped before it spends."""
+        renewed = super().heartbeat(claim)
+        if not self.ledger.carry(renewed):
+            raise Cancelled(f"{claim.task}#{claim.sid}: no room under this week's ceiling")
+        return renewed
 
     def complete(self, claim, outcome, *, spent_usd, **kw):
         stage = super().complete(claim, outcome, spent_usd=spent_usd, **kw)

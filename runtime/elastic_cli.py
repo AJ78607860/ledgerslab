@@ -333,7 +333,7 @@ def worker(args, env=os.environ) -> int:
                       round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
         providers, team, _, ceiling = _providers(ctx, store, reserve, env)
         _check_ceiling(queue.budget_usd(task), ceiling)
-        queue = ElasticQueue(store, models=[m for _, m in team])
+        queue.configure(m for _, m in team)       # the same queue: shared, if it is shared
         model = dict(team).get(args.vendor)
         if model is None:
             raise ElasticRefused(f"{args.vendor} is not a configured vendor")
