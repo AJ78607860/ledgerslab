@@ -398,7 +398,7 @@ def test_who_is_reviewed_and_what_the_fixer_may_touch():
     gh = GH([pr(author=999), pr(n=8, repo="x/fork")])
     m = Model("openai", [PASS])
     out = qa.run(ctx(gh, [m]))
-    assert [o["status"] for o in out] == ["not a trusted author: not reviewed"] * 2 and m.calls == []
+    assert [o["status"] for o in out] == ["not a trusted author or branch: not reviewed"] * 2 and m.calls == []
 
 
 def test_failed_or_crashed_fixes_are_bounded():
@@ -970,7 +970,7 @@ def test_qa_command_checks_the_repository_gates_before_any_spend(monkeypatch, ca
     monkeypatch.setattr("runtime.github_app.select_installation", lambda app, i: {"id": 1})
     monkeypatch.setattr("runtime.pilot_gates.verify_pilot_installation", lambda *a: None)
     gh = SimpleNamespace(secret_values=list, repo=REPO, base=f"/repos/{REPO}")
-    monkeypatch.setattr("runtime.github_app.write_client", lambda *a: gh)
+    monkeypatch.setattr("runtime.github_app.write_client", lambda *a, **k: gh)
     seen = []
 
     def gates(client, proj, per_run_approval=True):

@@ -267,7 +267,7 @@ def test_worker_loop_records_an_exception_as_an_error_with_unknown_charge():
         beat()
         raise RuntimeError("model fell over")
     stats = worker_loop(q, boom, agent="w1", vendor="v1", model="v1/m", task="T",
-                        reserve_usd=0.1, max_claims=1)
+                        reserve_usd=0.1, max_claims=1, offline=True)
     assert stats["errors"] == 1
     assert q.subtasks("T")[0]["unknown_calls"] == 1
 
@@ -285,7 +285,8 @@ def test_thirty_threads_share_one_database_without_double_leases(tmp_path):
         worker_loop(q, lambda c, beat: {"outcome": PASS, "spent_usd": 0.01,
                                         "branch": f"elastic/T/{c.sid}", "head_sha": H(c)},
                     agent=f"w{i}", vendor=vendors[i % 4], model=vendors[i % 4] + "/m", task="T", reserve_usd=0.05,
-                    idle_exit=False, sleep=lambda s: None, max_claims=None, poll_seconds=0)
+                    idle_exit=False, sleep=lambda s: None, max_claims=None, poll_seconds=0,
+                    offline=True)
     # idle_exit=False would spin forever: stop the pool once every sub-task is done
     stopper = ElasticQueue(Store(path))
     threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(30)]
@@ -369,7 +370,7 @@ def test_integrate_merges_in_dependency_order_and_reports_a_conflict(tmp_path):
             for s, d in (("s2", ["s1"]), ("s1", []), ("s3", []), ("s4", []))]
     rows.append({"sid": "s5", "stage": DONE, "depends_on": "[]", "branch": None, "head_sha": None})
     assert [r["sid"] for r in merge_order(rows)] == ["s1", "s2", "s3", "s4", "s5"]
-    out = integrate(repo, "staging", "elastic/T/combined", rows)
+    out = integrate(repo, "staging", el.integration_branch("T"), rows)
     assert out.merged == ["s1", "s2", "s3"] and out.conflicts == ["s4"] and out.missing == ["s5"]
     assert not out.clean
     assert _git(repo, "status", "--porcelain").stdout == ""       # the failed merge was aborted
@@ -405,7 +406,7 @@ def test_cli_plan_and_simulate(tmp_path, capsys, monkeypatch):
 
 def test_merge_back_waits_for_every_subtask_then_requeues_conflicts():
     q, _, _ = make(n=2)
-    assert merge_back(q, "T", "/nonexistent", "staging", "elastic/T/combined") is None
+    assert merge_back(q, "T", "/nonexistent", "staging", el.integration_branch("T")) is None
     for sid in ("s1", "s2"):
         through(q)
     calls = []
@@ -415,7 +416,7 @@ def test_merge_back_waits_for_every_subtask_then_requeues_conflicts():
         bad = args[0] == "merge" and args[1] == "--no-ff" and len([c for c in calls if c[:2] == ("merge", "--no-ff")]) == 2
         out = "c" * 40 if args[0] == "rev-parse" else ""
         return subprocess.CompletedProcess(args, 1 if bad else 0, out, "")
-    out = merge_back(q, "T", "/repo", "staging", "elastic/T/combined", git=fake_git)
+    out = merge_back(q, "T", "/repo", "staging", el.integration_branch("T"), git=fake_git)
     assert out.merged == ["s1"] and out.conflicts == ["s2"]
     stages = {r["sid"]: r["stage"] for r in q.subtasks("T")}
     assert stages == {"s1": DONE, "s2": BUILD}
@@ -510,9 +511,9 @@ def test_r1f4_merge_back_merges_the_verified_commit_not_a_branch_that_moved(tmp_
     _git(repo, "commit", "-qm", "unchecked")
     _git(repo, "checkout", "-q", "staging")
     rows = [{"sid": "s1", "stage": DONE, "depends_on": "[]", "branch": "elastic/T/s1", "head_sha": verified}]
-    out = integrate(repo, "staging", "elastic/T/combined", rows)
+    out = integrate(repo, "staging", el.integration_branch("T"), rows)
     assert out.merged == ["s1"]
-    files = _git(repo, "ls-tree", "--name-only", "elastic/T/combined").stdout.split()
+    files = _git(repo, "ls-tree", "--name-only", el.integration_branch("T")).stdout.split()
     assert "b.txt" in files and "c.txt" not in files
 
 
@@ -570,7 +571,8 @@ def test_r1f7_a_cancel_inside_worker_loop_finalises_the_lease_once():
     def agent(c, beat):
         q.cancel("T", "stop")
         beat()                                   # raises Cancelled
-    stats = worker_loop(q, agent, agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1)
+    stats = worker_loop(q, agent, agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1,
+                        offline=True)
     assert stats["cancelled"] == 1
     row = q.subtasks("T")[0]
     assert row["unknown_usd"] == pytest.approx(0.1) and row["unknown_calls"] == 1
@@ -578,7 +580,7 @@ def test_r1f7_a_cancel_inside_worker_loop_finalises_the_lease_once():
     assert [r[0] for r in runs] == ["cancelled"] and runs[0][1]
     open_runs = q.store.db.execute("SELECT COUNT(*) FROM worker_runs WHERE finished_at IS NULL").fetchone()[0]
     assert open_runs == 0
-    q.abandon(el.SubClaim("T", "s1", BUILD, 1, "w", "v1", "m", 0, 0.1), spent_usd=None)   # a second time: no-op
+    q.abandon(el.SubClaim("T", "s1", BUILD, 1, "w", "v1", "v1/m", 0, 0.1), spent_usd=None)   # a second time: no-op
     assert q.subtasks("T")[0]["unknown_calls"] == 1
 
 
@@ -629,7 +631,7 @@ def test_r1f8_end_to_end_a_conflicting_subtask_is_rebuilt_on_the_supplied_base_a
             if c:
                 q.complete(c, PASS, spent_usd=0.01, branch=f"elastic/T/{c.sid}", head_sha=commits[c.sid])
     _git(repo, "checkout", "-q", "staging")
-    out = merge_back(q, "T", repo, "staging", "elastic/T/combined")
+    out = merge_back(q, "T", repo, "staging", el.integration_branch("T"))
     assert out.merged == ["s1"] and out.conflicts == ["s2"] and out.base_for_rebuild
     c = q.claim("rb", "v1", "v1/m", task="T", reserve_usd=0.1)
     assert c.sid == "s2" and q.rebuild_base(c) == out.base_for_rebuild
@@ -639,7 +641,7 @@ def test_r1f8_end_to_end_a_conflicting_subtask_is_rebuilt_on_the_supplied_base_a
         k = q.claim("k-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
         q.complete(k, PASS, spent_usd=0.01, head_sha=commits["s2"])
     _git(repo, "checkout", "-q", "staging")
-    out2 = merge_back(q, "T", repo, "staging", "elastic/T/combined")
+    out2 = merge_back(q, "T", repo, "staging", el.integration_branch("T"))
     assert out2.clean and out2.merged == ["s1", "s2"]
 
 
@@ -776,3 +778,155 @@ def test_r2f4_only_a_tasks_integration_branch_is_a_destination(into):
     with pytest.raises(ValueError):
         merge_back(q, "T", "/repo", "staging", "elastic/other/combined", git=git)
     assert calls == []
+
+
+# -- QA round 2 on 2867178 (R2-F1 to R2-F10) -----------------------------------
+def test_r2f1_a_paid_worker_needs_the_budget_gate_and_each_call_is_capped_before_it_is_made():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    with pytest.raises(ValueError):
+        worker_loop(q, lambda c, beat: {"outcome": PASS}, agent="w", vendor="v1", model="v1/m", task="T",
+                    reserve_usd=0.1)
+    made, gated = [], []
+
+    def agent(c, beat):
+        for _ in range(5):
+            beat.charge(0.04)                    # asked before each paid call
+            made.append(0.04)
+        return {"outcome": PASS}
+    stats = worker_loop(q, agent, agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1,
+                        reserve=lambda c: True, call_gate=lambda c, usd: gated.append(usd) or True,
+                        max_claims=1)
+    assert len(made) == 2 and stats["errors"] == 1     # the third call was never made
+    row = q.subtasks("T")[0]
+    assert row["spent_usd"] == pytest.approx(0.08) and row["stage"] == BUILD
+
+
+def test_r2f1_the_shared_gate_refuses_a_call_before_it_is_made():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    made = []
+
+    def agent(c, beat):
+        beat.charge(0.01)
+        made.append(1)
+        return {"outcome": PASS}
+    worker_loop(q, agent, agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1,
+                reserve=lambda c: True, call_gate=lambda c, usd: False, max_claims=1)
+    assert made == [] and q.subtasks("T")[0]["spent_usd"] == 0
+
+
+def test_r2f2_a_claim_whose_role_or_identity_differs_from_the_lease_is_refused():
+    import dataclasses
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
+    r = q.claim("r", "v2", "v2/m", task="T", reserve_usd=0.1)
+    assert r.role == REVIEW
+    for forged in (dataclasses.replace(r, role=BUILD), dataclasses.replace(r, vendor="v3"),
+                   dataclasses.replace(r, model="v2/other")):
+        with pytest.raises(StaleLease):
+            q.complete(forged, PASS, spent_usd=0.01, branch="b2", head_sha="f" * 40)
+    row = q.subtasks("T")[0]
+    assert row["stage"] == REVIEW and row["head_sha"] == H(c)
+
+
+def test_r2f3_cancel_then_the_worker_disappears_leaves_nothing_open():
+    q, clock, _ = _plan_queue(["only `a.py`"])
+    q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.cancel("T", "stop")
+    clock.advance(1000)                          # the worker never reports
+    q.claim("x", "v2", "v2/m", task="T", reserve_usd=0.1)
+    row = q.subtasks("T")[0]
+    assert row["unknown_usd"] == pytest.approx(0.1) and row["unknown_calls"] == 1
+    assert q.store.db.execute("SELECT COUNT(*) FROM elastic_agents WHERE finished_at IS NULL").fetchone()[0] == 0
+    assert q.store.db.execute("SELECT COUNT(*) FROM worker_runs WHERE finished_at IS NULL").fetchone()[0] == 0
+
+
+def test_r2f4_a_late_result_after_expiry_changes_neither_ledger_nor_stage():
+    q, clock, _ = _plan_queue(["only `a.py`"], ttl=60)
+    c = q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1)
+    clock.advance(61)
+    q.claim("x", "v9", "v9/m", task="T", reserve_usd=0.1)      # expiry settles c at its worst case
+    before = q.subtasks("T")[0]
+    with pytest.raises(StaleLease):
+        q.complete(c, PASS, spent_usd=0.05, branch="b", head_sha=H(c))
+    q.abandon(c, spent_usd=0.05)
+    after = q.subtasks("T")[0]
+    for k in ("spent_usd", "unknown_usd", "unknown_calls", "stage", "attempts"):
+        assert after[k] == before[k], k
+
+
+def test_r2f5_a_refused_reservation_does_not_use_up_the_vendor():
+    q, _, _ = _plan_queue(["only `a.py`"], vendors=["v1"])
+    worker_loop(q, lambda c, beat: {"outcome": PASS}, agent="w", vendor="v1", model="v1/m", task="T",
+                reserve_usd=0.1, reserve=lambda c: False)
+    row = q.subtasks("T")[0]
+    assert row["stage"] == BUILD and row["attempts"] == 0 and row["unknown_usd"] == 0
+    assert q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1) is not None
+
+
+def _done(q, sid_count):
+    for _ in range(sid_count * 4):
+        for vendor in ("v1", "v2", "v3", "v4"):
+            c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+            if c:
+                q.complete(c, PASS, spent_usd=0.01, branch="b-" + c.sid, head_sha=H(c))
+
+
+def test_r2f6_a_requeue_fences_off_a_dependants_lease_in_flight():
+    q, _, _ = _plan_queue(["a `x.py`", "b `x.py`"])
+    # finish s1, start s2's build
+    for vendor in ("v1", "v2", "v3", "v4"):
+        c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+        assert c.sid == "s1"
+        q.complete(c, PASS, spent_usd=0.01, branch="b1", head_sha=H(c))
+    dep = q.claim("d", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert dep.sid == "s2"
+    q.requeue_conflict("T", "s1", "conflict", rebuild_base="a" * 40)
+    with pytest.raises(StaleLease):
+        q.complete(dep, PASS, spent_usd=0.01, branch="b2", head_sha=H(dep))
+    row = {r["sid"]: r for r in q.subtasks("T")}["s2"]
+    assert row["owner"] is None and row["stage"] == BUILD and row["unknown_usd"] == pytest.approx(0.1)
+
+
+def test_r2f7_each_conflict_rebuilds_on_the_tip_its_own_merge_met():
+    q, _, _ = _plan_queue(["a `a.py`", "b `b.py`", "c `c.py`"])
+    _done(q, 3)
+    tips = iter(["1" * 40, "2" * 40])
+    calls = []
+
+    def fake_git(*args, check=True):
+        calls.append(args)
+        if args[0] == "merge" and args[-1] in {r["head_sha"] for r in q.subtasks("T") if r["sid"] != "s2"} \
+                and "--abort" not in args:
+            return subprocess.CompletedProcess(args, 1, "", "conflict")
+        if args[0] == "rev-parse":
+            return subprocess.CompletedProcess(args, 0, next(tips) + "\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    out = merge_back(q, "T", "/repo", "staging", el.integration_branch("T"), git=fake_git)
+    assert out.conflicts == ["s1", "s3"] and out.merged == ["s2"]
+    rows = {r["sid"]: r for r in q.subtasks("T")}
+    assert rows["s1"]["rebuild_base"] == "1" * 40 and rows["s3"]["rebuild_base"] == "2" * 40
+
+
+def test_r2f8_ready_counts_only_work_a_claim_could_take():
+    q, _, _ = _plan_queue(["a `x.py`", "b `x.py`", "c `y.py`"])
+    counts = q.counts("T")
+    assert counts["ready"] == 2 and counts["waiting"] == 1
+    q.store.db.execute("UPDATE elastic_subtasks SET stage=? WHERE sid='s1'", (FAILED,))
+    q.store.db.execute("UPDATE elastic_subtasks SET spent_usd=budget_usd WHERE sid='s3'")
+    counts = q.counts("T")
+    assert counts["ready"] == 0 and counts["blocked_by_prerequisite"] == 1 and counts["budget_exhausted"] == 1
+
+
+@pytest.mark.parametrize("a,b", [("`Dockerfile`", "`./Dockerfile`"), ("`notes/a.txt`", "`notes/a.txt`"),
+                                 ("`pkg/archive.tar.gz`", "`pkg/archive.tar.gz`")])
+def test_r2f9_shared_files_outside_the_extension_list_are_ordered(a, b):
+    subs = el.decompose(issue([f"first {a}", f"second {b}"]))
+    assert subs[0].paths == subs[1].paths and subs[1].depends_on == (subs[0].sid,)
+
+
+def test_r2f10_integration_branches_differ_for_keys_with_the_same_readable_part():
+    a, b = el.integration_branch("issue#10"), el.integration_branch("issue-10")
+    assert a != b and a.startswith("elastic/issue-10-") and a.endswith("/combined")
+    with pytest.raises(ValueError):
+        merge_back(ElasticQueue(Store(":memory:")), "issue#10", "/r", "staging", b)
