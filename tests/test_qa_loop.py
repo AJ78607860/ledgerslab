@@ -239,7 +239,7 @@ def test_r2f4_qa_never_adds_or_removes_a_persons_needs_human():
     gh.prs[7]["labels"].append({"name": "needs-human"})          # a person's hold, added any time
     gh.prs[7]["head"]["sha"] = HEAD2
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD2})
-    assert gh.labels() == ["needs-human", "qa:pass"]
+    assert gh.labels() == ["needs-human", "qa:last-review-passed"]
     assert not any("labels/needs-human" in rel for _m, rel in gh.label_log)
 
 
@@ -305,4 +305,4 @@ def test_an_unrecognised_co_author_keeps_a_pass_advisory():
     gh = StatusGH([pr(branch="claude/feature")], commits=commits)
     out = qa.run(status_ctx(gh, [Model("openai", [PASS])]))
     assert out[0]["status"] == "a person decides (authorship unknown)"
-    assert "qa:pass" not in gh.labels()
+    assert "qa:last-review-passed" not in gh.labels()

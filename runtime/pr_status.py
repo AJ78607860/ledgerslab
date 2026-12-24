@@ -2,7 +2,9 @@
 
 After each QA step, the pull request shows where it stands in three places:
 
-- one ``qa:*`` label, so the pull request list reads at a glance. QA's own stop
+- one ``qa:*`` label, so the pull request list reads at a glance. A label belongs
+  to the pull request, not to a commit, so none of them claims that the current
+  head passed: ``qa:last-review-passed`` is history. QA's own stop
   is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
   never adds or removes it;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
@@ -39,7 +41,7 @@ STATES = {
                   "A fixer from another vendor works through the checklist, or a person does."),
     "fixing":    ("qa:fixing",    "pending", "A fix was pushed; re-review next",
                   "QA re-reviews the new head once CI has finished."),
-    "pass":      ("qa:pass",      "success", "Independent QA passed this head",
+    "pass":      ("qa:last-review-passed", "success", "Independent QA passed this head",
                   "A person may merge into staging once CI is green."),
     "human":     ("qa:needs-human", "failure", "A person decides",
                   "A person reviews this pull request; QA makes no further paid request on this head."),
@@ -68,7 +70,10 @@ def reason(result: dict) -> str | None:
     return key or None
 
 
-QA_LABELS = tuple(sorted({v[0] for v in STATES.values()}))
+# Labels QA used before and still clears. ``qa:pass`` read as "the current head
+# passed", which no label can promise (R8-F1): only the commit status does.
+RETIRED_LABELS = ("qa:pass",)
+QA_LABELS = tuple(sorted({*(v[0] for v in STATES.values()), *RETIRED_LABELS}))
 
 
 def classify(result: dict) -> str | None:
@@ -221,13 +226,16 @@ def _block_head(block: dict | None) -> tuple[str | None, bool]:
     return (parts[2] if len(parts) > 2 else None), "human=1" in parts
 
 
-def _shown(block: dict | None, head: str, signed: str | None) -> bool:
+def _shown(blocks: list, head: str, signed: str | None) -> bool:
     """Whether the pull request already shows this head's state in full: the
     comment names this head, neither the labels nor the commit status still
     wait for a retry (R6-F3), and what it shows agrees with the verdict QA
-    signed for this head, if there is one. Anything else is published again;
-    only the writes that are missing are repeated."""
-    parts = _mark(block).split()
+    signed for this head, if there is one. A second active status comment, left
+    when superseding it failed, also counts as unfinished (R8-F5). Anything else
+    is published again; only the writes that are missing are repeated."""
+    if len(blocks) != 1:
+        return False
+    parts = _mark(blocks[0]).split()
     if len(parts) < 3 or parts[2] != head or "labels=retry" in parts or "status=retry" in parts:
         return False
     state = next((p[len("state="):] for p in parts if p.startswith("state=")), None)
@@ -261,32 +269,42 @@ def can_write_statuses(gh) -> bool:
 def publish_pending(ctx, pr: dict) -> dict | None:
     """Bring the shown state in line with the live head (no model call). Used
     when a pull request opens or gets a push. A new head is shown as
-    ``qa:pending``. A head QA already signed a verdict for (a branch moved back
-    to a reviewed commit) shows that verdict, never pending and never the label
+    ``qa:pending``. A head QA already signed a record for (a verdict, a stop, or
+    the fix that pushed it) shows that state, never pending and never the label
     of the head shown before it. QA's signed records are read again after
-    writing; if a verdict landed meanwhile, it is published on top."""
+    writing; if one landed meanwhile, it is published on top."""
     from . import qa
     n, head = pr["number"], pr["head"]["sha"]
     try:
         signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
-        if _shown(_find_block(ctx.gh, n, ctx.login), head, signed):
+        if _shown(_blocks(ctx.gh, n, ctx.login), head, signed):
             return None
-        out = publish(ctx, pr, {"status": signed or "waiting for CI (new head)", "evaluated": head})
+        out = publish(ctx, pr, {"status": signed or "waiting for CI (new head)", "evaluated": head, "sha": head})
         latest = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
         if latest and latest != signed:
-            out = publish(ctx, pr, {"status": latest, "evaluated": head}) or out
+            out = publish(ctx, pr, {"status": latest, "evaluated": head, "sha": head}) or out
         return out
     except Exception as exc:  # noqa: BLE001
         ctx.events.append({"pr": n, "status_publish": "pending failed", "error": type(exc).__name__})
-        return None
+        return _failed(n)
+
+
+def _failed(n: int) -> dict:
+    """Nothing could be shown: neither unchanged nor published (R8-F6)."""
+    return {"pr": n, "state": None, "label": None, "outcome": "failed", "failed": []}
 
 
 def _verdict_on(history: list, head: str) -> str | None:
-    """The step status QA's signed records give this head, if any."""
-    here = [r for r in history if r.get("head") == head and r.get("kind") in ("review", "signoff", "stop")]
+    """The step status QA's signed records give this head, if any. A fix counts
+    for the commit it pushed, until that commit is reviewed (R8-F4)."""
+    here = [r for r in history
+            if (r.get("head") == head and r.get("kind") in ("review", "signoff", "stop"))
+            or (r.get("kind") == "fix" and r.get("ok") and r.get("pushed") == head)]
     if not here:
         return None
     r = here[-1]
+    if r.get("kind") == "fix":
+        return "fix pushed"
     if r.get("kind") == "stop":
         return f"a person decides ({r.get('reason') or 'stop'})"
     if r.get("kind") == "signoff":
@@ -310,12 +328,16 @@ def _repending(ctx, pr: dict, depth: int):
     """The head moved while publishing: publish the new head as pending, once."""
     if depth >= 2:
         ctx.events.append({"pr": pr["number"], "status_publish": "head kept moving"})
-        return None
+        return _failed(pr["number"])
     return publish(ctx, pr, {"status": "head moved during publication"}, _depth=depth + 1)
 
 
 def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
     """Make the pull request show the state the step left it in. Best effort.
+
+    Returns None when everything already showed it. Otherwise ``outcome`` says
+    what happened: ``published`` (every write landed and the head was still the
+    same), ``partial`` (``failed`` names what did not) or ``failed``.
 
     The pull request is read again first: the step may have pushed a fix or
     the head may have moved, and labels may have changed since the snapshot."""
@@ -324,7 +346,8 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
     try:
         live = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or pr
         head = (live.get("head") or {}).get("sha") or pr["head"]["sha"]
-        block = _find_block(ctx.gh, n, ctx.login)
+        blocks = _blocks(ctx.gh, n, ctx.login)
+        block = blocks[0] if blocks else None
         state = classify(result)
         # A verdict is about the exact commit it was reached on: the fixer's
         # pushed head for a fix, the evaluated head for everything else. If the
@@ -333,9 +356,11 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         if state is not None and evaluated != head:
             state = None
         history = qa.records(ctx.gh, n, ctx.login, ctx.secret)
+        signed = _verdict_on(history, head)
+        if state == "pending" and signed == "fix pushed":
+            state = "fixing"                   # waiting for CI on the commit QA's own fix pushed
         if state is None:
-            signed = _verdict_on(history, head)
-            if _shown(block, head, signed):
+            if _shown(blocks, head, signed):
                 return None                    # nothing new to say about this head
             # The live head may already carry a signed verdict (a branch moved
             # back to a reviewed commit, or an earlier label write failed): show
@@ -396,10 +421,9 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             ctx.events.append({"pr": n, "status_publish": "head check failed", "error": type(exc).__name__})
             moved = None
         if moved is not False and want == STATES["pass"][0]:
-            # qa:pass is only ever the last reviewed state; the SHA-bound commit
-            # status is the authority (R6-F1). If the head moved, or could not be
-            # read again, the pass label is taken back rather than left on a head
-            # nobody reviewed.
+            # The label only says the last review passed; the SHA-bound commit
+            # status is the authority (R6-F1, R8-F1). If the head moved, or could
+            # not be read again, the label is still taken back.
             try:
                 ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(want, safe='')}", {})
             except Exception as exc:  # noqa: BLE001
@@ -409,9 +433,12 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             _retry_labels(ctx, n, live, head, state, info, ci)
         if moved:
             return _repending(ctx, pr, _depth)
-        if moved is None:
-            return None
-        return {"pr": n, "state": state, "label": want}
+        missing = [what for what, _err in failed] + (["head check"] if moved is None else [])
+        wrote = {"labels", "comment"} - set(missing)
+        if can_write_statuses(ctx.gh) and "status" not in missing:
+            wrote.add("status")
+        outcome = "published" if not missing else "partial" if wrote else "failed"
+        return {"pr": n, "state": state, "label": want, "outcome": outcome, "failed": missing}
     except Exception as exc:  # noqa: BLE001  status is a view; QA itself never fails on it
         ctx.events.append({"pr": n, "status_publish": "failed", "error": type(exc).__name__})
-        return None
+        return _failed(n)
