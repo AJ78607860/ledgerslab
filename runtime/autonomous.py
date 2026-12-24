@@ -21,6 +21,8 @@ team and that ceiling (see ``workforce.py``). ``on`` is the switch. ``weekly_usd
 is the only budget figure; the
 OpenRouter key's own limit must not exceed it and stays the hard outer cap,
 so raising the figure here never raises what the provider will charge.
+``agents_weekly_usd`` (optional; needed only for QA on the AJ LLM Layer) is the
+fixed part of it the OpenRouter key may use; a key with a higher limit is refused.
 Emergency stops are unchanged: ``LEDGERSLAB_STOP``, an open ``team:stop``
 issue, the signed control issue, or ``"on": false``.
 """
@@ -69,7 +71,7 @@ def settings(env=os.environ) -> dict:
         raise SettingsError("LEDGERSLAB is not valid JSON") from None
     if not isinstance(control, dict):
         raise SettingsError("LEDGERSLAB must be a JSON object")
-    unknown = set(control) - {"on", "weekly_usd", "parallel", "models", "trusted_ids", "key_label"}
+    unknown = set(control) - {"on", "weekly_usd", "agents_weekly_usd", "parallel", "models", "trusted_ids", "key_label"}
     if unknown:
         raise SettingsError("LEDGERSLAB has unknown keys: " + ", ".join(sorted(unknown)))
 
@@ -82,6 +84,9 @@ def settings(env=os.environ) -> dict:
             raise SettingsError("LEDGERSLAB_PILOT_BUDGET is not valid JSON") from None
     if weekly is not None and (type(weekly) not in (int, float) or not 0 < weekly < 1e6):
         raise SettingsError("weekly_usd must be a positive number")
+    share = control.get("agents_weekly_usd")
+    if share is not None and (type(share) not in (int, float) or weekly is None or not 0 <= share <= weekly):
+        raise SettingsError("agents_weekly_usd must be a number from 0 to weekly_usd")
 
     models = control.get("models")
     if models is None:
@@ -104,6 +109,7 @@ def settings(env=os.environ) -> dict:
     return {
         "on": on,
         "weekly_usd": weekly,
+        "agents_weekly_usd": share,
         "parallel": parallel,
         "models": models,
         "trusted_ids": _ids(control.get("trusted_ids",
@@ -115,7 +121,10 @@ def settings(env=os.environ) -> dict:
 def apply(resolved: dict, env=os.environ) -> None:
     """Hand the resolved control to the existing pilot code, which reads these names."""
     if resolved["weekly_usd"] is not None:
-        env["LEDGERSLAB_BUDGET"] = json.dumps({"weekly_usd": resolved["weekly_usd"]})
+        budget = {"weekly_usd": resolved["weekly_usd"]}
+        if resolved.get("agents_weekly_usd") is not None:
+            budget["agents_weekly_usd"] = resolved["agents_weekly_usd"]
+        env["LEDGERSLAB_BUDGET"] = json.dumps(budget)
     env["LEDGERSLAB_PILOT_MODELS"] = ",".join(resolved["models"])
     env["LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS"] = ",".join(map(str, resolved["trusted_ids"]))
     env["LEDGERSLAB_PILOT_KEY_LABEL"] = resolved["key_label"]

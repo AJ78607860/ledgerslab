@@ -229,8 +229,13 @@ class Provider:
                 exc.possibly_billed = getattr(exc, "possibly_billed", True)
             except Exception:  # noqa: BLE001, S110  an exception that refuses attributes
                 pass
+            # A charge the service reported for a reply that was then refused
+            # (a Layer answer from the wrong vendor) is known: it settles at that
+            # figure, not at the estimate (QA on #247, R1-F3).
+            billed = getattr(exc, "billed_usd", None)
             self.budget.settle(res, None, None, response_model=exact_model,
-                               duration=time.monotonic() - started, status="error", usage=usage)
+                               duration=time.monotonic() - started, status="error", usage=usage,
+                               actual_usd=billed)
             raise
         actual = self._actual_cost()
         spent = self.budget.settle(res, tin, tout, response_model=exact_model,
@@ -337,9 +342,28 @@ class AJLayerProvider(Provider):
     """
     name, key_env = "ajllm", "AJ_LLM_LAYER_KEY"
     TIERS = ("fast", "standard", "smart")
+    # Ledger's Lab's vendor names (what independence is judged on) and the
+    # Layer's provider names, where they differ.
+    LAYER_NAMES = {"x-ai": "xai"}
+    VENDOR_NAMES = {"xai": "x-ai"}
 
     def __init__(self, base_url: str, budget: Budget, tier: str = "standard",
-                 data_class: str = "personal", purpose: str = "quadrahelm", **kw):
+                 data_class: str = "personal", purpose: str = "quadrahelm",
+                 pin: str | None = None, model_pin: str | None = None, **kw):
+        """``pin``: answer only from this vendor (Ledger's Lab's name, such as
+        ``openai`` or ``anthropic``). The Layer is asked to narrow to it, and a
+        reply from any other vendor is refused, so a reviewer's independence
+        from the author holds whatever the Layer would have chosen.
+        ``model_pin``: one exact model of that vendor, when wanted."""
+        if pin is not None and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pin):
+            raise ValueError("the vendor pin must be a vendor name such as openai")
+        # One spelling per vendor (``xai`` and ``x-ai`` are the same company), so
+        # the pin matches the normalised reply and duplicates are seen (QA on #247, R1-F4).
+        pin = self.canonical(pin)
+        if model_pin is not None and (pin is None
+                                      or not re.fullmatch(r"[a-zA-Z0-9._:/-]{1,100}", model_pin)):
+            raise ValueError("a model pin needs a vendor pin and a plain model ID")
+        self.pin, self.model_pin = pin, model_pin
         parts = urlsplit((base_url or "").strip())
         if parts.scheme != "https" or not parts.hostname or parts.query or parts.fragment:
             raise ValueError("AJ_LLM_LAYER_URL must be an https:// address")
@@ -363,9 +387,18 @@ class AJLayerProvider(Provider):
             kw["transport"] = no_redirect_transport
         super().__init__(tier, budget, **kw)
 
+    @classmethod
+    def canonical(cls, vendor: str | None) -> str | None:
+        """Ledger's Lab's name for a vendor, whichever spelling was given."""
+        return None if vendor is None else cls.VENDOR_NAMES.get(vendor, vendor)
+
     @property
     def vendor(self) -> str:
-        # Unknown until the Layer answers; then the provider it actually used, for this thread.
+        # Pinned: always the pin (a reply from anyone else is refused in _parse).
+        # Otherwise unknown until the Layer answers; then the provider it actually
+        # used, for this thread.
+        if self.pin:
+            return self.pin
         return getattr(self._last, "vendor", None) or "ajllm"
 
     def _url(self, path):
@@ -373,21 +406,43 @@ class AJLayerProvider(Provider):
 
     def _request(self, system, messages, max_tokens):
         self._last.cost, self._last.vendor = None, None
+        payload = {"system": system, "messages": messages, "tier": self.model,
+                   "data_class": self.data_class, "purpose": self.purpose,
+                   "max_tokens": max_tokens,
+                   "timeout_seconds": max(1.0, min(self.timeout - 2.0, 600.0))}
+        if self.pin:
+            payload["providers"] = [self.LAYER_NAMES.get(self.pin, self.pin)]
+            if self.model_pin:
+                payload["model"] = self.model_pin
         return self._post("/v1/complete",
                           {"Authorization": f"Bearer {self._key}",
-                           "Content-Type": "application/json"},
-                          {"system": system, "messages": messages, "tier": self.model,
-                           "data_class": self.data_class, "purpose": self.purpose,
-                           "max_tokens": max_tokens,
-                           "timeout_seconds": max(1.0, min(self.timeout - 2.0, 600.0))})
+                           "Content-Type": "application/json"}, payload)
 
     def _parse(self, data):
         usage = data.get("usage") or {}
-        tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+        # A count that isn't a whole number of 0 or more is unknown, not zero (QA on #247, R6-F1).
+        tin, tout = (n if type(n) is int and n >= 0 else None
+                     for n in (usage.get("input_tokens"), usage.get("output_tokens")))
         self._last.cost = _plausible_cost(data.get("cost_usd"), tin, tout)
+        if self._last.cost is None and tin == 0 and tout == 0:
+            tin = tout = None        # no believable cost and no usage: nothing to price, so unknown
         vendor = data.get("provider")
         if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
-            self._last.vendor = vendor
+            self._last.vendor = self.VENDOR_NAMES.get(vendor, vendor)
+        refused = None
+        if self.pin and getattr(self._last, "vendor", None) != self.pin:
+            # Fail closed: the call was made (and may be billed), but an answer
+            # from another vendor, or from an unnamed one, is never used.
+            refused = ProviderError(f"the Layer answered from {self._last.vendor or 'an unnamed provider'}, "
+                                    f"not the pinned {self.pin}")
+        elif self.model_pin and data.get("model") != self.model_pin:
+            refused = ProviderError(f"the Layer answered from another model, not the pinned {self.model_pin}")
+        if refused is not None:
+            # Billed and refused: the reported charge (already checked by
+            # _plausible_cost) travels with the error; None when unknown.
+            refused.possibly_billed = True
+            refused.billed_usd = self._last.cost
+            raise refused
         return (data.get("text") or ""), tin, tout
 
     def _actual_cost(self):
@@ -400,13 +455,14 @@ MAX_REPORTED_USD = 50.0  # one chat call never costs this; anything above is not
 def _plausible_cost(cost, input_tokens, output_tokens) -> float | None:
     """A cost the Layer reported, or None (then the tokens are priced at the
     ceiling). A boolean, non-finite, negative or absurd value is not believed,
-    and neither is $0 for a call that used tokens."""
+    and neither is $0 unless the Layer also reports exactly zero tokens each
+    way: missing counts mean unknown usage, never no usage (QA on #247, R6-F1)."""
     if isinstance(cost, bool) or not isinstance(cost, (int, float)):
         return None
     cost = float(cost)
     if not math.isfinite(cost) or cost < 0 or cost > MAX_REPORTED_USD:
         return None
-    if cost == 0 and ((input_tokens or 0) > 0 or (output_tokens or 0) > 0):
+    if cost == 0 and not (input_tokens == 0 and output_tokens == 0):
         return None
     return cost
 

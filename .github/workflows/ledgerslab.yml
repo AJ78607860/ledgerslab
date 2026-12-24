@@ -272,10 +272,26 @@ jobs:
       - name: Review, fix and re-review pull requests
         env:
           QA_PR: ${{ github.event.inputs.qa_pr }}
+          # AJ's other repositories only on a scheduled run or a full manual run,
+          # never on a run started by one pull request's CI (QA on #247, R1-F2),
+          # and never on the requeue job's automatic dispatch, which carries a
+          # positive chain count (QA on #247, R2-F2).
+          QA_OTHERS: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == '' && fromJSON(github.event.inputs.chain || '0') == 0)) && 'yes' || '' }}
           LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
           LEDGERSLAB_QA_STATUS: ${{ vars.LEDGERSLAB_QA_STATUS }}
           LEDGERSLAB_QA_RANKING: ${{ vars.LEDGERSLAB_QA_RANKING }}
+          # AJ's own LLM Layer instead of OpenRouter, and his other repositories (docs/qa.md).
+          LEDGERSLAB_QA_PROVIDER: ${{ vars.LEDGERSLAB_QA_PROVIDER }}
+          LEDGERSLAB_QA_VENDORS: ${{ vars.LEDGERSLAB_QA_VENDORS }}
+          LEDGERSLAB_QA_TIER: ${{ vars.LEDGERSLAB_QA_TIER }}
+          LEDGERSLAB_QA_REPOS: ${{ vars.LEDGERSLAB_QA_REPOS }}
+          LEDGERSLAB_QA_REPO_USD: ${{ vars.LEDGERSLAB_QA_REPO_USD }}
+          LEDGERSLAB_QA_APP_ID: ${{ vars.LEDGERSLAB_QA_APP_ID }}
+          LEDGERSLAB_QA_INSTALLATION_ID: ${{ vars.LEDGERSLAB_QA_INSTALLATION_ID }}
+          LEDGERSLAB_QA_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_QA_APP_PRIVATE_KEY }}
+          AJ_LLM_LAYER_URL: ${{ vars.AJ_LLM_LAYER_URL }}
+          AJ_LLM_LAYER_KEY: ${{ secrets.AJ_LLM_LAYER_KEY }}
           LEDGERSLAB_QA_MODELS: ${{ vars.LEDGERSLAB_QA_MODELS }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
@@ -298,7 +314,7 @@ jobs:
         run: |
           [[ -z "$QA_PR" || "$QA_PR" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "qa_pr must be a pull request number"; exit 2; }
           rc=0
-          python -m runtime --state "$RUNNER_TEMP/qa.db" qa ${QA_PR:+--pr "$QA_PR"} > qa.json || rc=$?
+          python -m runtime --state "$RUNNER_TEMP/qa.db" qa ${QA_PR:+--pr "$QA_PR"} ${QA_OTHERS:+--others} > qa.json || rc=$?
           { echo "## Quadrahelm QA"; echo; echo '```json'; cat qa.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 

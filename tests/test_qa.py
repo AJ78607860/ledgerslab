@@ -41,7 +41,9 @@ class GH:
         if "/check-runs" in path:
             states = [self.ci] if isinstance(self.ci, str) else list(self.ci)
             conclusion = {"passed": "success", "failed": "failure", "cancelled": "cancelled"}
+            sha = path.split("/commits/", 1)[1].split("/", 1)[0]
             return {"check_runs": [{"name": "tests", "started_at": f"t{i}", "app": {"slug": self.ci_app},
+                                    "head_sha": sha,
                                     "check_suite": {"id": i},
                                     "status": "in_progress" if state == "pending" else "completed",
                                     "conclusion": conclusion.get(state)}
@@ -858,7 +860,8 @@ def test_every_required_check_run_must_pass_on_the_exact_head():
 
     def state(runs):
         fake = SimpleNamespace(base="", get=lambda url: {"check_runs": [
-            {"name": "tests", "app": {"slug": "github-actions"}, "status": "completed", **r} for r in runs]})
+            {"name": "tests", "app": {"slug": "github-actions"}, "status": "completed", "head_sha": HEAD1, **r}
+            for r in runs]})
         return qa.ci_state(fake, HEAD1)
     # A re-run replaces the earlier run of the same check suite; another suite's failure still counts.
     assert state([{"check_suite": {"id": 1}, "started_at": "1", "conclusion": "failure"},
@@ -1007,7 +1010,7 @@ def test_promotion_qa_findings():
     # 4. A failure on the second page of check runs, and a queued re-run with no start time.
     runs = [{"name": "other", "status": "completed", "conclusion": "success"}] * 100
     pages = {1: runs, 2: [{"name": "tests", "status": "completed", "conclusion": "failure",
-                           "app": {"slug": "github-actions"}}]}
+                           "app": {"slug": "github-actions"}, "head_sha": HEAD1}]}
 
     class Paged:
         base = "https://x"
@@ -1015,10 +1018,11 @@ def test_promotion_qa_findings():
         def get(self, url):
             return {"check_runs": pages.get(int(url.rsplit("page=", 1)[1]), [])}
     assert qa.ci_state(Paged(), HEAD1) == "failed"
-    pages = {1: [{"name": "tests", "status": "completed", "conclusion": "success",
-                  "started_at": "2026-12-22T01:00:00Z", "check_suite": {"id": 1}},
+    pages = {1: [{"name": "tests", "status": "completed", "conclusion": "success", "head_sha": HEAD1,
+                  "app": {"slug": "github-actions"}, "started_at": "2026-12-22T01:00:00Z",
+                  "check_suite": {"id": 1}},
                  {"name": "tests", "status": "queued", "conclusion": None, "started_at": None,
-                  "check_suite": {"id": 1}}]}
+                  "head_sha": HEAD1, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}}]}
     assert qa.ci_state(Paged(), HEAD1) == "pending"
     # 5. The head moves during the review: no verdict for the old head, the cost is still recorded.
     gh = GH([pr()])
