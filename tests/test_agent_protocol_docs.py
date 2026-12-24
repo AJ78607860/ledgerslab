@@ -7,6 +7,7 @@ import pytest
 from runtime import live_pilot
 from runtime.caliber import BLOCKED_LABELS
 from runtime.github_app import AppAuthError
+from runtime.handover import task_digest
 from runtime.store import READY
 from runtime.workspace import Workspace
 
@@ -141,11 +142,22 @@ def test_the_control_issue_is_named_with_what_counts_as_a_stop():
     assert '`"master_stop": true` is a stop' in check and "A missing record is a stop too" in check
 
 
+def _issue(**changes):
+    return {"number": 14, "id": 140, "title": "A task", "body": "Do it.", "state": "open",
+            "author_association": "OWNER", "user": {"id": 9, "type": "User"}, **changes}
+
+
+APPROVED = task_digest("acme/app", _issue())
+NOT_APPROVED = [{"state": "closed"}, {"body": "Do something else."}, {"title": "Another task"},
+                {"author_association": "NONE"}, {"user": {"id": 10, "type": "User"}}]
+
+
 class _GitHub:
     """Records every read and write of the automatic merge."""
-    base = "/repos/acme/app"
+    base, repo = "/repos/acme/app", "acme/app"
 
-    def __init__(self, issue_labels=(), pr_labels=(), team_stop=False):
+    def __init__(self, issue_labels=(), pr_labels=(), team_stop=False, issue=None):
+        self.issue = issue or {}
         self.issue_labels, self.pr_labels, self.team_stop = issue_labels, pr_labels, team_stop
         self.reads, self.merged = [], False
 
@@ -154,8 +166,8 @@ class _GitHub:
         if "labels=team:stop" in path:
             return [{"number": 1}] if self.team_stop else []
         if path.endswith("/issues/14"):
-            return {"state": "open",
-                    "labels": [{"name": n} for n in ("agent-task", "ready", *self.issue_labels)]}
+            return _issue(labels=[{"name": n} for n in ("agent-task", "ready", *self.issue_labels)],
+                          **self.issue)
         if path.endswith("/pulls/15"):
             return {"labels": [{"name": n} for n in self.pr_labels]}
         raise AssertionError(f"the merge gate now reads {path}: update docs/agent-protocol.md")
@@ -170,24 +182,23 @@ class _Merged(Exception):
     pass
 
 
-def _merge(monkeypatch, gh, stopped=False):
-    monkeypatch.setattr(live_pilot, "approved_issue", lambda *a: None)
+def _merge(gh, stopped=False):
     runner = live_pilot.PilotRunner.__new__(live_pilot.PilotRunner)
-    runner.gh, runner.digest, runner.author_ids = gh, "d" * 64, {9}
+    runner.gh, runner.digest, runner.author_ids = gh, APPROVED, {9}
     runner.store = SimpleNamespace(stopped=lambda *scopes: stopped)
     runner.merge_to_staging(SimpleNamespace(issue=14, title="A task", pr={"number": 15}), "a" * 40)
 
 
 @pytest.mark.parametrize("held", [
-    {"team_stop": True}, {"stopped": True},
+    {"team_stop": True}, {"stopped": True}, *({"issue": change} for change in NOT_APPROVED),
     *({"issue_labels": (label,)} for label in sorted(BLOCKED_LABELS)),
     *({"pr_labels": (label,)} for label in sorted(BLOCKED_LABELS))])
-def test_the_automatic_merge_is_refused_by_every_control_the_page_names(monkeypatch, held):
+def test_the_automatic_merge_is_refused_by_every_control_the_page_names(held):
     held = dict(held)
     stopped = held.pop("stopped", False)
     gh = _GitHub(**held)
     with pytest.raises(AppAuthError):
-        _merge(monkeypatch, gh, stopped)
+        _merge(gh, stopped)
     assert not gh.merged
 
 
@@ -210,8 +221,7 @@ class _Checkout(Workspace):
         return "docs/page.md"
 
 
-def _push(monkeypatch, path, held):
-    monkeypatch.setattr(live_pilot, "approved_issue", lambda *a: None)
+def _push(path, held):
     gh, state = _GitHub(), {"stopped": False, "lease": True}
 
     def on_commit():
@@ -222,7 +232,7 @@ def _push(monkeypatch, path, held):
             else:
                 setattr(gh, name, value)
     runner = live_pilot.PilotRunner.__new__(live_pilot.PilotRunner)
-    runner.gh, runner.digest, runner.author_ids, runner.events = gh, "d" * 64, {9}, []
+    runner.gh, runner.digest, runner.author_ids, runner.events = gh, APPROVED, {9}, []
     runner.store = SimpleNamespace(stopped=lambda *scopes: state["stopped"],
                                    owns_lease=lambda *a: state["lease"])
     task = SimpleNamespace(issue=14, title="A task", pr={"number": 15}, branch="agent/issue-14")
@@ -242,18 +252,19 @@ PUSHES = ("task branch", "checkpoint")
 @pytest.mark.parametrize("path", PUSHES)
 @pytest.mark.parametrize("held", [
     {"team_stop": True}, {"stopped": True}, {"lease": False},
+    *({"issue": change} for change in NOT_APPROVED),
     *({"issue_labels": (label,)} for label in sorted(BLOCKED_LABELS)),
     *({"pr_labels": (label,)} for label in sorted(BLOCKED_LABELS))])
-def test_an_automatic_push_is_refused_by_every_control_the_page_names(monkeypatch, path, held):
-    with pytest.raises(AppAuthError, match="stopped, held or lease expired"):
-        _push(monkeypatch, path, held)
+def test_an_automatic_push_is_refused_by_every_control_the_page_names(path, held):
+    with pytest.raises(AppAuthError, match="stopped, held or lease expired|ineligible|differ from the approved"):
+        _push(path, held)
 
 
 @pytest.mark.parametrize("path", PUSHES)
 def test_an_automatic_push_goes_out_when_nothing_holds_it(monkeypatch, path):
     monkeypatch.setenv("LEDGERSLAB_STOP", "1")      # not read again here (#270)
     with pytest.raises(_Pushed):
-        _push(monkeypatch, path, {})
+        _push(path, {})
 
 
 def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
@@ -267,8 +278,8 @@ def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
     monkeypatch.setenv("LEDGERSLAB_STOP", "1")
     gh = _GitHub()
     with pytest.raises(_Merged):
-        _merge(monkeypatch, gh)
-    assert gh.reads == ["/issues?labels=team:stop&state=open&per_page=100", "/issues/14", "/pulls/15"]
+        _merge(gh)
+    assert gh.reads == ["/issues/14", "/issues?labels=team:stop&state=open&per_page=100", "/issues/14", "/pulls/15"]
 
 
 def test_only_aj_clears_a_hold_and_being_asked_to_work_does_not():
@@ -285,6 +296,25 @@ def test_only_authorised_accounts_can_claim_or_change_a_claim():
     assert "claims, renewals, withdrawals, handovers and takeovers" in eligible
     assert "ignore all of these from any other account" in eligible
     assert "authorised when it posted" in eligible and "`a1` has the work" in eligible
+
+
+def test_only_an_explicit_authorisation_on_the_issue_counts():
+    eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
+    assert "`Authorised to claim: @<account>`" in eligible
+    assert "A mention in any other form authorises nobody" in eligible
+
+
+def test_a_late_withdrawal_leaves_only_a_takeover():
+    handing_over = _section(_text(), "6. **Handing over.**", "### The stop-and-hold check")
+    assert "The first two work only while the claim is live" in handing_over
+    assert "Neither comment counts" in handing_over
+    assert "the first session that posts a valid takeover naming `a1`" in handing_over
+
+
+def test_the_list_for_aj_keeps_the_approvals_other_rules_ask_for():
+    needs_aj = _section(_text(), "## 5. What needs AJ", "## 6.")
+    assert "manual one-task pilot. Every run needs its own approval" in needs_aj
+    assert "This list never replaces those" in needs_aj
 
 
 def test_a_promotion_checks_every_change_it_carries():
