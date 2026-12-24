@@ -651,7 +651,7 @@ class ControlGate:
                                  round(spent, 6), limit)
 
 
-_SUM = ("COALESCE(SUM(CASE WHEN s.status='settled' THEN COALESCE(s.actual_usd, s.reserved_usd, 0)"
+_SUM = ("COALESCE(SUM(CASE WHEN s.status IN ('settled','carried') THEN COALESCE(s.actual_usd, s.reserved_usd, 0)"
         " WHEN s.status='reserved' THEN COALESCE(s.reserved_usd,0) ELSE 0 END),0)")
 _FROM = (" FROM spend s LEFT JOIN spend_attribution a ON a.spend_id=s.id"
          " LEFT JOIN invocations i ON i.spend_id=s.id"

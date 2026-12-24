@@ -9,7 +9,8 @@ from runtime import agent as agent_mod
 from runtime import peers, router
 from runtime.agent import Agent
 from runtime.bench import copy_tree
-from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, fill, load
+from runtime.agent_definition import (AGENTS_DIR, DefinitionError, at_commit, current, fill, git,
+                                      load)
 
 # SHA-256 of every prompt as the code built it before agents/ existed (staging
 # at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
@@ -157,6 +158,22 @@ def test_an_unknown_missing_or_unfillable_file_is_an_error(folder):
     (folder / "prompts" / "protocol.md").unlink()
     with pytest.raises(DefinitionError, match="protocol.md"):
         load(folder)
+
+
+def test_a_linked_file_is_refused_from_disk_and_from_git(folder, tmp_path):
+    (folder / "prompts" / "rules.md").rename(tmp_path / "elsewhere.md")
+    (folder / "prompts" / "rules.md").symlink_to(tmp_path / "elsewhere.md")
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c",
+                                                 "user.email=t@example.invalid", "commit", "-qm", "x"]):
+        git(tmp_path, *args)
+    for read in (lambda: load(folder), lambda: at_commit(tmp_path, "HEAD")):
+        with pytest.raises(DefinitionError, match="plain files"):
+            read()
+
+
+def test_the_prompt_states_the_note_limit_in_force(folder):
+    edit(folder, "harness.json", lambda d: d.update(max_note=250))
+    assert '"note":"..." (at most 250 characters)' in load(folder).system("build", 30)
 
 
 def test_a_tool_left_out_of_the_list_is_neither_offered_nor_run():

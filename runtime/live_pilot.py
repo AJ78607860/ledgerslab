@@ -98,8 +98,9 @@ class PilotRunner(TaskRunner):
         if self.staging:  # autonomous mode works on the runtime's own repository
             from .workspace import is_safeguard
             ws.governance = is_safeguard
-            from .bench import is_held_out_path
+            from .bench import is_held_out_path, names_held_out
             ws.hidden = is_held_out_path   # held-out tasks never reach a prompt (RSI-4)
+            ws.hidden_text = names_held_out
         if self.checkpoint and branch == (self.revision_branch if self.revision is not None
                                           else self.base_branch):
             self._resume(ws)
