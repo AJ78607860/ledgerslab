@@ -1,14 +1,14 @@
 name: qa-opened
 
-# A pull request into staging was opened, reopened, marked ready or retargeted:
-# start the free status pass at once. CI can't announce one that already
-# conflicts with staging, because it starts no CI (R15-F1).
+# A pull request into staging was opened, pushed to, reopened, marked ready or
+# retargeted: start the free status pass at once, also when no CI starts, as on
+# a conflict (R15-F1) or a commit that skips CI (R16-F1).
 # pull_request_target runs main's own copy of this file: no checkout, no pull
 # request text, no secret. An administrator must allow the event for this file
 # (docs/quadrahelm-qa.md); until then the regular sweep covers it.
 on:
   pull_request_target:
-    types: [opened, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
     branches: [staging]
 
 permissions: {}
