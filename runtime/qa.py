@@ -64,6 +64,7 @@ import shlex
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from .memory import Lesson, brief, clean
 
@@ -1447,26 +1448,50 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
 
 
-def mark_pending(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
+MAX_SWEEP_PAGES = 100       # GitHub calls are free here, so the sweep reads every open pull request
+
+
+def mark_pending(ctx: Context, only: int | None = None, base: str = "staging",
+                 branch: str | None = None) -> list[dict]:
     """Show each open pull request's live head as qa:pending, with no model
     call (R6-F2). Run when a pull request opens or gets a push, from the
     trusted default branch: it never checks out pull request code, and it never
     writes over a verdict QA has signed for that head (publish_pending re-reads
-    the live head and the signed records)."""
+    the live head and the signed records). ``only`` names the pull request; when
+    GitHub's event leaves the number out, ``branch`` (the event's own branch in
+    this repository) finds it. With neither, every open one is read (R8-F3)."""
     from .pr_status import publish_pending
     if ctx.stopped and ctx.stopped():
         return [{"status": "stopped"}]
-    prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
-           _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
-    out = []
+    whole = True
+    if only:
+        prs = [ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")]
+    else:
+        path = f"/pulls?state=open&base={base}"
+        if branch:
+            path += f"&head={quote(ctx.gh.repo.split('/')[0] + ':' + branch, safe='')}"
+        prs, whole = _pages_complete(ctx.gh, path, MAX_SWEEP_PAGES)
+    out = [] if whole else [{"status": "incomplete: too many open pull requests to read whole"}]
     for pr in prs:
         if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base or pr.get("draft"):
             continue
         if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
             continue
         res = publish_pending(ctx, pr)
-        out.append({"pr": pr["number"], "status": f"{res['state']} shown" if res else "unchanged"})
+        out.append({"pr": pr["number"], "status": _shown_as(res)})
     return out
+
+
+def _shown_as(res: dict | None) -> str:
+    """What a pending pass reports: only what was really written (R8-F6)."""
+    if res is None:
+        return "unchanged"
+    missing = ", ".join(res.get("failed") or [])
+    if res["outcome"] == "failed":
+        return "not shown" + (f" ({missing} failed)" if missing else "")
+    if res["outcome"] == "partial":
+        return f"{res['state']} partly shown ({missing} failed)"
+    return f"{res['state']} shown"
 
 
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:

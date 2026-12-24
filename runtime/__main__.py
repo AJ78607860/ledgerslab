@@ -1153,7 +1153,7 @@ def cmd_qa(args) -> int:
             pctx = qa.Context(gh, login, secret, [], trusted, publish_status=True,
                               stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
                               per_pr_usd=args.per_pr_usd)
-            _emit({"qa": qa.mark_pending(pctx, only=args.pr or None), "events": pctx.events})
+            _emit({"qa": qa.mark_pending(pctx, only=args.pr or None, branch=args.branch or None), "events": pctx.events})
             return 0
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
@@ -1525,6 +1525,8 @@ def main(argv=None) -> int:
     s.add_argument("--pr", type=int, default=0, help="only this pull request")
     s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--per-pr-usd", type=float, default=3.0)
+    s.add_argument("--branch", default="",
+                   help="with --pending-only: only the pull request from this branch of the repository")
     s.add_argument("--pending-only", action="store_true",
                    help="free: show new heads as qa:pending (no model call)")
     s.set_defaults(fn=cmd_qa)

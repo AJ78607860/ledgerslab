@@ -6,6 +6,8 @@ from runtime import pr_status, qa
 from runtime.github_app import AppAuthError, WriteClient
 from tests.test_qa import CHANGES, GH, HEAD1, HEAD2, LOGIN, PASS, Model, ctx, pr
 
+PASSED = "qa:last-review-passed"
+
 
 class StatusGH(GH):
     """The QA fake, plus labels, commit statuses and comment edits."""
@@ -115,7 +117,7 @@ def test_a_pass_shows_success_and_clears_stale_labels():
     gh.prs[7]["labels"] = [{"name": "qa:changes"}, {"name": "qa:pending"}]
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])], ws_kw={"test_code": 1})
     qa.run(c)
-    assert gh.labels() == ["qa:pass"]
+    assert gh.labels() == [PASSED]
     assert [st for st in gh.statuses if st[0] == HEAD1][-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
 
 
@@ -423,7 +425,7 @@ def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
     gh.prs[7]["head"]["sha"] = HEAD2                       # a push lands after the step, before publication
     out = pr_status.publish(c, snapshot, {"pr": 7, "status": "approved", "evaluated": HEAD1})
     assert out and out["state"] == "pending"
-    assert "qa:pass" not in gh.labels(7)
+    assert PASSED not in gh.labels(7)
     assert all(not (sha == HEAD2 and state == "success") for sha, state, _ in gh.statuses)
     assert HEAD2[:7] in gh.blocks(7)[0] and "`qa:pending`" in gh.blocks(7)[0]
     # Same head: the verdict stands.
@@ -431,7 +433,7 @@ def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
     c2 = status_ctx(gh2, [Model("x-ai"), Model("openai"), Model("google")])
     head = gh2.prs[7]["head"]["sha"]
     out2 = pr_status.publish(c2, gh2.prs[7], {"pr": 7, "status": "approved", "evaluated": head})
-    assert out2["state"] == "pass" and gh2.labels(7) == ["qa:pass"]
+    assert out2["state"] == "pass" and gh2.labels(7) == [PASSED]
 
 
 def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over():
@@ -590,7 +592,7 @@ def test_r5f1_a_read_only_status_token_skips_the_status():
     gh.permissions = {"statuses": "read"}
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert gh.labels() == ["qa:pass"] and gh.statuses == []
+    assert gh.labels() == [PASSED] and gh.statuses == []
 
 
 def test_r5f2_a_new_head_shows_pending_before_any_paid_step_and_never_over_a_verdict():
@@ -639,7 +641,7 @@ def test_r6f1_a_pass_label_is_taken_back_when_the_head_moves_after_the_writes():
     gh = MovingGH([pr()], 3)                       # moves right after the label write
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert "qa:pass" not in gh.labels()
+    assert PASSED not in gh.labels()
 
 
 def test_r6f1_a_pass_label_is_taken_back_when_the_final_head_read_fails():
@@ -655,7 +657,7 @@ def test_r6f1_a_pass_label_is_taken_back_when_the_final_head_read_fails():
     gh = Failing([pr()])
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert "qa:pass" not in gh.labels()
+    assert PASSED not in gh.labels()
     assert any(e.get("status_publish") == "head check failed" for e in c.events)
 
 
@@ -717,10 +719,10 @@ def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
     gh = FlakyDelete([pr()])
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert gh.labels() == ["qa:pass"]
+    assert gh.labels() == [PASSED]
     gh.prs[7]["head"]["sha"] = HEAD2                 # a push: the old qa:pass must go
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
-    assert "labels=retry" in gh.blocks()[0] and "qa:pass" in gh.labels()
+    assert "labels=retry" in gh.blocks()[0] and PASSED in gh.labels()
     # The comment already names HEAD2, but the label update never finished: the
     # pending pass and a deferred step both retry it.
     assert pr_status.publish_pending(c, gh.prs[7]) is not None
@@ -760,13 +762,13 @@ def test_249_r4f1_a_head_back_on_an_approved_commit_shows_its_verdict_not_pendin
     gh = StatusGH([pr()], ci="passed")
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])], ws_kw={"test_code": 1})
     qa.run(c)
-    assert gh.labels() == ["qa:pass"]
+    assert gh.labels() == [PASSED]
     gh.prs[7]["head"]["sha"] = HEAD2
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
     assert gh.labels() == ["qa:pending"]
     gh.prs[7]["head"]["sha"] = HEAD1                 # back on the reviewed commit
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
-    assert gh.labels() == ["qa:pass"]
+    assert gh.labels() == [PASSED]
     assert [st for st in gh.statuses if st[0] == HEAD1][-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
 
 
@@ -777,7 +779,7 @@ def test_a_head_moved_back_shows_its_own_signed_verdict_not_the_other_heads_labe
     assert gh.labels() == ["qa:changes"]
     gh.prs[7]["head"]["sha"] = HEAD2
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD2})
-    assert gh.labels() == ["qa:pass"]
+    assert gh.labels() == [PASSED]
     gh.prs[7]["head"]["sha"] = HEAD1                 # back on the commit that needs changes
     out = qa.mark_pending(c)
     assert out == [{"pr": 7, "status": "changes shown"}]
@@ -826,7 +828,7 @@ def test_r7f3_two_first_publications_leave_exactly_one_status_comment():
     retired = [x["body"] for x in gh.comments[7] if pr_status.RETIRED in x["body"]]
     assert len(retired) == 1 and pr_status.BLOCK in retired[0]       # the write client only edits marked comments
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert len(gh.blocks()) == 1 and "`qa:pass`" in gh.blocks()[0]
+    assert len(gh.blocks()) == 1 and f"`{PASSED}`" in gh.blocks()[0]
 
 
 def test_r7f2_a_pass_label_that_could_not_be_taken_back_is_retried():
@@ -849,7 +851,7 @@ def test_r7f2_a_pass_label_that_could_not_be_taken_back_is_retried():
     gh = Outage([pr()])
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
-    assert gh.labels() == ["qa:pass"] and "labels=retry" in gh.blocks()[0]
+    assert gh.labels() == [PASSED] and "labels=retry" in gh.blocks()[0]
     gh.write = lambda *a: StatusGH.write(gh, *a)       # GitHub is back
     gh.down = False
     assert pr_status.publish_pending(c, gh.prs[7]) is not None        # put right on the next pass
@@ -912,3 +914,140 @@ def test_249_r5f2_a_signed_verdict_shows_even_when_the_next_step_defers():
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
     assert gh.labels() == ["qa:changes"] and gh.statuses[-1][1] == "failure"
     assert "`qa:changes`" in gh.blocks()[0]
+
+
+# -- QA round 8 on #248 -------------------------------------------------------
+def test_r8f1_no_label_claims_that_the_current_head_passed():
+    assert "qa:pass" not in {label for label, *_ in pr_status.STATES.values()}
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "qa:pass"}]                      # left by an earlier version
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == [PASSED] and gh.statuses == [(HEAD1, "success", "Quadrahelm QA (#7)")]
+
+
+def test_r8f2_each_pull_request_has_its_own_pending_queue():
+    _triggers, jobs = workflow_jobs()
+    group = jobs["qa-pending"].split("concurrency:", 1)[1].split("cancel-in-progress", 1)[0]
+    assert "github.event.workflow_run.pull_requests[0].number" in group
+    assert "head_repository.id" in group and "github.event.workflow_run.head_branch" in group
+    assert "group: ledgerslab-qa\n" in jobs["qa"]                    # the paid queue is still a single one
+
+
+class Listed(StatusGH):
+    """Lists pull requests by branch, and in pages of 100, as GitHub does."""
+
+    def get(self, url):
+        path, _, query = url.partition("?")
+        if path.endswith("/pulls"):
+            from urllib.parse import parse_qs
+            q = {k: v[0] for k, v in parse_qs(query).items()}
+            rows = [p for _n, p in sorted(self.prs.items())
+                    if "head" not in q or q["head"] == f"{self.repo.split('/')[0]}:{p['head']['ref']}"]
+            page = int(q.get("page", 1))
+            return rows[(page - 1) * 100:page * 100]
+        return super().get(url)
+
+
+def test_r8f3_a_missing_number_is_found_by_branch_or_by_a_whole_sweep():
+    gh = Listed([pr(n) for n in range(1, 251)])
+    for n, p in gh.prs.items():
+        p["head"]["ref"] = f"feature/{n}&base=main"
+        p["head"]["sha"] = f"{n:040x}"
+    c = status_ctx(gh, [])
+    assert qa.mark_pending(c, branch="feature/240&base=main") == [{"pr": 240, "status": "pending shown"}]
+    assert gh.labels(240) == ["qa:pending"] and gh.labels(239) == []
+    out = qa.mark_pending(c)
+    assert len(out) == 250 and out[-1] == {"pr": 250, "status": "pending shown"}
+    assert {"pr": 240, "status": "unchanged"} in out
+
+
+def test_r8f3_the_workflow_passes_the_branch_and_skips_forks():
+    _triggers, jobs = workflow_jobs()
+    job = jobs["qa-pending"]
+    assert "QA_BRANCH: ${{ github.event.workflow_run.head_branch }}" in job
+    assert '"--branch=$QA_BRANCH"' in job and '"$QA_HEAD_REPO" != "$LEDGERSLAB_REPOSITORY"' in job
+    assert "${{" not in job.split("run: |")[-1]                      # event text never becomes shell code
+
+
+def _fix_record(gh, sha, ok=True):
+    gh.comments.setdefault(7, []).append({"id": 700, "user": {"login": LOGIN}, "body": qa.note_comment(
+        "fix pushed", "x", qa_secret(), {"repo": gh.repo.lower(), "pr": 7, "head": HEAD1, "kind": "fix",
+                                         "from_head": HEAD1, "fixer_vendor": "x-ai", "round": 1, "at": 1.0,
+                                         "pushed": sha, "cost_usd": 0.01, "ok": ok})})
+
+
+def test_r8f4_a_fix_published_while_the_pending_job_writes_stays_visible():
+    class Overlap(StatusGH):
+        other = None
+
+        def write(self, method, rel, body):
+            if method == "POST" and rel.endswith("/labels") and self.other:
+                run, self.other = self.other, None
+                run()                                # the paid job, between the pending job's read and write
+            return super().write(method, rel, body)
+    gh = Overlap([pr()])
+    gh.prs[7]["head"]["sha"] = HEAD2
+    c = status_ctx(gh, [])
+
+    def paid():
+        _fix_record(gh, HEAD2)
+        pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2})
+    gh.other = paid
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "fixing shown"}]
+    assert gh.labels() == ["qa:fixing"] and len(gh.blocks()) == 1 and "`qa:fixing`" in gh.blocks()[0]
+    # Waiting for CI on that commit does not flip it back, and nothing is posted twice.
+    posted = len(gh.statuses)
+    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD2})
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+    assert gh.labels() == ["qa:fixing"] and len(gh.statuses) == posted
+
+
+def test_r8f4_a_fix_that_was_not_pushed_or_is_not_the_head_does_not_count():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    _fix_record(gh, HEAD2)
+    _fix_record(gh, None, ok=False)
+    qa.mark_pending(c)
+    assert gh.labels() == ["qa:pending"]
+
+
+def test_r8f5_a_duplicate_comment_that_could_not_be_superseded_is_retried():
+    class FailsOnce(StatusGH):
+        fail = 0
+
+        def write(self, method, rel, body):
+            if method == "PATCH" and pr_status.RETIRED in body["body"] and self.fail:
+                self.fail -= 1
+                raise RuntimeError("502")
+            return super().write(method, rel, body)
+    gh = FailsOnce([pr()])
+    c = status_ctx(gh, [])
+    qa.mark_pending(c)
+    gh.comments[7].append({"id": 99, "user": {"login": LOGIN}, "body": gh.blocks()[0]})   # the other job's
+    gh.fail = 1
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending partly shown (comment failed)"}]
+    assert len(gh.blocks()) == 2
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})  # a deferred pass finishes it too
+    assert len(gh.blocks()) == 1
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+
+
+def test_r8f6_the_pending_job_reports_only_what_it_wrote():
+    class Refuses(StatusGH):
+        refuse = ("/labels", "/statuses/", "/comments")
+
+        def write(self, method, rel, body):
+            if any(part in rel for part in self.refuse):
+                raise RuntimeError("403")
+            return super().write(method, rel, body)
+    gh = Refuses([pr()])
+    c = status_ctx(gh, [])
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "not shown (labels, status, comment failed)"}]
+    gh.refuse = ("/statuses/",)
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending partly shown (status failed)"}]
+    gh.refuse = ()
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
+    get = gh.get
+    gh.get = lambda url: (_ for _ in ()).throw(RuntimeError("502")) if "/comments" in url else get(url)
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "not shown"}]     # a failed read is not "unchanged"
