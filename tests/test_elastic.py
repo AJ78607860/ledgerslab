@@ -1054,3 +1054,113 @@ def test_r2f10_integration_branches_differ_for_keys_with_the_same_readable_part(
     assert a != b and a.startswith("elastic/issue-10-") and a.endswith("/combined")
     with pytest.raises(ValueError):
         merge_back(ElasticQueue(Store(":memory:")), "issue#10", "/r", "staging", b)
+
+
+# -- QA round 3 on ed81268 (F1 to F4, N1, N2) ----------------------------------
+def _advance(q, n, vendors=("v1", "v2", "v3", "v4")):
+    """The first ``n`` roles, each by its own vendor."""
+    for v in vendors[:n]:
+        c = q.claim(v, v, v + "/m", task="T", reserve_usd=0.1)
+        q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha="a" * 40)
+
+
+def test_r3f1_a_vendor_that_is_not_configured_may_not_claim():
+    q, _, _ = _plan_queue(["only `a.py`"], vendors=["openai", "anthropic", "xai", "deepseek"])
+    q.complete(q.claim("a", "openai", "openai/gpt-6", task="T", reserve_usd=0.1), PASS, spent_usd=0.01,
+               branch="b", head_sha="a" * 40)
+    with pytest.raises(el.IdentityMismatch, match="not a configured vendor"):
+        q.claim("r", "gpt", "gpt/gpt-6", task="T", reserve_usd=0.1)       # the builder under another name
+    assert q.subtasks("T")[0]["owner"] is None
+    assert q.claim("r", "grok", "x-ai/grok-5", task="T", reserve_usd=0.1).role == REVIEW   # one company, two names
+
+
+@pytest.mark.parametrize("scope", ["global", "elastic", "vendor:v1", "peer:a"])
+@pytest.mark.parametrize("outcome", [PASS, ERROR])
+def test_r3f2_a_wider_stop_pauses_a_subtask_and_never_cancels_it(scope, outcome):
+    q, _, _ = _plan_queue(["a `x.py`", "b `x.py`"])
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.store.stop(scope, "test")
+    assert q.complete(c, outcome, spent_usd=0.07, branch="b", head_sha="a" * 40) == BUILD
+    row = q.subtasks("T")[0]
+    assert row["spent_usd"] == pytest.approx(0.07) and row["owner"] is None and row["attempts"] == 0
+    assert row["head_sha"] is None and row["branch"] is None              # charged, not applied
+    assert q.store.db.execute("SELECT COUNT(*) FROM worker_runs WHERE finished_at IS NULL").fetchone()[0] == 0
+    assert q.complete(c, outcome, spent_usd=0.07, branch="b", head_sha="a" * 40) == BUILD    # sent twice
+    assert q.subtasks("T")[0]["spent_usd"] == pytest.approx(0.07)
+    q.store.resume(scope)
+    assert q.counts("T")["blocked_by_prerequisite"] == 0
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1).sid == "s1"
+
+
+def test_r3f2_an_expired_lease_is_refused_under_a_stop_too_and_an_overrun_still_fails():
+    q, clock, _ = _plan_queue(["only `a.py`"], ttl=10)
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.store.stop("vendor:v1", "test")
+    clock.advance(11)
+    with pytest.raises(StaleLease):
+        q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha="a" * 40)
+    assert q.subtasks("T")[0]["stage"] == BUILD
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.store.stop("elastic", "test")
+    assert q.complete(c, PASS, spent_usd=0.5, branch="b", head_sha="a" * 40) == FAILED
+
+
+def test_r3f2_a_stop_on_the_task_itself_still_cancels():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.store.stop("task:T", "test")
+    assert q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha="a" * 40) == CANCELLED
+
+
+@pytest.mark.parametrize("end", ["abandon", "complete"])
+def test_r3f3_the_last_eligible_vendor_leaving_under_a_stop_blocks_the_subtask(end):
+    q, _, _ = _plan_queue(["only `a.py`"], vendors=["v1", "v2", "v3", "v4"])
+    _advance(q, 3)
+    c = q.claim("v4", "v4", "v4/m", task="T", reserve_usd=0.1)
+    assert c.role == VERIFY
+    q.store.stop("vendor:v4", "test")
+    if end == "abandon":
+        q.abandon(c, spent_usd=0.02)
+    else:
+        q.complete(c, PASS, spent_usd=0.02, head_sha="a" * 40)
+    assert q.subtasks("T")[0]["stage"] == el.BLOCKED
+    assert q.counts("T")["ready"] == 0 and q.finished("T")
+
+
+def test_r3f4_a_heartbeat_reads_the_stops_of_the_vendor_the_lease_was_issued_to():
+    import dataclasses
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.store.stop("vendor:v1", "test")
+    before = q.subtasks("T")[0]["lease_expires"]
+    q.store.clock.advance(5)
+    for other in ({"vendor": "v2"}, {"vendor": "v2", "model": "v2/m"}, {"agent": "z"}, {"role": REVIEW}):
+        with pytest.raises(StaleLease):
+            q.heartbeat(dataclasses.replace(c, **other))
+    with pytest.raises(Cancelled):
+        q.heartbeat(c)
+    assert q.subtasks("T")[0]["lease_expires"] == before
+
+
+@pytest.mark.parametrize("report", [{"spent_usd": -1.0}, {"spent_usd": float("nan")}, {"outcome": "great"},
+                                    {"head_sha": "abc"}, {"spent_usd": "0.01"}, {"summary": 5}])
+@pytest.mark.parametrize("paid", [False, True])
+def test_r3n1_a_malformed_report_settles_the_lease_as_an_error(report, paid):
+    q, _, _ = _plan_queue(["only `a.py`"])
+
+    def agent(claim, beat):
+        if paid:
+            _call(beat)                                        # $0.05, measured by the gate
+        return {"outcome": PASS, "spent_usd": 0.0, "branch": "b", "head_sha": "a" * 40, **report}
+    stats = _run(q, agent, _budget(q) if paid else None)
+    assert stats["errors"] == 1 and stats["passed"] == 0
+    assert _charged(q) == ((0.05, 0, 0) if paid else (0, 1, 0.4))
+    assert q.subtasks("T")[0]["owner"] is None
+    assert q.store.db.execute("SELECT COUNT(*) FROM elastic_agents WHERE finished_at IS NULL").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("task", ["foo..bar", "issue#10", "..", "a.b", "--x", "x" * 300, "é"])
+def test_r3n2_every_task_key_gets_a_branch_that_merge_back_accepts(task):
+    git = lambda *args, check=True: subprocess.CompletedProcess(args, 0, "", "")      # noqa: E731
+    assert integrate("/repo", "staging", el.integration_branch(task), [], git=git).clean
