@@ -1,12 +1,14 @@
 """Pull request status for Quadrahelm QA: one visible state per pull request.
 
-After each QA step, the pull request shows where it stands in three places:
+After each QA step, the pull request shows where it stands in four places:
 
 - one ``qa:*`` label, so the pull request list reads at a glance. A label belongs
   to the pull request, not to a commit, so none of them claims that the current
   head passed: ``qa:last-review-passed`` is history. QA's own stop
   is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
   never adds or removes it;
+- the stage labels of AJ's other repositories beside it (``review:1``,
+  ``review:2``, ``cto:final``, ``needs-aj`` and ``built-by-*``), for reading only;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
   failure), so it sits among the checks. Its name carries the pull request's
   number, so it is informational and can't be a required check in a branch rule;
@@ -47,10 +49,67 @@ STATES = {
     "human":     ("qa:needs-human", "failure", "A person decides",
                   "A person reviews this pull request; QA makes no further paid request on this head."),
 }
+# Why QA handed a pull request to a person, in words for the status comment.
+REASONS = {
+    "no fixer": ("Every vendor that may fix it is used up: the reviewers and sign-off vendors never fix, "
+                 "and the fixers that tried gave up. Add a model from another company to "
+                 "`LEDGERSLAB_QA_MODELS`, or a person fixes it."),
+    "no vendor": ("No vendor is left that neither wrote nor fixed this change, so no independent review is "
+                  "possible. Add a model from another company to `LEDGERSLAB_QA_MODELS`, or a person reviews it."),
+    "rounds": "The fix rounds ran out without `qa:pass`. A person reads the checklist and decides.",
+    "limit": "This pull request's QA spending limit is reached. A person decides whether to spend more.",
+}
+
+
+def reason(result: dict) -> str | None:
+    """The person-readable reason behind ``a person decides (...)``, if any."""
+    s = str(result.get("status") or "")
+    if not s.startswith("a person decides"):
+        return None
+    key = s[s.find("(") + 1:s.rfind(")")] if "(" in s else ""
+    for k, text in REASONS.items():
+        if key.startswith(k):
+            return text
+    return key or None
+
+
 # Labels QA used before and still clears. ``qa:pass`` read as "the current head
 # passed", which no label can promise (R8-F1): only the commit status does.
 RETIRED_LABELS = ("qa:pass",)
 QA_LABELS = tuple(sorted({*(v[0] for v in STATES.values()), *RETIRED_LABELS}))
+
+
+# Whose turn it is, in the names AJ's other repositories use. QA owns the three
+# stages. ``needs-aj`` is a person's label too, so QA removes only one its own
+# status comment says it added.
+STAGES = ("review:1", "review:2", "cto:final")
+NEEDS_AJ = "needs-aj"
+NEEDS_AJ_MARK = "<!-- quadrahelm-status added needs-aj -->"
+BUILDERS = {"claude": "claude", "codex": "codex", "cursor": "cursor", "grok": "grok", "gemini": "gemini",
+            "agent": "quadrahelm"}
+
+
+def stage_labels(pr: dict, state: str, reviews: int, have: set, shown: str, head: str) -> tuple[list, list, bool]:
+    """(labels to add, labels to remove, whether QA's own needs-aj stands).
+    ``shown`` is QA's status comment as it was before this pass."""
+    done = reviews or have & {"review:2", "cto:final"}      # a review marked by hand counts
+    stage = "cto:final" if state == "pass" else "review:2" if done else "review:1"
+    add = [] if stage in have else [stage]
+    remove = [s for s in STAGES if s in have and s != stage]
+    ours = NEEDS_AJ_MARK in shown
+    if state == "human":
+        taken_away = ours and NEEDS_AJ not in have and f"<!-- quadrahelm-status-head {head} " in shown
+        if NEEDS_AJ not in have and not taken_away:
+            add.append(NEEDS_AJ)
+            ours = True
+    else:
+        if ours and NEEDS_AJ in have:
+            remove.append(NEEDS_AJ)
+        ours = False
+    builder = BUILDERS.get(str((pr.get("head") or {}).get("ref") or "").split("/", 1)[0])
+    if builder and not any(str(lb).startswith("built-by-") for lb in have):
+        add.append(f"built-by-{builder}")
+    return add, remove, ours
 
 
 def classify(result: dict) -> str | None:
@@ -104,6 +163,16 @@ def summary(history: list, head: str, limit: float, counted: float) -> dict:
                       "signed": names(r.get("qa_vendor") for r in history if r.get("kind") == "signoff")}}
 
 
+def _why(result: dict, history: list, head: str) -> str | None:
+    """The reason from this step, or from QA's own signed stop record on this
+    head (a later pass only says "waiting for a person")."""
+    found = reason(result)
+    if found:
+        return found
+    stops = [r for r in history if r.get("head") == head and r.get("kind") == "stop" and r.get("reason")]
+    return reason({"status": f"a person decides ({stops[-1]['reason']})"}) if stops else None
+
+
 def _code(text) -> str:
     """An inline code span that stays inert: QA's comment rules (no mentions,
     HTML, links or table breaks) and no backtick can close the span early."""
@@ -112,7 +181,7 @@ def _code(text) -> str:
 
 
 def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool,
-           labels_done: bool = True, status: str = "ok") -> str:
+           why: str | None = None, labels_done: bool = True, status: str = "ok") -> str:
     label, _status, desc, nxt = STATES[state]
     lines = [BLOCK, HEAD_MARK.format(head=head, human="1" if human else "0",
                                     labels="ok" if labels_done else "retry",
@@ -130,6 +199,8 @@ def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool,
              f"| Fixed by | {info['roles']['fixed']} |",
              f"| Signed off by | {info['roles']['signed']} |",
              f"| Next step | {nxt} |"]
+    if why:
+        lines.insert(lines.index(f"| State | {desc} |") + 1, f"| Why | {why} |")
     if info["open"]:
         lines += ["", "**Open findings**", ""]
         for i in info["open"][:12]:
@@ -340,14 +411,15 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         want = STATES[state][0]
         have = {(lb or {}).get("name") for lb in live.get("labels") or []}
         failed = []
+        add, remove, needs_aj = stage_labels(live, state, info["round"], have, str((block or {}).get("body") or ""), head)
         try:
-            for lb in QA_LABELS:
-                if lb in have and lb != want:
-                    wrote = True
-                    ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
-            if want not in have:
+            for lb in [lb for lb in QA_LABELS if lb in have and lb != want] + remove:
                 wrote = True
-                ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
+                ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
+            add = ([] if want in have else [want]) + add
+            if add:
+                wrote = True
+                ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": add})
         except Exception as exc:  # noqa: BLE001
             failed.append(("labels", type(exc).__name__))
         if can_write_statuses(ctx.gh):
@@ -361,9 +433,12 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
                 failed.append(("status", type(exc).__name__))
         try:
             body = _block(live, head, state, info, ci, human=state == "human",
+                          why=_why(result, history, head) if state == "human" else None,
                           labels_done=not any(w == "labels" for w, _ in failed),
                           status="retry" if any(w == "status" for w, _ in failed)
                           else "ok" if can_write_statuses(ctx.gh) else "skipped")
+            if needs_aj:
+                body += f"\n{NEEDS_AJ_MARK}"
             same = len(blocks) == 1 and str(block.get("body") or "").replace("\r", "").strip() == body.strip()
             if not same:
                 wrote = True
@@ -390,7 +465,8 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             # status is the authority (R6-F1, R8-F1). If the head moved, or could
             # not be read again, the label is still taken back.
             try:
-                ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(want, safe='')}", {})
+                for lb in (want, "cto:final"):
+                    ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
             except Exception as exc:  # noqa: BLE001
                 ctx.events.append({"pr": n, "status_publish": "pass label kept", "error": type(exc).__name__})
             # Whether or not that worked, the comment says the labels are not

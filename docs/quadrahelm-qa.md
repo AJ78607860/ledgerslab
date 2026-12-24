@@ -10,8 +10,8 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
 2. **It waits for CI.** A review covers one exact head. It starts once every run of the required `tests` check from GitHub Actions has finished on that head (the workflow runs it for the push and for the pull request). One failed run is a blocking finding, even if another run passed; a re-run replaces the earlier run of the same check suite. A missing, pending or cancelled run is waited for, never treated as a pass.
    - **The head must not move.** After reading the changed files and before paying for anything, QA checks that the pull request is still at that head. If it moved, nothing is paid for or signed, and the new head is reviewed on a later pass. The mutation check and the fixer also refuse a checkout that is at any other commit.
 3. **It picks an independent reviewer.** The reviewer is never a vendor that wrote the change. Authorship comes from:
-   - the branch (`claude/` → anthropic, `codex/` → openai);
-   - `Co-Authored-By` trailers;
+   - the branch (`claude/` → anthropic, `codex/` → openai, and one prefix for every other vendor QA may choose);
+   - `Co-Authored-By` trailers and commit author names, matched to every vendor QA may choose. A trailer that matches none makes a pass advisory;
    - an agent task's builders and improvers in its signed journal;
    - every earlier fixer.
 
@@ -36,7 +36,7 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
    - **Where it works:** an isolated checkout, with tests in the offline container. Its pushes can't touch `.git/`, `.github/` or the governance files (`AGENTS.md`, `CLAUDE.md` and the like).
    - **What it is given:** the pull request's text inside `<untrusted>` tags that it cannot close, as for the reviewer, and the confirmed lessons that match the pull request and its changed files.
    - **Reservations:** before each paid step (a review, a fix, a sign-off) QA posts a small signed reservation for all that the step may still spend. The step's own records resolve it; a step that defers resolves it at zero. While unresolved, it counts in full, so a paid call whose result could not be posted (GitHub down at just the wrong moment) is never free: the pull request parks at its limit until a person clears it. If even the reservation cannot be posted, no paid call is made. Amounts counted against a limit round up, never down.
-   - **Provenance:** if the change's authors cannot be identified (no agent branch, no model trailers), the review still runs and its findings stand, but a passing verdict is advisory: QA says so and a person confirms the pass, because independence cannot be proven against unknown authors. The signed history is read whole, or paid work stops: a history too long to verify parks the pull request with a person.
+   - **Provenance:** if the change's authors cannot be identified (no agent branch, no model trailers), or any `Co-Authored-By` trailer names someone QA cannot match to a vendor, the review still runs and its findings stand, but a passing verdict is advisory: QA says so and a person confirms the pass, because independence cannot be proven against unknown authors. The signed history is read whole, or paid work stops: a history too long to verify parks the pull request with a person.
    - **Stops and limits:** the stop switches, the administrator controls and the pull request's remaining allowance are checked before every model call the fixer makes, not only at the start. If a stop is pressed part-way, no further call is made and nothing is pushed. What was already paid for stays in the signed history as a round that was cut short; the vendor isn't blamed for it and may try again once the stop is lifted.
    - **Pushing:** it pushes only with passing tests and a lease on the reviewed head. Stop switches are checked again just before the push. If someone pushed meanwhile, their push wins and QA reviews the new head.
    - **When it can't start:** if the fixer's checkout can't be prepared, nothing was spent, so it's deferred.
@@ -82,6 +82,17 @@ QA covers every open pull request into staging that is not a draft, from a branc
 | `qa:last-review-passed` | success | Independent QA passed the commit it last reviewed; the commit status says whether that is the current head | A person may merge into staging once CI is green |
 | `qa:needs-human` | failure | A person decides (limit, rounds, no independent vendor, too large) | A person |
 
+Beside it, the same stage labels as AJ's other repositories, so the list says whose turn it is:
+
+| Label | Meaning |
+|---|---|
+| `review:1` | Waiting for its first independent review |
+| `review:2` | Review one is done; waiting for the next independent review, or for its fixes to be checked |
+| `cto:final` | QA passed; waiting for the final check and the merge into staging |
+| `needs-aj` | QA stopped and a person decides (the status comment says why) |
+| `built-by-…` | Who built it, from the branch (`claude/`, `codex/` and so on; `agent/` is the Quadrahelm team) |
+
+- QA moves a pull request between the three stages, also back to `review:2` when a push follows a pass. It never moves one from `review:2` back to `review:1`, so a review by a person or another tool that was marked by hand still counts. `needs-aj` is also a person's label: QA takes it away only when QA's own status comment says QA put it there, and does not put it back on a commit after a person took it away. `built-by-…` is only added. These labels are for reading; nothing in QA acts on them.
 - QA is the only writer of these labels, the status and the status comment (`runtime/pr_status.py`). The free `qa-pending` job shows a new head as `qa:pending` within a minute or two. It wakes when CI is requested (CI's `push` run also covers a push that conflicts with staging), runs only the default branch's own code, makes no model call, and its token can't write repository contents.
 - `qa-opened.yml` starts the same job as soon as one is opened, pushed to, reopened, marked ready or retargeted, also when no CI starts (a conflict, or a commit that skips CI). It runs on `pull_request_target`, checks nothing out, holds no secret and can only start that job. As recovery, the job also runs about every 15 minutes (GitHub's schedule is best effort).
 - **One setting for an administrator:** GitHub blocks `pull_request_target` in public repositories by default. In Settings → Actions → Policies, add an active policy that targets only `.github/workflows/qa-opened.yml` and allows only `pull_request_target`. Until then, such a pull request waits for the regular pass.
@@ -92,9 +103,21 @@ QA covers every open pull request into staging that is not a draft, from a branc
 - One comment, edited in place, shows the round, last verdict, open findings, amount counted against the QA limit (with open reservations, so not measured spend), CI and next step. Only QA's own App may edit it.
 - Every pass compares the live labels, status and comment with what they should be, and writes only what differs. A write that fails is marked in the comment and retried on the next pass. The paid and pending jobs share no lock, so an overlap can post the same status twice, which is harmless.
 - QA's own stop is `qa:needs-human`. The plain `needs-human` label belongs to people: QA never adds or removes it. Only the enabled QA publisher's client may add or remove QA's labels. GitHub creates a missing label when it is first added.
-- When a fixer gives up, one more vendor tries in the same pass, within the pull request's limit. The fixer is never a vendor that reviewed or signed off this pull request in any round, nor one that already failed on this head; it may be the change's own author, which is preferred.
+- When a fixer gives up, another vendor may try in the same pass, within the shared step cap and the pull request's limit. The fixer is never a vendor that reviewed or signed off this pull request in any round, nor one that already failed on this head; it may be the change's own author, which is preferred.
 - To switch the status off: repository variable `LEDGERSLAB_QA_STATUS` = `off`. With `LEDGERSLAB_QA` not `on`, QA (and so its publication) does not run at all.
 - The Quadrahelm App needs **Commit statuses: Read and write** to set the status. Only the enabled publisher's token asks for it. Without it, labels and the comment still work, and the status follows once the permission is granted.
+
+## Hands-off loop
+
+- **Every pull request into `staging`** is picked up when its CI finishes, whatever its branch (not only agent tasks). A fix QA pushes starts CI on the new head, and that CI finishing starts the re-review: no person passes anything on.
+- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most `MAX_CHAIN` (2) extra steps per pull request per pass, whatever they are: a chained fix or sign-off and every fallback fixer all count against that one cap. Vendors not tried in this pass get their turn in the next pass. When a fix fails and no eligible fixer is left, QA records the stop at once (no paid call) so `qa:needs-human` and its reason show in the same pass. Every step still checks the stop switches, the limit and the rounds.
+- **More companies:** QA may use its own longer list, **`LEDGERSLAB_QA_MODELS`** (3 to 8 explicit models from different companies, same format as `LEDGERSLAB_PILOT_MODELS`). Without it, QA uses the agents' list. The agents' own list is not changed. Every company that is neither a reviewer nor already tried may fix, across successive passes: each pass is still bound by the shared `MAX_CHAIN` cap and the pull request's spending limit, so some eligible companies may wait for a later pass.
+- **When the companies run out,** the pull request gets `qa:needs-human` and the status comment says why (no fixer left, no independent reviewer left, rounds used up, or the limit reached).
+- The vendor that reviews or signs off a pull request never fixes it, in any round.
+
+## No automatic merge
+
+QA never merges. An earlier draft of this change let QA merge a `qa:pass` head into `staging` itself; independent review showed no GitHub merge call can enforce both the destination and the pull request's state (a person's `needs-human`, a close, a draft, a new push) at the moment of the merge, and that it would remove the human gate that lets the fixer touch privileged runtime code. So it was taken out: a person (or Claude under AJ's rule, after QA's pass and green CI) merges into `staging`, and only AJ merges into `main`.
 
 ## Switching it on (AJ)
 

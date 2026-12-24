@@ -26,9 +26,12 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import io
 import json
+import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -122,13 +125,63 @@ def tree_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
-def task_pins(task: BenchTask) -> dict:
+def task_pins(root: Path) -> dict:
     """What is frozen: the brief and commands, the starting repository, its
     visible tests and the acceptance criteria."""
-    return {"brief": hashlib.sha256((task.root / "task.json").read_bytes()).hexdigest(),
-            "repo": tree_digest(task.root / "repo"),
-            "tests": tree_digest(task.root / "repo" / "tests"),
-            "accept": tree_digest(task.root / "accept")}
+    return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest(),
+            "repo": tree_digest(root / "repo"),
+            "tests": tree_digest(root / "repo" / "tests"),
+            "accept": tree_digest(root / "accept")}
+
+
+def review_pins(root: Path) -> dict:
+    return {"case": tree_digest(root)}
+
+
+def _expected(pins: dict) -> dict:
+    return {k: v for k, v in pins.items() if k != "source_commit"}
+
+
+def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -> None:
+    """The trusted check of the whole frozen set, held-out tasks and review
+    cases included: what is on disk matches the pins, and so does the content of
+    the commit each pin names. It needs the full history, so it runs when a
+    version is frozen and before an evaluation, not where agents run tests.
+    Errors never name an item."""
+    data = manifest() if data is None else data
+    for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
+        spec = "task.json" if kind == "tasks" else "case.json"
+        folders = {p.parent.name: p.parent for p in (repo / "bench" / kind).glob(f"*/{spec}")}
+        for split, key in (("public", str), ("held_out", id_hash)):
+            pins = data[split][kind]
+            found = {key(name): folder for name, folder in folders.items() if key(name) in pins}
+            if set(found) != set(pins) or any(
+                    pinned(folder) != _expected(pins[k]) for k, folder in found.items()):
+                raise ValueError(f"the {split} {kind} do not match bench/manifest.json")
+            for k, folder in found.items():
+                if not _was_at(repo, pins[k]["source_commit"], f"bench/{kind}/{folder.name}",
+                               pinned, _expected(pins[k])):
+                    raise ValueError(f"a pin of the {split} {kind} names a commit that is missing "
+                                     "here or holds something else")
+        if len(folders) != len(data["public"][kind]) + len(data["held_out"][kind]):
+            raise ValueError(f"bench/{kind} holds an item that bench/manifest.json does not pin")
+
+
+def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
+    """Whether ``path`` at ``commit`` has the pinned content."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        return False
+    archive = subprocess.run(["git", "archive", "--format=tar", commit, "--", path], cwd=repo,
+                             capture_output=True, timeout=120)
+    if archive.returncode:
+        return False
+    with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+            tar.extractall(tmp, filter="data")
+        try:
+            return pinned(Path(tmp) / path) == expected
+        except OSError:
+            return False
 
 
 def is_held_out(item: str, kind: str = "tasks") -> bool:
@@ -142,6 +195,7 @@ def is_held_out_path(path: str) -> bool:
         return False
     return {"bench/tasks": lambda x: is_held_out(x),
             "tests/bench_solutions": lambda x: is_held_out(x),
+            "tests/bench_wrong": lambda x: is_held_out(x),
             "bench/reviews": lambda x: is_held_out(x, "reviews"),
             }.get("/".join(parts[:2]), lambda x: False)(parts[2])
 
@@ -153,8 +207,7 @@ def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
     key = id_hash if split == "held_out" else str
     tasks = [t for t in load_tasks() if key(t.id) in pins]
     if len(tasks) != len(pins) or any(
-            task_pins(t) != {k: v for k, v in pins[key(t.id)].items() if k != "source_commit"}
-            for t in tasks):
+            task_pins(t.root) != _expected(pins[key(t.id)]) for t in tasks):
         raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
     if only and not set(only) <= {t.id for t in tasks}:
         raise ValueError("a requested task is not in the public benchmark set")
