@@ -1464,6 +1464,11 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             # Paid reviews only for this repository's own trusted authors.
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
+        if ctx.publish_status:
+            # A new head shows qa:pending before any paid work on it (free:
+            # GitHub calls only; never over a verdict QA already signed).
+            from .pr_status import publish_pending
+            publish_pending(ctx, pr)
         try:
             res = step(ctx, pr)
             # A fixer that gives up says nothing against the next vendor: let one

@@ -2,7 +2,9 @@
 
 After each QA step, the pull request shows where it stands in three places:
 
-- one ``qa:*`` label (or ``needs-human``), so the pull request list reads at a glance;
+- one ``qa:*`` label, so the pull request list reads at a glance. QA's own stop
+  is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
+  never adds or removes it;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
   failure), so it sits among the checks and can be made a required check;
 - one status comment, edited in place, with the round, the verdict, the open
@@ -39,10 +41,10 @@ STATES = {
                   "QA re-reviews the new head once CI has finished."),
     "pass":      ("qa:pass",      "success", "Independent QA passed this head",
                   "A person may merge into staging once CI is green."),
-    "human":     ("needs-human",  "failure", "A person decides",
+    "human":     ("qa:needs-human", "failure", "A person decides",
                   "A person reviews this pull request; QA makes no further paid request on this head."),
 }
-QA_LABELS = tuple(sorted({v[0] for k, v in STATES.items() if k != "human"}))
+QA_LABELS = tuple(sorted({v[0] for v in STATES.values()}))
 
 
 def classify(result: dict) -> str | None:
@@ -72,7 +74,11 @@ def summary(history: list, head: str, limit: float, counted: float) -> dict:
     reviews = [r for r in history if r.get("kind") == "review"]
     here = [r for r in history if r.get("head") == head and r.get("kind") in ("review", "signoff")]
     last = here[-1] if here else None
-    items = (last.get("items") or []) if last and last.get("verdict") == "changes" else []
+    # The outstanding checklist is the latest judgment's, on any head: a fix
+    # pushed since does not resolve it until a review on the new head does.
+    judged = [r for r in history if r.get("kind") in ("review", "signoff")]
+    latest = judged[-1] if judged else None
+    items = (latest.get("items") or []) if latest and latest.get("verdict") == "changes" else []
     authors = next((r.get("authors") for r in reversed(reviews) if r.get("authors")), None)
     fixers = [f.get("fixer_vendor") for f in history if f.get("kind") == "fix" and f.get("fixer_vendor")]
 
@@ -150,25 +156,48 @@ def _block_head(block: dict | None) -> tuple[str | None, bool]:
     return (parts[2] if len(parts) > 2 else None), "human=1" in body[start:start + 120]
 
 
-def _qa_applied_needs_human(gh, n: int, login: str) -> bool:
-    """True only when the latest application of needs-human on this pull
-    request was QA's own. Unreadable history fails closed (False)."""
+def can_write_statuses(gh) -> bool:
+    """Only a token that was granted commit-status write sets the status; a
+    read-only token skips it (labels and the comment still work)."""
+    perms = getattr(gh, "permissions", None)
+    return perms is None or perms.get("statuses") == "write"
+
+
+def publish_pending(ctx, pr: dict) -> dict | None:
+    """Show a new head as ``qa:pending`` (no model call). Used when a pull
+    request opens or gets a push. It never overwrites a verdict: it writes
+    only when QA has no status for this head yet and no signed verdict on it,
+    and it checks QA's signed records again after writing; if a verdict landed
+    meanwhile, the verdict is published again on top."""
+    from . import qa
+    n, head = pr["number"], pr["head"]["sha"]
     try:
-        events = []
-        page = 1
-        while page <= 10:
-            batch = gh.get(f"{gh.base}/issues/{n}/events?per_page=100&page={page}") or []
-            events.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        else:
-            return False
-    except Exception:  # noqa: BLE001
-        return False
-    applied = [e for e in events if e.get("event") == "labeled"
-               and (e.get("label") or {}).get("name") == "needs-human"]
-    return bool(applied) and (applied[-1].get("actor") or {}).get("login") == login
+        old_head, _ = _block_head(_find_block(ctx.gh, n, ctx.login))
+        if old_head == head or _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head):
+            return None
+        out = publish(ctx, pr, {"status": "waiting for CI (new head)"})
+        latest = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
+        if latest:
+            publish(ctx, pr, {"status": latest, "evaluated": head})
+        return out
+    except Exception as exc:  # noqa: BLE001
+        ctx.events.append({"pr": n, "status_publish": "pending failed", "error": type(exc).__name__})
+        return None
+
+
+def _verdict_on(history: list, head: str) -> str | None:
+    """The step status QA's signed records give this head, if any."""
+    here = [r for r in history if r.get("head") == head and r.get("kind") in ("review", "signoff", "stop")]
+    if not here:
+        return None
+    r = here[-1]
+    if r.get("kind") == "stop":
+        return f"a person decides ({r.get('reason') or 'stop'})"
+    if r.get("kind") == "signoff":
+        return f"signed off: qa:{r.get('verdict')}"
+    if r.get("verdict") == "pass":
+        return "waiting for CI before sign-off (signed review)" if r.get("needs_signoff") else "approved"
+    return "reviewed: qa:changes" if r.get("verdict") == "changes" else None
 
 
 def _repending(ctx, pr: dict, depth: int):
@@ -190,7 +219,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         live = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or pr
         head = (live.get("head") or {}).get("sha") or pr["head"]["sha"]
         block = _find_block(ctx.gh, n, ctx.login)
-        old_head, old_human = _block_head(block)
+        old_head, _old_human = _block_head(block)
         state = classify(result)
         # A verdict is about the exact commit it was reached on: the fixer's
         # pushed head for a fix, the evaluated head for everything else. If the
@@ -219,34 +248,35 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         live = fresh
         want = STATES[state][0]
         have = {(lb or {}).get("name") for lb in live.get("labels") or []}
-        for lb in QA_LABELS:
-            if lb in have and lb != want:
-                ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
-        # needs-human is cleared only when QA itself set it for an older head,
-        # and only if QA made the latest application: a person's hold stays.
-        if ("needs-human" in have and want != "needs-human" and old_human and old_head not in (None, head)
-                and _qa_applied_needs_human(ctx.gh, n, ctx.login)):
-            ctx.gh.write("DELETE", f"/issues/{n}/labels/needs-human", {})
-        added = False
-        if want not in have:
-            ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
-            added = True
-        # QA owns needs-human when it added the label itself, or when the label
-        # it set before is still in place and QA made its latest application.
-        # Ownership carries across heads, so a later pass can clear QA's stop.
-        owns = state == "human" and (added or (old_human and "needs-human" in have
-                                               and (old_head == head or _qa_applied_needs_human(ctx.gh, n, ctx.login))))
-        body = _block(live, head, state, info, ci, human=owns)
-        if block and block.get("id"):
-            ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
-        else:
-            ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
-        _label, status, desc, _nxt = STATES[state]
-        ctx.gh.write("POST", f"/statuses/{head}", {"state": status, "context": context_for(n),
-                                                  "description": desc[:140]})
-        # A push during publication: the label just written belongs to the old
-        # head. Show the new head as pending instead (the SHA-bound record stays
-        # the authority either way).
+        failed = []
+        try:
+            for lb in QA_LABELS:
+                if lb in have and lb != want:
+                    ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
+            if want not in have:
+                ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
+        except Exception as exc:  # noqa: BLE001
+            failed.append(("labels", type(exc).__name__))
+        try:
+            body = _block(live, head, state, info, ci, human=state == "human")
+            if block and block.get("id"):
+                ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
+            else:
+                ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
+        except Exception as exc:  # noqa: BLE001
+            failed.append(("comment", type(exc).__name__))
+        if can_write_statuses(ctx.gh):
+            try:
+                _label, status, desc, _nxt = STATES[state]
+                ctx.gh.write("POST", f"/statuses/{head}", {"state": status, "context": context_for(n),
+                                                          "description": desc[:140]})
+            except Exception as exc:  # noqa: BLE001
+                failed.append(("status", type(exc).__name__))
+        for what, err in failed:
+            ctx.events.append({"pr": n, "status_publish": f"{what} failed", "error": err})
+        # Whatever failed above, the head is checked again: a push during
+        # publication means the label just written belongs to the old head, so
+        # the new head is shown as pending (the SHA-bound record stays the authority).
         after = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or live
         if ((after.get("head") or {}).get("sha") or head) != head:
             return _repending(ctx, pr, _depth)

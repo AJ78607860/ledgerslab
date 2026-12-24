@@ -1135,6 +1135,8 @@ def cmd_qa(args) -> int:
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
         gh.bot_login = login            # the status comment may be edited only when QA wrote it
+        # Only the enabled QA publisher may remove QA's own labels.
+        gh.qa_publisher = os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off"
         # The same gates as the agents' unattended dispatch, before anything is
         # spent: production (main) keeps its human merge gate with no bypass, and
         # the paid environment deploys only from the base branch.

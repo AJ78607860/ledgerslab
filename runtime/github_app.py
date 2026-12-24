@@ -373,12 +373,15 @@ class WriteClient(InstallationClient):
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
         # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
         # labels, one commit status and its own status comment, edited in place.
-        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass)$")),
+        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass|needs-human)$")),
         ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
         ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
+    # Quadrahelm QA's label publisher: only a client the enabled QA publisher
+    # marks may remove QA's own labels. Every other client is refused.
+    qa_publisher: bool = False
 
     def __init__(self, token, permissions, transport, repo_full, bot_login=None):
         super().__init__(token, permissions, transport)
@@ -392,6 +395,8 @@ class WriteClient(InstallationClient):
     def write(self, method: str, rel: str, body: dict):
         if not any(m == method and pat.match(rel) for m, pat in self.ALLOWED):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
+        if method == "DELETE" and "/labels/qa%3A" in rel and not self.qa_publisher:
+            raise AppAuthError("only the enabled QA publisher may remove QA's labels")
         if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
             raise AppAuthError("agents may not approve or request changes as reviews")
         if method == "PUT":

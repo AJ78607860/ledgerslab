@@ -94,7 +94,7 @@ def test_a_review_with_changes_shows_label_failing_status_and_one_live_block():
     # Next pass: the fix fails, then the only other vendor is the reviewer, so a person decides.
     qa.run(c)
     qa.run(c)
-    assert gh.labels() == ["needs-human"]
+    assert gh.labels() == ["qa:needs-human"]
     assert gh.statuses[-1][1] == "failure" and len(gh.blocks()) == 1      # edited in place, never a second block
 
 
@@ -133,23 +133,12 @@ def test_needs_human_set_by_a_person_is_never_removed_by_qa():
     assert not any("needs-human" in rel for m, rel in gh.label_log if m == "DELETE")
 
 
-def test_needs_human_set_by_qa_for_an_older_head_is_cleared():
-    gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
-    for _ in range(3):
-        qa.run(c)
-    assert gh.labels() == ["needs-human"]
-    gh.prs[7]["head"]["sha"] = HEAD2
-    pr_status.publish(c, gh.prs[7], {"pr": 7, "status": "waiting for CI (pending)"})
-    assert gh.labels() == ["qa:pending"]
-
-
 def test_publishing_never_breaks_qa():
     gh = GH([pr()])                     # the plain fake refuses every write but comments
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])])
     out = qa.run(c)
     assert out[0]["status"] == "reviewed: qa:changes"
-    assert any(e.get("status_publish") == "failed" for e in c.events)
+    assert any("failed" in str(e.get("status_publish")) for e in c.events)
 
 
 def test_status_is_off_unless_switched_on():
@@ -217,6 +206,7 @@ def test_the_write_client_refuses_editing_someone_elses_comment():
 def test_the_write_client_permits_qas_own_status_writes():
     sent = []
     w = _client()
+    w.qa_publisher = True
     w.transport = lambda method, url, headers, data, timeout: (sent.append((method, url)) or (200, b"{}"))
     w.write("POST", f"/statuses/{HEAD1}", {"state": "pending", "context": "Quadrahelm QA (#7)", "description": "x"})
     w.write("DELETE", "/issues/7/labels/qa%3Achanges", {})
@@ -315,30 +305,6 @@ def test_r2f2_a_push_that_is_not_the_live_head_says_nothing_about_it():
     # Nothing is said about HEAD2; the live head QA has not marked yet waits for QA.
     assert out and out["state"] == "pending"
     assert all(sha != HEAD2 for sha, _st, _cx in gh.statuses) and gh.labels() == ["qa:pending"]
-
-
-def test_r2f3_a_persons_hold_through_a_human_outcome_survives_a_head_change():
-    gh = StatusGH([pr()])
-    gh.prs[7]["labels"] = [{"name": "needs-human"}]                 # a person put it on
-    c = status_ctx(gh, [Model("anthropic")])
-    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)"})
-    assert "human=0" in gh.blocks()[0]                              # QA did not add it, so it does not own it
-    gh.prs[7]["head"]["sha"] = HEAD2
-    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)"})
-    assert "needs-human" in gh.labels()
-    assert not any("needs-human" in rel for m, rel in gh.label_log if m == "DELETE")
-
-
-def test_r2f3_qa_does_not_remove_needs_human_a_person_reapplied_after_qa():
-    gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
-    for _ in range(3):
-        qa.run(c)
-    assert gh.labels() == ["needs-human"]
-    gh.events[7].append({"event": "labeled", "label": {"name": "needs-human"}, "actor": {"login": "AJ78607860"}})
-    gh.prs[7]["head"]["sha"] = HEAD2
-    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)"})
-    assert "needs-human" in gh.labels()
 
 
 def test_r2f6_another_bots_marked_comment_is_refused_and_no_identity_fails_closed():
@@ -560,36 +526,95 @@ def test_r4f2_two_pull_requests_on_one_commit_keep_their_own_status(order):
     assert latest == {"Quadrahelm QA (#7)": "success", "Quadrahelm QA (#8)": "failure"}
 
 
-def test_r4f3_qa_keeps_ownership_of_its_needs_human_across_heads_and_clears_it_on_a_pass():
-    gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
-    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD1})
-    assert "needs-human" in gh.labels() and "human=1" in gh.blocks()[0]
-    gh.prs[7]["head"]["sha"] = HEAD2
-    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD2})
-    assert "needs-human" in gh.labels() and "human=1" in gh.blocks()[0]
-    head3 = "c" * 40
-    gh.prs[7]["head"]["sha"] = head3
-    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": head3})
-    assert gh.labels() == ["qa:pass"]
-
-
-def test_r4f3_a_persons_needs_human_is_never_taken_over():
-    gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
-    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD1})
-    gh.events[7].append({"event": "labeled", "label": {"name": "needs-human"}, "actor": {"login": "AJ78607860"}})
-    gh.prs[7]["head"]["sha"] = HEAD2
-    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD2})
-    assert "human=0" in gh.blocks()[0]
-    head3 = "c" * 40
-    gh.prs[7]["head"]["sha"] = head3
-    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": head3})
-    assert "needs-human" in gh.labels()
-
-
 def test_r4f4_and_f5_docs_say_publication_is_delayed_and_who_may_fix():
     from pathlib import Path
     doc = (Path(__file__).resolve().parents[1] / "docs/quadrahelm-qa.md").read_text()
-    assert "Publication is delayed, not immediate" in doc and "skipping `qa:pending`" in doc
+    assert "Publication is delayed, not immediate" in doc and "before any paid work" in doc
     assert "it may be the change's own author" in doc
+
+
+def test_qas_own_stop_label_is_cleared_by_a_later_state_on_a_new_head():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
+    for _ in range(3):
+        qa.run(c)
+    assert gh.labels() == ["qa:needs-human"]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"pr": 7, "status": "waiting for CI (pending)"})
+    assert gh.labels() == ["qa:pending"]
+
+
+def test_r5f3_a_persons_needs_human_survives_every_qa_state_and_head_change():
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "needs-human"}]
+    c = status_ctx(gh, [Model("anthropic")])
+    for head, result in ((HEAD1, {"status": "a person decides (limit)", "evaluated": HEAD1}),
+                         (HEAD2, {"status": "waiting for CI (pending)"}),
+                         (HEAD2, {"status": "approved", "evaluated": HEAD2})):
+        gh.prs[7]["head"]["sha"] = head
+        pr_status.publish(c, gh.prs[7], result)
+        assert "needs-human" in gh.labels()
+    assert not any(rel.endswith("/labels/needs-human") for _m, rel in gh.label_log)
+
+
+class StatusRefusedGH(MovingGH):
+    def write(self, method, rel, body):
+        if method == "POST" and rel.startswith("/statuses/"):
+            raise RuntimeError("403 statuses")
+        return super().write(method, rel, body)
+
+
+def test_r5f1_a_refused_status_write_still_runs_the_final_head_check():
+    gh = StatusRefusedGH([pr()], 3)                      # the head moves after the writes
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pending"]                 # the old verdict never stays on the new head
+    assert any(e.get("status_publish") == "status failed" for e in c.events)
+
+
+def test_r5f1_a_read_only_status_token_skips_the_status():
+    gh = StatusGH([pr()])
+    gh.permissions = {"statuses": "read"}
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pass"] and gh.statuses == []
+
+
+def test_r5f2_a_new_head_shows_pending_before_any_paid_step_and_never_over_a_verdict():
+    gh = StatusGH([pr()], ci="passed")
+    seen = []
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
+    real = qa.step
+
+    def watching(ctx_, pr_):
+        seen.append(list(gh.labels()))
+        return real(ctx_, pr_)
+    import pytest as _p
+    mp = _p.MonkeyPatch()
+    mp.setattr(qa, "step", watching)
+    try:
+        qa.run(c)
+    finally:
+        mp.undo()
+    assert seen[0] == ["qa:pending"]                     # pending was shown before the paid review
+    assert pr_status.publish_pending(c, gh.prs[7]) is None   # a signed verdict on this head: never overwritten
+    assert gh.labels() == ["qa:changes"]
+
+
+def test_r5f4_the_checklist_stays_visible_after_a_fix_is_pushed():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
+    qa.run(c)
+    gh.prs[7]["head"]["sha"] = HEAD2                     # a fix landed; no review on it yet
+    pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2})
+    assert "R1-F1" in gh.blocks()[-1] and "Open findings" in gh.blocks()[-1]
+
+
+def test_r5f5_a_default_write_client_cannot_remove_qa_labels():
+    from runtime.github_app import AppAuthError
+    w = _client()
+    with pytest.raises(AppAuthError):
+        w.write("DELETE", "/issues/7/labels/qa%3Apass", {})
+    w.qa_publisher = True
+    w.transport = lambda method, url, headers, data, timeout: (200, b"{}")
+    w.write("DELETE", "/issues/7/labels/qa%3Apass", {})
