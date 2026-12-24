@@ -303,9 +303,8 @@ jobs:
   # A pull request opened or got a push: show its new head as qa:pending at
   # once, before CI finishes (R6-F2). CI's push run wakes it too: it starts for
   # every push, also one that conflicts with staging, which starts no
-  # pull_request run (R10-F1). Free: no model call, no budget, and no
-  # pull request code is checked out; it runs the default branch's own code.
-  # It never writes over a verdict QA has signed for that head.
+  # pull_request run (R10-F1). Free: no model call, no budget, and only the
+  # default branch's own code runs.
   qa-pending:
     if: >-
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
