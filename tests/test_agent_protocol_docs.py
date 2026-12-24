@@ -7,6 +7,8 @@ import pytest
 from runtime import live_pilot
 from runtime.caliber import BLOCKED_LABELS
 from runtime.github_app import AppAuthError
+from runtime.store import READY
+from runtime.workspace import Workspace
 
 PROTOCOL = Path(__file__).resolve().parent.parent / "docs" / "agent-protocol.md"
 
@@ -189,6 +191,71 @@ def test_the_automatic_merge_is_refused_by_every_control_the_page_names(monkeypa
     assert not gh.merged
 
 
+class _Pushed(Exception):
+    pass
+
+
+class _Checkout(Workspace):
+    """The real commit-and-push, with git itself replaced. `on_commit` runs
+    after the stage's first check, so only the check before the push can see it."""
+
+    def __init__(self, on_commit):
+        self.governance, self.pilot_docs_only, self.on_commit = None, False, on_commit
+
+    def _git(self, *args, **kwargs):
+        if args[0] == "commit":
+            self.on_commit()
+        if args[0] == "push":
+            raise _Pushed
+        return "docs/page.md"
+
+
+def _push(monkeypatch, path, held):
+    monkeypatch.setattr(live_pilot, "approved_issue", lambda *a: None)
+    gh, state = _GitHub(), {"stopped": False, "lease": True}
+
+    def on_commit():
+        gh.reads.clear()
+        for name, value in held.items():
+            if name in state:
+                state[name] = value
+            else:
+                setattr(gh, name, value)
+    runner = live_pilot.PilotRunner.__new__(live_pilot.PilotRunner)
+    runner.gh, runner.digest, runner.author_ids, runner.events = gh, "d" * 64, {9}, []
+    runner.store = SimpleNamespace(stopped=lambda *scopes: state["stopped"],
+                                   owns_lease=lambda *a: state["lease"])
+    task = SimpleNamespace(issue=14, title="A task", pr={"number": 15}, branch="agent/issue-14")
+    job = SimpleNamespace(stage=READY, head_sha="", key="k", peer_id="p", fence=1)
+    outcome = SimpleNamespace(status="finished", tests_passed=True)
+    ws = _Checkout(on_commit)
+    if path == "task branch":
+        runner._publish(task, job, None, ws, outcome)
+    else:
+        runner._save_checkpoint(task, job, ws, outcome)
+    return gh
+
+
+PUSHES = ("task branch", "checkpoint")
+
+
+@pytest.mark.parametrize("path", PUSHES)
+@pytest.mark.parametrize("held", [
+    {"team_stop": True}, {"stopped": True}, {"lease": False},
+    *({"issue_labels": (label,)} for label in sorted(BLOCKED_LABELS)),
+    *({"pr_labels": (label,)} for label in sorted(BLOCKED_LABELS))])
+def test_an_automatic_push_is_refused_by_every_control_the_page_names(monkeypatch, path, held):
+    with pytest.raises(AppAuthError, match="stopped, held or lease expired"):
+        _push(monkeypatch, path, held)
+
+
+@pytest.mark.parametrize("path", PUSHES)
+def test_an_automatic_push_goes_out_when_nothing_holds_it(monkeypatch, path):
+    monkeypatch.setenv("LEDGERSLAB_STOP", "1")      # not read again here (#270)
+    with pytest.raises(_Pushed):
+        _push(monkeypatch, path, {})
+
+
 def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
     """If the gate starts to read LEDGERSLAB_STOP or the control issue (#270),
     this fails until the page says so."""
@@ -207,8 +274,8 @@ def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
 def test_only_aj_clears_a_hold_and_being_asked_to_work_does_not():
     check = _section(_text(), "### The stop-and-hold check", "## 2. While you build")
     assert "Only AJ clears these" in check
-    assert "Being asked to work on something doesn't clear a label" in check
-    assert "prepare it without pushing or merging" in check
+    assert "A request to work on something doesn't lift a stop" in check
+    assert "Don't prepare the change until it is cleared" in check
     assert "unless" not in check
 
 
@@ -217,13 +284,17 @@ def test_only_authorised_accounts_can_claim_or_change_a_claim():
     assert "Count only comments from an authorised account: AJ's (`AJ78607860`)" in eligible
     assert "claims, renewals, withdrawals, handovers and takeovers" in eligible
     assert "ignore all of these from any other account" in eligible
+    assert "authorised when it posted" in eligible and "`a1` has the work" in eligible
 
 
 def test_a_promotion_checks_every_change_it_carries():
     check = _section(_text(), "**What to check for labels.**", "## 2. While you build")
     assert "every pull request merged into `staging` since the last promotion" in check
     assert "every issue linked to those" in check
-    assert "the promotion waits until AJ has decided on each one" in check
+    assert "stays blocked while any item is unverified" in check
+    assert "a decision to go ahead without the missing evidence doesn't clear it" in check
+    for item in ("A commit with no pull request", "A pull request with no linked issue", "A label that can't be read"):
+        assert f"| {item} |" in check, item
 
 
 def test_the_stage_labels_mean_the_same_as_in_the_qa_guide():
