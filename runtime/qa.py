@@ -290,6 +290,42 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
 
 # ------------------------------------------------------------ authorship ---
 
+def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
+    """(vendors that wrote this change, whether authorship is known)."""
+    from .handover import AUTHOR_STAGES
+    vendors: set[str] = set()
+    branch = (pr.get("head") or {}).get("ref") or ""
+    for prefix, vendor in BRANCH_VENDORS:
+        if branch.startswith(prefix):
+            vendors.add(vendor)
+    agent = AGENT_BRANCH.fullmatch(branch)
+    if agent:
+        from .economics import read_records
+        for record in read_records(gh, int(agent.group(1)), login, secret):
+            if record.get("stage") in AUTHOR_STAGES and record.get("vendor"):
+                vendors.add(str(record["vendor"]))
+    commits, complete = _pages_complete(gh, f"/pulls/{pr['number']}/commits", 3)
+    # GitHub caps this listing at 250 even when its last page is short.
+    current = same_head(gh, pr, pr["head"]["sha"])
+    expected = current.get("commits")
+    elastic = ELASTIC_BRANCH.fullmatch(branch)
+    if elastic and complete and expected == len(commits):      # else refused just below
+        vendors |= elastic_authors(gh, int(elastic.group(1)), branch, commits, login, secret)
+    if complete and len(commits) == 250 and type(expected) is int and expected > 250:
+        raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
+                               "QA cannot prove authorship, so a person must review this head.")
+    if not complete or type(expected) is not int or expected != len(commits):
+        raise Deferred("cannot confirm the complete commit list for authorship")
+    for commit in commits:
+        message = ((commit.get("commit") or {}).get("message") or "").lower()
+        for line in message.splitlines():
+            if line.strip().startswith("co-authored-by:"):
+                for word, vendor in TRAILER_VENDORS:
+                    if word in line:
+                        vendors.add(vendor)
+    return vendors, bool(vendors)
+
+
 ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)/combined$")
 
 
@@ -314,42 +350,6 @@ def elastic_authors(gh, issue: int, branch: str, commits: list, login: str, secr
         raise AuthorshipUnproven("This combined branch has no signed record of who built it, so QA "
                                  "cannot choose an independent reviewer. A person must review this head.")
     return vendors
-
-
-def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
-    """(vendors that wrote this change, whether authorship is known)."""
-    from .handover import AUTHOR_STAGES
-    vendors: set[str] = set()
-    branch = (pr.get("head") or {}).get("ref") or ""
-    for prefix, vendor in BRANCH_VENDORS:
-        if branch.startswith(prefix):
-            vendors.add(vendor)
-    agent = AGENT_BRANCH.fullmatch(branch)
-    if agent:
-        from .economics import read_records
-        for record in read_records(gh, int(agent.group(1)), login, secret):
-            if record.get("stage") in AUTHOR_STAGES and record.get("vendor"):
-                vendors.add(str(record["vendor"]))
-    commits, complete = _pages_complete(gh, f"/pulls/{pr['number']}/commits", 3)
-    # GitHub caps this listing at 250 even when its last page is short.
-    current = same_head(gh, pr, pr["head"]["sha"])
-    expected = current.get("commits")
-    if complete and len(commits) == 250 and type(expected) is int and expected > 250:
-        raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
-                               "QA cannot prove authorship, so a person must review this head.")
-    if not complete or type(expected) is not int or expected != len(commits):
-        raise Deferred("cannot confirm the complete commit list for authorship")
-    elastic = ELASTIC_BRANCH.fullmatch(branch)
-    if elastic:
-        vendors |= elastic_authors(gh, int(elastic.group(1)), branch, commits, login, secret)
-    for commit in commits:
-        message = ((commit.get("commit") or {}).get("message") or "").lower()
-        for line in message.splitlines():
-            if line.strip().startswith("co-authored-by:"):
-                for word, vendor in TRAILER_VENDORS:
-                    if word in line:
-                        vendors.add(vendor)
-    return vendors, bool(vendors)
 
 
 def ranked(providers: list, ranking: list | None) -> list:
