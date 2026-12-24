@@ -110,6 +110,8 @@ you are here
 | 9 Screen revamp | Full redesign of dashboard, control panel and every screen | AJ approves the designs before any build | Design first |
 | 10 Specialists | First specialist agents (finance, legal, HR), then public sign-up with billing and the community pillar | Each pillar opened by AJ’s decision | AJ decides order |
 
+Each station is tracked as a GitHub issue: 1 #258 · 2 #259 · 3 #260 · 4 #261 · 5 #262 · 6 #263 · 7 #264 · 8 #265 · 9 #266 · 10 #267.
+
 **Today’s numbers, budgets and stop rules**
 
 Measured over 21–24 Dec 2026 from the signed journal, QA records and GitHub Actions. Budgets are model spend only, estimated, inside the $300 weekly cap; Render or other paid services are separate decisions for AJ.
