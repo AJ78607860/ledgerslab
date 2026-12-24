@@ -104,10 +104,11 @@ def summary(history: list, head: str, limit: float, counted: float) -> dict:
     reviews = [r for r in history if r.get("kind") == "review"]
     here = [r for r in history if r.get("head") == head and r.get("kind") in ("review", "signoff")]
     last = here[-1] if here else None
-    # The outstanding checklist is the latest judgment's, on any head: a fix
-    # pushed since does not resolve it until a review on the new head does.
+    # The open checklist is this head's own latest judgment's. A head nobody
+    # judged yet carries the latest one on any head: a pushed fix does not
+    # resolve it until a review on the new head does.
     judged = [r for r in history if r.get("kind") in ("review", "signoff")]
-    latest = judged[-1] if judged else None
+    latest = last or (judged[-1] if judged else None)
     items = (latest.get("items") or []) if latest and latest.get("verdict") == "changes" else []
     authors = next((r.get("authors") for r in reversed(reviews) if r.get("authors")), None)
     fixers = [f.get("fixer_vendor") for f in history if f.get("kind") == "fix" and f.get("fixer_vendor")]
@@ -365,6 +366,11 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         fresh = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or live
         if ((fresh.get("head") or {}).get("sha") or head) != head:
             return _repending(ctx, pr, _depth)
+        if (fresh.get("state") != "open" or fresh.get("draft")
+                or (fresh.get("base") or {}).get("ref") != (pr.get("base") or {}).get("ref")):
+            # Closed, made a draft or retargeted since it was selected (R13-F3).
+            ctx.events.append({"pr": n, "status_publish": "no longer eligible: nothing written"})
+            return None
         live = fresh
         want = STATES[state][0]
         have = {(lb or {}).get("name") for lb in live.get("labels") or []}
