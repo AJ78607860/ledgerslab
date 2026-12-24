@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 
 from runtime import __main__ as cli
-from runtime import bench, live_pilot
+from runtime import bench, caliber, live_pilot
+from runtime.caliber import TaskRef
 from runtime.__main__ import main
 from runtime.workspace import (WITHHELD_ENV, Workspace, WorkspaceError, in_protected_zone,
                                is_fixer_safeguard, is_safeguard)
@@ -144,7 +145,8 @@ def test_a_missing_or_unrelated_source_commit_is_refused(frozen, split, kind):
     git(repo, "rm", "-rq", "--cached", "bench")
     git(repo, "add", "README.md")
     git(repo, "commit", "-qm", "a real commit without the benchmark")
-    for commit in ("f" * 40, git(repo, "rev-parse", "HEAD"), "HEAD", ""):
+    frozen_tree = git(repo, "rev-parse", "HEAD~1^{tree}")      # the right content, but no commit
+    for commit in ("f" * 40, git(repo, "rev-parse", "HEAD"), frozen_tree, "HEAD", ""):
         target["source_commit"] = commit
         with pytest.raises(ValueError, match=f"{split} {kind} names a commit"):
             bench.verify_freeze(repo, data)
@@ -168,6 +170,83 @@ def test_a_changed_or_unpinned_item_is_refused_without_naming_it(frozen, split, 
     bench.copy_tree(folder, folder.parent / "extra")
     with pytest.raises(ValueError, match="does not pin"):
         bench.verify_freeze(repo, data)
+
+
+@needs_held_out
+@pytest.mark.parametrize("kind", ["tasks", "reviews"])
+def test_an_item_in_both_sets_cannot_hide_one_in_neither(frozen, kind):
+    repo, data = frozen
+    held, public = data["held_out"][kind], data["public"][kind]
+    twice = next(p.name for p in (repo / "bench" / kind).iterdir() if bench.id_hash(p.name) in held)
+    public.pop(next(iter(public)))
+    public[twice] = held[bench.id_hash(twice)]                 # the total stays the same
+    with pytest.raises(ValueError, match="in both sets") as caught:
+        bench.verify_freeze(repo, data)
+    assert twice not in str(caught.value)
+
+
+@needs_held_out
+def test_a_damaged_item_is_refused_without_naming_it(frozen):
+    repo, data = frozen
+    folder = next(p for p in (repo / "bench" / "tasks").iterdir()
+                  if bench.id_hash(p.name) in data["held_out"]["tasks"])
+    (folder / "task.json").unlink()
+    with pytest.raises(ValueError, match="held_out tasks do not match") as caught:
+        bench.verify_freeze(repo, data)
+    assert folder.name not in str(caught.value)
+
+
+# -- what an agent's brief shows ---------------------------------------------------
+
+@pytest.fixture
+def branch(tmp_path):
+    """A task branch on which a person changed a held-out file, an agent another."""
+    repo = tmp_path / "work"
+    held = next(p for p in sorted((ROOT / "bench" / "tasks").iterdir()) if bench.is_held_out(p.name))
+    secret = repo / "bench" / "tasks" / held.name / "notes é.md"
+    secret.parent.mkdir(parents=True)
+    secret.write_text("old\n")
+    (repo / "tower.py").write_text("x = 1\n")
+    git(tmp_path, "init", "-q", "-b", "staging", str(repo))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "remote", "add", "origin", str(repo))
+    git(repo, "checkout", "-qb", "task")
+    secret.write_text("HELD-OUT CONTENT\n")
+    (repo / "tower.py").write_text("x = 2\n")
+    git(repo, "commit", "-qam", "change")
+    git(repo, "fetch", "-q", "origin", "staging")
+    ws = Workspace(repo)
+    ws.governance, ws.hidden = is_safeguard, bench.is_held_out_path
+    return ws, held.name, secret
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
+    ws, name, secret = branch
+    secret.write_text("HELD-OUT CONTENT, resumed\n")
+    (ws.root / "tower.py").write_text("x = 3\n")
+    runner = object.__new__(live_pilot.PilotRunner)
+    runner.base_branch, runner.project = "staging", None
+    runner.revision, runner.resumed = "fix the tower", "a" * 40
+    brief = runner._brief(TaskRef(9, "Tower", "Fix it", "task", None), ws, "build")
+    assert "+x = 2" in brief and "- tower.py" in brief and "1 changed file(s) are withheld" in brief
+    assert name not in brief and "HELD-OUT CONTENT" not in brief
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
+    ws, name, _ = branch
+    diff = ws.branch_diff()
+    assert "+x = 2" in diff and "withheld" in diff
+    assert name not in diff and "HELD-OUT CONTENT" not in diff
+    ws.hidden = None                       # a repository with nothing to withhold: as before
+    assert ws.branch_diff() == ws._git("diff", "FETCH_HEAD...HEAD")
+    # Both stages build their diff this way; neither may go back to the raw one.
+    for module in (live_pilot, caliber):
+        assert '"diff", "FETCH_HEAD...HEAD"' not in Path(module.__file__).read_text()
 
 
 # -- what an agent's own test code can reach ---------------------------------------
