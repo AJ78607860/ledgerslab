@@ -19,7 +19,8 @@ from runtime.elastic_db import LedgeredQueue, PgStore, WeeklyLedger, open_queue,
 from runtime.store import StaleLease, Store
 
 PG_URL = os.environ.get("LEDGERSLAB_TEST_PG_URL")
-TABLES = ("elastic_subtasks", "elastic_touches", "elastic_agents", "elastic_week",
+SHA = "a" * 40          # the immutable candidate a passing build names (#250 R1-F4)
+TABLES = ("elastic_tasks", "elastic_subtasks", "elastic_touches", "elastic_agents", "elastic_week",
           "elastic_reservations", "stops", "audit", "worker_runs")
 BACKENDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.skipif(
     not PG_URL, reason="set LEDGERSLAB_TEST_PG_URL to a throwaway Postgres database"))]
@@ -83,7 +84,8 @@ def drive(q, task="T", vendors=("v1", "v2", "v3", "v4"), spent=0.01):
     for role, vendor in zip(ROLES, vendors):
         c = q.claim("a-" + vendor, vendor, vendor + "/m", task=task, reserve_usd=0.1)
         assert c and c.role == role
-        q.complete(c, PASS, spent_usd=spent, branch="b")
+        q.complete(c, PASS, spent_usd=spent, branch="b",
+                   head_sha=SHA if role == BUILD else None)
 
 
 # -- the dialect ---------------------------------------------------------------
@@ -144,7 +146,7 @@ def test_four_roles_by_four_vendors_and_no_vendor_checks_twice(backend):
     q = backend.queue()
     q.enqueue(plan_for(1))
     b = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
-    q.complete(b, PASS, spent_usd=0.01, branch="b")
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=SHA)
     assert q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1) is None   # builder never checks
     for role, vendor in ((REVIEW, "v2"), (REDTEAM, "v3")):
         c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
@@ -175,8 +177,8 @@ def test_the_same_result_twice_is_recorded_once(backend):
     q = backend.queue()
     q.enqueue(plan_for(1))
     c = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
-    assert q.complete(c, PASS, spent_usd=0.02) == REVIEW
-    assert q.complete(c, PASS, spent_usd=0.02) == REVIEW
+    assert q.complete(c, PASS, spent_usd=0.02, branch="b", head_sha=SHA) == REVIEW
+    assert q.complete(c, PASS, spent_usd=0.02, branch="b", head_sha=SHA) == REVIEW
     assert q.subtasks("T")[0]["spent_usd"] == pytest.approx(0.02)
 
 
@@ -184,7 +186,7 @@ def test_a_rejection_sends_it_back_to_build(backend):
     q = backend.queue()
     q.enqueue(plan_for(1))
     b = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
-    q.complete(b, PASS, spent_usd=0.01)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=SHA)
     r = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1)
     assert q.complete(r, REJECT, spent_usd=0.01) == BUILD
 
@@ -221,7 +223,7 @@ def test_agents_show_in_worker_runs_on_every_backend(backend):
     q.enqueue(plan_for(1))
     c = q.claim("a1", "v1", "openai/gpt", task="T", reserve_usd=0.1)
     q.heartbeat(c)
-    q.complete(c, PASS, spent_usd=None)
+    q.complete(c, PASS, spent_usd=None, branch="b", head_sha=SHA)
     with q.store._lock:
         runs = [dict(r) for r in q.store.db.execute("SELECT * FROM worker_runs")]
     assert len(runs) == 1 and runs[0]["task"] == "T#s1" and runs[0]["outcome"] == PASS
@@ -230,7 +232,8 @@ def test_agents_show_in_worker_runs_on_every_backend(backend):
 
 def _fake_agent(claim, beat):
     beat()
-    return {"outcome": PASS, "spent_usd": 0.01, "branch": f"b/{claim.sid}", "head_sha": "abc"}
+    return {"outcome": PASS, "spent_usd": 0.01, "branch": f"b/{claim.sid}",
+            "head_sha": SHA if claim.role == BUILD else None}
 
 
 def test_thirty_machines_drain_one_queue_without_a_double_lease(backend):
@@ -342,3 +345,17 @@ def test_a_new_week_starts_clean_and_a_lower_ceiling_applies_at_once(backend):
     assert low.claim("c", "v3", "m", task="T", reserve_usd=0.25) is not None
     high = backend.queue(cap=10.0)                   # raising it mid-week does not loosen it
     assert high.claim("d", "v4", "m", task="T", reserve_usd=0.25) is None
+
+
+def test_an_abandoned_lease_settles_its_weekly_reservation(backend):
+    """#250 R1-F7 added abandon(): on the shared ledger a known spend frees
+    the rest of the allowance; an unknown one keeps it all counted."""
+    q = backend.queue(cap=10.0)
+    q.enqueue(plan_for(2))
+    a = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.5)
+    b = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.5)
+    q.abandon(a, spent_usd=0.1)
+    q.abandon(b, spent_usd=None)
+    t = q.ledger.totals()
+    assert t["spent_usd"] == pytest.approx(0.1)
+    assert t["unknown_usd"] == pytest.approx(0.5) and t["reserved_usd"] == pytest.approx(0.0)

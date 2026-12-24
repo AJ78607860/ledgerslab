@@ -353,6 +353,13 @@ class LedgeredQueue(ElasticQueue):
         self.ledger.settle(claim, spent_usd)
         return stage
 
+    def abandon(self, claim, *, spent_usd, outcome="cancelled"):
+        """A stopped or cancelled lease (#250 R1-F7) settles its weekly
+        reservation too: a known spend frees the rest, an unknown one keeps
+        the full allowance counted."""
+        super().abandon(claim, spent_usd=spent_usd, outcome=outcome)
+        self.ledger.settle(claim, spent_usd)
+
 
 # -- choosing the backend ----------------------------------------------------
 def db_url(env=os.environ) -> str | None:
