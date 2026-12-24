@@ -218,10 +218,10 @@ def is_held_out_path(path: str) -> bool:
 
 def names_held_out(text: str) -> bool:
     """Whether ``text`` holds the id of a held-out item, also inside a longer
-    name. Ids are hyphenated words."""
+    name or with its words joined by spaces or underscores."""
     held = {h for pins in manifest()["held_out"].values() for h in pins}
-    for name in set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", text.lower())):
-        words = name.split("-")
+    for name in set(re.findall(r"[a-z0-9]+(?:[-_ ][a-z0-9]+)+", text.lower())):
+        words = re.split("[-_ ]", name)
         if any(id_hash("-".join(words[i:j])) in held for i in range(len(words))
                for j in range(i + 2, min(i + 6, len(words)) + 1)):
             return True

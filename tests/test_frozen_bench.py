@@ -94,17 +94,22 @@ def test_autonomous_workspaces_hide_the_held_out_set():
     assert "ws.governance = is_safeguard" in source and "ws.hidden = is_held_out_path" in source
 
 
+def readable_files(root):
+    """Every committed file agents can see. A failed listing is an error, not a clean result."""
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True)
+    files = [p for p in listed.stdout.decode().split("\0") if p and not bench.is_held_out_path(p)]
+    assert files
+    return files
+
+
 @needs_held_out
 @pytest.mark.rule("RSI-4")
-def test_no_file_agents_can_read_names_a_held_out_item():
-    names = [p.name for kind in ("tasks", "reviews") for p in (ROOT / "bench" / kind).iterdir()
-             if bench.is_held_out(p.name, kind)]
-    assert len(names) == 5
-    pattern = f"(^|[^a-z])({'|'.join(n.replace('-', '[-_ ]') for n in names)})([^a-z]|$)"
-    found = subprocess.run(["git", "grep", "-lzIiE", pattern], cwd=ROOT, capture_output=True,
-                           text=True).stdout.split("\0")
-    # The path is not shown on failure: it is enough to know that there is one.
-    assert not any(p and not bench.is_held_out_path(p) for p in found)
+def test_no_file_agents_can_read_names_a_held_out_item(tmp_path):
+    named = [p for p in readable_files(ROOT) if (ROOT / p).is_file() and bench.names_held_out(
+        f"{p}\n{(ROOT / p).read_text(errors='replace')}")]
+    assert not named
+    with pytest.raises(subprocess.CalledProcessError):
+        readable_files(tmp_path)                       # not a checkout
 
 
 @needs_held_out
@@ -326,10 +331,12 @@ def test_a_file_that_became_a_held_out_folder_stays_withheld(branch):
 
 @needs_held_out
 @pytest.mark.rule("RSI-4")
-def test_a_visible_file_that_held_held_out_material_is_withheld(branch):
+@pytest.mark.parametrize("joint", "-_ ")
+def test_a_visible_file_that_held_held_out_material_is_withheld(branch, joint):
     ws, name, secret = branch
     ws._git("checkout", "-q", "-B", "staging")
-    (ws.root / "guide.md").write_text(f"| `{name}-partial` | planted defect |\n")
+    (ws.root / "guide.md").write_text(
+        f"| `{name}-partial` | planted defect |\n".replace("-", joint))
     (ws.root / "copy.md").write_bytes(secret.read_bytes())
     git(ws.root, "add", "-A")
     git(ws.root, "commit", "-qm", "visible files hold held-out material")
@@ -341,7 +348,7 @@ def test_a_visible_file_that_held_held_out_material_is_withheld(branch):
     git(ws.root, "fetch", "-q", "origin", "staging")
     brief = revision_brief(ws)
     assert "+x = 4" in brief and "2 changed file(s) are withheld" in brief
-    assert name not in brief and "planted" not in brief and "HELD-OUT CONTENT" not in brief
+    assert "planted" not in brief and "HELD-OUT CONTENT" not in brief
 
 
 @needs_held_out

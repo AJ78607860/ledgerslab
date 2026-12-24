@@ -351,7 +351,7 @@ class Workspace:
                                 *(f":(top,exclude,literal){p}" for p in withheld))
 
     def _names_hidden(self, path: str, ends: tuple) -> bool:
-        words = self._git("grep", "-hoaiE", "[a-z0-9]+(-[a-z0-9]+)+", *ends, "--",
+        words = self._git("grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
                           f":(top,literal){path}", check=False)
         return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
 
