@@ -19,6 +19,8 @@ class StatusGH(GH):
 
     def get(self, url):
         path = url.split("?")[0]
+        if "/issues/comments/" in path:
+            return next(c for cs in self.comments.values() for c in cs if c.get("id") == int(path.split("/")[-1]))
         if path.endswith("/status") and "/commits/" in path:
             sha = path.split("/")[-2]
             latest = {}
@@ -33,6 +35,8 @@ class StatusGH(GH):
         return super().get(url)
 
     def write(self, method, rel, body):
+        # The real client's own allow-list: a write it refuses never works here.
+        assert any(m == method and pat.match(rel) for m, pat in WriteClient.ALLOWED), (method, rel)
         if method == "POST" and rel.endswith("/comments"):
             n = int(rel.split("/")[2])
             self._id += 1
@@ -907,10 +911,11 @@ def test_r7f5_the_pending_job_is_told_which_pull_request_woke_it():
 def test_249_r5f2_a_signed_verdict_shows_even_when_the_next_step_defers():
     gh = StatusGH([pr()])
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
-    c.publish_status = False
-    qa.run(c)                                            # signs qa:changes, shows nothing
     pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (new head)", "evaluated": HEAD1})
     assert gh.labels() == ["qa:pending"]
+    c.publish_status = False
+    qa.run(c)                                            # signs qa:changes, shows nothing
+    c.publish_status = True
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
     assert gh.labels() == ["qa:changes"] and gh.statuses[-1][1] == "failure"
     assert "`qa:changes`" in gh.blocks()[0]
@@ -1051,3 +1056,119 @@ def test_r8f6_the_pending_job_reports_only_what_it_wrote():
     get = gh.get
     gh.get = lambda url: (_ for _ in ()).throw(RuntimeError("502")) if "/comments" in url else get(url)
     assert qa.mark_pending(c) == [{"pr": 7, "status": "not shown"}]     # a failed read is not "unchanged"
+
+
+# -- QA round 9 on #248 -------------------------------------------------------
+def _real_client(gh, permissions=None):
+    """The production WriteClient, with GitHub played by the fake."""
+    import json
+    from runtime.github_app import API
+
+    def transport(method, url, headers, data, timeout):
+        path = url[len(API):]
+        if method == "GET":
+            return 200, json.dumps(gh.get(path)).encode()
+        return 200, json.dumps(gh.write(method, path[len(gh.base):], json.loads(data))).encode()
+    w = WriteClient("t", permissions or {"statuses": "write"}, transport, gh.repo, bot_login=LOGIN)
+    w.qa_publisher = True
+    return w
+
+
+def test_r9f1_a_new_head_replaces_the_pass_label_through_the_real_client():
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "qa:pass"}]
+    c = status_ctx(gh, [])
+    c.gh = _real_client(gh)
+    assert pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})["outcome"] == "published"
+    assert gh.labels() == [PASSED]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
+    assert gh.labels() == ["qa:pending"] and "labels=ok" in gh.blocks()[0]
+
+
+def test_r9f1_the_real_client_takes_the_pass_label_back_when_the_head_moves():
+    gh = MovingGH([pr()], 3)                         # moves after the writes
+    c = status_ctx(gh, [])
+    c.gh = _real_client(gh)
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pending"]
+    assert ("DELETE", f"/issues/7/labels/{PASSED.replace(':', '%3A')}") in gh.label_log
+    assert not c.events
+
+
+def test_r9f1_the_client_may_remove_every_label_qa_uses():
+    from urllib.parse import quote
+    for label in pr_status.QA_LABELS:
+        rel = f"/issues/7/labels/{quote(label, safe='')}"
+        assert any(m == "DELETE" and pat.match(rel) for m, pat in WriteClient.ALLOWED), label
+
+
+@pytest.mark.parametrize("reply,label,status", [(PASS, PASSED, "success"), (CHANGES, "qa:changes", "failure")])
+def test_r9f2_a_ci_rerun_on_a_judged_commit_keeps_its_verdict(reply, label, status):
+    gh = StatusGH([pr()], ci="passed")
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [reply])], ws_kw={"test_code": 1})
+    qa.run(c)
+    assert gh.labels() == [label]
+    posted = len(gh.statuses)
+    gh.ci = "pending"                                # CI is run again on the same commit
+    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD1})
+    assert gh.labels() == [label] and f"`{label}`" in gh.blocks()[0]
+    assert gh.statuses[-1][:2] == (HEAD1, status) and len(gh.statuses) == posted
+
+
+def test_r9f3_the_pending_job_asks_for_a_token_that_cannot_write_contents():
+    import json
+    from pathlib import Path
+    from runtime.github_app import GitHubApp, write_client
+    from tests.fake_github import PEM
+    asked = []
+
+    def api(extra=None):
+        def call(method, url, headers, body, timeout):
+            req = json.loads(body)
+            asked.append(req["permissions"])
+            return 201, json.dumps({"token": "tok" * 10, "permissions": {**req["permissions"], **(extra or {})},
+                                    "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
+        return call
+    inst = {"id": 1, "permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
+                                     "metadata": "read", "checks": "read", "statuses": "write"}}
+    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab",
+                 statuses_write=True, contents_write=False)
+    assert asked[-1] == {"contents": "read", "pull_requests": "write", "issues": "write",
+                         "metadata": "read", "checks": "read", "statuses": "write"}
+    with pytest.raises(AppAuthError):                # a token that carries it anyway is refused
+        write_client(GitHubApp("1", PEM, transport=api({"contents": "write"})), inst,
+                     "AJ78607860/ledgerslab", contents_write=False)
+    main = Path(__file__).resolve().parents[1].joinpath("runtime/__main__.py").read_text()
+    qa_command = main.split("def cmd_qa(", 1)[1].split("\ndef ", 1)[0]
+    assert "contents_write=not pending_only" in qa_command
+
+
+def test_r9f4_a_push_that_starts_no_ci_is_shown_by_the_free_sweep():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    gh.prs[7]["head"]["sha"] = HEAD2                 # conflicts with staging: GitHub starts no CI
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
+    triggers, jobs = workflow_jobs()
+    sweep = "7,22,37,52 * * * *"
+    assert f'- cron: "{sweep}"' in triggers and "pull_request_target:" not in triggers
+    assert f"github.event.schedule == '{sweep}'" in jobs["qa-pending"]
+    for other in ("discover", "qa"):                 # nothing else, paid or not, wakes on it
+        assert f"github.event.schedule != '{sweep}'" in jobs[other].split("runs-on", 1)[0]
+    assert 'elif [[ "$GITHUB_EVENT_NAME" == schedule ]]' in jobs["qa-pending"]
+
+
+def test_r9f4_status_runs_never_hide_a_failing_streak():
+    from runtime import watchdog
+    triggers, _jobs = workflow_jobs()
+    assert f"'{watchdog.STATUS_RUN}'" in triggers.split("run-name:", 1)[1].split("\non:", 1)[0]
+    failed = {"status": "completed", "conclusion": "failure", "display_title": "ledgerslab"}
+    shown = {"status": "completed", "conclusion": "success", "display_title": watchdog.STATUS_RUN}
+    assert watchdog._streak([shown, failed, shown, failed]) == [failed, failed]
+
+
+def test_r9f5_the_status_is_never_offered_as_a_required_check():
+    from pathlib import Path
+    doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
+    assert "Don't make it a required check" in doc and "can't be a required check" in pr_status.__doc__

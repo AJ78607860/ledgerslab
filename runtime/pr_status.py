@@ -8,7 +8,8 @@ After each QA step, the pull request shows where it stands in three places:
   is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
   never adds or removes it;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
-  failure), so it sits among the checks and can be made a required check;
+  failure), so it sits among the checks. Its name carries the pull request's
+  number, so it is informational and can't be a required check in a branch rule;
 - one status comment, edited in place, with the round, the verdict, the open
   findings, the spend against the limit, CI and the next step.
 
@@ -321,8 +322,11 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             state = None
         history = qa.records(ctx.gh, n, ctx.login, ctx.secret)
         signed = _verdict_on(history, head)
-        if state == "pending" and signed == "fix pushed":
-            state = "fixing"                   # waiting for CI on the commit QA's own fix pushed
+        if state == "pending" and signed:
+            # Waiting for CI says nothing against what QA signed for this very
+            # commit: a CI rerun never turns a verdict, a stop or a pushed fix
+            # back into pending (R9-F2).
+            state = classify({"status": signed}) or state
         if state is None:
             if _shown(blocks, head, signed):
                 return None                    # nothing new to say about this head

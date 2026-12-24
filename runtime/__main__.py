@@ -1131,6 +1131,7 @@ def cmd_qa(args) -> int:
         installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
         verify_pilot_installation(app, installation, project.repository)
         gh = write_client(app, installation, project.repository,
+                          contents_write=not pending_only,     # showing a status never changes code (R9-F3)
                           statuses_write=(os.environ.get("LEDGERSLAB_QA", "").strip().lower() == "on"
                                           and os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off"))
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))

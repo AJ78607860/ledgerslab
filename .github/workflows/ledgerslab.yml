@@ -1,4 +1,9 @@
 name: ledgerslab
+# Runs that only show pull request status are named, so the watchdog doesn't
+# count them as agent work. Every other run keeps GitHub's own title.
+run-name: >-
+  ${{ (github.event.schedule == '7,22,37,52 * * * *' || (github.event_name == 'workflow_run' && github.event.action == 'requested'))
+  && 'QA status only' || '' }}
 
 # Autonomous execution. When the repository variable LEDGERSLAB has
 # "on": true, every eligible issue (labelled agent-task and ready, written by a
@@ -32,6 +37,10 @@ on:
     types: [requested, completed]
   schedule:
     - cron: "17 * * * *"
+    # Only the free qa-pending job: it finds heads that no CI run announced. A
+    # push that conflicts with staging starts no pull_request workflow, and in a
+    # public repository GitHub blocks pull_request_target by default.
+    - cron: "7,22,37,52 * * * *"
   # A merge to main (code, or the approver's fixes) re-sweeps the queue.
   push:
     branches: [main]
@@ -54,7 +63,7 @@ permissions:
 jobs:
   discover:
     if: >-
-      github.ref == 'refs/heads/main' &&
+      github.ref == 'refs/heads/main' && github.event.schedule != '7,22,37,52 * * * *' &&
       (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) &&
       (github.event_name != 'workflow_run' || (github.event.action == 'completed' && startsWith(github.event.workflow_run.head_branch, 'agent/issue-')))
     runs-on: ubuntu-latest
@@ -220,7 +229,7 @@ jobs:
   # LEDGERSLAB_QA is "on". It never merges anything.
   qa:
     if: >-
-      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' &&
+      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && github.event.schedule != '7,22,37,52 * * * *' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'workflow_run' && github.event.action == 'completed' &&
         github.event.workflow_run.event == 'pull_request'))
@@ -296,8 +305,9 @@ jobs:
   qa-pending:
     if: >-
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
-      github.event_name == 'workflow_run' && github.event.action == 'requested' &&
-      github.event.workflow_run.event == 'pull_request'
+      (github.event.schedule == '7,22,37,52 * * * *' ||
+       (github.event_name == 'workflow_run' && github.event.action == 'requested' &&
+        github.event.workflow_run.event == 'pull_request'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: ledgerslab-paid-dispatch
@@ -305,9 +315,10 @@ jobs:
     # group, so a shared queue would drop one pull request's update for
     # another's. Within a pull request only the newest push matters. When
     # GitHub leaves the number out, the branch (and its repository) stands in.
+    # The regular sweep over all of them has its own queue.
     concurrency:
       group: >-
-        ledgerslab-qa-pending-${{ github.event.workflow_run.pull_requests[0].number ||
+        ledgerslab-qa-pending-${{ github.event_name == 'schedule' && 'sweep' || github.event.workflow_run.pull_requests[0].number ||
         format('{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch) }}
       cancel-in-progress: false
     steps:
@@ -346,6 +357,7 @@ jobs:
         run: |
           ONLY=()
           if [[ "$QA_PR" =~ ^[1-9][0-9]{0,8}$ ]]; then ONLY=(--pr "$QA_PR")
+          elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then :   # the regular sweep reads every open one
           elif [[ "$QA_HEAD_REPO" != "$LEDGERSLAB_REPOSITORY" ]]; then echo "a fork: QA does not review it"; exit 0
           elif [[ -n "$QA_BRANCH" ]]; then ONLY=("--branch=$QA_BRANCH"); fi
           python -m runtime --state "$RUNNER_TEMP/qa-pending.db" qa --pending-only "${ONLY[@]}"
