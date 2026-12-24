@@ -216,6 +216,18 @@ def is_held_out_path(path: str) -> bool:
             }.get("/".join(parts[:2]), lambda x: False)(parts[2])
 
 
+def names_held_out(text: str) -> bool:
+    """Whether ``text`` holds the id of a held-out item, also inside a longer
+    name. Ids are hyphenated words."""
+    held = {h for pins in manifest()["held_out"].values() for h in pins}
+    for name in set(re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", text.lower())):
+        words = name.split("-")
+        if any(id_hash("-".join(words[i:j])) in held for i in range(len(words))
+               for j in range(i + 2, min(i + 6, len(words)) + 1)):
+            return True
+    return False
+
+
 def _pinned(root: Path, split: str, kind: str, pinned) -> set[str] | None:
     """The folders of one split, chosen by name and checked against their pins
     before anything in them is parsed; None when they do not match."""
@@ -241,6 +253,7 @@ def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
 
 
 def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
+    frozen_tasks("public")               # what the cases are applied to
     names = _pinned(REVIEW_DIR, "public", "reviews", review_pins)
     if names is None:
         raise ValueError("the public review cases do not match bench/manifest.json")
@@ -448,6 +461,7 @@ def run_suite(tasks: list[BenchTask], providers: list, max_steps: int = 30,
     results = []
     stopped = None
     review_results: list[dict] = []
+    bases = {t.id: t for t in frozen_tasks("public")} if reviews else {}
     for task in tasks:
         for provider in providers:
             result = run_one(task, provider, max_steps, test_image)
@@ -458,9 +472,8 @@ def run_suite(tasks: list[BenchTask], providers: list, max_steps: int = 30,
         if stopped:
             break
     if reviews and not stopped:
-        review_results = run_review_suite(reviews, {t.id: t for t in
-                                                    load_tasks(among={c.task for c in reviews})}, providers,
-                                          min(max_steps, 20), test_image)
+        review_results = run_review_suite(reviews, bases, providers, min(max_steps, 20),
+                                          test_image)
         if review_results and review_results[-1]["failure"] == "BudgetRefused":
             stopped = "the benchmark's spending cap was reached"
     return {"format": FORMAT, "tasks": [t.id for t in tasks], "max_steps": max_steps,

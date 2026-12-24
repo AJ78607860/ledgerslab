@@ -34,7 +34,7 @@ TOOLS = READ_TOOLS | WRITE_TOOLS
 ALLOWED_TOOLS = {mode: READ_TOOLS if mode == "verify" else TOOLS for mode in MODES}
 
 TEXTS = {**{f"role-{mode}": () for mode in MODES}, "rules": (), "docs-only": (),
-         "peer-review": (), "protocol": ("{actions}", "{max_steps}")}
+         "peer-review": (), "protocol": ("{actions}", "{max_steps}", "{max_note}")}
 REPLIES = {"cut_off": (), "empty": (), "no_json": (), "invalid": ("{problem}",),
            "free_retry": (), "truncated": (), "steps_remaining": ("{remaining}",),
            "act_now": (), "finish_now": (), "verdict_now": ()}
@@ -76,7 +76,8 @@ class Definition:
     def system(self, mode: str, max_steps: int, docs_only: bool = False) -> str:
         actions = "\n".join([*(self.actions[t] for t in self.modes[mode]), self.endings[mode]])
         scope = f"\n\n{self.texts['docs-only']}" if docs_only else ""
-        protocol = fill(self.texts["protocol"], actions=actions, max_steps=max_steps)
+        protocol = fill(self.texts["protocol"], actions=actions, max_steps=max_steps,
+                        max_note=self.harness["max_note"])
         return f"{self.texts[f'role-{mode}']}\n\n{self.texts['rules']}{scope}\n\n{protocol}"
 
 
@@ -165,7 +166,11 @@ def load(root: Path = AGENTS_DIR) -> Definition:
     raw = {}
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
-        if path.is_file() and not name.startswith(NOT_PART):
+        if name.startswith(NOT_PART):
+            continue
+        if path.is_symlink():
+            raise DefinitionError("agents/ may hold only plain files")
+        if path.is_file():
             raw[name] = path.read_bytes()
     return parse(raw)
 

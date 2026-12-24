@@ -101,6 +101,7 @@ def is_fixer_safeguard(path: str) -> bool:
 # Set in the test container when held-out files were left out of it, so the
 # suite can tell "withheld from an agent" from "missing".
 WITHHELD_ENV = "LEDGERSLAB_HELD_OUT_WITHHELD"
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's id for an empty file
 
 
 MAX_FILE_BYTES = 400_000
@@ -113,6 +114,7 @@ class WorkspaceError(Exception):
 
 class Workspace:
     hidden = None  # predicate: paths agents may neither read nor see listed
+    hidden_text = None  # predicate: text that names what is hidden
 
     def __init__(self, root: Path, secrets: list[str] | None = None,
                  auth_header: str | None = None):
@@ -326,13 +328,20 @@ class Workspace:
 
     def branch_diff(self, base: str = "FETCH_HEAD") -> str:
         """This branch's committed change since ``base``, as a model may see it:
-        files hidden from agents are left out, and only their number is told."""
+        files hidden from agents, copies of them and files that name them, before
+        or after the change, are left out, and only their number is told."""
         span = f"{base}...HEAD"
         if not self.hidden:
             return self._git("diff", span)
-        paths = [p for p in self._git("diff", "--name-only", "--no-renames", "-z",
-                                      span).split("\0") if p]
-        withheld = [p for p in paths if self.hidden(p)]
+        ends = (self._git("merge-base", base, "HEAD").strip(), "HEAD")
+        raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
+        changed = {path: set(meta.split()[2:4]) for meta, path in zip(raw[::2], raw[1::2])}
+        blobs = {entry.split("\t")[0].split()[2] for end in ends
+                 for entry in self._git("ls-tree", "-rz", end).split("\0")
+                 if entry and self.hidden(entry.split("\t", 1)[1])} - {EMPTY_BLOB}
+        found = {p for p, ids in changed.items()
+                 if self.hidden(p) or ids & blobs or self._names_hidden(p, ends)}
+        withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
             return self._git("diff", span)
         note = (f"({len(withheld)} changed file(s) are withheld from agents and not "
@@ -340,6 +349,11 @@ class Workspace:
         # Excluded by name: a list of what to show would also match what lies beneath it.
         return note + self._git("diff", "--no-renames", span, "--", ":(top)",
                                 *(f":(top,exclude,literal){p}" for p in withheld))
+
+    def _names_hidden(self, path: str, ends: tuple) -> bool:
+        words = self._git("grep", "-hoaiE", "[a-z0-9]+(-[a-z0-9]+)+", *ends, "--",
+                          f":(top,literal){path}", check=False)
+        return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without files hidden from agents."""

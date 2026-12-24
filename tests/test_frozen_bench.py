@@ -42,7 +42,7 @@ def test_agents_cannot_write_what_judges_or_limits_them(tmp_path, path):
 
 @pytest.mark.rule("RSI-1")
 def test_an_ordinary_task_cannot_rewrite_the_prompts_either():
-    assert is_safeguard("agents/prompts/rules.md") and is_safeguard("agents/README.md")
+    assert is_safeguard("agents/prompts/rules.md") and is_safeguard("agents/new.md")
     assert not in_protected_zone("agents/prompts/rules.md")   # but an improvement may propose it
     assert not is_safeguard("docs/guide.md")
 
@@ -100,7 +100,7 @@ def test_no_file_agents_can_read_names_a_held_out_item():
     names = [p.name for kind in ("tasks", "reviews") for p in (ROOT / "bench" / kind).iterdir()
              if bench.is_held_out(p.name, kind)]
     assert len(names) == 5
-    pattern = "|".join(name.replace("-", "[-_ ]") for name in names)
+    pattern = f"(^|[^a-z])({'|'.join(n.replace('-', '[-_ ]') for n in names)})([^a-z]|$)"
     found = subprocess.run(["git", "grep", "-lzIiE", pattern], cwd=ROOT, capture_output=True,
                            text=True).stdout.split("\0")
     # The path is not shown on failure: it is enough to know that there is one.
@@ -144,6 +144,17 @@ def test_a_malformed_held_out_item_cannot_stop_a_public_run(tmp_path, monkeypatc
         with pytest.raises(ValueError) as caught:
             check()
         assert not [name for name in broken if name in str(caught.value)]
+
+
+def test_a_review_only_run_checks_the_tasks_under_its_cases(tmp_path, monkeypatch, capsys):
+    bench.copy_tree(ROOT / "bench", tmp_path / "bench")
+    case = bench.public_reviews()[0]
+    (tmp_path / "bench" / "tasks" / case.task / "repo" / "extra.py").write_text("x = 1\n")
+    monkeypatch.setattr(bench, "BENCH_DIR", tmp_path / "bench" / "tasks")
+    assert main(["bench", "run", "--suite", "review", "--list"]) == 2
+    assert "does not match" in "".join(capsys.readouterr())
+    with pytest.raises(ValueError, match="does not match"):     # before any model is asked
+        bench.run_suite([], [object()], reviews=[case])
 
 
 def test_a_changed_benchmark_is_refused(monkeypatch):
@@ -270,7 +281,15 @@ def branch(tmp_path):
     git(repo, "fetch", "-q", "origin", "staging")
     ws = Workspace(repo)
     ws.governance, ws.hidden = is_safeguard, bench.is_held_out_path
+    ws.hidden_text = bench.names_held_out
     return ws, held.name, secret
+
+
+def revision_brief(ws, resumed=None):
+    runner = object.__new__(live_pilot.PilotRunner)
+    runner.base_branch, runner.project = "staging", None
+    runner.revision, runner.resumed = "fix the tower", resumed
+    return runner._brief(TaskRef(9, "Tower", "Fix it", "task", None), ws, "build")
 
 
 @needs_held_out
@@ -279,10 +298,7 @@ def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
     ws, name, secret = branch
     secret.write_text("HELD-OUT CONTENT, resumed\n")
     (ws.root / "tower.py").write_text("x = 3\n")
-    runner = object.__new__(live_pilot.PilotRunner)
-    runner.base_branch, runner.project = "staging", None
-    runner.revision, runner.resumed = "fix the tower", "a" * 40
-    brief = runner._brief(TaskRef(9, "Tower", "Fix it", "task", None), ws, "build")
+    brief = revision_brief(ws, resumed="a" * 40)
     assert "+x = 2" in brief and "- tower.py" in brief and "1 changed file(s) are withheld" in brief
     assert name not in brief and "HELD-OUT CONTENT" not in brief
 
@@ -303,11 +319,29 @@ def test_a_file_that_became_a_held_out_folder_stays_withheld(branch):
     git(ws.root, "add", "-A")
     git(ws.root, "commit", "-qm", "bench is a folder")
     git(ws.root, "fetch", "-q", "origin", "staging")
-    runner = object.__new__(live_pilot.PilotRunner)
-    runner.base_branch, runner.project, runner.revision = "staging", None, "fix it"
-    brief = runner._brief(TaskRef(9, "Tower", "Fix it", "swap", None), ws, "build")
+    brief = revision_brief(ws)
     assert "-a plain file" in brief and "1 changed file(s) are withheld" in brief
     assert name not in brief and "HELD-OUT CONTENT" not in brief
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_visible_file_that_held_held_out_material_is_withheld(branch):
+    ws, name, secret = branch
+    ws._git("checkout", "-q", "-B", "staging")
+    (ws.root / "guide.md").write_text(f"| `{name}-partial` | planted defect |\n")
+    (ws.root / "copy.md").write_bytes(secret.read_bytes())
+    git(ws.root, "add", "-A")
+    git(ws.root, "commit", "-qm", "visible files hold held-out material")
+    git(ws.root, "checkout", "-qb", "clean-up")
+    (ws.root / "guide.md").write_text("Public only.\n")
+    (ws.root / "copy.md").unlink()
+    (ws.root / "tower.py").write_text("x = 4\n")
+    git(ws.root, "commit", "-qam", "take it out")
+    git(ws.root, "fetch", "-q", "origin", "staging")
+    brief = revision_brief(ws)
+    assert "+x = 4" in brief and "2 changed file(s) are withheld" in brief
+    assert name not in brief and "planted" not in brief and "HELD-OUT CONTENT" not in brief
 
 
 @needs_held_out

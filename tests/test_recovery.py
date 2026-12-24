@@ -650,7 +650,6 @@ def _failed_stage(stage, vendor, head, reason="the model kept sending empty repl
     return out
 
 
-@pytest.mark.rule("QH-2")
 def test_a_stalled_first_review_goes_once_to_a_vendor_still_independent():
     head = "1" * 40
     records = _passed_stage("ready", "a", None)
