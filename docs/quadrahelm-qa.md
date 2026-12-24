@@ -128,8 +128,53 @@ It uses the existing Quadrahelm App, model team and budget, so there's nothing e
 
 Optional: after a benchmark run, set **`LEDGERSLAB_QA_RANKING`** to the vendors in order of review catch rate (for example `anthropic,openai,x-ai`).
 
+## AJ LLM Layer and other repositories (AJ, 23 Dec 2026)
+
+AJ asked for Quadrahelm QA to cover his whole GitHub (Ledger's Lab, Caliber, AJ Assistant and the rest), and for private code never to go through OpenRouter. Code: [`runtime/qa_repos.py`](../runtime/qa_repos.py).
+
+**On the AJ LLM Layer.** With `LEDGERSLAB_QA_PROVIDER=ajllm`, QA asks AJ's own [LLM Layer](https://github.com/AJ78607860/aj-llm-layer) instead of OpenRouter. The OpenRouter path is unchanged and stays the default.
+
+- There's one reviewer per vendor in `LEDGERSLAB_QA_VENDORS` (default `openai,anthropic`).
+- Each reviewer is **pinned** to its vendor: the Layer is asked to narrow to that one provider, and an answer from any other vendor, or from an unnamed one, is refused and counted as a billed call. So a reviewer is still never the author or the fixer.
+- The Layer has OpenAI and Anthropic models today. With two vendors there's no third vendor for a sign-off after fixes, so on Ledger's Lab a fixed pull request then waits for a person's sign-off. A third provider on the Layer removes that.
+
+**Other repositories.** `LEDGERSLAB_QA_REPOS` lists them, separated by commas: `owner/name`, `owner/name:base`, `owner/name:base:check` or `owner/name:base:check:app`. The default base is the repository's default branch, the default check is `tests`, and the default app is `github-actions`: the slug of the App that publishes the check. A check with the right name from any other App doesn't count.
+
+- **Through the Layer only.** If the provider isn't `ajllm`, they're refused, not sent to OpenRouter. Their code is marked personal data, so the Layer uses only the providers AJ has approved for personal data (`AJ_LLM_PERSONAL_DATA_PROVIDERS` on the Layer, `openai` by default).
+- **Review and comment only.** Nothing is fixed, pushed or merged, and nothing is written to Ledger's Lab's shared memory. The reviews follow that repository's own `AGENTS.md`, or `CLAUDE.md` where there's none.
+- **A separate review App.** It sees exactly the listed repositories. It may read contents, pull requests and checks, and write issues to comment. Anything more, or any other repository, and QA refuses to start. Each token is limited to one repository.
+- **Spend:** each pull request keeps the per-pull-request limit (`--per-pr-usd`, default $3). `LEDGERSLAB_QA_REPO_USD` (default $6) caps one pass per repository, so with the defaults two pull requests per repository get a paid step each pass. A slot is taken only when a paid step starts: a pull request still waiting for CI never uses one, and a step that ends without sending a paid call (a budget refusal, a stop) gives its slot back. The weekly budget covers everything, across runs: before its first paid call, each run on the AJ LLM Layer counts QA's signed records from the last week on Ledger's Lab **and on every repository in `LEDGERSLAB_QA_REPOS`**, also when it reviews only Ledger's Lab (the accounting scope is never the review scope; QA on #247, R4-F1). A fresh runner never means a fresh week, and a week that cannot be read whole, on any repository, spends nothing. Amounts counted this way are kept apart from the run's own calls: they count towards every limit but never as calls or tokens, and the usage report shows them as carried spend (R4-F3). A sweep in which any repository ends in an error exits with an error after every repository has been tried.
+- **Evidence:** the required check counts only when the run names its App (`check_app`, default `github-actions`) and the exact head commit. **Rules:** `AGENTS.md` on the base branch, even when empty; `CLAUDE.md` only when GitHub confirms `AGENTS.md` does not exist; any other failed read waits for a later pass.
+- **When:** the other repositories are reviewed only on scheduled runs and on a manual run with no pull request named (`qa --others`). A run started by one Ledger's Lab pull request's CI reviews that repository only, and so does the requeue job's automatic re-run.
+- **Prices:** on the Layer, each call is reserved at the Layer's tier price before it is sent. If a review is deferred because the budget has no price for its model, the QA command reports it as an error and exits with code 2.
+- **When it runs:** other repositories are reviewed on the hourly pass. The CI trigger only covers Ledger's Lab's own pull requests.
+
+**One weekly budget for QA and the agents (QA on #247, R4-F2, R5-F1, R5-F2).** The weekly budget is split into two fixed shares. The agents' share is `agents_weekly_usd` in the `LEDGERSLAB` setting; Layer QA gets the rest. The agents spend only through their OpenRouter key, whose credit limit OpenRouter enforces atomically, and every consumer of that key refuses it when the key's limit is above the share. Layer QA counts its own signed spend (on Ledger's Lab and every configured repository) from Monday 00:00 UTC for a key that resets weekly, or over the last 7 days otherwise.
+
+- The shares are stated, never derived from a key. Having no key yet, adding one mid-week, enlarging its limit or switching QA between OpenRouter and the Layer changes neither share, and neither job waits for the other.
+- With no `agents_weekly_usd`, Layer QA spends nothing. With `0`, no OpenRouter key is accepted and Layer QA has the whole week.
+- QA on OpenRouter spends from the agents' key, inside their share. It also reads what QA already spent on the Layer this week, and stops if the share was enlarged past what is left. With no share stated the key may use the whole week, so any Layer spend this week stops it. The agents' own runs don't make that check, so enlarge the share at the start of a week.
+- A key whose limit resets daily or monthly, has no credit limit, or does not count BYOK inside its limit, stops Layer QA, because it can't bound the agents' week.
+
+**One Layer request can never pass a limit (R5-F3).** The Layer may retry a model once and escalate to stronger tiers, so one request can bill up to six attempts (`budget.LAYER_MAX_BILLED_ATTEMPTS`, from the Layer's router). Each request reserves all six, on the Layer's dearest model, against every limit: the pull request, the task, the day, the week and the total. The stored reservation holds the same amount, so requests in flight together can't pass a limit either, and settling gives the unused part back. A charge the Layer reports above that bound is recorded and stops the Layer route for a person to look at. One consequence: a large change on the Layer can need more than the $3 per-pull-request limit before it is even sent, and then goes to a person. `--per-pr-usd` is AJ's to raise.
+
+**Branch names are URL-encoded (R5-F4)** in the pull-request filter and in the rules file reads, so a default branch such as `release+stable` is read exactly.
+
+**What AJ sets** (Settings → Environments → `ledgerslab-paid-dispatch`, or the repository's Actions variables):
+
+1. Create a GitHub App for QA under your account. Permissions: Contents read, Pull requests read, Issues read and write, Checks read (Metadata read is automatic). Grant nothing else: an installation that also has Actions, commit statuses or any other permission is refused. No webhook is needed. Install it on **only** the repositories to review, for example Caliber and AJ Assistant, not Ledger's Lab.
+2. Secrets: `LEDGERSLAB_QA_APP_PRIVATE_KEY` (the App's private key) and `AJ_LLM_LAYER_KEY` (Ledger's Lab's app key on the Layer).
+3. Variables:
+   - `LEDGERSLAB_QA_APP_ID` and `LEDGERSLAB_QA_INSTALLATION_ID`;
+   - `AJ_LLM_LAYER_URL` (the Layer's `https://` address);
+   - `LEDGERSLAB_QA_PROVIDER` = `ajllm`;
+   - `LEDGERSLAB_QA_REPOS`, for example `AJ78607860/Caliber:main,AJ78607860/<AJ Assistant repo>`, each with its base branch and CI check name if they're not the default branch and `tests`.
+   - Optional: `LEDGERSLAB_QA_VENDORS`, `LEDGERSLAB_QA_TIER` (`fast`, `standard` or `smart`) and `LEDGERSLAB_QA_REPO_USD`.
+   - `agents_weekly_usd` inside `LEDGERSLAB`: the agents' fixed share of the week (see above). QA on the Layer gets the rest. That split is AJ's decision; the runtime never raises either amount.
+4. On the Layer service, if private repositories should also be reviewed by Anthropic, add it to `AJ_LLM_PERSONAL_DATA_PROVIDERS`. Otherwise only OpenAI sees them, and pull requests written by Codex (OpenAI) get no independent reviewer: a person reviews those.
+
 ## Not yet
 
 - **Showing it in Quadrahelm:** QA verdicts, cost and lessons per pull request.
 - **Setting the ranking automatically from each benchmark run.**
-- **A separate read-and-comment App:** before any client repository.
+- **Fixes on other repositories:** for now they're review and comment only.

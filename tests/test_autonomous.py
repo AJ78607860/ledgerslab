@@ -30,7 +30,7 @@ def test_control_falls_back_to_existing_pilot_settings():
            "LEDGERSLAB_PILOT_MODELS": "openai/a, anthropic/b,x-ai/c",
            "LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS": "503,7", "LEDGERSLAB_PILOT_KEY_LABEL": "pilot"}
     resolved = settings(env)
-    assert resolved == {"on": False, "weekly_usd": 250, "parallel": 100,
+    assert resolved == {"on": False, "weekly_usd": 250, "agents_weekly_usd": None, "parallel": 100,
                         "models": ["openai/a", "anthropic/b", "x-ai/c"],
                         "trusted_ids": [7, 503], "key_label": "pilot"}
     assert settings({"LEDGERSLAB": '{"parallel": 16}'})["parallel"] == 16  # a number caps it
