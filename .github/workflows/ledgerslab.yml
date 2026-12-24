@@ -37,9 +37,8 @@ on:
     types: [requested, completed]
   schedule:
     - cron: "17 * * * *"
-    # Only the free qa-pending job: it finds heads that no CI run announced. A
-    # push that conflicts with staging starts no pull_request workflow, and in a
-    # public repository GitHub blocks pull_request_target by default.
+    # Only the free qa-pending job, as recovery: a pull request opened while it
+    # already conflicts starts no CI, and an event can be lost.
     - cron: "7,22,37,52 * * * *"
   # A merge to main (code, or the approver's fixes) re-sweeps the queue.
   push:
@@ -318,7 +317,9 @@ jobs:
           exit $rc
 
   # A pull request opened or got a push: show its new head as qa:pending at
-  # once, before CI finishes (R6-F2). Free: no model call, no budget, and no
+  # once, before CI finishes (R6-F2). CI's push run wakes it too: it starts for
+  # every push, also one that conflicts with staging, which starts no
+  # pull_request run (R10-F1). Free: no model call, no budget, and no
   # pull request code is checked out; it runs the default branch's own code.
   # It never writes over a verdict QA has signed for that head.
   qa-pending:
@@ -326,7 +327,8 @@ jobs:
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
       (github.event.schedule == '7,22,37,52 * * * *' ||
        (github.event_name == 'workflow_run' && github.event.action == 'requested' &&
-        github.event.workflow_run.event == 'pull_request'))
+        contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event) &&
+        !contains(fromJSON('["main","staging"]'), github.event.workflow_run.head_branch)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: ledgerslab-paid-dispatch
