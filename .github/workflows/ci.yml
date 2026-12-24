@@ -6,14 +6,14 @@ on:
   push:
     branches: [main, staging]
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
 
 concurrency:
-  # A label other than ci:go gets its own group, so it can never cancel a running test.
-  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:go' && format('-{0}', github.run_id) || '' }}
+  # Taking ci:go away stops the run. Any other label gets its own group, so it can never cancel a running test.
+  group: ci-${{ github.ref }}${{ github.event.label && github.event.label.name != 'ci:go' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -25,11 +25,11 @@ jobs:
 
   suite:
     # GitHub counts a skipped required check as passed. So a run without a slot never uses the required name
-    # `tests`: the check stays missing, and the pull request can't merge untested. A promotion into main is always
-    # tested. The job id isn't `tests` either, because GitHub can fall back to the id as the name.
-    name: ${{ (github.event_name != 'pull_request' || github.base_ref == 'main' || needs.slot.outputs.go == 'true') && 'tests' || 'waiting for a CI slot' }}
+    # `tests`: the check stays missing, and the pull request can't merge untested. The promotion from
+    # staging into main is always tested. The job id isn't `tests` either, because GitHub can fall back to the id as the name.
+    name: ${{ (github.event_name != 'pull_request' || needs.slot.outputs.go == 'true' || (github.base_ref == 'main' && github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.label)) && 'tests' || 'waiting for a CI slot' }}
     needs: slot
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.base_ref == 'main' || needs.slot.outputs.go == 'true') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.slot.outputs.go == 'true' || (github.base_ref == 'main' && github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.label)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

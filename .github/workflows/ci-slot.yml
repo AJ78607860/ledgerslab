@@ -1,8 +1,8 @@
 name: ci-slot
 
 # Called by CI workflows before they test a pull request. It answers `go: true` only when the pull request
-# carries the `ci:go` label and is among the first CI_SLOTS labelled ones (lowest number first; 2 unless the
-# repository variable CI_SLOTS says 1). A pull request without the label starts no machine at all.
+# carries the `ci:go` label and is among the first CI_SLOTS labelled ones (first labelled, first served; 2
+# unless the repository variable CI_SLOTS says 1). A pull request without the label starts no machine at all.
 # How to use it: docs/ci-slots.md.
 
 on:
@@ -15,11 +15,11 @@ on:
 jobs:
   check:
     name: slot check
-    # A label event counts only when the label added is ci:go, so other labels never start a second run.
+    # A label event counts only for ci:go itself, so adding or removing other labels never starts a run.
     if: >-
       github.event_name == 'pull_request' &&
       contains(github.event.pull_request.labels.*.name, 'ci:go') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:go')
+      (!github.event.label || github.event.label.name == 'ci:go')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -37,8 +37,18 @@ jobs:
         run: |
           set -euo pipefail
           case "$SLOTS" in 1|2) ;; *) echo "::error::CI_SLOTS must be 1 or 2"; exit 1 ;; esac
-          held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci:go&per_page=100" \
-            --jq '.[] | select(.pull_request) | .number' | sort -n | head -n "$SLOTS")
+          # First labelled, first served: a slot is kept until its label goes or the pull request closes, so a later
+          # label can never start a third run beside two that are already going.
+          queue=""
+          labelled=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci:go&per_page=100" \
+            --jq '.[] | select(.pull_request) | .number')
+          for n in $labelled; do
+            since=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$n/events?per_page=100" \
+              --jq '.[] | select(.event == "labeled" and .label.name == "ci:go") | .created_at')
+            [ -n "$since" ] || { echo "::error::No label time for #$n"; exit 1; }
+            queue+="${since##*$'\n'} $n"$'\n'
+          done
+          held=$(sort -k1,1 -k2,2n <<< "$queue" | sed '/^$/d' | sed -n "1,${SLOTS}p" | cut -d' ' -f2)
           if grep -qx "$PR" <<< "$held"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "#$PR holds one of $SLOTS CI slots." >> "$GITHUB_STEP_SUMMARY"
