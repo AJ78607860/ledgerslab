@@ -9,8 +9,7 @@ from runtime import agent as agent_mod
 from runtime import peers, router
 from runtime.agent import Agent
 from runtime.bench import copy_tree
-from runtime.agent_definition import (AGENTS_DIR, DefinitionError, at_commit, current, fill, git,
-                                      load)
+from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, fill, load
 
 # SHA-256 (first 16 digits) of every prompt as the code built it before agents/ existed (staging
 # at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
@@ -143,29 +142,14 @@ def test_an_unknown_missing_or_unfillable_file_is_an_error(folder):
         load(folder)
 
 
-def commit_all(repo):
-    git(repo, "init", "-q")
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x")
-
-
-def test_a_linked_file_is_refused_from_disk_and_from_git(folder, tmp_path):
-    (folder / "prompts" / "rules.md").rename(tmp_path / "elsewhere.md")
-    (folder / "prompts" / "rules.md").symlink_to(tmp_path / "elsewhere.md")
-    commit_all(tmp_path)
-    for read in (lambda: load(folder), lambda: at_commit(tmp_path, "HEAD")):
-        with pytest.raises(DefinitionError, match="plain files"):
-            read()
+def test_a_link_is_refused(folder, tmp_path):
     (tmp_path / "link").symlink_to(AGENTS_DIR)
     with pytest.raises(DefinitionError, match="link"):
         load(tmp_path / "link")
-
-
-def test_an_executable_file_loads_alike_from_disk_and_from_git(folder, tmp_path):
-    (folder / "tools.json").chmod(0o755)
-    commit_all(tmp_path)
-    assert b"100755" in git(tmp_path, "ls-tree", "-r", "HEAD")
-    assert load(folder) == at_commit(tmp_path, "HEAD") == current()
+    (folder / "prompts" / "rules.md").rename(tmp_path / "elsewhere.md")
+    (folder / "prompts" / "rules.md").symlink_to(tmp_path / "elsewhere.md")
+    with pytest.raises(DefinitionError, match="plain files"):
+        load(folder)
 
 
 def test_the_prompt_states_the_note_limit_in_force(folder):
@@ -173,12 +157,13 @@ def test_the_prompt_states_the_note_limit_in_force(folder):
     assert '"note":"..." (at most 250 characters)' in load(folder).system("build", 30)
 
 
-def test_a_tool_left_out_of_the_list_is_neither_offered_nor_run():
+def test_a_tool_left_out_of_the_list_is_neither_offered_nor_run(monkeypatch):
     from tests.test_agent_context import FakeWS, Script
     base = current()
-    less = dataclasses.replace(base, modes={**base.modes, "build": ["read", "write"]})
+    monkeypatch.setattr(agent_mod, "_DEFINITION", dataclasses.replace(
+        base, modes={**base.modes, "build": ["read", "write"]}))
     model = Script([{"action": "list"}, {"action": "abandon", "reason": "x"}])
-    agent = Agent(model, FakeWS(), "pytest", definition=less)
+    agent = Agent(model, FakeWS(), "pytest")
     assert '{"action":"search"' not in agent.system("build")
     assert agent.run("build", "TASK").refused == {"unknown_action": 1}
 

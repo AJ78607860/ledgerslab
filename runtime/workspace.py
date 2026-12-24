@@ -7,6 +7,8 @@ or the remote URL, and command output is masked before it is returned.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import os
 import re
 import shlex
@@ -175,6 +177,35 @@ class Workspace:
         return bool(self.hidden and self.hidden(path)
                     or self.hidden_text and self.hidden_text(path))
 
+    @functools.cached_property
+    def _copies(self) -> set[bytes]:
+        """Digests of the hidden files, so a copy elsewhere is recognised."""
+        return {hashlib.sha256(p.read_bytes()).digest() for p in self.root.rglob("*")
+                if self.hidden(p.relative_to(self.root).as_posix()) and p.is_file()
+                and p.stat().st_size}
+
+    @functools.cached_property
+    def _checked(self) -> dict:
+        return {}
+
+    def _withheld_file(self, path: Path) -> bool:
+        """Whether agents may not open ``path``: it is hidden, a copy, or names a hidden item."""
+        if self._withheld(path.relative_to(self.root).as_posix()):
+            return True
+        if not self.hidden or path.is_symlink() or not path.is_file():
+            return False
+        stat = path.stat()
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if key not in self._checked:
+            data = path.read_bytes()
+            self._checked[key] = (hashlib.sha256(data).digest() in self._copies or bool(
+                self.hidden_text and self.hidden_text(data.decode(errors="replace"))))
+        return self._checked[key]
+
+    def _screen(self, text: str) -> None:
+        if self.hidden_text and self.hidden_text(text):
+            raise WorkspaceError("that text uses a reserved name; choose another wording")
+
     def _path(self, rel: str, write: bool = False) -> Path:
         rel = (rel or ".").strip().lstrip("/")
         if rel.split("/", 1)[0] == ".git":
@@ -187,7 +218,7 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
-        if self._withheld(relp.rstrip("/")):
+        if self._withheld_file(p):
             raise WorkspaceError("path is protected")
         if write and self.governance and self.governance(relp.rstrip("/")):
             raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it. "
@@ -246,13 +277,14 @@ class Workspace:
             dirs[:] = sorted(d for d in dirs if d != ".git"
                              and not self._withheld((rel / d).as_posix()))
             found += [os.path.join(base, n) for n in sorted(names)
-                      if not self._withheld((rel / n).as_posix())
+                      if not self._withheld_file(Path(base, n))
                       and Path(base, n).is_file() and not Path(base, n).is_symlink()]
         return found
 
     def write(self, rel: str, content: str) -> str:
         if len(content.encode()) > MAX_FILE_BYTES:
             raise WorkspaceError("file too large")
+        self._screen(content)
         p = self._path(rel, write=True)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
@@ -264,7 +296,8 @@ class Workspace:
         count = text.count(old)
         if count != 1:
             raise WorkspaceError(f"old text found {count} times; it must occur exactly once")
-        p.write_text(text.replace(old, new))
+        self._screen(text := text.replace(old, new))
+        p.write_text(text)
         return "replaced 1 occurrence"
 
     # -- tests and commits -------------------------------------------------
@@ -292,9 +325,8 @@ class Workspace:
     def _left_out(self, folder: str, names: list[str]) -> set[str]:
         """What the test container never gets: git's own data, and files hidden
         from agents, which their test code could otherwise open and print."""
-        rel = Path(folder).relative_to(self.root)
-        return {name for name in names if name == ".git"
-                or self._withheld((rel / name).as_posix())}
+        return {name for name in names
+                if name == ".git" or self._withheld_file(Path(folder, name))}
 
     def _run_isolated(self, command: str, env: dict, timeout: int) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="ll-test-") as tmp:

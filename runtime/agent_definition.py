@@ -16,7 +16,6 @@ import functools
 import hashlib
 import json
 import re
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -181,27 +180,3 @@ def load(root: Path = AGENTS_DIR) -> Definition:
 def current() -> Definition:
     """The definition in the running checkout."""
     return load()
-
-
-def git(repo: Path, *args: str) -> bytes:
-    run = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
-    if run.returncode:
-        raise DefinitionError(f"git {args[0]} failed")
-    return run.stdout
-
-
-def at_commit(repo: Path, commit: str) -> Definition:
-    """The definition as committed, read as data: nothing from it is run."""
-    raw = {}
-    for entry in git(repo, "ls-tree", "-r", "-z", commit, "--", "agents/").split(b"\0"):
-        if not entry:
-            continue
-        meta, _, path = entry.partition(b"\t")
-        mode, _, blob = meta.decode().split()
-        name = path.decode("utf-8", "replace").removeprefix("agents/")
-        if name.startswith(NOT_PART):
-            continue
-        if mode not in ("100644", "100755"):      # read as data, so either will do
-            raise DefinitionError("agents/ may hold only plain files")
-        raw[name] = git(repo, "cat-file", "blob", blob)
-    return parse(raw)
