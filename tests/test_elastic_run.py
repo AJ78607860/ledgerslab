@@ -339,3 +339,42 @@ def test_the_elastic_workflow_does_nothing_unless_switched_on():
     jobs = text.split("\njobs:\n", 1)[1]
     assert jobs.count("    if: vars.LEDGERSLAB_ELASTIC == 'on'") == 3
     assert "workflow_dispatch" in text and "push:" not in text and "schedule" not in text
+
+
+# ---- merging the fixed #250 (QA round 1) into #251 ------------------------
+
+def test_a_lane_keeps_each_subtasks_exact_share_of_the_budget():
+    plan = plan_for(issue(5), slots=5)
+    sub = er.only(plan, ["s2", "s4"])
+    full = dict(zip((s.sid for s in plan.subtasks), plan.shares_usd))
+    assert [s.sid for s in sub.subtasks] == ["s2", "s4"]
+    assert sub.shares_usd == (full["s2"], full["s4"])
+    again = er.plan_from_record(er.plan_record(plan))
+    assert again.shares_usd == plan.shares_usd
+
+
+def test_a_checker_that_edits_never_changes_the_verified_commit(repo):
+    from runtime.store import Store
+    iss = issue(1)
+    plan = plan_for(iss, slots=1)
+    q = er.ElasticQueue(Store(":memory:"))
+    q.enqueue(plan)
+    chats, calls = {}, []
+    run_agent, push, providers = fake_agent(repo, chats, calls)
+    pushed = []
+
+    def editing_reviewer(provider, ws, mode, text, task_key):
+        out = run_agent(provider, ws, mode, text, task_key)
+        if mode != "build":
+            out.edits = 2                                   # the reviewer changed files
+        return out
+    fn = er.make_agent_fn(q, iss, providers=providers, workspace=lambda c, r: {},
+                          run_agent=editing_reviewer, push=lambda *a: pushed.append(a) or push(*a))
+    b = q.claim("a", "openai", "openai/m", task=plan.task, reserve_usd=0.05)
+    res = fn(b, lambda: b)
+    q.complete(b, res["outcome"], spent_usd=res["spent_usd"], branch=res["branch"], head_sha=res["head_sha"])
+    built = q.subtasks(plan.task)[0]["head_sha"]
+    r = q.claim("r", "anthropic", "anthropic/m", task=plan.task, reserve_usd=0.05)
+    res = fn(r, lambda: r)
+    assert res["outcome"] == er.REJECT and len(pushed) == 1          # only the build pushed
+    assert res["head_sha"] == built

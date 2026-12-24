@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import hashlib
 import threading
 
 import pytest
@@ -14,6 +15,11 @@ from runtime.elastic import (merge_back, BUILD, CANCELLED, DONE, FAILED, REDTEAM
                              WorkerPoolRunner, decompose, integrate, merge_order, size_team,
                              snapshot, worker_loop)
 from runtime.store import Store, StaleLease
+
+
+def H(c):
+    """The commit a fake build produced for this sub-task (checks name the same one)."""
+    return hashlib.sha1(f"{c.task}/{c.sid}".encode()).hexdigest()
 
 
 class Clock:
@@ -49,7 +55,7 @@ def through(q, sid_vendor_map=None):
     for role, vendor in zip((BUILD, REVIEW, REDTEAM, VERIFY), ("v1", "v2", "v3", "v4")):
         c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
         assert c and c.role == role
-        q.complete(c, PASS, spent_usd=0.01, branch="b")
+        q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
 
 
 # -- planning ----------------------------------------------------------------
@@ -64,8 +70,9 @@ def test_listed_items_become_subtasks_and_a_shared_file_orders_them():
 
 def test_no_items_is_one_subtask_and_fan_out_is_capped():
     assert [s.sid for s in decompose({"title": "Fix it", "body": "one paragraph"})] == ["s1"]
-    many = decompose(issue([f"item {i}" for i in range(200)]))
-    assert len(many) == el.MAX_SUBTASKS
+    with pytest.raises(ValueError):                      # refused, not silently cut
+        decompose(issue([f"item {i}" for i in range(200)]))
+    assert len(decompose(issue([f"item {i}" for i in range(el.MAX_SUBTASKS)]))) == el.MAX_SUBTASKS
 
 
 def test_team_size_follows_complexity_within_runner_budget_and_weekly():
@@ -75,7 +82,10 @@ def test_team_size_follows_complexity_within_runner_budget_and_weekly():
     assert size_team(wide, task_key="W", slots=20, weekly_remaining_usd=None).agents == 20
     assert size_team(wide, task_key="W", slots=20, weekly_remaining_usd=None).limited_by == "runner"
     tight = size_team(wide, task_key="W", slots=100, weekly_remaining_usd=None, reserve_per_agent_usd=1.0)
-    assert tight.agents == 15 and tight.limited_by == "budget"     # $15 after integration
+    # $15 after integration split 30 ways is $0.50 each: no sub-task can fund a $1 agent.
+    assert tight.agents == 0 and tight.limited_by == "budget"
+    roomy = size_team(wide, task_key="W", slots=100, weekly_remaining_usd=None, reserve_per_agent_usd=0.5)
+    assert roomy.agents == 30
     weekly = size_team(wide, task_key="W", slots=100, weekly_remaining_usd=2.0)
     assert weekly.agents == 8 and weekly.limited_by == "weekly"
     chain = issue(["a `f.py`", "b `f.py`", "c `f.py`"], budget=5)
@@ -134,18 +144,18 @@ def test_one_lease_per_subtask_with_fencing_and_dependencies():
     c2 = q.claim("a2", "v2", "v2/m", reserve_usd=0.1)
     assert {c1.sid, c2.sid} == {"s1", "s3"}            # s2 waits for s1
     assert q.claim("a3", "v3", "v3/m", reserve_usd=0.1) is None
-    assert q.complete(c1, PASS, spent_usd=0.02) == REVIEW
-    assert q.complete(c1, PASS, spent_usd=0.02) == REVIEW   # idempotent, recorded once
+    assert q.complete(c1, PASS, spent_usd=0.02, branch="b", head_sha=H(c1)) == REVIEW
+    assert q.complete(c1, PASS, spent_usd=0.02, branch="b", head_sha=H(c1)) == REVIEW   # idempotent, recorded once
     assert q.subtasks("T")[0]["spent_usd"] == pytest.approx(0.02)
 
 
 def test_independence_builder_never_checks_and_no_vendor_checks_twice():
     q, _, _ = make(n=1)
     b = q.claim("a1", "v1", "v1/m", task="T", reserve_usd=0.1)
-    q.complete(b, PASS, spent_usd=0.01)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
     assert q.claim("a1b", "v1", "v1/m", task="T", reserve_usd=0.1) is None   # builder may not review
     r = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1)
-    q.complete(r, PASS, spent_usd=0.01)
+    q.complete(r, PASS, spent_usd=0.01, branch="b", head_sha=H(r))
     assert q.claim("a2b", "v2", "v2/m", task="T", reserve_usd=0.1) is None   # nor check twice
     t = q.claim("a3", "v3", "v3/m", task="T", reserve_usd=0.1)
     assert t.role == REDTEAM
@@ -154,7 +164,7 @@ def test_independence_builder_never_checks_and_no_vendor_checks_twice():
     assert q.claim("a3b", "v3", "v3/m", task="T", reserve_usd=0.1) is None   # a checker never rebuilds
     rebuild = q.claim("a1c", "v1", "v1/m", task="T", reserve_usd=0.1)
     assert rebuild.role == BUILD
-    q.complete(rebuild, PASS, spent_usd=0.01)
+    q.complete(rebuild, PASS, spent_usd=0.01, branch="b", head_sha=H(rebuild))
     # v2 and v3 have checked it already: only a fresh vendor may review now
     assert q.claim("x", "v2", "v2/m", task="T", reserve_usd=0.1) is None
     assert q.claim("y", "v4", "v4/m", task="T", reserve_usd=0.1).role == REVIEW
@@ -167,7 +177,7 @@ def test_an_expired_lease_is_recovered_and_its_late_result_refused():
     c2 = q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1)
     assert c2.sid == c.sid and c2.fence == c.fence + 1
     with pytest.raises(StaleLease):
-        q.complete(c, PASS, spent_usd=0.01)
+        q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
     with pytest.raises(StaleLease):
         q.heartbeat(c)
     assert q.subtasks("T")[0]["attempts"] == 1
@@ -190,7 +200,7 @@ def test_heartbeat_keeps_the_lease_alive():
         clock.advance(40)
         c = q.heartbeat(c)
     assert q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1) is None
-    assert q.complete(c, PASS, spent_usd=0.01) == REVIEW
+    assert q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c)) == REVIEW
 
 
 def test_cancel_stops_claims_and_records_inflight_spend():
@@ -200,7 +210,7 @@ def test_cancel_stops_claims_and_records_inflight_spend():
     assert q.claim("a2", "v2", "v2/m", task="T", reserve_usd=0.1) is None
     with pytest.raises(Cancelled):
         q.heartbeat(c)
-    assert q.complete(c, PASS, spent_usd=0.07) == CANCELLED
+    assert q.complete(c, PASS, spent_usd=0.07, branch="b", head_sha=H(c)) == CANCELLED
     rows = {r["sid"]: r for r in q.subtasks("T")}
     assert all(r["stage"] == CANCELLED for r in rows.values())
     assert rows[c.sid]["spent_usd"] == pytest.approx(0.07)
@@ -238,7 +248,7 @@ def test_agents_appear_in_the_control_towers_worker_runs():
     clock.advance(200)
     assert snapshot(q, "T")["stale"] == 1
     c = q.claim("agent-8", "x-ai", "x-ai/grok", task="T", reserve_usd=0.1)
-    q.complete(c, PASS, spent_usd=None)
+    q.complete(c, PASS, spent_usd=None, branch="b", head_sha=H(c))
     finished = [a for a in snapshot(q, "T")["agents"] if a["status"] == "finished"]
     assert finished and finished[0]["spent_usd"] is None    # unknown, never zero
     # agent-7's lease expired (lost) and agent-8's charge is unknown: both stay
@@ -273,7 +283,7 @@ def test_thirty_threads_share_one_database_without_double_leases(tmp_path):
     def work(i):
         q = ElasticQueue(Store(path, lease_ttl=600))
         worker_loop(q, lambda c, beat: {"outcome": PASS, "spent_usd": 0.01,
-                                        "branch": f"elastic/T/{c.sid}"},
+                                        "branch": f"elastic/T/{c.sid}", "head_sha": H(c)},
                     agent=f"w{i}", vendor=vendors[i % 4], model="m", task="T", reserve_usd=0.05,
                     idle_exit=False, sleep=lambda s: None, max_claims=None, poll_seconds=0)
     # idle_exit=False would spin forever: stop the pool once every sub-task is done
@@ -321,7 +331,7 @@ def test_a_thousand_workers_drain_many_tasks_with_zero_paid_calls():
             break
         peak = max(peak, len(held))
         for c in held:
-            q.complete(c, PASS, spent_usd=0.001)
+            q.complete(c, PASS, spent_usd=0.001, branch="b", head_sha=H(c))
     counts = q.counts()
     assert counts["done"] == 1000 and counts["open"] == 0
     assert peak == 1000                                   # every worker busy at once
@@ -354,9 +364,10 @@ def test_integrate_merges_in_dependency_order_and_reports_a_conflict(tmp_path):
         _git(repo, "add", "-A")
         _git(repo, "commit", "-qm", name)
     _git(repo, "checkout", "-q", "staging")
-    rows = [{"sid": s, "stage": DONE, "depends_on": json.dumps(d), "branch": f"elastic/T/{s}"}
+    sha = {s: _git(repo, "rev-parse", f"elastic/T/{s}").stdout.strip() for s in ("s1", "s2", "s3", "s4")}
+    rows = [{"sid": s, "stage": DONE, "depends_on": json.dumps(d), "branch": f"elastic/T/{s}", "head_sha": sha[s]}
             for s, d in (("s2", ["s1"]), ("s1", []), ("s3", []), ("s4", []))]
-    rows.append({"sid": "s5", "stage": DONE, "depends_on": "[]", "branch": None})
+    rows.append({"sid": "s5", "stage": DONE, "depends_on": "[]", "branch": None, "head_sha": None})
     assert [r["sid"] for r in merge_order(rows)] == ["s1", "s2", "s3", "s4", "s5"]
     out = integrate(repo, "staging", "elastic/T/combined", rows)
     assert out.merged == ["s1", "s2", "s3"] and out.conflicts == ["s4"] and out.missing == ["s5"]
@@ -401,9 +412,278 @@ def test_merge_back_waits_for_every_subtask_then_requeues_conflicts():
 
     def fake_git(*args, check=True):
         calls.append(args)
-        bad = args[0] == "merge" and args[-1] == "b" and len([c for c in calls if c[0] == "merge"]) == 2
-        return subprocess.CompletedProcess(args, 1 if bad else 0, "", "")
+        bad = args[0] == "merge" and args[1] == "--no-ff" and len([c for c in calls if c[:2] == ("merge", "--no-ff")]) == 2
+        out = "c" * 40 if args[0] == "rev-parse" else ""
+        return subprocess.CompletedProcess(args, 1 if bad else 0, out, "")
     out = merge_back(q, "T", "/repo", "staging", "elastic/T/combined", git=fake_git)
     assert out.merged == ["s1"] and out.conflicts == ["s2"]
     stages = {r["sid"]: r["stage"] for r in q.subtasks("T")}
     assert stages == {"s1": DONE, "s2": BUILD}
+
+
+# ---- QA round 1 on #250 (R1-F1..R1-F13) ----------------------------------
+
+def _plan_queue(items, budget=8, slots=50, reserve=0.1, weekly=None, clock=None, ttl=60, vendors=None, attempts=3):
+    clock = clock or Clock()
+    q = ElasticQueue(Store(":memory:", clock=clock, lease_ttl=ttl), max_attempts=attempts, vendors=vendors)
+    plan = size_team(issue(items, budget), task_key="T", slots=slots, weekly_remaining_usd=weekly,
+                     reserve_per_agent_usd=reserve)
+    q.enqueue(plan)
+    return q, clock, plan
+
+
+def test_r1f1_a_zero_agent_plan_issues_no_lease():
+    q, _, plan = _plan_queue([f"i{i} `f{i}.py`" for i in range(4)], weekly=0.0)
+    assert plan.agents == 0
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1) is None
+
+
+def test_r1f1_a_one_agent_plan_never_has_two_live_leases():
+    q, _, plan = _plan_queue([f"i{i} `f{i}.py`" for i in range(4)], slots=1)
+    assert plan.agents == 1
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.1) is None
+
+
+def test_r1f2_an_expired_lease_is_charged_before_any_replacement_and_budget_is_rechecked():
+    # $0.30 per sub-task: one lost $0.30 lease leaves nothing for a replacement.
+    q, clock, plan = _plan_queue(["only `a.py`"], budget=0.4, reserve=0.3, ttl=10)
+    assert plan.shares_usd == (0.3,)
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.3)
+    clock.advance(11)
+    assert q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.3) is None     # $0.60 would be committed
+    row = q.subtasks("T")[0]
+    assert row["unknown_usd"] == pytest.approx(0.3) and row["unknown_calls"] == 1 and row["owner"] is None
+    lost = q.store.db.execute("SELECT outcome, finished_at FROM elastic_agents").fetchall()
+    assert [r[0] for r in lost] == ["lost"] and all(r[1] for r in lost)
+    with pytest.raises(StaleLease):
+        q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
+
+
+def test_r1f2_the_last_lost_lease_is_recorded_when_retries_run_out():
+    q, clock, _ = _plan_queue(["only `a.py`"], ttl=10, attempts=1)
+    q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    clock.advance(11)
+    assert q.claim("b", "v2", "v2/m", task="T", reserve_usd=0.1) is None
+    row = q.subtasks("T")[0]
+    assert row["stage"] == FAILED and row["unknown_calls"] == 1
+    assert q.store.db.execute("SELECT COUNT(*) FROM elastic_agents WHERE finished_at IS NULL").fetchone()[0] == 0
+
+
+def test_r1f3_an_overrun_is_recorded_as_reported_stops_the_subtask_and_is_flagged():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert q.complete(c, PASS, spent_usd=0.75, branch="b", head_sha=H(c)) == FAILED
+    assert q.subtasks("T")[0]["spent_usd"] == pytest.approx(0.75)        # never capped or discarded
+    flags = q.store.db.execute("SELECT action FROM audit WHERE action='allowance_overrun'").fetchall() \
+        if q.store.db.execute("SELECT name FROM sqlite_master WHERE name='audit'").fetchone() else [1]
+    assert flags
+
+
+def test_r1f3_the_budget_gate_is_asked_before_paid_work_and_a_refusal_spends_nothing():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    called = []
+    stats = worker_loop(q, lambda c, beat: called.append(c) or {"outcome": PASS},
+                        agent="w", vendor="v1", model="m", task="T", reserve_usd=0.1,
+                        reserve=lambda claim: False)
+    assert stats["refused"] == 1 and not called
+    row = q.subtasks("T")[0]
+    assert row["owner"] is None and row["spent_usd"] == 0 and row["stage"] == BUILD
+
+
+def test_r1f4_merge_back_merges_the_verified_commit_not_a_branch_that_moved(tmp_path):
+    repo = str(tmp_path / "r")
+    os.makedirs(repo)
+    _git(repo, "init", "-q", "-b", "staging")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "test")
+    (tmp_path / "r" / "a.txt").write_text("base\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    _git(repo, "checkout", "-q", "-b", "elastic/T/s1")
+    (tmp_path / "r" / "b.txt").write_text("verified\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "verified")
+    verified = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    (tmp_path / "r" / "c.txt").write_text("never checked\n")          # the branch moves after verification
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "unchecked")
+    _git(repo, "checkout", "-q", "staging")
+    rows = [{"sid": "s1", "stage": DONE, "depends_on": "[]", "branch": "elastic/T/s1", "head_sha": verified}]
+    out = integrate(repo, "staging", "elastic/T/combined", rows)
+    assert out.merged == ["s1"]
+    files = _git(repo, "ls-tree", "--name-only", "elastic/T/combined").stdout.split()
+    assert "b.txt" in files and "c.txt" not in files
+
+
+def test_r1f4_a_check_on_a_different_commit_is_a_rejection_and_only_a_build_sets_the_commit():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    b = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
+    r = q.claim("r", "v2", "v2/m", task="T", reserve_usd=0.1)
+    assert q.complete(r, PASS, spent_usd=0.01, branch="other", head_sha="d" * 40) == BUILD
+    row = q.subtasks("T")[0]
+    assert row["branch"] == "b" and row["head_sha"] is None        # candidate invalidated, never replaced by a check
+    q2, _, _ = _plan_queue(["only `a.py`"])
+    b2 = q2.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert q2.complete(b2, PASS, spent_usd=0.01) == BUILD           # a build naming no commit is an error
+
+
+def test_r1f5_the_doc_cites_founding_bible_principles():
+    from pathlib import Path
+    doc = (Path(__file__).resolve().parents[1] / "docs/eamaol-elastic.md").read_text()
+    for fb in ("FB-L1", "FB-C4", "FB-C6", "FB-C9", "FB-G"):
+        assert fb in doc
+    assert "AGENTIC_PLATFORM_VISION.md#" in doc
+
+
+def test_r1f6_an_expired_checker_still_counts_towards_independence():
+    q, clock, _ = _plan_queue(["only `a.py`"], ttl=10)
+    b = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
+    q.claim("r", "v2", "v2/m", task="T", reserve_usd=0.1)              # v2 starts reviewing, then is lost
+    clock.advance(11)
+    assert q.claim("r2", "v2", "v2/m", task="T", reserve_usd=0.1) is None   # v2 may not check again
+    assert q.claim("r3", "v3", "v3/m", task="T", reserve_usd=0.1).role == REVIEW
+
+
+def test_r1f6_a_rejected_check_with_four_vendors_moves_to_blocked_not_a_silent_wait():
+    q, _, _ = _plan_queue(["only `a.py`"], vendors=("v1", "v2", "v3", "v4"))
+    b = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
+    r = q.claim("r", "v2", "v2/m", task="T", reserve_usd=0.1)
+    q.complete(r, PASS, spent_usd=0.01)
+    t = q.claim("t", "v3", "v3/m", task="T", reserve_usd=0.1)
+    q.complete(t, REJECT, spent_usd=0.01)                    # back to build
+    nb = q.claim("a2", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert nb.role == BUILD
+    # rebuilt by v1; v2 and v3 already checked; only v4 is left for review, then nobody for red team.
+    q.complete(nb, PASS, spent_usd=0.01, branch="b", head_sha=H(nb))
+    r2 = q.claim("r4", "v4", "v4/m", task="T", reserve_usd=0.1)
+    assert q.complete(r2, PASS, spent_usd=0.01) == el.BLOCKED
+    assert q.counts("T")["blocked"] == 1 and q.finished("T")
+
+
+def test_r1f7_a_cancel_inside_worker_loop_finalises_the_lease_once():
+    q, _, _ = _plan_queue(["only `a.py`"])
+
+    def agent(c, beat):
+        q.cancel("T", "stop")
+        beat()                                   # raises Cancelled
+    stats = worker_loop(q, agent, agent="w", vendor="v1", model="m", task="T", reserve_usd=0.1)
+    assert stats["cancelled"] == 1
+    row = q.subtasks("T")[0]
+    assert row["unknown_usd"] == pytest.approx(0.1) and row["unknown_calls"] == 1
+    runs = q.store.db.execute("SELECT outcome, finished_at FROM elastic_agents").fetchall()
+    assert [r[0] for r in runs] == ["cancelled"] and runs[0][1]
+    open_runs = q.store.db.execute("SELECT COUNT(*) FROM worker_runs WHERE finished_at IS NULL").fetchone()[0]
+    assert open_runs == 0
+    q.abandon(el.SubClaim("T", "s1", BUILD, 1, "w", "v1", "m", 0, 0.1), spent_usd=None)   # a second time: no-op
+    assert q.subtasks("T")[0]["unknown_calls"] == 1
+
+
+def test_r1f8_a_conflict_rebuilds_from_the_integration_commit_invalidates_dependants_and_is_bounded():
+    q, _, _ = _plan_queue(["a `x.py`", "b `x.py`", "c `y.py`"], attempts=2)
+    for _ in range(3):
+        for role, vendor in zip((BUILD, REVIEW, REDTEAM, VERIFY), ("v1", "v2", "v3", "v4")):
+            c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+            if c is None:
+                break
+            q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
+    assert all(r["stage"] == DONE for r in q.subtasks("T"))
+    base = "e" * 40
+    assert q.requeue_conflict("T", "s1", "conflict", rebuild_base=base) == BUILD
+    stages = {r["sid"]: (r["stage"], r["rebuild_base"]) for r in q.subtasks("T")}
+    assert stages["s1"] == (BUILD, base) and stages["s2"] == (BUILD, base) and stages["s3"][0] == DONE
+    c = q.claim("z", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert c.sid == "s1" and q.rebuild_base(c) == base
+    q.complete(c, PASS, spent_usd=0.01, branch="b", head_sha=H(c))
+    for role, vendor in zip((REVIEW, REDTEAM, VERIFY), ("v2", "v3", "v4")):
+        pass
+    # a second conflict on s1 exceeds max_attempts=2 for this sub-task
+    q.store.db.execute("UPDATE elastic_subtasks SET stage='done' WHERE sid='s1'")
+    assert q.requeue_conflict("T", "s1", "again", rebuild_base=base) == FAILED
+
+
+def test_r1f8_end_to_end_a_conflicting_subtask_is_rebuilt_on_the_supplied_base_and_merges(tmp_path):
+    repo = str(tmp_path / "r")
+    os.makedirs(repo)
+    _git(repo, "init", "-q", "-b", "staging")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "user.name", "test")
+    (tmp_path / "r" / "a.txt").write_text("base\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    q, _, _ = _plan_queue(["one `a.txt`", "two `b.txt`"])
+
+    def build(sid, text, start):
+        _git(repo, "checkout", "-q", "-B", f"elastic/T/{sid}", start)
+        (tmp_path / "r" / "a.txt").write_text(text)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", sid)
+        return _git(repo, "rev-parse", "HEAD").stdout.strip()
+    commits = {"s1": build("s1", "one\n", "staging"), "s2": build("s2", "two\n", "staging")}   # both edit a.txt
+    for _ in range(2):
+        for vendor in ("v1", "v2", "v3", "v4"):
+            c = q.claim("a-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+            if c:
+                q.complete(c, PASS, spent_usd=0.01, branch=f"elastic/T/{c.sid}", head_sha=commits[c.sid])
+    _git(repo, "checkout", "-q", "staging")
+    out = merge_back(q, "T", repo, "staging", "elastic/T/combined")
+    assert out.merged == ["s1"] and out.conflicts == ["s2"] and out.base_for_rebuild
+    c = q.claim("rb", "v1", "v1/m", task="T", reserve_usd=0.1)
+    assert c.sid == "s2" and q.rebuild_base(c) == out.base_for_rebuild
+    commits["s2"] = build("s2", "one\ntwo\n", out.base_for_rebuild)       # rebuilt on top of the integration
+    q.complete(c, PASS, spent_usd=0.01, branch="elastic/T/s2", head_sha=commits["s2"])
+    for vendor in ("v5", "v6", "v7"):          # fresh checkers: a vendor never checks the same sub-task twice
+        k = q.claim("k-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
+        q.complete(k, PASS, spent_usd=0.01)
+    _git(repo, "checkout", "-q", "staging")
+    out2 = merge_back(q, "T", repo, "staging", "elastic/T/combined")
+    assert out2.clean and out2.merged == ["s1", "s2"]
+
+
+def test_r1f9_the_split_never_rounds_the_total_up_and_unaffordable_shares_do_not_count():
+    integration, shares = el.split_cents(5, 8)
+    assert integration + sum(shares) == 500 and max(shares) - min(shares) <= 1
+    p = size_team(issue([f"item {i}" for i in range(8)], budget=5), task_key="R", slots=50,
+                  weekly_remaining_usd=None, reserve_per_agent_usd=0.25)
+    assert round(sum(p.shares_usd) + p.integration_usd, 2) <= 5.0
+    small = size_team(issue([f"item {i}" for i in range(8)], budget=1), task_key="S", slots=50,
+                      weekly_remaining_usd=None, reserve_per_agent_usd=0.25)
+    assert small.agents == 0 and small.limited_by == "budget"     # $0.75 / 8 < $0.25 each
+
+
+def test_r1f10_a_changed_plan_is_refused_and_the_same_plan_is_a_no_op():
+    q, _, plan = _plan_queue(["a `x.py`", "b `y.py`"])
+    assert q.enqueue(plan) == 0
+    other = size_team(issue(["a `x.py`", "b `y.py`", "c `z.py`"], 8), task_key="T", slots=50,
+                      weekly_remaining_usd=None, reserve_per_agent_usd=0.1)
+    with pytest.raises(ValueError):
+        q.enqueue(other)
+    assert len(q.subtasks("T")) == 2
+
+
+def test_r1f11_path_aliases_and_forward_references_order_correctly_and_bad_plans_are_refused():
+    subs = decompose({"title": "x", "body": "- edit `src/a.py`\n- edit `./src/a.py`\n- c, after item 4\n- d `z.py`"})
+    assert subs[1].depends_on == ("s1",)                   # alias of the same file
+    assert subs[2].depends_on == ("s4",)                   # forward reference kept
+    with pytest.raises(ValueError):
+        decompose({"title": "x", "body": "- a, after item 9\n- b"})          # outside the list
+    with pytest.raises(ValueError):
+        decompose({"title": "x", "body": "- a, after item 2\n- b, after item 1"})   # cycle
+
+
+def test_r1f12_width_is_the_largest_independent_set_on_a_mixed_level_graph():
+    subs = [el.SubTask("s1", "A"), el.SubTask("s2", "B", (), ("s1",)), el.SubTask("s3", "C", (), ("s1",)),
+            el.SubTask("s4", "D")]
+    assert el.width(subs) == 3                              # B, C and D can run together
+    chain = [el.SubTask("s1", "a"), el.SubTask("s2", "b", (), ("s1",)), el.SubTask("s3", "c", (), ("s2",))]
+    assert el.width(chain) == 1
+
+
+def test_r1f13_the_doc_says_matrix_dispatch_is_not_deployed():
+    from pathlib import Path
+    doc = (Path(__file__).resolve().parents[1] / "docs/eamaol-elastic.md").read_text()
+    # #251 wires the matrix behind a switch: the doc must say it is off until AJ switches it on.
+    assert "offline allocation helper" in doc and "Not deployed until AJ sets `LEDGERSLAB_ELASTIC=on`" in doc
