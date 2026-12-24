@@ -3,18 +3,20 @@
 AJ, 24 December 2026: too many pull requests were being tested and reviewed at once, which cost money for no benefit.
 
 - **Nothing runs without a slot.** A pull request is tested only while it carries the label `ci:go`. Without it, no machine starts.
-- **At most two slots.** If more than two open pull requests carry the label, the first two to be given it run and the rest wait. A slot is kept until the label is removed or the pull request closes. Set the repository variable `CI_SLOTS` to `1` for one at a time.
-- **No slot, no merge into `staging`.** GitHub counts a skipped required check as passed, so a waiting run reports as `waiting for a CI slot`, never as `tests`. The required `tests` check stays missing.
+- **At most two slots.** If more than two open pull requests carry the label, the first two to be given it run and the rest wait. A suite that is still running holds its slot even after its pull request is closed or unlabelled, so no replacement starts beside it. Set the repository variable `CI_SLOTS` to `1` for one at a time. The check reads GitHub just before a suite starts; two labels added in the same few seconds can still both start, so add the next label after the slot check of the last one has finished.
+- **No slot, no first test.** A slot is needed to get a passing `tests` check for a head that has not been tested. Removing the label later does not take away a check that already passed on that head, and that head can still merge.
+- **A waiting run never looks tested.** GitHub counts a skipped required check as passed, so a waiting run reports as `waiting for a CI slot`, never as `tests`. The required `tests` check stays missing.
 - **QA follows CI.** Quadrahelm QA doesn't review a head until `tests` has passed on it, so a new commit without a slot costs no review.
 - **Always tested:** pushes to `main` and `staging`, and the promotion pull request from `staging` into `main`.
-- **Once per commit.** A push to a working branch no longer runs the tests a second time.
+- **Once per commit.** A push to a working branch still starts the `ci` workflow, so Quadrahelm QA shows the new head as pending at once, but it runs no tests: only the pull request's slot does, and reopening or relabelling a head that already passed does not run them again. To retest it on purpose, re-run its workflow run from the Actions tab.
+- **The promotion ignores labels.** Adding or removing `ci:go` on the `staging` to `main` pull request neither starts nor stops its tests.
 
 ## Using it
 
 1. Add `ci:go` to the pull request that is next in line. Adding it starts the tests.
 2. When it merges or closes, its slot is free. Removing the label also frees it, and stops a run in progress. Add `ci:go` to the next one.
-3. If a third pull request was already labelled and waiting, remove the label and add it again to start it. The same step, or reopening, reruns the tests on a commit that was already tested, so use it only when you want that.
+3. If a third pull request was already labelled and waiting, remove the label and add it again to start it once a running suite has finished. A head that already passed is not tested again by this.
 
 Agent-built pull requests need a slot too, before their verified work can merge into `staging`.
 
-A branch that hasn't taken in this change still tests its own pushes, because GitHub reads the push settings from the branch itself.
+A branch that hasn't taken in this change still tests its own pushes, because GitHub reads the workflow from the branch itself.

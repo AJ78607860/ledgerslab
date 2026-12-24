@@ -11,32 +11,65 @@ on:
       go:
         description: "'true' when this pull request holds a CI slot"
         value: ${{ jobs.check.outputs.go }}
+      tested:
+        description: "'true' when the exact head already has a passing tests check (it is not run again)"
+        value: ${{ jobs.check.outputs.tested }}
 
 jobs:
   check:
     name: slot check
     # A label event counts only for ci:go itself, so adding or removing other labels never starts a run.
+    # The staging-to-main promotion never takes a slot (it is always tested, and never by a label: R2-F3).
     if: >-
       github.event_name == 'pull_request' &&
       contains(github.event.pull_request.labels.*.name, 'ci:go') &&
-      (!github.event.label || github.event.label.name == 'ci:go')
+      (!github.event.label || github.event.label.name == 'ci:go') &&
+      !(github.base_ref == 'main' && github.head_ref == 'staging' &&
+        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      actions: read
+      checks: read
       issues: read
       pull-requests: read
     outputs:
       go: ${{ steps.slot.outputs.go }}
+      tested: ${{ steps.slot.outputs.tested }}
     steps:
       - name: Is this one of the pull requests allowed to run?
         id: slot
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: ${{ github.run_id }}
           SLOTS: ${{ vars.CI_SLOTS || '2' }}
         run: |
           set -euo pipefail
           case "$SLOTS" in 1|2) ;; *) echo "::error::CI_SLOTS must be 1 or 2"; exit 1 ;; esac
+          # Once per commit (R2-F2): a head that already passed `tests` is not tested again by a reopen or a
+          # relabel. To test it again on purpose, re-run its workflow run from the Actions tab.
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs?check_name=tests&status=completed&per_page=100" \
+            --jq '[.check_runs[] | select(.conclusion == "success")] | length')
+          if [ "$passed" != "0" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+            echo "#$PR: ${SHA:0:12} already passed tests; not run again." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "tested=false" >> "$GITHUB_OUTPUT"
+          # Suites really running count against the slots (R2-F1), also one whose pull request was closed or
+          # unlabelled while it runs: a label is a place in the queue, a running suite is a slot taken.
+          busy=0
+          runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&status=in_progress&per_page=100" \
+            --jq '.workflow_runs[] | "\(.id) \((.pull_requests[0].number) // 0)"')
+          while read -r id n; do
+            [ -n "$id" ] && [ "$id" != "$RUN" ] && [ "$n" != "$PR" ] || continue
+            active=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "tests" and (.status == "in_progress" or .status == "queued"))] | length')
+            [ "$active" = "0" ] || busy=$((busy + 1))
+          done <<< "$runs"
           # First labelled, first served: a slot is kept until its label goes or the pull request closes, so a later
           # label can never start a third run beside two that are already going.
           queue=""
@@ -49,7 +82,10 @@ jobs:
             queue+="${since##*$'\n'} $n"$'\n'
           done
           held=$(sort -k1,1 -k2,2n <<< "$queue" | sed '/^$/d' | sed -n "1,${SLOTS}p" | cut -d' ' -f2)
-          if grep -qx "$PR" <<< "$held"; then
+          if [ "$busy" -ge "$SLOTS" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::All $SLOTS CI slots are running suites; add ci:go again when one finishes."
+          elif grep -qx "$PR" <<< "$held"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
             echo "#$PR holds one of $SLOTS CI slots." >> "$GITHUB_STEP_SUMMARY"
           else

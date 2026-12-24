@@ -1455,7 +1455,7 @@ def test_checkpoint_branches_are_per_issue_and_outside_task_branches():
     assert checkpoint_branch(7) == "checkpoint/issue-7" != checkpoint_branch(8)
     assert not checkpoint_branch(7).startswith("agent/issue-")   # starts no pilot run
     ci = Path(".github/workflows/ci.yml").read_text()
-    assert "branches: [main, staging]" in ci                     # and no CI run
+    assert '"!checkpoint/**"' in ci                              # and no CI run
 
 
 class _CheckpointWS:
