@@ -12,8 +12,13 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
 3. **New work starts from a claimed issue with acceptance criteria.** There is no implementation work without a linked issue that has acceptance criteria — including in an existing pull request. If there isn't one, open the issue and write the acceptance criteria first. Before taking on implementation work in an existing pull request, confirm that it is linked to an issue with acceptance criteria. A pull request claim never takes precedence over the issue claim for the same implementation: if the two differ, the issue claim wins and the pull request claim is withdrawn.
 4. **Claim it in a comment on the linked issue.** Implementation work is claimed on its issue, and that issue is the authoritative claim thread for the work: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. Claiming a pull request is a separate coordination step for existing work: it says which session is changing that pull request, on top of the issue claim, and adds `working:<tool>` on the pull request. It does not replace, override or outrank the issue claim.
-5. **Read the comments again after claiming.** Only these comments are eligible: an ordinary claim posted while no earlier eligible claim was live, and a valid takeover (item 6). Among them, the earliest that is neither withdrawn, stale nor retired wins, by GitHub's comment order. An ordinary claim never supersedes a stale claim: once the current claim goes stale, only the first valid takeover naming it retires it and becomes the claim, and an ordinary claim posted after the stale one stays ineligible. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Before another session changes a pull request, the current session must explicitly hand the work over on the linked issue. A stale-claim takeover is that handover, and nothing else is.
-6. A claim is stale after three hours with no push and no comment. Another session may then take it over only with an issue-thread takeover comment that names the stale claim id, retires that claim, and is the explicit handover: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting. To give up a claim, comment `Claim withdrawn: <random id>`.
+5. **Read the comments again after claiming.** Only these comments are eligible: an ordinary claim posted while no earlier eligible claim was live, a voluntary handover and a valid takeover (item 6). Among them, the earliest that is neither withdrawn, stale nor retired wins, by GitHub's comment order. An ordinary claim never supersedes a stale claim: once the current claim goes stale, only the first valid takeover naming it retires it and becomes the claim, and an ordinary claim posted after the stale one stays ineligible. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Another session may change a pull request only after the work has been handed over on the linked issue, in one of the three ways in item 6.
+6. **Handing over.** There are three ways, each a comment on the linked issue. Each one also ends the old session's pull request claim.
+   - **To a named session:** the current session comments `Handover: <random id> to <tool>/<topic>/<new random id>`. The named session replies with that claim before it changes anything.
+   - **To whoever is next:** the current session comments `Claim withdrawn: <random id>`. That releases both the issue and its open pull request, and the next ordinary claim on the issue wins.
+   - **Stale takeover:** a claim is stale after three hours with no push and no comment. Another session may then take it over only with a comment that names the stale claim id: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting.
+
+   For example, session `a1` stops with a pull request open and comments `Claim withdrawn: a1` on the issue. Session `b2` then comments its own claim there, adds `working:<tool>` to the same pull request, and may push to it.
 
 ### The stop-and-hold check
 
@@ -30,7 +35,7 @@ If you cannot verify an item, treat it as a stop: comment and wait.
 
 - **One task, one branch, one pull request.** Branch from the latest working branch (`staging` here) as `<tool>/<topic>`. Give each session its own clone or worktree.
 - **Only push to your own branch.** To change someone else's pull request, claim it first — and the linked issue claim is still the authoritative one.
-- **Check again just before every push.** Fetch the branch, run the whole stop-and-hold check below, and read your claim. If the branch moved, anything in the check applies or cannot be verified, or the claim is no longer yours, don't push. Comment and stop.
+- **Check again just before every push.** Fetch the branch, run the whole stop-and-hold check in section 1, and read your claim. If the branch moved, anything in the check applies or cannot be verified, or the claim is no longer yours, don't push. Comment and stop.
 - **Keep it small.** Aim for under about 400 changed lines. Split larger work into parts that can merge separately.
 - **Stay in your lane.** If two pull requests must change the same file, agree the merge order and write it in both.
 - **Test in two steps.** Run the tests for what you changed while you work, and the full suite before you ask for review.
@@ -66,10 +71,11 @@ After a new push, an earlier review no longer counts. Labels show progress; they
 - **Merge into `staging`** only when all of these are true for the exact commit:
   - an independent review passed it;
   - `tests` and every security check that applies to the change passed;
-  - AJ has authorised you to merge it, for this pull request or as a standing instruction you can point to;
+  - after that review passed on the exact head, you asked AJ to merge this pull request, and AJ merged it or told you to. A standing instruction does not replace asking;
   - a person authored the change and a person reviewed it, if it changes a governance file such as `AGENTS.md` — human review of an autonomous agent's change is not a substitute for a human-authored, reviewed pull request;
   - you have just run the whole stop-and-hold check again, and nothing in it applies or is unverifiable.
-- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that.
+- **Keep the number of open pull requests being worked on small.** At most three at a time, one session on each ([QH-1](quadrahelm-rsi-bible.md)). Every push can start paid checks or reviews, so collect fixes into one push.
+- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that. Immediately before each push and merge, that gate checks again for an open `team:stop` issue, for `hold`, `needs-aj` and `needs-human` on the task, and for the runtime's own stop record. It does not read `LEDGERSLAB_STOP` or the control issue again at that moment: those are checked when a run starts and stop new model calls. So a stop set there during a run may not hold back a merge that is already verified. To stop merges at once, open a `team:stop` issue. Closing that gap is a runtime change, tracked in [#270](https://github.com/LedgersLabAI/ledgerslab/issues/270).
 - **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, run the whole stop-and-hold check again. The autonomous runtime's own gate stays in place.
 
 ## 5. What needs AJ
@@ -90,7 +96,7 @@ Everything else goes ahead without waiting. Put all your questions for AJ in one
 
 ## 6. When you stop
 
-Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label, unless QA does it for you, and remove `working:<tool>` and withdraw your claim.
+Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label, unless QA does it for you, remove `working:<tool>`, and hand over or withdraw your claim as in section 1, item 6.
 
 ## 7. What GitHub can and cannot enforce
 
@@ -105,4 +111,4 @@ Add a section to that repository's `AGENTS.md` that links here and states:
 - what needs AJ there, beyond section 5;
 - any label that means something different.
 
-Create the labels in section 3 with the same names. Colours are up to you; [this repository's labels](https://github.com/AJ78607860/ledgerslab/labels) show the ones used here. Keep private details in the private repository.
+Create the labels in section 3 with the same names. Colours are up to you; [this repository's labels](https://github.com/LedgersLabAI/ledgerslab/labels) show the ones used here. Keep private details in the private repository.

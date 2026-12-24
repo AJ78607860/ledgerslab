@@ -19,7 +19,7 @@ def test_claiming_pr_is_separate_coordination_step_and_issue_claim_is_authoritat
     text = _text()
     assert "Claiming a pull request is a separate coordination step for existing work" in text
     assert "the linked issue claim is still the authoritative one" in text
-    assert "explicitly hand the work over on the linked issue" in text
+    assert "only after the work has been handed over on the linked issue" in text
 
 
 def test_governance_files_require_human_authored_reviewed_pr():
@@ -84,3 +84,28 @@ def test_r4f2_an_ordinary_claim_never_supersedes_a_stale_one():
     assert "An ordinary claim never supersedes a stale claim" in text
     assert "only the first valid takeover naming it retires it and becomes the claim" in text
 
+
+def test_an_open_pull_request_can_be_handed_over_when_a_session_stops():
+    text = _text()
+    handing_over = _section(text, "6. **Handing over.**", "### The stop-and-hold check")
+    assert "`Handover: <random id> to <tool>/<topic>/<new random id>`" in handing_over
+    assert "releases both the issue and its open pull request" in handing_over
+    assert "`Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`" in handing_over
+    assert "Claim withdrawn: a1" in handing_over and "Session `b2` then comments its own claim" in handing_over
+    assert "hand over or withdraw your claim as in section 1, item 6" in _section(text, "## 6. When you stop", "## 7.")
+
+
+def test_a_manual_staging_merge_needs_aj_asked_after_the_review_passed():
+    merge = _section(_text(), "- **Merge into `staging`**", "- **Keep the number")
+    assert "after that review passed on the exact head, you asked AJ to merge this pull request" in merge
+    assert "A standing instruction does not replace asking" in merge
+
+
+def test_the_automatic_merge_gate_is_described_as_the_code_behaves():
+    gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ promotes")
+    assert "It does not read `LEDGERSLAB_STOP` or the control issue again at that moment" in gate
+    source = (PROTOCOL.parent.parent / "runtime" / "live_pilot.py").read_text(encoding="utf-8")
+    check_live = _section(source, "def check_live(", "\n    def ")
+    merge = _section(source, "def merge_to_staging(", "/merge")
+    assert '"team:stop"' in check_live and "task_held(" in check_live and "store.stopped()" in check_live
+    assert "self.check_live(task)" in merge
