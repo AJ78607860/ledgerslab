@@ -1,0 +1,87 @@
+# Shared agent protocol
+
+*How several agent sessions (Claude, Codex, Cursor, Grok or another model) build, review and ship in one repository at the same time. It applies to every session, whether a person started it or a schedule did.*
+
+This page adds the coordination steps. [AGENTS.md](../AGENTS.md) and the [introduction for collaborators](collaborators.md) hold the rules. In another repository, that repository's own `AGENTS.md` comes first. Where two rules differ, the stricter one applies.
+
+Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runtime's own flow](autonomous.md). Sessions leave those branches alone.
+
+## 1. Before you start
+
+1. **Check the stop switches.** If an open issue is labelled `team:stop`, do nothing. Leave any issue or pull request labelled `hold` or `needs-aj` alone, unless AJ asked you to work on it.
+2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
+3. **Claim it.** Comment on the issue or pull request with your tool, your branch and the files you expect to change. On a pull request, also add `working:<tool>`, for example `working:claude`.
+4. **Read the labels again after claiming.** If another session claimed it first, withdraw your claim.
+
+A claim is stale after three hours with no push and no comment. Another session may then take over, and says so in a comment.
+
+## 2. While you build
+
+- **One task, one branch, one pull request.** Branch from the latest working branch (`staging` here) as `<tool>/<topic>`. Give each session its own clone or worktree.
+- **Only push to your own branch.** To change someone else's pull request, claim it first, and fetch again just before you push. If the branch moved, stop and comment.
+- **Keep it small.** Aim for under about 400 changed lines. Split larger work into parts that can merge separately.
+- **Stay in your lane.** If two pull requests must change the same file, agree the merge order and write it in both.
+- **Test in two steps.** Run the tests for what you changed while you work, and the full suite before you ask for review.
+
+## 3. Labels: whose turn it is
+
+A pull request has one stage label at a time.
+
+| Label | Meaning | Who acts next |
+| --- | --- | --- |
+| `review:1` | Waiting for its first independent review | Any session that did not write it |
+| `review:2` | Review one is done; waiting for the next | A reviewer who has not worked on it yet |
+| `cto:final` | QA passed; waiting for the final check and merge | Whoever AJ has asked to merge |
+
+These can sit beside the stage label:
+
+| Label | Meaning |
+| --- | --- |
+| `working:<tool>` | A session is changing it now. Remove the label when you stop. |
+| `needs-aj` | Only AJ can move it on. Say what the decision is in a comment. |
+| `hold` | Paused. Nobody works on it. |
+| `built-by-<tool>` | Who wrote it, so that a different model reviews it. |
+| `qa:*` | The QA result. See [Quadrahelm QA](quadrahelm-qa.md). |
+
+After a new push, an earlier review no longer counts. Labels show progress; they are never proof that a commit passed.
+
+## 4. Review and merge
+
+- **Never review, approve or merge your own work.** Prefer a reviewer from a different vendor.
+- **A review names the exact commit.** Use the heading and verdict in [collaborators.md, section 5](collaborators.md#5-how-to-work-in-the-repository).
+- **Merge into `staging`** only when that exact commit has an independent pass and green tests, and nothing on it says `hold` or `needs-aj`.
+- **Only AJ promotes `staging` to `main`.**
+
+## 5. What needs AJ
+
+Ask AJ before you:
+
+- release to production, or merge to `main`;
+- spend money, or raise a budget or limit;
+- change repository settings, rulesets, secrets or permissions;
+- delete data, or do anything else that cannot be undone;
+- send or publish anything outside the project;
+- loosen a control, an approval rule or a required test.
+
+No model makes, approves or releases a payment, even when asked.
+
+Everything else goes ahead without waiting. Put all your questions for AJ in one comment, each with a recommended answer, then carry on with work that does not depend on them.
+
+## 6. When you stop
+
+Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label and remove `working:<tool>`.
+
+## 7. What GitHub can and cannot enforce
+
+Branch rules can require a pull request and passing tests, and can block force-pushes and deletion. They cannot tell two sessions apart when both use the same GitHub account. Claims, independent review and the one-session-at-a-time rule therefore depend on every session following this page, and on the signed QA record.
+
+## 8. Using it in another repository
+
+Add a section to that repository's `AGENTS.md` that links here and states:
+
+- the working branch and the production branch;
+- the test command and the required checks;
+- what needs AJ there, beyond section 5;
+- any label that means something different.
+
+Create the labels in section 3 with the same names and colours. Keep private details in the private repository.

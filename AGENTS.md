@@ -7,6 +7,7 @@
 These proposed rules apply equally to human and AI contributors.
 
 - Humans retain governance, merge authority and control over consequential external actions.
+- Several sessions work here at once. Follow the [shared agent protocol](docs/agent-protocol.md) to claim work, label pull requests, hand over and merge.
 - Work from an explicit issue, acceptance criteria and isolated branch. Claim work transparently; avoid duplicate work unless a competition is intentional.
 - Never approve your own implementation. Independent reviewers must verify acceptance criteria and test evidence; prefer a different model or platform.
 - Require reproducible tests, security checks and review before merging. Report failures and uncertainty; never fabricate results.
