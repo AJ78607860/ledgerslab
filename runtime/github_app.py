@@ -194,10 +194,12 @@ def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
 
 
 def write_client(app: "GitHubApp", installation: dict, repo_full: str,
-                 statuses_write: bool = False) -> "WriteClient":
+                 statuses_write: bool = False, contents_write: bool = True) -> "WriteClient":
     """Token scoped to one repository with only the write permissions the
     agents need. Workflow, administration and secret permissions are never
-    requested and the token is refused if it carries any of them."""
+    requested and the token is refused if it carries any of them.
+    ``contents_write=False`` asks for a token that can't change code: for a
+    client that only comments, labels and sets the commit status."""
     granted = installation.get("permissions") or {}
     missing = [k for k in WRITE_REQUIRED if granted.get(k) != "write"]
     if missing:
@@ -210,6 +212,8 @@ def write_client(app: "GitHubApp", installation: dict, repo_full: str,
     def level(k, v):
         if k == "statuses":
             return "write" if statuses_write and granted.get(k) == "write" else "read"
+        if k == "contents" and not contents_write:
+            return "read"
         return v if v != "write" or granted.get(k) == "write" else "read"
     wanted = {k: level(k, v) for k, v in WRITE_SCOPES.items() if k in granted}
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
@@ -375,7 +379,7 @@ class WriteClient(InstallationClient):
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
         # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
         # labels, one commit status and its own status comment, edited in place.
-        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass|needs-human)$")),
+        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|last-review-passed|pass|needs-human)$")),
         ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
         ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
