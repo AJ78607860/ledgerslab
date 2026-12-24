@@ -1321,11 +1321,12 @@ def cmd_rsi(args) -> int:
     """Self-improvement (docs/rsi.md). Exit 0: accepted; 1: rejected; 2: refused."""
     import subprocess
 
-    from . import rsi
+    from . import bench, rsi
     from .autonomous import SettingsError, apply, settings
     from .pilot_spend import pilot_providers
     try:
         rsi.require_enabled()          # before anything else is read or called
+        bench.verify_freeze()          # held-out tasks, and the commits their pins name
         plan = rsi.prepare(args.baseline, args.candidate, args.runs, args.proposer, args.target)
         secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
         if len(secret) < rsi.MIN_SECRET:

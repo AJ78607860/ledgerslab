@@ -185,6 +185,13 @@ def test_the_command_signs_prints_and_saves_a_scorecard(repo, monkeypatch, capsy
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("LEDGERSLAB_TEST_IMAGE", raising=False)
     monkeypatch.setattr(rsi, "prepare", lambda *a, **k: plan)
+    checks = [ValueError("the held_out tasks do not match bench/manifest.json"), None, None]
+
+    def verified():                          # CI's checkout has no history to check against
+        problem = checks.pop(0)
+        if problem:
+            raise problem
+    monkeypatch.setattr(bench, "verify_freeze", verified)
 
     def providers(env, budget):
         budget.prices.update({("openrouter", m): (1.0, 2.0) for m in MODELS})
@@ -193,6 +200,7 @@ def test_the_command_signs_prints_and_saves_a_scorecard(repo, monkeypatch, capsy
     out = tmp_path / "card.json"
     command = ["--state", str(tmp_path / "ledger.db"), "rsi", "evaluate", "--baseline", "agents-v1",
                "--candidate", plan.candidate_commit, "--out", str(out)]
+    assert main(command) == 2 and "do not match" in capsys.readouterr().out and not fake.calls
     assert main(command) == 2 and "test container" in capsys.readouterr().out and not fake.calls
     monkeypatch.setenv("LEDGERSLAB_TEST_IMAGE", "image")
     monkeypatch.setattr(Workspace, "_run_isolated",          # no Docker here: run it directly

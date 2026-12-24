@@ -39,7 +39,8 @@ reads the candidate only as data.
 
 ## What happens
 
-1. **Checks, before any money.** The candidate may change only `agents/`, never
+1. **Checks, before any money.** The frozen benchmark must match its pins and the
+   commits they name (`bench verify`, so a full clone is needed). The candidate may change only `agents/`, never
    `agents/policy/`; anything else is refused unscored (RSI-1). It must carry a
    new version tag and may not name a held-out task (RSI-4).
 2. **Reservation.** Runs × 2 versions × tasks × the allowance ($1 a task) is held
