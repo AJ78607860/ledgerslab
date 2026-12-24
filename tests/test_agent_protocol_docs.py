@@ -204,6 +204,28 @@ def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
     assert gh.reads == ["/issues?labels=team:stop&state=open&per_page=100", "/issues/14", "/pulls/15"]
 
 
+def test_only_aj_clears_a_hold_and_being_asked_to_work_does_not():
+    check = _section(_text(), "### The stop-and-hold check", "## 2. While you build")
+    assert "Only AJ clears these" in check
+    assert "Being asked to work on something doesn't clear a label" in check
+    assert "prepare it without pushing or merging" in check
+    assert "unless" not in check
+
+
+def test_only_authorised_accounts_can_claim_or_change_a_claim():
+    eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
+    assert "Count only comments from an authorised account: AJ's (`AJ78607860`)" in eligible
+    assert "claims, renewals, withdrawals, handovers and takeovers" in eligible
+    assert "ignore all of these from any other account" in eligible
+
+
+def test_a_promotion_checks_every_change_it_carries():
+    check = _section(_text(), "**What to check for labels.**", "## 2. While you build")
+    assert "every pull request merged into `staging` since the last promotion" in check
+    assert "every issue linked to those" in check
+    assert "the promotion waits until AJ has decided on each one" in check
+
+
 def test_the_stage_labels_mean_the_same_as_in_the_qa_guide():
     row = re.compile(r"^\| `(review:1|review:2|cto:final)` \| ([^|]+?) \|", re.M)
     guide = PROTOCOL.with_name("quadrahelm-qa.md").read_text(encoding="utf-8")
