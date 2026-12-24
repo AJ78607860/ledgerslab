@@ -76,7 +76,6 @@ FIX_GAVE_UP = ("fix failed", "fix not pushed", "fix error")
 # next run. Every step still checks stop switches, limits and rounds itself.
 CONTINUE = ("reviewed: qa:changes", "reviewed: qa:pass")
 MAX_CHAIN = 2               # extra steps per pull request per pass (the live command)
-AUTOMERGE_BASE = "staging"  # the only branch QA may ever merge into
 PER_PR_USD = 3.0            # all reviews, fixes and sign-offs on one pull request
 MAX_FILES = 60
 MAX_PATCH_CHARS = 120_000
@@ -878,7 +877,6 @@ class Context:
     events: list = field(default_factory=list)
     publish_status: bool = False   # labels, commit status and a live status comment (runtime/pr_status.py)
     fix_fallbacks: int = 0         # the live command uses FIX_FALLBACKS_PER_PASS
-    automerge: bool = False        # LEDGERSLAB_QA_AUTOMERGE=staging: merge a qa:pass head into staging
     chain: int = 0                 # extra steps per pull request per pass; the live command uses MAX_CHAIN
 
     def say(self, pr: int, body: str) -> None:
@@ -1498,115 +1496,17 @@ def _advance(ctx: Context, pr: dict) -> dict:
         if gave_up and _head_moved(ctx, pr):
             return res                      # a push won: the new head starts fresh, nothing to stop
         if gave_up and not fixer_left(ctx, pr):
-            # Nobody is left to try: record the stop now (no paid call), so the
-            # pull request shows needs-human with its reason in this pass.
-            return step(ctx, pr)
+            # Nobody is left to try: record the stop directly (no further step,
+            # no paid call), so qa:needs-human and its reason show in this pass.
+            return _stop(ctx, pr["number"], pr["head"]["sha"], "a person decides",
+                         "no fixer from a vendor other than the reviewer could fix this head. "
+                         "The checklist above stands.", "no fixer")
         more = gave_up and ctx.fix_fallbacks > 0
         more = more or (status in CONTINUE and (status == "reviewed: qa:changes" or res.get("signoff")))
         if not more or extra >= cap:
             return res
         extra += 1
         res = step(ctx, pr)
-
-
-def automerge_enabled(env) -> bool:
-    """Off unless a person sets ``LEDGERSLAB_QA_AUTOMERGE`` to exactly
-    ``staging``. No other value turns it on, and nothing makes it merge into main."""
-    return env.get("LEDGERSLAB_QA_AUTOMERGE") == AUTOMERGE_BASE    # exactly: no padding, no case folding
-
-
-def two_independent_passes(history: list, head: str) -> bool:
-    """The merge gate's two independent AI reviews, both signed on this exact
-    head: passing judgments (review and sign-off) from at least two different
-    vendors, neither of them an author of the change, and nothing since that
-    stops or skips it. One signed pass is never enough to merge."""
-    here = [r for r in history if r.get("head") == head]
-    if any(r.get("kind") in ("stop", "skip") for r in here):
-        return False
-    judged = [r for r in here if r.get("kind") in ("review", "signoff")]
-    if not judged or judged[-1].get("verdict") != "pass":
-        return False
-    authors = set()
-    for r in history:
-        if r.get("kind") == "review":
-            if r.get("authors_known") is False:
-                return False
-            authors |= {str(a) for a in (r.get("authors") or [])}
-    vendors = {str(r.get("qa_vendor")) for r in judged if r.get("verdict") == "pass" and r.get("qa_vendor")}
-    return len(vendors - authors) >= 2 and not (vendors & authors)
-
-
-def signed_pass(history: list, head: str) -> bool:
-    """QA's own signed records say this exact head passed: an approval that
-    needs no sign-off, or a third vendor's sign-off."""
-    here = [r for r in history if r.get("head") == head]
-    if any(r.get("kind") in ("stop", "skip") for r in here):
-        return False
-    signoffs = [r for r in here if r.get("kind") == "signoff"]
-    if signoffs:
-        return signoffs[-1].get("verdict") == "pass"
-    reviews = [r for r in here if r.get("kind") == "review"]
-    return bool(reviews) and reviews[-1].get("verdict") == "pass" and not reviews[-1].get("needs_signoff") \
-        and reviews[-1].get("authors_known") is not False
-
-
-def automerge(ctx: Context, pr: dict, result: dict) -> dict | None:
-    """Merge into staging, never anywhere else, only when every condition holds
-    on the exact head: QA's signed pass, CI passed, mergeable, no needs-human,
-    base staging. The merge is pinned to that head (``sha``), so a later push
-    makes GitHub refuse it. Anything missing: no merge, said in the events."""
-    n, head = pr["number"], pr["head"]["sha"]
-    if str(result.get("status") or "") not in ("approved", "signed off: qa:pass", "reviewed: qa:pass"):
-        return None
-    why = None
-    try:
-        current = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}")
-        labels = {(lb or {}).get("name") for lb in current.get("labels") or []}
-        if (current.get("base") or {}).get("ref") != AUTOMERGE_BASE:
-            why = "base is not staging"
-        elif (current.get("head") or {}).get("sha") != head or current.get("state") != "open":
-            why = "the head moved"
-        elif current.get("draft"):
-            why = "draft"
-        elif labels & {"needs-human", "qa:needs-human"}:
-            why = "needs-human"
-        elif current.get("mergeable") is not True:
-            why = "not mergeable"
-        elif ci_state(ctx.gh, head) != "passed":
-            why = "CI has not passed on this head"
-        elif not signed_pass(records(ctx.gh, n, ctx.login, ctx.secret), head):
-            why = "no signed qa:pass on this head"
-        elif not two_independent_passes(records(ctx.gh, n, ctx.login, ctx.secret), head):
-            why = "fewer than two independent signed AI reviews on this head"
-        elif any(r.get("kind") == "automerge_refused" and r.get("head") == head
-                 for r in records(ctx.gh, n, ctx.login, ctx.secret)):
-            why = "a refused merge on this head waits for a person"
-            ctx.events.append({"pr": n, "automerge": "not merged", "why": why})
-            return None
-        if why is None:
-            if ctx.stopped and ctx.stopped():
-                why = "stopped"
-            else:
-                # The destination is fixed in the request (base: staging), not
-                # read from the pull request, so a retarget after these checks
-                # cannot send the merge anywhere else.
-                ctx.gh.write("POST", "/merges", {"base": AUTOMERGE_BASE, "head": head,
-                                                 "commit_message": f"Merge #{n} into staging (Quadrahelm QA)"})
-                ctx.events.append({"pr": n, "automerge": "merged", "head": head})
-                return {"pr": n, "status": "merged into staging", "sha": head}
-    except Exception as exc:  # noqa: BLE001  a refused merge is left for a person, never retried blind
-        why = f"merge refused ({type(exc).__name__})"
-        try:
-            # Remember the refusal on this head, signed, so later passes leave
-            # it for a person. A new head starts fresh.
-            ctx.say(n, note_comment("automatic merge refused", "GitHub refused merging this head into "
-                                    "staging. It is left for a person; a new commit starts over.", ctx.secret,
-                                    {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
-                                     "kind": "automerge_refused", "at": ctx.clock()}))
-        except Exception:  # noqa: BLE001
-            pass
-    ctx.events.append({"pr": n, "automerge": "not merged", "why": why})
-    return None
 
 
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
@@ -1626,16 +1526,17 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             # Paid reviews only for this repository's own trusted authors.
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
+        if ctx.publish_status:
+            # A new head shows qa:pending before any paid work on it (free:
+            # GitHub calls only; never over a verdict QA already signed).
+            from .pr_status import publish_pending
+            publish_pending(ctx, pr)
         try:
             res = _advance(ctx, pr)
             out.append(res)
             if ctx.publish_status:
                 from .pr_status import publish
                 publish(ctx, pr, res)      # pr is the snapshot step() evaluated: its head binds the verdict
-            if ctx.automerge and base == AUTOMERGE_BASE:
-                merged = automerge(ctx, pr, res)
-                if merged:
-                    out.append(merged)
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
             if ctx.publish_status:

@@ -159,141 +159,13 @@ def test_reasons_are_given_for_each_way_qa_hands_over():
     assert pr_status.reason({"status": "reviewed: qa:changes"}) is None
 
 
-# -------------------------------------------- 3. optional merge into staging
-
-RULE = {"type": "pull_request", "ruleset_id": 5,
-        "parameters": {"required_approving_review_count": 1, "require_last_push_approval": True}}
-
-
-class MergeGH(StatusGH):
-    def __init__(self, prs, mergeable=True, boundary=True, **kw):
-        super().__init__(prs, **kw)
-        self.merges = []
-        self.boundary = boundary
-        for p in prs:
-            p.setdefault("mergeable", mergeable)
-
-    def get(self, url):
-        path = url.split("?")[0]
-        if "/rules/branches/" in path:
-            return [RULE] if self.boundary else []
-        if path.endswith("/rulesets/5"):
-            return {"enforcement": "active", "current_user_can_bypass": "never"}
-        return super().get(url)
-
-    def write(self, method, rel, body):
-        if method == "POST" and rel == "/merges":
-            self.merges.append((body["base"], body["head"]))
-            return {"sha": "m" * 40}
-        return super().write(method, rel, body)
-
-
-def _merge_ctx(gh, providers=None):
-    # anthropic built it; x-ai reviews (pass, after a fix so a sign-off is due) and
-    # openai signs off: two independent signed passes.
-    c = status_ctx(gh, providers or [Model("anthropic"), Model("x-ai", [PASS]), Model("openai", [PASS])])
-    c.automerge = True
-    return c
-
-
-@pytest.mark.parametrize("value,on", [("staging", True), (" staging ", False), ("staging\n", False), ("", False), ("on", False),
-                                      ("main", False), ("true", False), ("Staging", False)])
-def test_automerge_is_off_unless_set_to_exactly_staging(value, on):
-    assert qa.automerge_enabled({"LEDGERSLAB_QA_AUTOMERGE": value}) is on
-    assert qa.automerge_enabled({}) is False
-
-
-def _two_passes(gh):
-    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
-                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
-            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
-
-
-def test_a_qa_pass_with_green_ci_is_merged_into_staging_pinned_to_its_head():
-    gh = MergeGH([pr()])
-    _two_passes(gh)                              # a review and a third vendor's sign-off on HEAD1
-    out = qa.run(_merge_ctx(gh))
-    assert gh.merges == [("staging", HEAD1)]
-    assert any(o.get("status") == "merged into staging" for o in out)
-
-
-def test_automerge_is_off_by_default():
-    gh = MergeGH([pr()])
-    c = _merge_ctx(gh)
-    c.automerge = False
-    qa.run(c)
-    assert gh.merges == []
-
-
-@pytest.mark.parametrize("change", ["needs-human", "unmergeable", "moved", "ci", "draft"])
-def test_no_merge_unless_every_condition_holds(change):
-    gh = MergeGH([pr()])
-    _two_passes(gh)
-    c = _merge_ctx(gh)
-    qa.run(c)                                   # QA passes and merges in the normal case...
-    assert gh.merges                            # (so each broken condition below is what stops it)
-    gh.merges.clear()
-    # ...now the same pull request, already passed, with one condition broken.
-    p = gh.prs[7]
-    if change == "needs-human":
-        p["labels"] = [{"name": "needs-human"}]
-    elif change == "unmergeable":
-        p["mergeable"] = None
-    elif change == "ci":
-        gh.ci = "failed"
-    elif change == "draft":
-        p["draft"] = True
-    res = {"status": "approved"}
-    if change == "moved":
-        res_pr = dict(p, head=dict(p["head"], sha=HEAD2))
-        assert qa.automerge(c, res_pr, res) is None
-    else:
-        assert qa.automerge(c, p, res) is None
-    assert gh.merges == []
-    assert c.events[-1]["automerge"] == "not merged"
-
-
-def test_no_merge_without_qas_signed_pass_on_that_exact_head():
-    gh = MergeGH([pr()])
-    c = _merge_ctx(gh)
-    assert qa.automerge(c, gh.prs[7], {"status": "approved"}) is None    # nothing signed yet
-    assert gh.merges == [] and c.events[-1]["why"] == "no signed qa:pass on this head"
-
-
-def test_changes_or_a_person_deciding_never_merge():
-    gh = MergeGH([pr()])
-    c = _merge_ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("openai")])
-    qa.run(c)
-    assert gh.merges == []
-
-
-def test_never_merges_into_main():
-    gh = MergeGH([dict(pr(), base={"ref": "main"})])
-    c = _merge_ctx(gh)
-    qa.run(c, base="main")
-    assert gh.merges == []
-    assert qa.automerge(c, gh.prs[7], {"status": "approved"}) is None
-
-
-def test_a_refused_merge_is_left_for_a_person_and_does_not_break_qa():
-    class Refusing(MergeGH):
-        def write(self, method, rel, body):
-            if method == "POST" and rel == "/merges":
-                raise RuntimeError("409 merge conflict")
-            return super().write(method, rel, body)
-    gh = Refusing([pr()])
-    _two_passes(gh)
-    c = _merge_ctx(gh)
-    out = qa.run(c)
-    assert out[0]["status"] == "signed off: qa:pass"
-    assert c.events[-1]["why"].startswith("merge refused")
-
-
-def test_the_workflow_passes_the_new_settings_and_never_sets_them():
+def test_qa_never_merges_and_the_workflow_has_no_merge_setting():
     text = WORKFLOW.read_text()
-    assert "LEDGERSLAB_QA_AUTOMERGE: ${{ vars.LEDGERSLAB_QA_AUTOMERGE }}" in text
+    assert "LEDGERSLAB_QA_AUTOMERGE" not in text
     assert "LEDGERSLAB_QA_MODELS: ${{ vars.LEDGERSLAB_QA_MODELS }}" in text
-    assert not re.search(r"LEDGERSLAB_QA_AUTOMERGE:\s*staging", text)
+    assert not hasattr(qa, "automerge") and not hasattr(qa.Context, "automerge")
+    import inspect
+    assert "/merge" not in inspect.getsource(qa)
 
 
 def test_one_pass_takes_at_most_max_chain_extra_steps(monkeypatch):
@@ -317,32 +189,6 @@ def _signed(gh, *recs):
                                                                       {"repo": gh.repo.lower(), "pr": 7, **rec})})
 
 
-def test_r1f1_one_signed_pass_is_not_enough_to_merge():
-    gh = MergeGH([pr()])
-    c = _merge_ctx(gh)
-    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
-                 "authors": ["anthropic"], "at": 1.0, "cost_usd": 0.01})
-    assert qa.signed_pass(qa.records(gh, 7, LOGIN, SECRET), HEAD1)          # QA's own approval...
-    assert qa.automerge(c, gh.prs[7], {"status": "approved"}) is None        # ...is one review, not two
-    assert gh.merges == [] and c.events[-1]["why"].startswith("fewer than two independent")
-
-
-def test_r1f1_two_independent_passes_on_the_exact_head_merge():
-    gh = MergeGH([pr()])
-    c = _merge_ctx(gh)
-    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
-                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
-            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
-    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"})
-    assert gh.merges == [("staging", HEAD1)]
-
-
-def test_r1f1_an_authors_own_pass_never_counts():
-    hist = [{"kind": "review", "verdict": "pass", "qa_vendor": "anthropic", "head": HEAD1, "authors": ["anthropic"]},
-            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1}]
-    assert not qa.two_independent_passes(hist, HEAD1)
-
-
 def test_r1f7_chaining_and_fixer_fallbacks_share_one_cap(monkeypatch):
     seq = iter(["reviewed: qa:changes", "fix failed", "fix failed", "fix failed",
                 "reviewed: qa:changes", "fix failed", "fix failed", "fix failed"])
@@ -360,38 +206,6 @@ def test_r1f7_chaining_and_fixer_fallbacks_share_one_cap(monkeypatch):
 
 
 # ---------------------------------- QA round 2 on #249 (R2-F1..R2-F5)
-
-def test_r2f1_the_merge_destination_is_fixed_in_the_request_even_if_retargeted():
-    """The PR is retargeted to main after QA's checks: the merge still goes
-    only into staging, because the destination is in the request itself."""
-    class Retarget(MergeGH):
-        def write(self, method, rel, body):
-            if method == "POST" and rel == "/merges":
-                self.prs[7]["base"] = {"ref": "main"}      # retargeted between check and merge
-            return super().write(method, rel, body)
-    gh = Retarget([pr()])
-    c = _merge_ctx(gh)
-    _two_passes(gh)
-    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"})
-    assert gh.merges == [("staging", HEAD1)]
-
-
-def test_r2f1_the_write_client_allows_merges_only_of_an_exact_head_into_its_base():
-    from runtime.github_app import AppAuthError, WriteClient
-    w = WriteClient("t", {}, None, "AJ78607860/ledgerslab", bot_login="x[bot]")
-    w._send = lambda *a, **k: {}
-    sent = []
-    w.transport = lambda method, url, headers, data, timeout: (sent.append(url) or (201, b"{}"))
-    with pytest.raises(AppAuthError):                  # no merge base: no merges at all
-        w.write("POST", "/merges", {"base": "staging", "head": HEAD1})
-    w.merge_base = "staging"
-    for bad in ({"base": "main", "head": HEAD1}, {"base": "staging", "head": "agent/issue-1"},
-                {"base": "staging", "head": HEAD1, "extra": 1}):
-        with pytest.raises(AppAuthError):
-            w.write("POST", "/merges", bad)
-    w.write("POST", "/merges", {"base": "staging", "head": HEAD1})
-    assert len(sent) == 1
-
 
 def test_r2f2_review_then_failed_fixes_never_exceed_max_chain_extra_steps(monkeypatch):
     seq = iter(["reviewed: qa:changes", "fix failed", "fix failed", "fix failed", "fix failed"])
@@ -429,19 +243,25 @@ def test_r2f4_qa_never_adds_or_removes_a_persons_needs_human():
     assert not any("labels/needs-human" in rel for _m, rel in gh.label_log)
 
 
-def test_r2f5_a_refused_merge_is_not_retried_on_the_same_head():
-    class Refusing(MergeGH):
-        tries = 0
+# ---------------------------------- QA round 3 on #249 (R3-F1..R3-F5)
 
-        def write(self, method, rel, body):
-            if method == "POST" and rel == "/merges":
-                Refusing.tries += 1
-                raise RuntimeError("409 merge conflict")
-            return super().write(method, rel, body)
-    gh = Refusing([pr()])
-    _two_passes(gh)
-    c = _merge_ctx(gh)
-    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
-    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
-    assert Refusing.tries == 1
-    assert c.events[-1]["why"] == "a refused merge on this head waits for a person"
+def test_r3f3_two_failed_fixers_never_exceed_the_cap_and_show_needs_human_with_a_reason():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("deepseek"), Model("x-ai", [CHANGES])], fixer_kw={"tests": False})
+    c.chain, c.fix_fallbacks = qa.MAX_CHAIN, 5
+    calls = []
+    real = qa.step
+
+    def counting(ctx_, pr_):
+        calls.append(1)
+        return real(ctx_, pr_)
+    mp = pytest.MonkeyPatch()
+    mp.setattr(qa, "step", counting)
+    try:
+        qa.run(c)            # review (changes), fixer 1 fails, fixer 2 fails: nobody left
+    finally:
+        mp.undo()
+    assert len(calls) <= 1 + qa.MAX_CHAIN
+    assert "qa:needs-human" in gh.labels() and "| Why |" in gh.blocks()[-1]
+    kinds = [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)]
+    assert kinds.count("fix") == 2 and kinds[-1] == "stop"
