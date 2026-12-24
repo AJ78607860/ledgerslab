@@ -1,0 +1,48 @@
+name: ci-slot
+
+# Called by CI workflows before they test a pull request. It answers `go: true` only when the pull request
+# carries the `ci:go` label and is among the first CI_SLOTS labelled ones (lowest number first; 2 unless the
+# repository variable CI_SLOTS says 1). A pull request without the label starts no machine at all.
+# How to use it: docs/ci-slots.md.
+
+on:
+  workflow_call:
+    outputs:
+      go:
+        description: "'true' when this pull request holds a CI slot"
+        value: ${{ jobs.check.outputs.go }}
+
+jobs:
+  check:
+    name: slot check
+    # A label event counts only when the label added is ci:go, so other labels never start a second run.
+    if: >-
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:go') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:go')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.slot.outputs.go }}
+    steps:
+      - name: Is this one of the pull requests allowed to run?
+        id: slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SLOTS: ${{ vars.CI_SLOTS || '2' }}
+        run: |
+          set -euo pipefail
+          case "$SLOTS" in 1|2) ;; *) echo "::error::CI_SLOTS must be 1 or 2"; exit 1 ;; esac
+          held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=ci:go&per_page=100" \
+            --jq '.[] | select(.pull_request) | .number' | sort -n | head -n "$SLOTS")
+          if grep -qx "$PR" <<< "$held"; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "#$PR holds one of $SLOTS CI slots." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::All $SLOTS CI slots are taken by:" $held
+          fi
