@@ -214,13 +214,31 @@ class Workspace:
 
     def search(self, pattern: str, rel: str = ".") -> str:
         p = self._path(rel)
-        r = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
-                            str(p)], capture_output=True, text=True, timeout=60)
-        found = r.stdout.replace(str(self.root) + "/", "")
-        if self.hidden:
-            found = "".join(line for line in found.splitlines(keepends=True)
-                            if not self.hidden(line.split(":", 1)[0]))
+        if self.hidden and p.is_dir():
+            # grep never opens a hidden file: filtering its output could be fooled.
+            files = self._visible_files(p)
+            out = "".join(subprocess.run(
+                ["grep", "-nIH", "-m", "20", "-e", pattern, "--", *files[i:i + 500]],
+                capture_output=True, text=True, timeout=60).stdout
+                for i in range(0, len(files), 500))
+        else:
+            out = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
+                                  str(p)], capture_output=True, text=True, timeout=60).stdout
+        found = out.replace(str(self.root) + "/", "")
         return found[:MAX_OUTPUT] or "(no matches)"
+
+    def _visible_files(self, folder: Path) -> list[str]:
+        """Regular files under ``folder`` that agents may see. Links are left
+        out, as ``grep -r`` does: one could point at a hidden file."""
+        found = []
+        for base, dirs, names in os.walk(folder):
+            rel = Path(base).relative_to(self.root)
+            dirs[:] = sorted(d for d in dirs if d != ".git"
+                             and not self.hidden((rel / d).as_posix()))
+            found += [os.path.join(base, n) for n in sorted(names)
+                      if not self.hidden((rel / n).as_posix())
+                      and Path(base, n).is_file() and not Path(base, n).is_symlink()]
+        return found
 
     def write(self, rel: str, content: str) -> str:
         if len(content.encode()) > MAX_FILE_BYTES:
@@ -314,15 +332,14 @@ class Workspace:
             return self._git("diff", span)
         paths = [p for p in self._git("diff", "--name-only", "--no-renames", "-z",
                                       span).split("\0") if p]
-        shown = [p for p in paths if not self.hidden(p)]
-        if len(shown) == len(paths):
+        withheld = [p for p in paths if self.hidden(p)]
+        if not withheld:
             return self._git("diff", span)
-        note = (f"({len(paths) - len(shown)} changed file(s) are withheld from agents and not "
+        note = (f"({len(withheld)} changed file(s) are withheld from agents and not "
                 "shown here. Nothing you can see covers them, so a person must review them.)\n")
-        if not shown:
-            return note
-        return note + self._git("diff", "--no-renames", span, "--",
-                                *(f":(top,literal){p}" for p in shown))
+        # Excluded by name: a list of what to show would also match what lies beneath it.
+        return note + self._git("diff", "--no-renames", span, "--", ":(top)",
+                                *(f":(top,exclude,literal){p}" for p in withheld))
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without files hidden from agents."""
