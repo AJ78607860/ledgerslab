@@ -869,21 +869,6 @@ def test_r7f6_a_failed_status_lookup_is_retried_later_not_posted_blind():
     assert gh.statuses == [] and "status=retry" in gh.blocks()[0]
 
 
-def test_r7f5_the_pending_job_is_told_which_pull_request_woke_it():
-    text = _file(".github/workflows/ledgerslab.yml")
-    job = text.split("\n  qa-pending:\n", 1)[1].split("\n  requeue:\n", 1)[0]
-    assert "QA_PR: ${{ github.event.workflow_run.pull_requests[0].number }}" in job
-    assert 'ONLY=(--pr "$QA_PR")' in job and '--pending-only "${ONLY[@]}"' in job
-    # Beyond any sweep's pages, the one named is still updated.
-    gh = StatusGH([pr(n) for n in range(1, 4)])
-    n = 3
-    listing = gh.get
-    gh.get = lambda url: [] if url.split("?")[0].endswith("/pulls") else listing(url)
-    c = status_ctx(gh, [])
-    assert qa.mark_pending(c) == []
-    assert qa.mark_pending(c, only=n) == [{"pr": n, "status": "pending shown"}]
-
-
 def test_249_r5f2_a_signed_verdict_shows_even_when_the_next_step_defers():
     gh = StatusGH([pr()])
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
@@ -907,10 +892,9 @@ def test_r8f1_no_label_claims_that_the_current_head_passed():
     assert gh.labels() == [PASSED] and gh.statuses == [(HEAD1, "success", "Quadrahelm QA (#7)")]
 
 
-def test_r8f2_each_pull_request_has_its_own_pending_queue():
+def test_r8f2_each_branch_has_its_own_pending_queue():
     _triggers, jobs = workflow_jobs()
     group = jobs["qa-pending"].split("concurrency:", 1)[1].split("cancel-in-progress", 1)[0]
-    assert "github.event.workflow_run.pull_requests[0].number" in group
     assert "head_repository.id" in group and "github.event.workflow_run.head_branch" in group
     assert "group: ledgerslab-qa\n" in jobs["qa"]                    # the paid queue is still a single one
 
@@ -937,6 +921,8 @@ def test_r8f3_a_missing_number_is_found_by_branch_or_by_a_whole_sweep():
         p["head"]["sha"] = f"{n:040x}"
     c = status_ctx(gh, [])
     assert qa.mark_pending(c, branch="feature/240&base=main") == [{"pr": 240, "status": "pending shown"}]
+    assert qa.mark_pending(c, only=239) == [{"pr": 239, "status": "pending shown"}]
+    gh.prs[239]["labels"], gh.comments = [], {240: gh.comments[240]}
     assert gh.labels(240) == ["qa:pending"] and gh.labels(239) == []
     out = qa.mark_pending(c)
     assert len(out) == 250 and out[-1] == {"pr": 250, "status": "pending shown"}
@@ -947,7 +933,7 @@ def test_r8f3_the_workflow_passes_the_branch_and_skips_forks():
     _triggers, jobs = workflow_jobs()
     job = jobs["qa-pending"]
     assert "QA_BRANCH: ${{ github.event.workflow_run.head_branch }}" in job
-    assert '"--branch=$QA_BRANCH"' in job and '"$QA_HEAD_REPO" != "$LEDGERSLAB_REPOSITORY"' in job
+    assert '"--branch=${QA_BRANCH:?' in job and "pull_requests[0]" not in job and '"$QA_HEAD_REPO" != "$LEDGERSLAB_REPOSITORY"' in job
     assert "${{" not in job.split("run: |")[-1]                      # event text never becomes shell code
 
 
@@ -1106,7 +1092,7 @@ def test_r9f4_a_push_that_starts_no_ci_is_shown_by_the_free_sweep():
     assert f"github.event.schedule == '{sweep}'" in jobs["qa-pending"]
     for other in ("discover", "qa"):                 # nothing else, paid or not, wakes on it
         assert f"github.event.schedule != '{sweep}'" in jobs[other].split("runs-on", 1)[0]
-    assert 'elif [[ "$GITHUB_EVENT_NAME" == schedule ]]' in jobs["qa-pending"]
+    assert 'if [[ "$GITHUB_EVENT_NAME" == schedule ]]' in jobs["qa-pending"]
 
 
 def test_r9f4_status_runs_never_hide_a_failing_streak():
@@ -1242,3 +1228,31 @@ def test_r13f3_nothing_is_written_once_a_pull_request_is_no_longer_eligible(chan
     assert pr_status.publish(c, snapshot, {"status": "approved", "evaluated": HEAD1}) is None
     assert pr_status.publish_pending(c, snapshot) is None
     assert gh.labels() == [] and gh.statuses == [] and gh.blocks() == []
+
+
+# -- QA round 14 on #248 ------------------------------------------------------
+def test_r14f2_every_staging_pull_request_of_the_branch_is_found_and_no_other():
+    gh = Listed([pr(7), pr(8), pr(9)])
+    gh.prs[7]["base"] = {"ref": "main"}              # same branch, listed first, another base
+    gh.prs[9]["head"]["ref"] = "other"
+    assert qa.mark_pending(status_ctx(gh, []), branch=gh.prs[7]["head"]["ref"]) == [
+        {"pr": 8, "status": "pending shown"}]
+
+
+def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    get = gh.get
+
+    def failing(url):
+        if "/comments" in url and gh.blocks():       # only once everything is written
+            raise RuntimeError("502")
+        return get(url)
+    gh.write = lambda *a: (setattr(gh, "get", get), StatusGH.write(gh, *a), setattr(gh, "get", failing))[1]
+    pr_status._one_block, one_block = (lambda *a: None), pr_status._one_block
+    try:
+        assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
+    finally:
+        pr_status._one_block = one_block
+    assert gh.labels() == ["qa:pending"]
+    assert [e["status_publish"] for e in c.events] == ["records not read again"]

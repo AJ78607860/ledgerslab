@@ -226,7 +226,11 @@ def publish_pending(ctx, pr: dict) -> dict | None:
     try:
         out = publish(ctx, pr, {"status": "pending pass"})
         if out and out.get("head"):
-            signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), out["head"])
+            try:
+                signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), out["head"])
+            except Exception as exc:  # noqa: BLE001  what was written stands (R14-F3)
+                ctx.events.append({"pr": n, "status_publish": "records not read again", "error": type(exc).__name__})
+                return out
             if signed and classify({"status": signed}) != out["state"]:
                 out = publish(ctx, pr, {"status": "pending pass"}) or out
         return out
