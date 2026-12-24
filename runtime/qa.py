@@ -960,6 +960,8 @@ def fix_brief(pr: dict, items: list, lessons: str) -> str:
 
 def trusted_pr(pr: dict, repo: str, trusted: set) -> bool:
     head = pr.get("head") or {}
+    if str(head.get("ref") or "").startswith("checkpoint/"):
+        return False                       # failing work saved for a retry: CI doesn't test it, QA doesn't review it
     return (((head.get("repo") or {}).get("full_name") or "").lower() == repo.lower()
             and int((pr.get("user") or {}).get("id") or 0) in trusted)
 
@@ -1751,7 +1753,7 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             continue
         if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
             # Paid reviews only for this repository's own trusted authors.
-            out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
+            out.append({"pr": pr["number"], "status": "not a trusted author or branch: not reviewed"})
             continue
         if ctx.publish_status:
             # A new head shows qa:pending before any paid work on it (free:

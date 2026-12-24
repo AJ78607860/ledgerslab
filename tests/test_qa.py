@@ -400,7 +400,7 @@ def test_who_is_reviewed_and_what_the_fixer_may_touch():
     gh = GH([pr(author=999), pr(n=8, repo="x/fork")])
     m = Model("openai", [PASS])
     out = qa.run(ctx(gh, [m]))
-    assert [o["status"] for o in out] == ["not a trusted author: not reviewed"] * 2 and m.calls == []
+    assert [o["status"] for o in out] == ["not a trusted author or branch: not reviewed"] * 2 and m.calls == []
 
 
 def test_failed_or_crashed_fixes_are_bounded():

@@ -252,18 +252,18 @@ def can_write_statuses(gh) -> bool:
 def publish_pending(ctx, pr: dict) -> dict | None:
     """Bring the shown state in line with the live head (no model call). Used
     when a pull request opens or gets a push. A new head is shown as
-    ``qa:pending``. A head QA already signed a record for (a verdict, a stop, or
-    the fix that pushed it) shows that state, never pending and never the label
-    of the head shown before it. QA's signed records are read again after
-    writing; if one landed meanwhile, it is published on top. ``publish``
-    compares everything with what is really there, so nothing is written twice."""
+    ``qa:pending``; a head QA already signed a record for (a verdict, a stop, or
+    the fix that pushed it) shows that state. After writing, the signed records
+    of the head that was really written (R12-F3) are read again: if one landed
+    meanwhile, it is published on top."""
     from . import qa
-    n, head = pr["number"], pr["head"]["sha"]
+    n = pr["number"]
     try:
-        signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
         out = publish(ctx, pr, {"status": "pending pass"})
-        if _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head) != signed:
-            out = publish(ctx, pr, {"status": "pending pass"}) or out
+        if out and out.get("head"):
+            signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), out["head"])
+            if signed and classify({"status": signed}) != out["state"]:
+                out = publish(ctx, pr, {"status": "pending pass"}) or out
         return out
     except Exception as exc:  # noqa: BLE001
         ctx.events.append({"pr": n, "status_publish": "pending failed", "error": type(exc).__name__})
@@ -433,7 +433,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         missing = [what for what, _err in failed] + (["head check"] if moved is None else [])
         parts = {"labels", "comment", *(["status"] if can_write_statuses(ctx.gh) else [])}
         outcome = "published" if not missing else "partial" if parts - set(missing) else "failed"
-        return {"pr": n, "state": state, "label": want, "outcome": outcome, "failed": missing}
+        return {"pr": n, "head": head, "state": state, "label": want, "outcome": outcome, "failed": missing}
     except Exception as exc:  # noqa: BLE001  status is a view; QA itself never fails on it
         ctx.events.append({"pr": n, "status_publish": "failed", "error": type(exc).__name__})
         return _failed(n)
