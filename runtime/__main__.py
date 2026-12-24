@@ -1150,6 +1150,8 @@ def cmd_qa(args) -> int:
             # this run reviews: the accounting scope is not the review scope (R4-F1).
             qa_carry(os.environ, budget, gh, login, secret)
             qa_repos.carry_others(os.environ, budget, secret)
+        else:
+            qa_layer_week_fits(os.environ, budget, gh, login, secret)
 
         def make_ws(branch):
             from .workspace import Workspace
@@ -1230,26 +1232,25 @@ def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> flo
     R3-F1). The OpenRouter route needs no carry: its key's weekly usage is
     checked before every call.
 
-    One weekly allowance, held in both directions (QA on #247, R4-F2): the
-    agents spend only through their OpenRouter key, whose credit limit
-    OpenRouter enforces atomically and which is never above the weekly budget
-    (``pilot_spend.weekly_remaining``). The agents' share is that limit, a fixed
-    allocation (R5-F2), and Layer QA's share is the weekly budget minus it,
-    over the same week as the key (Monday 00:00 UTC for a weekly key). Neither
-    share depends on the other's usage or on when the key renews, so QA and the
-    agents never pass the weekly budget together, in either order, and neither
-    waits for the other. Switching QA between providers changes nothing (R5-F1):
-    QA on OpenRouter spends from the agents' key, inside their share, and Layer
-    spend is always counted against Layer QA's share from its signed records.
-    Nothing is raised: with the key's limit equal to the weekly budget, Layer
-    QA has no allowance."""
+    One weekly budget in two fixed shares (R4-F2, R5-F1, R5-F2). The agents'
+    share is ``agents_weekly_usd``, stated in the ``LEDGERSLAB`` setting and
+    enforced by OpenRouter through their key's credit limit: every consumer of
+    the key refuses one whose limit is above the share. Layer QA's share is the
+    weekly budget minus it. Neither is derived from a key, so having no key yet,
+    adding one mid-week, enlarging it, or switching QA between providers changes
+    neither share, and the two together never pass the weekly budget. Without a
+    stated share Layer QA spends nothing. The week is the key's when it resets
+    weekly (Monday 00:00 UTC), otherwise the last 7 days."""
     import time as _time
 
     from . import qa
     from .pilot_spend import PilotOpenRouter, masked_key_matches, urllib_transport
     now = _time.time() if now is None else now
     key, label = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY"), env.get("LEDGERSLAB_PILOT_KEY_LABEL")
-    agents, data = 0.0, None
+    agents, data = budget.policy.agents_weekly_usd, None
+    if agents is None:
+        raise ValueError("QA on the AJ LLM Layer needs agents_weekly_usd in LEDGERSLAB: the agents' fixed "
+                         "share of the weekly budget")
     if key:
         if not label:
             raise ValueError("the agents' OpenRouter key needs its label to count its weekly usage")
@@ -1259,7 +1260,8 @@ def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> flo
         if (not isinstance(data, dict) or (label not in (data.get("label"), data.get("name"))
                                            and not masked_key_matches(data.get("label"), key))):
             raise ValueError("the agents' OpenRouter key does not match LEDGERSLAB_PILOT_KEY_LABEL")
-        agents = agents_week_ceiling(data)
+        if agents_week_ceiling(data) > agents:
+            raise ValueError("the agents' OpenRouter key limit is above their share, agents_weekly_usd")
     # Layer QA's week: the key's week when it resets weekly, else 7 days.
     budget.week_start = layer_week_start((data or {}).get("limit_reset"), now)
     try:
@@ -1272,12 +1274,35 @@ def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> flo
     return round(earlier + agents, 4)
 
 
+def qa_layer_week_fits(env, budget, gh, login, secret, *, now=None) -> float:
+    """QA on OpenRouter spends from the agents' key, inside their share. What QA
+    already spent on the Layer this week is Layer QA's side of the budget, and
+    normally fits by construction. It is still read here, on every OpenRouter run
+    of a deployment that states a share, so a share that was enlarged after the
+    Layer spent is refused rather than letting the week pass its budget (QA on
+    #247, R5-F1). Raises ValueError when it does not fit or cannot be read."""
+    import time as _time
+
+    from . import qa, qa_repos
+    share, cap = budget.policy.agents_weekly_usd, budget.policy.weekly_cap
+    if share is None:
+        return 0.0                         # never set up for the Layer: nothing to read
+    now = _time.time() if now is None else now
+    try:
+        spent = qa.weekly_spent(gh, login, secret, now, route="ajllm")
+    except qa.QAError as exc:
+        raise ValueError(f"QA's weekly Layer spend could not be read: {exc}") from None
+    spent += sum(qa_repos.week_elsewhere(env, secret, now=now, route="ajllm").values())
+    if spent + share > cap + 1e-9:
+        raise ValueError("agents_weekly_usd no longer fits: with what QA already spent on the Layer this "
+                         "week it would pass the weekly budget")
+    return round(spent, 4)
+
+
 def agents_week_ceiling(data) -> float:
-    """The agents' fixed share of the weekly budget: their OpenRouter key's
-    credit limit, which OpenRouter enforces atomically per key period. It is a
-    static allocation, not usage plus what is left (QA on #247, R5-F2): a key
-    that renews mid-window can never spend Layer QA's share, and Layer QA's
-    share (the weekly budget minus this) never depends on the key's usage.
+    """The most the agents' OpenRouter key can spend in one week: its credit
+    limit, which OpenRouter enforces atomically per key period, not usage plus
+    what is left (QA on #247, R5-F2).
 
     Only a key whose limit never resets, or resets weekly (Monday 00:00 UTC,
     OpenRouter), bounds one week; BYOK charges must count inside that limit.

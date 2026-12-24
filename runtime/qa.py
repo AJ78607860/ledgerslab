@@ -300,13 +300,16 @@ def _updated(pr: dict) -> float:
         return float("inf")          # unreadable: counted, never skipped
 
 
-def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None = None) -> float:
+def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None = None,
+                 route: str | None = None) -> float:
     """What QA's signed records on this repository count for the last week:
     the durable ledger, read whole at the start of a run, so each run does
     not start with a fresh weekly allowance (QA on #247, R3-F1). Every pull
     request updated in the week is read; a record with no time counts. An
     unresolved reservation counts in full, as on its pull request. Raises
     QAError when the week cannot be read whole: nothing is then spent."""
+    # ``route``: only steps whose reservation names that provider (``ajllm``); a
+    # reservation that names none was made before QA could use the Layer.
     # The window: the last 7 days, or from ``since`` when the caller aligns it
     # with the agents' key period (QA on #247, R5-F2).
     cutoff, total = (now - WEEK if since is None else min(since, now)), 0.0
@@ -317,7 +320,12 @@ def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None 
         for pr in prs:
             if _updated(pr) < cutoff:
                 return _ceil4(total)
-            recent = [r for r in records(gh, pr["number"], login, secret)
+            history = records(gh, pr["number"], login, secret)
+            if route is not None:
+                steps = {r.get("nonce") for r in history if r.get("kind") == "reserve" and r.get("route") == route}
+                history = [r for r in history
+                           if (r.get("nonce") if r.get("kind") == "reserve" else r.get("reserve")) in steps]
+            recent = [r for r in history
                       if not isinstance(r.get("at"), (int, float)) or r["at"] >= cutoff]
             total += _counted(recent)
         if len(prs) < 100:
@@ -1015,6 +1023,11 @@ def _moved(ctx: Context, pr: dict, head: str, result, spend: Spend, kind: str) -
                                " the review", "vendor": result.vendor}
 
 
+def _route(providers: list) -> str:
+    """Which provider's account this pass spends from: the AJ LLM Layer or OpenRouter."""
+    return "ajllm" if any(getattr(p, "name", "") == "ajllm" for p in providers or []) else "openrouter"
+
+
 def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: list) -> None:
     """A signed reservation, posted BEFORE a step's first paid request, for all
     this step may spend. Every record the step posts carries it (``reserve``),
@@ -1035,6 +1048,7 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
                                 "the reservation keeps counting until a person clears the pull request.",
                                 ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
                                              "kind": "reserve", "step": step, "nonce": spend.nonce,
+                                             "route": _route(ctx.providers),
                                              "counted_usd": cap, "at": ctx.clock()}))
     except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
         spend.nonce = None

@@ -29,24 +29,23 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-sonnet-5-5"): (2.00, 10.00),
     ("anthropic", "claude-haiku-5-5"): (0.10, 0.50),
     ("openrouter", "google/gemini-3.6-flash"): (1.35, 6.75),
-    # AJ's LLM Layer picks the model, and within one call may retry, fall back
-    # or escalate to a stronger tier, billing each attempt. A reservation
-    # therefore assumes three attempts on its dearest catalogue model (Claude
-    # Opus 5.5 at $4/$20, checked 2026-11-25). The cost the Layer reports is
-    # what gets recorded.
-    ("ajllm", "fast"): (12.00, 60.00),
-    ("ajllm", "standard"): (12.00, 60.00),
-    ("ajllm", "smart"): (12.00, 60.00),
 }
 
-# The most attempts the AJ LLM Layer can bill for one request: one retry per
-# model (RETRY_KINDS, attempt 1 and 2) and escalation only to a stronger tier,
-# of which there are three (fast, standard, smart). See AJ-LLM-Layer
-# aj_llm_layer/gateway/router.py. The total, weekly and daily limits are checked
-# with this many worst-case attempts of headroom, so one Layer request can
-# never take spend past a limit, whatever it escalates to (QA on #247, R5-F3).
+# AJ's LLM Layer picks the model, and within one request may retry, fall back or
+# escalate to a stronger tier, billing each attempt. The most it can bill for one
+# request is six attempts: one retry per model (RETRY_KINDS, attempt 1 and 2) and
+# escalation only to a stronger tier, of which there are three (fast, standard,
+# smart). See AJ-LLM-Layer aj_llm_layer/gateway/router.py. The Layer's price here
+# is therefore that whole bound: six attempts on its dearest catalogue model
+# (Claude Opus 5.5 at $4/$20, checked 2026-11-25). Because it is the price itself,
+# every check (task, pull request, day, week, total, administrator controls) and
+# every stored reservation carries the full bound, so requests in flight together
+# cannot pass a limit either (QA on #247, R5-F3). The cost the Layer reports is
+# what gets recorded, and settling gives the unused part back.
 LAYER_MAX_BILLED_ATTEMPTS = 6
-HEADROOM = {"ajllm": LAYER_MAX_BILLED_ATTEMPTS}
+LAYER_DEAREST_MODEL = (4.00, 20.00)
+for _tier in ("fast", "standard", "smart"):
+    DEFAULT_PRICES[("ajllm", _tier)] = tuple(LAYER_MAX_BILLED_ATTEMPTS * p for p in LAYER_DEAREST_MODEL)
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
 WEEK_SECONDS = 7 * 24 * 3600
@@ -74,6 +73,10 @@ class BudgetPolicy:
     per_task_usd: float | None = None
     max_output_tokens: int | None = None
     weekly_usd: float | None = None
+    # The fixed part of the weekly budget the agents' OpenRouter key may use. The
+    # rest is Layer QA's. Stated, not read from the key, so adding, replacing or
+    # enlarging a key never changes either share (QA on #247, R5-F1).
+    agents_weekly_usd: float | None = None
 
     def __post_init__(self):
         for name in ("total_usd", "weekly_usd"):
@@ -82,6 +85,16 @@ class BudgetPolicy:
             # the provider key's own limit remains the outer bound.
             if value is not None and not (0 < value < float("inf")):
                 raise ValueError(f"{name} must be a positive, finite amount in USD")
+        share = self.agents_weekly_usd
+        if share is not None and not (0 <= share < float("inf")):
+            raise ValueError("agents_weekly_usd must be a finite amount in USD of 0 or more")
+
+    @property
+    def key_cap(self) -> float | None:
+        """The most the agents' OpenRouter key may be allowed: their stated share
+        of the week when there is one, never above the weekly limit."""
+        caps = [v for v in (self.weekly_cap, self.agents_weekly_usd) if v is not None]
+        return min(caps) if caps and self.weekly_cap is not None else None
 
     @property
     def weekly_cap(self) -> float | None:
@@ -105,7 +118,8 @@ class BudgetPolicy:
                 return None if data.get(k) is None else conv(data[k])
             return cls(num("total_usd"),
                        {k: float(v) for k, v in data.get("per_provider_daily_usd", {}).items()},
-                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"))
+                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"),
+                       num("agents_weekly_usd"))
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("LEDGERSLAB_BUDGET is not valid JSON limits") from exc
 
@@ -216,19 +230,16 @@ class Budget:
                                            self.store.clock())
             if policy is not None and worst is not None:
                 # Read inside the write transaction so concurrent reservations
-                # cannot jointly exceed an optional limit. A provider that may
-                # bill several attempts for one request needs that many
-                # worst cases of room (HEADROOM), so its charge cannot pass a limit.
-                room = worst * HEADROOM.get(provider, 1)
-                if policy.total_usd is not None and total("1=1", ()) + room > policy.total_usd:
+                # cannot jointly exceed an optional limit.
+                if policy.total_usd is not None and total("1=1", ()) + worst > policy.total_usd:
                     raise BudgetRefused("total budget exhausted")
                 if (policy.weekly_usd is not None
-                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + room
+                        and total("ts>?", (self.store.clock() - WEEK_SECONDS,)) + worst
                         > policy.weekly_usd):
                     raise BudgetRefused("weekly budget exhausted")
                 limit = policy.per_provider_daily_usd.get(provider)
                 if limit is not None and total("provider=? AND day=?",
-                                               (provider, day)) + room > limit:
+                                               (provider, day)) + worst > limit:
                     raise BudgetRefused(f"daily budget for {provider} exhausted")
                 if (task is not None and policy.per_task_usd is not None
                         and total("task=?", (task,)) + worst > policy.per_task_usd):
@@ -274,9 +285,8 @@ class Budget:
             # The service's own figure: a success, or a reply that was billed and
             # then refused by the caller (providers.AJLayerProvider).
             actual = float(actual_usd)
-            bound = (res.reserved_usd or 0.0) * HEADROOM.get(res.provider, 1)
-            if res.reserved_usd is not None and actual > bound + 1e-9:
-                # Above the verified bound the limits were checked against: the
+            if res.provider == "ajllm" and res.reserved_usd is not None and actual > res.reserved_usd + 1e-9:
+                # Above the bound the limits were checked against: the
                 # charge is recorded, and this provider takes no further call
                 # until a person looks (fail closed, QA on #247, R5-F3).
                 self.store.stop("provider:" + res.provider, "charge above the verified per-request bound")

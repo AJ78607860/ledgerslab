@@ -57,7 +57,7 @@ def test_records_the_cost_the_layer_reports():
 def test_unknown_cost_is_priced_from_tokens_at_the_ceiling_not_zero():
     body = dict(LAYER_OK, cost_usd=None)
     done = layer(FakeTransport(body=body)).complete("s", "hi")
-    assert done.cost_usd == pytest.approx((120 * 12.0 + 8 * 60.0) / 1e6)
+    assert done.cost_usd == pytest.approx((120 * 24.0 + 8 * 120.0) / 1e6)
 
 
 def test_spend_controls_still_apply():
@@ -136,7 +136,7 @@ def test_the_brain_runs_on_the_layer(tmp_path):
 @pytest.mark.parametrize("cost", [0, 0.0, True, float("inf"), float("nan"), 1e30, -1, "0.01"])
 def test_implausible_reported_costs_are_not_believed(cost):
     done = layer(FakeTransport(body=dict(LAYER_OK, cost_usd=cost))).complete("s", "hi")
-    assert done.cost_usd == pytest.approx((120 * 12.0 + 8 * 60.0) / 1e6)
+    assert done.cost_usd == pytest.approx((120 * 24.0 + 8 * 120.0) / 1e6)
 
 
 def test_zero_cost_is_believed_only_when_no_tokens_were_used():
@@ -146,7 +146,7 @@ def test_zero_cost_is_believed_only_when_no_tokens_were_used():
 
 def test_reservation_covers_several_billed_attempts():
     b = budget()
-    assert b.price("ajllm", "standard") == (12.0, 60.0)  # three attempts on Opus 5.5 at $4/$20
+    assert b.price("ajllm", "standard") == (24.0, 120.0)  # six attempts on Opus 5.5 at $4/$20
 
 
 def test_concurrent_calls_keep_their_own_cost_and_vendor():

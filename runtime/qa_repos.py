@@ -185,32 +185,39 @@ def review_app(env) -> tuple[GitHubApp, dict]:
     return app, select_installation(app, env.get("LEDGERSLAB_QA_INSTALLATION_ID"))
 
 
-def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now=None,
-                 since=None) -> float:
-    """Every configured repository's signed QA spend this week, carried into
-    the budget before ANY paid QA call, whatever this run reviews (QA on #247,
-    R4-F1): the accounting scope is all of AJ's repositories even when only
-    Ledger's Lab is reviewed. Fails closed: a repository whose week cannot be
-    read whole raises ValueError, and nothing is spent."""
+def week_elsewhere(env, secret: bytes, *, app=None, installation=None, now=None, since=None,
+                   route=None) -> dict:
+    """Every configured repository's signed QA spend this week, by repository.
+    ``route``: only what went through that provider. Fails closed: a repository
+    whose week cannot be read whole raises ValueError."""
     from . import qa
     targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""))
     if not targets:
-        return 0.0
+        return {}
+    kw = {} if route is None else {"route": route}
     try:
         if app is None or installation is None:
             app, installation = review_app(env)
         verify_qa_installation(app, installation, targets)
         login = app.app()["slug"] + "[bot]"
-        at, total = time.time() if now is None else now, 0.0
-        for t in targets:
-            if since is None:
-                since = getattr(budget, "week_start", None)
-            spent = qa.weekly_spent(review_client(app, installation, t.repo), login, secret, at, since)
-            budget.carry(spent, f"qa:{t.repo.lower()}")
-            total += spent
+        at = time.time() if now is None else now
+        return {t.repo: qa.weekly_spent(review_client(app, installation, t.repo), login, secret, at, since, **kw)
+                for t in targets}
     except (AppAuthError, qa.QAError, KeyError, TypeError) as exc:
         raise ValueError(f"the other repositories' weekly QA spend could not be read: {exc}") from None
-    return round(total, 4)
+
+
+def carry_others(env, budget, secret: bytes, *, app=None, installation=None, now=None,
+                 since=None) -> float:
+    """Every configured repository's signed QA spend this week, carried into
+    the budget before ANY paid QA call, whatever this run reviews (QA on #247,
+    R4-F1): the accounting scope is all of AJ's repositories even when only
+    Ledger's Lab is reviewed. Nothing is carried unless every one was read."""
+    since = getattr(budget, "week_start", None) if since is None else since
+    spent = week_elsewhere(env, secret, app=app, installation=installation, now=now, since=since)
+    for repo, usd in spent.items():
+        budget.carry(usd, f"qa:{repo.lower()}")
+    return round(sum(spent.values()), 4)
 
 
 def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, stopped, gate,
