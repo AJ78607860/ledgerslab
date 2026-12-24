@@ -271,6 +271,29 @@ def test_a_link_to_the_same_content_is_refused(frozen, part, monkeypatch, tmp_pa
 
 
 @needs_held_out
+@pytest.mark.parametrize("folder", ["bench", "bench/tasks", "bench/reviews"])
+def test_a_linked_collection_is_refused(frozen, folder, monkeypatch, tmp_path):
+    repo, data = frozen
+    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
+    monkeypatch.setattr(bench, "REVIEW_DIR", repo / "bench" / "reviews")
+    (repo / folder).rename(tmp_path / "moved")
+    (repo / folder).symlink_to(tmp_path / "moved")
+    for check in (lambda: bench.verify_freeze(repo, data), bench.public_reviews):
+        with pytest.raises(ValueError, match="may not be links"):
+            check()
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_held_out_names_are_found_however_they_are_attached():
+    for name in (p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name)):
+        for text in (f"x{name}", f"{name}2", f"my{name.upper()}s", f"a {name.replace('-', ' ')}.",
+                     f"test_{name.replace('-', '_')}_works"):
+            assert bench.names_held_out(text)
+    assert not bench.names_held_out("vat-rounding, feature-money and a parse of the config")
+
+
+@needs_held_out
 def test_a_damaged_item_is_refused_without_naming_it(frozen):
     repo, data = frozen
     folder = next(p for p in (repo / "bench" / "tasks").iterdir()
@@ -391,6 +414,25 @@ def test_no_agent_can_pass_a_change_it_was_not_shown_whole(remote, notes, monkey
             advance()
     assert {vendor for vendor, _ in seen} == {"anthropic"}      # the reviewer was never asked
     assert journal(api)[-1]["action"] == "released" and not api.prs[100]["merged_at"]
+
+
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, container):
+    ws, name, secret = branch
+    (ws.root / "copy.md").write_bytes(secret.read_bytes())
+    (ws.root / "guide.md").write_text(f"SECRET about {name}\n")
+    ws.test_image = "image"
+    for path in ("copy.md", "guide.md"):
+        with pytest.raises(WorkspaceError, match="protected"):
+            ws.read(path)
+    assert ws.search("CONTENT\\|SECRET") == ws.search("SECRET", ".") == "(no matches)"
+    assert ws.run("ls")[1].split() == ["bench", "tower.py"]
+    ws.write("docs/tower.md", "notes")
+    with pytest.raises(WorkspaceError, match="reserved name"):       # said at once, not when it vanishes
+        ws.write("docs/tower.md", f"see {name}")
+    with pytest.raises(WorkspaceError, match="reserved name"):
+        ws.replace("docs/tower.md", "notes", name)
 
 
 # -- what an agent's own test code can reach ---------------------------------------

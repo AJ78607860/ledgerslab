@@ -156,7 +156,7 @@ def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -
     Errors never name an item."""
     data = manifest() if data is None else data
     for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
-        folders = {p.name: p for p in (repo / "bench" / kind).iterdir() if p.is_dir()}
+        folders = _items(repo / "bench" / kind)
         matched: list[str] = []
         for split, key in (("public", str), ("held_out", id_hash)):
             pins = data[split][kind]
@@ -174,6 +174,12 @@ def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -
             raise ValueError(f"bench/manifest.json pins one of the {kind} in both sets")
         if set(matched) != set(folders):
             raise ValueError(f"bench/{kind} holds an item that bench/manifest.json does not pin")
+
+
+def _items(root: Path) -> dict[str, Path]:
+    if root.is_symlink() or root.parent.is_symlink():
+        raise ValueError("bench/ and the folders in it may not be links")
+    return {p.name: p for p in root.iterdir() if p.is_dir()}
 
 
 def _holds(folder: Path, pinned, expected: dict) -> bool:
@@ -219,10 +225,14 @@ def is_held_out_path(path: str) -> bool:
 
 
 def names_held_out(text: str) -> bool:
-    """Whether ``text`` holds the id of a held-out item, also inside a longer
-    name or with its words joined by spaces or underscores."""
+    """Whether ``text`` holds the id of a held-out item: anywhere as it is
+    written, or as whole words joined by spaces or underscores."""
+    text = text.lower()
+    if any(p.name in text for root in (BENCH_DIR, REVIEW_DIR) for p in root.iterdir()
+           if is_held_out(p.name, root.name)):
+        return True
     held = {h for pins in manifest()["held_out"].values() for h in pins}
-    for name in set(re.findall(r"[a-z0-9]+(?:[-_ ][a-z0-9]+)+", text.lower())):
+    for name in set(re.findall(r"[a-z0-9]+(?:[-_ ][a-z0-9]+)+", text)):
         words = re.split("[-_ ]", name)
         if any(id_hash("-".join(words[i:j])) in held for i in range(len(words))
                for j in range(i + 2, min(i + 6, len(words)) + 1)):
@@ -235,7 +245,7 @@ def _pinned(root: Path, split: str, kind: str, pinned) -> set[str] | None:
     before anything in them is parsed; None when they do not match."""
     pins = manifest()[split][kind]
     key = id_hash if split == "held_out" else str
-    found = {key(p.name): p for p in root.iterdir() if p.is_dir() and key(p.name) in pins}
+    found = {key(name): p for name, p in _items(root).items() if key(name) in pins}
     if set(found) != set(pins) or not all(
             _holds(p, pinned, _expected(pins[k])) for k, p in found.items()):
         return None
