@@ -76,6 +76,29 @@ class StatusGH(GH):
                 if pr_status.BLOCK in c["body"] and pr_status.RETIRED not in c["body"]]
 
 
+class Hooked(StatusGH):
+    """Runs ``hook`` once, just before the first write that ``when`` picks."""
+    hook = None
+
+    def __init__(self, prs, when=None, hook=None, **kw):
+        super().__init__(prs, **kw)
+        self.when, self.hook = when, hook
+
+    def write(self, method, rel, body):
+        if self.hook and self.when(method, rel, body):
+            run, self.hook = self.hook, None
+            run()
+        return super().write(method, rel, body)
+
+
+def _outage():
+    raise OSError("GitHub refused once")
+
+
+def _labelling(method, rel, body):
+    return method == "POST" and rel.endswith("/labels")
+
+
 def status_ctx(gh, providers, **kw):
     c = ctx(gh, providers, **kw)
     c.publish_status = True
@@ -263,28 +286,16 @@ def test_a_later_round_reviewer_is_never_chosen_as_fixer():
 # ---- round 2 (Quadrahelm QA review of c9d5d73) ----
 
 def test_r2f1_the_write_token_asks_for_status_write_when_granted_and_accepts_it():
-    import json
     from runtime.github_app import GitHubApp, write_client
     from tests.fake_github import PEM
     asked = []
-
-    def api(granted_level):
-        def call(method, url, headers, body, timeout):
-            if url.endswith("/access_tokens"):
-                req = json.loads(body)
-                asked.append(req["permissions"].get("statuses"))
-                return 201, json.dumps({"token": "tok" * 10, "permissions": req["permissions"],
-                                        "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
-            raise AssertionError(url)
-        return call
     base = {"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"}
-    w = write_client(GitHubApp("1", PEM, transport=api("write")),
-                     {"id": 1, "permissions": {**base, "statuses": "write"}}, "AJ78607860/ledgerslab",
+    app = GitHubApp("1", PEM, transport=_token_api(asked))
+    w = write_client(app, {"id": 1, "permissions": {**base, "statuses": "write"}}, "AJ78607860/ledgerslab",
                      statuses_write=True)
-    assert asked[-1] == "write" and w.permissions["statuses"] == "write"
-    write_client(GitHubApp("1", PEM, transport=api("read")),
-                 {"id": 1, "permissions": {**base, "statuses": "read"}}, "AJ78607860/ledgerslab")
-    assert asked[-1] == "read"          # not granted: read only, labels and the comment still work
+    assert asked[-1]["statuses"] == "write" and w.permissions["statuses"] == "write"
+    write_client(app, {"id": 1, "permissions": {**base, "statuses": "read"}}, "AJ78607860/ledgerslab")
+    assert asked[-1]["statuses"] == "read"          # not granted: read only, labels and the comment still work
 
 
 def _pushing(c, gh):
@@ -713,15 +724,7 @@ def test_r6f2_the_workflow_wakes_on_pull_request_opens_and_pushes_without_paid_c
 
 
 def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
-    class FlakyDelete(StatusGH):
-        fail = 1
-
-        def write(self, method, rel, body):
-            if method == "DELETE" and "/labels/" in rel and self.fail:
-                self.fail -= 1
-                raise OSError("label delete failed once")
-            return super().write(method, rel, body)
-    gh = FlakyDelete([pr()])
+    gh = Hooked([pr()], lambda m, rel, b: m == "DELETE", _outage)
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert gh.labels() == [PASSED]
@@ -794,15 +797,7 @@ def test_a_head_moved_back_shows_its_own_signed_verdict_not_the_other_heads_labe
 
 
 def test_a_failed_status_write_is_retried_alone_on_the_next_pass():
-    class FlakyStatus(StatusGH):
-        fail = 1
-
-        def write(self, method, rel, body):
-            if rel.startswith("/statuses/") and self.fail:
-                self.fail -= 1
-                raise OSError("status refused once")
-            return super().write(method, rel, body)
-    gh = FlakyStatus([pr()])
+    gh = Hooked([pr()], lambda m, rel, b: rel.startswith("/statuses/"), _outage)
     c = status_ctx(gh, [Model("x-ai"), Model("openai")])
     qa.mark_pending(c)
     assert gh.statuses == [] and "status=retry" in gh.blocks()[0]
@@ -817,17 +812,9 @@ def test_a_failed_status_write_is_retried_alone_on_the_next_pass():
 # -- QA round 7 on #248 and round 5 on #249 -----------------------------------
 def test_r7f3_two_first_publications_leave_exactly_one_status_comment():
     """The pending and the paid job both find no comment, then both post."""
-    class Overlap(StatusGH):
-        other = None
-
-        def write(self, method, rel, body):
-            if method == "POST" and rel.endswith("/comments") and pr_status.BLOCK in body["body"] and self.other:
-                run, self.other = self.other, None
-                run()                                    # the other job publishes first, in between
-            return super().write(method, rel, body)
-    gh = Overlap([pr()])
+    gh = Hooked([pr()], lambda m, rel, b: rel.endswith("/comments"))     # the other job publishes first, in between
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
-    gh.other = lambda: pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    gh.hook = lambda: pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
     pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD1})
     assert len(gh.blocks()) == 1 and "`qa:pending`" in gh.blocks()[0]
     retired = [x["body"] for x in gh.comments[7] if pr_status.RETIRED in x["body"]]
@@ -986,22 +973,14 @@ def _fix_record(gh, sha, ok=True):
 
 
 def test_r8f4_a_fix_published_while_the_pending_job_writes_stays_visible():
-    class Overlap(StatusGH):
-        other = None
-
-        def write(self, method, rel, body):
-            if method == "POST" and rel.endswith("/labels") and self.other:
-                run, self.other = self.other, None
-                run()                                # the paid job, between the pending job's read and write
-            return super().write(method, rel, body)
-    gh = Overlap([pr()])
+    gh = Hooked([pr()], _labelling)                  # between the pending job's read and write
     gh.prs[7]["head"]["sha"] = HEAD2
     c = status_ctx(gh, [])
 
     def paid():
         _fix_record(gh, HEAD2)
         pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2})
-    gh.other = paid
+    gh.hook = paid
     assert qa.mark_pending(c) == [{"pr": 7, "status": "fixing shown"}]
     assert gh.labels() == ["qa:fixing"] and len(gh.blocks()) == 1 and "`qa:fixing`" in gh.blocks()[0]
     # Waiting for CI on that commit does not flip it back, and nothing is posted twice.
@@ -1021,19 +1000,11 @@ def test_r8f4_a_fix_that_was_not_pushed_or_is_not_the_head_does_not_count():
 
 
 def test_r8f5_a_duplicate_comment_that_could_not_be_superseded_is_retried():
-    class FailsOnce(StatusGH):
-        fail = 0
-
-        def write(self, method, rel, body):
-            if method == "PATCH" and pr_status.RETIRED in body["body"] and self.fail:
-                self.fail -= 1
-                raise RuntimeError("502")
-            return super().write(method, rel, body)
-    gh = FailsOnce([pr()])
+    gh = Hooked([pr()], lambda m, rel, b: m == "PATCH" and pr_status.RETIRED in b["body"])
     c = status_ctx(gh, [])
     qa.mark_pending(c)
     gh.comments[7].append({"id": 99, "user": {"login": LOGIN}, "body": gh.blocks()[0]})   # the other job's
-    gh.fail = 1
+    gh.hook = _outage
     assert qa.mark_pending(c) == [{"pr": 7, "status": "pending partly shown (comment failed)"}]
     assert len(gh.blocks()) == 2
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})  # a deferred pass finishes it too
@@ -1240,3 +1211,26 @@ def test_r11_an_unsigned_state_already_shown_for_the_head_is_kept_but_never_a_pa
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     qa.mark_pending(c)
     assert gh.labels() == ["qa:pending"]                 # no signed record says it passed
+
+
+# -- QA round 12 on #248 ------------------------------------------------------
+def test_r12f2_qa_covers_only_branches_whose_pushes_ci_announces():
+    gh = StatusGH([pr(branch="checkpoint/issue-5")])      # ci.yml leaves out checkpoint/**
+    c = status_ctx(gh, [Model("openai", [PASS])])
+    assert qa.mark_pending(c) == [] and gh.labels() == []
+    assert qa.run(c) == [{"pr": 7, "status": "not a trusted author or branch: not reviewed"}]
+
+
+def test_r12f3_a_verdict_signed_for_the_head_that_was_written_wins():
+    gh = Hooked([pr()], _labelling)                  # paid QA, after the pending job read the records
+    c = status_ctx(gh, [])
+    snapshot = {**gh.prs[7], "head": dict(gh.prs[7]["head"])}
+    gh.prs[7]["head"]["sha"] = HEAD2                 # moved before the first live read
+
+    def paid():
+        _verdict_record(gh, HEAD2, "pass")
+        pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD2})
+    gh.hook = paid
+    assert pr_status.publish_pending(c, snapshot)["state"] == "pass"
+    assert gh.labels() == [PASSED] and gh.statuses[-1] == (HEAD2, "success", "Quadrahelm QA (#7)")
+    assert f"`{PASSED}`" in gh.blocks()[0]
