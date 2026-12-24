@@ -1101,7 +1101,8 @@ def cmd_qa(args) -> int:
     if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
         _emit({"qa": "off", "hint": "set the repository variable LEDGERSLAB_QA to on"})
         return 0
-    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
+    pending_only = bool(getattr(args, "pending_only", False))
+    if not pending_only and os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
         _emit({"error": "paid calls disabled"})
         return 2
     if _env_stop():
@@ -1143,6 +1144,16 @@ def cmd_qa(args) -> int:
         verify_github_gates(gh, project, per_run_approval=False)
         if open_flag(gh, "team:stop"):
             _emit({"stopped": True})
+            return 0
+        if pending_only:
+            # Free: GitHub calls only, no provider, no budget, no workspace (R6-F2).
+            if os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() == "off":
+                _emit({"qa": "status off"})
+                return 0
+            pctx = qa.Context(gh, login, secret, [], trusted, publish_status=True,
+                              stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
+                              per_pr_usd=args.per_pr_usd)
+            _emit({"qa": qa.mark_pending(pctx, only=args.pr or None), "events": pctx.events})
             return 0
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
@@ -1517,6 +1528,8 @@ def main(argv=None) -> int:
     s.add_argument("--pr", type=int, default=0, help="only this pull request")
     s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--per-pr-usd", type=float, default=3.0)
+    s.add_argument("--pending-only", action="store_true",
+                   help="free: show new heads as qa:pending (no model call)")
     s.set_defaults(fn=cmd_qa)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",

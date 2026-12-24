@@ -397,6 +397,11 @@ class WriteClient(InstallationClient):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
         if method == "DELETE" and "/labels/qa%3A" in rel and not self.qa_publisher:
             raise AppAuthError("only the enabled QA publisher may remove QA's labels")
+        if (method == "POST" and re.fullmatch(r"/issues/\d+/labels", rel)
+                and any(str(lb).lower().startswith("qa:") for lb in (body.get("labels") or []))
+                and not self.qa_publisher):
+            # QA's state labels have one writer (R6-F5): the enabled QA publisher.
+            raise AppAuthError("only the enabled QA publisher may add QA's labels")
         if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
             raise AppAuthError("agents may not approve or request changes as reviews")
         if method == "PUT":

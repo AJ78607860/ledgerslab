@@ -265,3 +265,9 @@ def test_r3f3_two_failed_fixers_never_exceed_the_cap_and_show_needs_human_with_a
     assert "qa:needs-human" in gh.labels() and "| Why |" in gh.blocks()[-1]
     kinds = [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)]
     assert kinds.count("fix") == 2 and kinds[-1] == "stop"
+
+
+def test_r4f3_docs_say_eligible_companies_try_across_passes_within_the_cap():
+    from pathlib import Path
+    doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
+    assert "across successive passes" in doc and "may fix in the same pass" not in doc

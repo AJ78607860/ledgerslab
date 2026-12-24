@@ -1509,6 +1509,28 @@ def _advance(ctx: Context, pr: dict) -> dict:
         res = step(ctx, pr)
 
 
+def mark_pending(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
+    """Show each open pull request's live head as qa:pending, with no model
+    call (R6-F2). Run when a pull request opens or gets a push, from the
+    trusted default branch: it never checks out pull request code, and it never
+    writes over a verdict QA has signed for that head (publish_pending re-reads
+    the live head and the signed records)."""
+    from .pr_status import publish_pending
+    if ctx.stopped and ctx.stopped():
+        return [{"status": "stopped"}]
+    prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
+           _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
+    out = []
+    for pr in prs:
+        if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base or pr.get("draft"):
+            continue
+        if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
+            continue
+        res = publish_pending(ctx, pr)
+        out.append({"pr": pr["number"], "status": "pending shown" if res else "unchanged"})
+    return out
+
+
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
