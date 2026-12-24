@@ -2,7 +2,9 @@
 pinned, held-out tasks are not named, and agents can change neither. Held-out
 tasks are never named in this file."""
 import copy
+import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -284,6 +286,19 @@ def test_a_linked_collection_is_refused(frozen, folder, monkeypatch, tmp_path):
 
 
 @needs_held_out
+@pytest.mark.parametrize("folder", ["tasks", "reviews"])
+def test_a_missing_collection_is_reported_not_raised(frozen, folder, monkeypatch, capsys):
+    repo, data = frozen
+    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
+    monkeypatch.setattr(bench, "manifest", lambda: data)
+    assert main(["bench", "verify"]) == 0
+    capsys.readouterr()
+    shutil.rmtree(repo / "bench" / folder)
+    assert main(["bench", "verify"]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_held_out_names_are_found_however_they_are_attached():
     for name in (p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name)):
@@ -428,6 +443,11 @@ def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, co
             ws.read(path)
     assert ws.search("CONTENT\\|SECRET") == ws.search("SECRET", ".") == "(no matches)"
     assert ws.run("ls")[1].split() == ["bench", "tower.py"]
+    assert not {"copy.md", "guide.md"} & {*ws.list().split(), *ws.changed_files()}
+    shutil.rmtree(ws.root / "bench")                  # only the mention is left
+    ws.test_image = None
+    with pytest.raises(WorkspaceError, match="isolated container"):
+        ws.run("true")
     ws.write("docs/tower.md", "notes")
     with pytest.raises(WorkspaceError, match="reserved name"):       # said at once, not when it vanishes
         ws.write("docs/tower.md", f"see {name}")
@@ -459,7 +479,8 @@ sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], cwd=source, env=env).return
 
 def agent_workspace(root=ROOT):
     ws = Workspace(root)
-    ws.governance, ws.hidden, ws.test_image = is_safeguard, bench.is_held_out_path, "image"
+    ws.governance, ws.test_image = is_safeguard, "image"
+    ws.hidden, ws.hidden_text = bench.is_held_out_path, bench.names_held_out
     return ws
 
 
