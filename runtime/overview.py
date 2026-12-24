@@ -3,10 +3,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
-import re
-
-from .pilot_spend import VENDORS
-from .policy import broken_model
 
 BLOCKING = {"needs-human", "hold"}
 
@@ -73,97 +69,6 @@ def _stalled(repo, tasks, workers):
         stalled.append({"issue": key, "agent": worker.get("agent_id"),
                         "last_heartbeat_at": _num(worker.get("heartbeat_at")), "status": status})
     return stalled
-
-
-_HEAD = re.compile(r"[0-9a-f]{40}")
-_STAGES = {"review:1": "review", "redteam": "red team", "review:2": "verification"}
-
-
-def _signed_usd(value):
-    """A signed stage cost already on the outcome, or None. No new charge."""
-    usd = _num(value)
-    if usd is None or not 0 <= usd < 1e6:
-        return None
-    return float(usd)
-
-
-def _stage_code(item: dict) -> str:
-    raw = item.get("reason") if item.get("reason") else item.get("failure")
-    return raw if isinstance(raw, str) else ""
-
-
-def review_incidents(outcomes) -> list[dict]:
-    """One unverified candidate per repeated empty or unreadable review.
-
-    Built only from live_pilot stage outcomes. Reply text, issue text and
-    file paths are omitted: an empty review is not a code defect, and nothing
-    here is retried, dispatched or charged.
-    """
-    grouped: dict[tuple, list] = {}
-    order = []
-    for item in outcomes or []:
-        if not isinstance(item, dict) or item.get("action") not in (None, "failed"):
-            continue
-        if not broken_model(_stage_code(item)):
-            continue
-        stage, vendor, head = item.get("stage"), item.get("vendor"), item.get("head")
-        if not isinstance(stage, str) or stage not in _STAGES:
-            continue
-        if not isinstance(vendor, str) or vendor not in VENDORS:
-            continue
-        if not isinstance(head, str) or not _HEAD.fullmatch(head):
-            continue
-        issue = item.get("issue")
-        issue_no = issue if type(issue) is int and issue > 0 else None
-        key = (issue_no, stage, vendor, head)
-        if key not in grouped:
-            order.append(key)
-            grouped[key] = []
-        grouped[key].append(item)
-    candidates = []
-    for issue_no, stage, vendor, head in order:
-        broken = grouped[(issue_no, stage, vendor, head)]
-        costs = [_signed_usd(item.get("usd")) for item in broken]
-        priced = [c for c in costs if c is not None]
-        if len(priced) == len(costs) and priced:
-            coverage = "full"
-        elif priced:
-            coverage = "partial"
-        else:
-            coverage = "none"
-        references = []
-        reply_counts = []
-        for item in broken:
-            ref = {"stage": stage, "head": head, "vendor": vendor}
-            attempt = item.get("attempt")
-            if type(attempt) is int and attempt > 0:
-                ref["attempt"] = attempt
-            evidence_id = item.get("id")
-            if type(evidence_id) is int:
-                ref["id"] = evidence_id
-            references.append(ref)
-            counts = item.get("unreadable")
-            count = counts.get("empty") if isinstance(counts, dict) else None
-            if type(count) is int and 0 <= count <= 100:
-                reply_counts.append(count)
-        word = "attempt" if len(broken) == 1 else "attempts"
-        who = f"Task #{issue_no} " if issue_no else "A check "
-        text = (f"{who}at {head[:12]} had {len(broken)} failed {_STAGES[stage]} "
-                f"{word} with unreadable replies from {vendor}. "
-                f"Cost coverage {coverage}. "
-                "The failure gave no verdict on the code.")
-        evidence = {"head": head, "outcome": "checks-exhausted", "stage": stage,
-                    "vendor": vendor, "attempts": len(broken),
-                    "priced_attempts": len(priced),
-                    "usd": round(sum(priced), 6) if len(priced) == len(costs) else None,
-                    "cost_coverage": coverage, "references": references}
-        if issue_no:
-            evidence["issue"] = issue_no
-        if reply_counts:
-            evidence["empty_replies"] = reply_counts
-        candidates.append({"text": text, "kind": "failure", "status": "unverified",
-                           "confidence": 0.5, "applies_to": [], "evidence": evidence})
-    return candidates
 
 
 def _add_proposal(group, kind, issue, title, reason, number=None):
