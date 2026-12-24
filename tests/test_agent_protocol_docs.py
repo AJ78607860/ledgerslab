@@ -50,4 +50,37 @@ def test_sessions_describe_administrator_settings_changes_but_do_not_perform_the
 def test_stop_and_hold_rechecked_immediately_before_every_manual_merge_including_promotion():
     text = _text()
     assert "Immediately before every manual merge, including AJ's promotion of `staging` to `main`" in text
-    assert "recheck that no `team:stop`, `hold` or `needs-aj` applies" in text
+    assert "run the whole stop-and-hold check again" in text
+
+
+CHECKLIST = ("`LEDGERSLAB_STOP`", "the control issue", "`team:stop`", "`hold`", "`needs-aj`")
+
+
+def _section(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_r4f3_one_stop_and_hold_check_names_every_stop_control():
+    """R4-F3/R4-F4: the checklist covers every control in collaborators.md."""
+    check = _section(_text(), "### The stop-and-hold check", "## 2. While you build")
+    for item in CHECKLIST:
+        assert item in check, item
+    assert "before every push and before every manual merge" in check
+    assert "promotion of `staging` to `main` included" in check
+    assert "whole repository" in check
+    assert "If you cannot verify an item, treat it as a stop" in check
+
+
+def test_r4f4_push_and_merge_both_require_the_whole_check():
+    text = _text()
+    build = _section(text, "## 2. While you build", "## 3.")
+    assert "Check again just before every push" in build and "run the whole stop-and-hold check" in build
+    merge = _section(text, "## 4. Review and merge", "## 5.")
+    assert merge.count("whole stop-and-hold check") == 2      # staging merges and promotion
+
+
+def test_r4f2_an_ordinary_claim_never_supersedes_a_stale_one():
+    text = _text()
+    assert "An ordinary claim never supersedes a stale claim" in text
+    assert "only the first valid takeover naming it retires it and becomes the claim" in text
+

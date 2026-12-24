@@ -8,18 +8,29 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 
 ## 1. Before you start
 
-1. **Check the stop switches.** If an open issue is labelled `team:stop`, do nothing. Leave any issue or pull request labelled `hold` or `needs-aj` alone, unless AJ asked you to work on it.
+1. **Run the stop-and-hold check** below. If anything in it applies, do nothing.
 2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
 3. **New work starts from a claimed issue with acceptance criteria.** There is no implementation work without a linked issue that has acceptance criteria — including in an existing pull request. If there isn't one, open the issue and write the acceptance criteria first. Before taking on implementation work in an existing pull request, confirm that it is linked to an issue with acceptance criteria. A pull request claim never takes precedence over the issue claim for the same implementation: if the two differ, the issue claim wins and the pull request claim is withdrawn.
 4. **Claim it in a comment on the linked issue.** Implementation work is claimed on its issue, and that issue is the authoritative claim thread for the work: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. Claiming a pull request is a separate coordination step for existing work: it says which session is changing that pull request, on top of the issue claim, and adds `working:<tool>` on the pull request. It does not replace, override or outrank the issue claim.
-5. **Read the comments again after claiming.** The earliest claim on the issue that is neither withdrawn nor stale wins, by GitHub's comment order. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Before another session changes a pull request, the current session must explicitly hand the work over on the linked issue. A stale-claim takeover is that handover, and nothing else is.
+5. **Read the comments again after claiming.** Only these comments are eligible: an ordinary claim posted while no earlier eligible claim was live, and a valid takeover (item 6). Among them, the earliest that is neither withdrawn, stale nor retired wins, by GitHub's comment order. An ordinary claim never supersedes a stale claim: once the current claim goes stale, only the first valid takeover naming it retires it and becomes the claim, and an ordinary claim posted after the stale one stays ineligible. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Before another session changes a pull request, the current session must explicitly hand the work over on the linked issue. A stale-claim takeover is that handover, and nothing else is.
 6. A claim is stale after three hours with no push and no comment. Another session may then take it over only with an issue-thread takeover comment that names the stale claim id, retires that claim, and is the explicit handover: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting. To give up a claim, comment `Claim withdrawn: <random id>`.
+
+### The stop-and-hold check
+
+One checklist, run immediately before you start, before every push and before every manual merge (promotion of `staging` to `main` included). Each item is a stop:
+
+1. `LEDGERSLAB_STOP` is set (the repository or environment variable the runtime reads);
+2. the control issue says stop;
+3. any open issue in the repository is labelled `team:stop` (it applies to the whole repository, not only to one branch);
+4. the issue or pull request is labelled `hold` or `needs-aj`, unless AJ asked you to work on it.
+
+If you cannot verify an item, treat it as a stop: comment and wait.
 
 ## 2. While you build
 
 - **One task, one branch, one pull request.** Branch from the latest working branch (`staging` here) as `<tool>/<topic>`. Give each session its own clone or worktree.
 - **Only push to your own branch.** To change someone else's pull request, claim it first — and the linked issue claim is still the authoritative one.
-- **Check again just before every push.** Fetch the branch, and read the stop switch (`team:stop`), the holds on the issue and pull request, and your claim. If the branch moved, a stop or hold applies, or the claim is no longer yours, don't push. Comment and stop.
+- **Check again just before every push.** Fetch the branch, run the whole stop-and-hold check below, and read your claim. If the branch moved, anything in the check applies or cannot be verified, or the claim is no longer yours, don't push. Comment and stop.
 - **Keep it small.** Aim for under about 400 changed lines. Split larger work into parts that can merge separately.
 - **Stay in your lane.** If two pull requests must change the same file, agree the merge order and write it in both.
 - **Test in two steps.** Run the tests for what you changed while you work, and the full suite before you ask for review.
@@ -57,9 +68,9 @@ After a new push, an earlier review no longer counts. Labels show progress; they
   - `tests` and every security check that applies to the change passed;
   - AJ has authorised you to merge it, for this pull request or as a standing instruction you can point to;
   - a person authored the change and a person reviewed it, if it changes a governance file such as `AGENTS.md` — human review of an autonomous agent's change is not a substitute for a human-authored, reviewed pull request;
-  - you have just checked again that no `team:stop`, `hold` or `needs-aj` applies to it or its issue.
+  - you have just run the whole stop-and-hold check again, and nothing in it applies or is unverifiable.
 - **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that.
-- **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, recheck that no `team:stop`, `hold` or `needs-aj` applies to the branch, its pull request or its issue. The autonomous runtime's own gate stays in place.
+- **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, run the whole stop-and-hold check again. The autonomous runtime's own gate stays in place.
 
 ## 5. What needs AJ
 
