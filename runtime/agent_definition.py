@@ -164,6 +164,8 @@ def parse(raw: dict[str, bytes]) -> Definition:
 
 def load(root: Path = AGENTS_DIR) -> Definition:
     raw = {}
+    if root.is_symlink():
+        raise DefinitionError("agents/ may not be a link")
     for path in sorted(root.rglob("*")):
         name = path.relative_to(root).as_posix()
         if name.startswith(NOT_PART):
@@ -199,7 +201,7 @@ def at_commit(repo: Path, commit: str) -> Definition:
         name = path.decode("utf-8", "replace").removeprefix("agents/")
         if name.startswith(NOT_PART):
             continue
-        if mode != "100644":
+        if mode not in ("100644", "100755"):      # read as data, so either will do
             raise DefinitionError("agents/ may hold only plain files")
         raw[name] = git(repo, "cat-file", "blob", blob)
     return parse(raw)
