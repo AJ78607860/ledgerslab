@@ -67,7 +67,7 @@ def weekly_remaining(data: dict, cap: float) -> float:
         (isinstance(data, dict), "key metadata is not an object"),
         (isinstance(data, dict) and _positive(data.get("limit")), "key has no positive credit limit"),
         (isinstance(data, dict) and _positive(data.get("limit")) and data["limit"] <= cap,
-         "key credit limit is above the configured weekly budget"),
+         "key credit limit is above the configured weekly budget or the agents' share of it"),
         (isinstance(data, dict) and "limit_reset" in data
          and data.get("limit_reset") in (None, "weekly"),
          "key limit must reset weekly or never"),
@@ -158,7 +158,7 @@ def pilot_providers(env, budget, transport=urllib_transport, bench=False, *, wor
         # agents' own list (LEDGERSLAB_PILOT_MODELS) is not changed by this.
         configured = env.get("LEDGERSLAB_QA_MODELS") or configured
     models = [model.strip() for model in configured.split(",")]
-    cap = budget.policy.weekly_cap if budget.policy else None
+    cap = budget.policy.key_cap if budget.policy else None
     vendors = {model.split("/", 1)[0] for model in models if "/" in model}
     if not key or not label:
         raise ProviderError("the OpenRouter key and its exact label are required")
