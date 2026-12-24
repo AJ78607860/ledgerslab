@@ -111,11 +111,11 @@ def _code(text) -> str:
 
 
 def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool,
-           labels_done: bool = True, status_done: bool = True) -> str:
+           labels_done: bool = True, status: str = "ok") -> str:
     label, _status, desc, nxt = STATES[state]
     lines = [BLOCK, HEAD_MARK.format(head=head, human="1" if human else "0",
                                     labels="ok" if labels_done else "retry",
-                                    status="ok" if status_done else "retry", state=state),
+                                    status=status, state=state),
              f"### Quadrahelm QA status: `{label}`", "",
              "| | |", "|---|---|",
              f"| Head | `{head[:7]}` |",
@@ -191,20 +191,27 @@ def _block_head(block: dict | None) -> tuple[str | None, bool]:
     return (parts[2] if len(parts) > 2 else None), "human=1" in parts
 
 
-def _shown(blocks: list, head: str, signed: str | None) -> bool:
+def _shown(ctx, blocks: list, pr: dict, head: str, signed: str | None) -> bool:
     """Whether the pull request already shows this head's state in full: the
     comment names this head, neither the labels nor the commit status still
     wait for a retry (R6-F3), and what it shows agrees with the verdict QA
     signed for this head, if there is one. A second active status comment, left
-    when superseding it failed, also counts as unfinished (R8-F5). Anything else
-    is published again; only the writes that are missing are repeated."""
+    when superseding it failed, also counts as unfinished (R8-F5), and so do a
+    status skipped for want of permission once it can be written (R10-F2) and
+    QA labels that are not the ones this state has (R10-F3). Anything else is
+    published again; only the writes that are missing are repeated."""
     if len(blocks) != 1:
         return False
     parts = _mark(blocks[0]).split()
     if len(parts) < 3 or parts[2] != head or "labels=retry" in parts or "status=retry" in parts:
         return False
+    if "status=skipped" in parts and can_write_statuses(ctx.gh):
+        return False
     state = next((p[len("state="):] for p in parts if p.startswith("state=")), None)
-    return not signed or state is None or state == classify({"status": signed})
+    labels = {(lb or {}).get("name") for lb in pr.get("labels") or []}
+    if state not in STATES or labels & set(QA_LABELS) != {STATES[state][0]}:
+        return False
+    return not signed or state == classify({"status": signed})
 
 
 def _status_unchanged(gh, head: str, context: str, state: str, desc: str) -> bool:
@@ -242,7 +249,7 @@ def publish_pending(ctx, pr: dict) -> dict | None:
     n, head = pr["number"], pr["head"]["sha"]
     try:
         signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
-        if _shown(_blocks(ctx.gh, n, ctx.login), head, signed):
+        if _shown(ctx, _blocks(ctx.gh, n, ctx.login), pr, head, signed):
             return None
         out = publish(ctx, pr, {"status": signed or "waiting for CI (new head)", "evaluated": head, "sha": head})
         latest = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
@@ -328,7 +335,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             # back into pending (R9-F2).
             state = classify({"status": signed}) or state
         if state is None:
-            if _shown(blocks, head, signed):
+            if _shown(ctx, blocks, live, head, signed):
                 return None                    # nothing new to say about this head
             # The live head may already carry a signed verdict (a branch moved
             # back to a reviewed commit, or an earlier label write failed): show
@@ -368,7 +375,8 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         try:
             body = _block(live, head, state, info, ci, human=state == "human",
                           labels_done=not any(w == "labels" for w, _ in failed),
-                          status_done=not any(w == "status" for w, _ in failed))
+                          status="retry" if any(w == "status" for w, _ in failed)
+                          else "ok" if can_write_statuses(ctx.gh) else "skipped")
             if block and block.get("id"):
                 ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
             else:

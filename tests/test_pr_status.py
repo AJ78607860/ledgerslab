@@ -461,28 +461,29 @@ def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over():
     assert gh.labels() == ["qa:pending"]                    # ... is not shown on HEAD2
     assert all(sha != HEAD2 or st == "pending" for sha, st, _cx in gh.statuses)
 
-def test_r3f5_status_write_is_opt_in_and_an_over_scoped_token_is_refused():
+def _token_api(asked, extra=None):
+    """Mints what is asked, plus ``extra``, and notes the permissions asked."""
     import json
+
+    def call(method, url, headers, body, timeout):
+        asked.append(json.loads(body)["permissions"])
+        return 201, json.dumps({"token": "tok" * 10, "permissions": {**asked[-1], **(extra or {})},
+                                "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
+    return call
+
+
+def test_r3f5_status_write_is_opt_in_and_an_over_scoped_token_is_refused():
     from runtime.github_app import GitHubApp, write_client
     from tests.fake_github import PEM
     asked = []
-
-    def api(extra=None):
-        def call(method, url, headers, body, timeout):
-            req = json.loads(body)
-            asked.append(req["permissions"].get("statuses"))
-            perms = {**req["permissions"], **(extra or {})}
-            return 201, json.dumps({"token": "tok" * 10, "permissions": perms,
-                                    "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
-        return call
     inst = {"id": 1, "permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
                                      "metadata": "read", "statuses": "write"}}
-    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab")
-    assert asked[-1] == "read"                     # default: read, even when the App may write
-    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab", statuses_write=True)
-    assert asked[-1] == "write"                    # the enabled publisher opts in
+    write_client(GitHubApp("1", PEM, transport=_token_api(asked)), inst, "AJ78607860/ledgerslab")
+    assert asked[-1]["statuses"] == "read"                     # default: read, even when the App may write
+    write_client(GitHubApp("1", PEM, transport=_token_api(asked)), inst, "AJ78607860/ledgerslab", statuses_write=True)
+    assert asked[-1]["statuses"] == "write"                    # the enabled publisher opts in
     with pytest.raises(AppAuthError):
-        write_client(GitHubApp("1", PEM, transport=api({"statuses": "write"})), inst, "AJ78607860/ledgerslab")
+        write_client(GitHubApp("1", PEM, transport=_token_api(asked, {"statuses": "write"})), inst, "AJ78607860/ledgerslab")
 
 
 def test_r3f5_only_the_enabled_qa_publisher_asks_for_status_write():
@@ -1117,27 +1118,18 @@ def test_r9f2_a_ci_rerun_on_a_judged_commit_keeps_its_verdict(reply, label, stat
 
 
 def test_r9f3_the_pending_job_asks_for_a_token_that_cannot_write_contents():
-    import json
     from pathlib import Path
     from runtime.github_app import GitHubApp, write_client
     from tests.fake_github import PEM
     asked = []
-
-    def api(extra=None):
-        def call(method, url, headers, body, timeout):
-            req = json.loads(body)
-            asked.append(req["permissions"])
-            return 201, json.dumps({"token": "tok" * 10, "permissions": {**req["permissions"], **(extra or {})},
-                                    "repositories": [{"full_name": "AJ78607860/ledgerslab"}]}).encode()
-        return call
     inst = {"id": 1, "permissions": {"contents": "write", "pull_requests": "write", "issues": "write",
                                      "metadata": "read", "checks": "read", "statuses": "write"}}
-    write_client(GitHubApp("1", PEM, transport=api()), inst, "AJ78607860/ledgerslab",
+    write_client(GitHubApp("1", PEM, transport=_token_api(asked)), inst, "AJ78607860/ledgerslab",
                  statuses_write=True, contents_write=False)
     assert asked[-1] == {"contents": "read", "pull_requests": "write", "issues": "write",
                          "metadata": "read", "checks": "read", "statuses": "write"}
     with pytest.raises(AppAuthError):                # a token that carries it anyway is refused
-        write_client(GitHubApp("1", PEM, transport=api({"contents": "write"})), inst,
+        write_client(GitHubApp("1", PEM, transport=_token_api(asked, {"contents": "write"})), inst,
                      "AJ78607860/ledgerslab", contents_write=False)
     main = Path(__file__).resolve().parents[1].joinpath("runtime/__main__.py").read_text()
     qa_command = main.split("def cmd_qa(", 1)[1].split("\ndef ", 1)[0]
@@ -1172,3 +1164,56 @@ def test_r9f5_the_status_is_never_offered_as_a_required_check():
     from pathlib import Path
     doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
     assert "Don't make it a required check" in doc and "can't be a required check" in pr_status.__doc__
+
+
+# -- QA round 10 on #248 ------------------------------------------------------
+def test_r10f1_every_push_wakes_the_pending_job_even_one_that_conflicts():
+    from pathlib import Path
+    condition = workflow_jobs()[1]["qa-pending"].split("runs-on", 1)[0]
+    assert """contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event)""" in condition
+    ci = Path(__file__).resolve().parents[1].joinpath(".github/workflows/ci.yml").read_text()
+    assert 'push:' in ci and 'branches: ["**", "!checkpoint/**"]' in ci     # a push run for every branch
+
+
+def test_r10f2_a_skipped_status_is_added_once_the_permission_is_granted():
+    gh = StatusGH([pr()])
+    gh.permissions = {"statuses": "read"}
+    c = status_ctx(gh, [])
+    qa.mark_pending(c)
+    assert gh.statuses == [] and "status=skipped" in gh.blocks()[0]
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+    gh.permissions = {"statuses": "write"}
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
+    assert gh.statuses == [(HEAD1, "pending", "Quadrahelm QA (#7)")] and "status=ok" in gh.blocks()[0]
+
+
+def test_r10f3_a_label_taken_back_without_a_retry_mark_is_put_right():
+    class Outage(StatusGH):
+        """After the first comment: the head can't be read, nor a comment edited."""
+        down = False
+
+        def get(self, url):
+            if self.down and url.split("?")[0].endswith("/pulls/7"):
+                raise RuntimeError("502")
+            return super().get(url)
+
+        def write(self, method, rel, body):
+            if self.down and method == "PATCH":
+                raise RuntimeError("502")
+            out = super().write(method, rel, body)
+            self.down = self.down or rel.endswith("/comments")
+            return out
+    gh = Outage([pr()])
+    c = status_ctx(gh, [])
+    _verdict_record(gh, HEAD1, "pass")
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == [] and "labels=ok" in gh.blocks()[0]
+    gh.write, gh.down = (lambda *a: StatusGH.write(gh, *a)), False       # GitHub is back
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pass shown"}]
+    assert gh.labels() == [PASSED] and qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+
+
+def _verdict_record(gh, head, verdict):
+    gh.comments.setdefault(7, []).append({"id": 701, "user": {"login": LOGIN}, "body": qa.note_comment(
+        "r", "x", qa_secret(), {"repo": gh.repo.lower(), "pr": 7, "head": head, "kind": "review", "round": 1,
+                                "verdict": verdict, "qa_vendor": "openai", "at": 1.0, "cost_usd": 0.01})})
