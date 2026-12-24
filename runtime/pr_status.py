@@ -214,40 +214,15 @@ def _one_block(ctx, n: int, body: str) -> None:
         ctx.gh.write("PATCH", f"/issues/comments/{found[0]['id']}", {"body": body})
 
 
-def _mark(block: dict | None) -> str:
-    """The status comment's own marker for the head it shows, or ""."""
+def _carried(block: dict | None, head: str) -> str | None:
+    """The state the status comment already shows for this very head, for a pass
+    that has nothing of its own to say. A pass is never carried: only QA's
+    signed record can say that."""
     body = str((block or {}).get("body") or "")
-    start = body.find("<!-- quadrahelm-status-head ")
-    end = body.find("-->", start)
-    return body[start:end] if start >= 0 and end > start else ""
-
-
-def _block_head(block: dict | None) -> tuple[str | None, bool]:
-    parts = _mark(block).split()
-    return (parts[2] if len(parts) > 2 else None), "human=1" in parts
-
-
-def _shown(ctx, blocks: list, pr: dict, head: str, signed: str | None) -> bool:
-    """Whether the pull request already shows this head's state in full: the
-    comment names this head, neither the labels nor the commit status still
-    wait for a retry (R6-F3), and what it shows agrees with the verdict QA
-    signed for this head, if there is one. A second active status comment, left
-    when superseding it failed, also counts as unfinished (R8-F5), and so do a
-    status skipped for want of permission once it can be written (R10-F2) and
-    QA labels that are not the ones this state has (R10-F3). Anything else is
-    published again; only the writes that are missing are repeated."""
-    if len(blocks) != 1:
-        return False
-    parts = _mark(blocks[0]).split()
-    if len(parts) < 3 or parts[2] != head or "labels=retry" in parts or "status=retry" in parts:
-        return False
-    if "status=skipped" in parts and can_write_statuses(ctx.gh):
-        return False
+    start = body.find(f"<!-- quadrahelm-status-head {head} ")
+    parts = body[start:body.find("-->", start)].split() if start >= 0 else []
     state = next((p[len("state="):] for p in parts if p.startswith("state=")), None)
-    labels = {(lb or {}).get("name") for lb in pr.get("labels") or []}
-    if state not in STATES or labels & set(QA_LABELS) != {STATES[state][0]}:
-        return False
-    return not signed or state == classify({"status": signed})
+    return state if state in STATES and state != "pass" else None
 
 
 def _status_unchanged(gh, head: str, context: str, state: str, desc: str) -> bool:
@@ -280,17 +255,15 @@ def publish_pending(ctx, pr: dict) -> dict | None:
     ``qa:pending``. A head QA already signed a record for (a verdict, a stop, or
     the fix that pushed it) shows that state, never pending and never the label
     of the head shown before it. QA's signed records are read again after
-    writing; if one landed meanwhile, it is published on top."""
+    writing; if one landed meanwhile, it is published on top. ``publish``
+    compares everything with what is really there, so nothing is written twice."""
     from . import qa
     n, head = pr["number"], pr["head"]["sha"]
     try:
         signed = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
-        if _shown(ctx, _blocks(ctx.gh, n, ctx.login), pr, head, signed):
-            return None
-        out = publish(ctx, pr, {"status": signed or "waiting for CI (new head)", "evaluated": head, "sha": head})
-        latest = _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head)
-        if latest and latest != signed:
-            out = publish(ctx, pr, {"status": latest, "evaluated": head, "sha": head}) or out
+        out = publish(ctx, pr, {"status": "pending pass"})
+        if _verdict_on(qa.records(ctx.gh, n, ctx.login, ctx.secret), head) != signed:
+            out = publish(ctx, pr, {"status": "pending pass"}) or out
         return out
     except Exception as exc:  # noqa: BLE001
         ctx.events.append({"pr": n, "status_publish": "pending failed", "error": type(exc).__name__})
@@ -343,9 +316,13 @@ def _repending(ctx, pr: dict, depth: int):
 def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
     """Make the pull request show the state the step left it in. Best effort.
 
-    Returns None when everything already showed it. Otherwise ``outcome`` says
-    what happened: ``published`` (every write landed and the head was still the
-    same), ``partial`` (``failed`` names what did not) or ``failed``.
+    Labels, commit status and comment are each compared with what is live and
+    written only when they differ (R11-F2, R11-F3): a stale status or CI line is
+    put right even when the comment's marker says all was done.
+
+    Returns None when a step with nothing to say found everything in place.
+    Otherwise ``outcome`` is ``published`` (all of it is there and the head was
+    still the same), ``partial`` (``failed`` names what is not) or ``failed``.
 
     The pull request is read again first: the step may have pushed a fix or
     the head may have moved, and labels may have changed since the snapshot."""
@@ -370,13 +347,13 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             # commit: a CI rerun never turns a verdict, a stop or a pushed fix
             # back into pending (R9-F2).
             state = classify({"status": signed}) or state
-        if state is None:
-            if _shown(ctx, blocks, live, head, signed):
-                return None                    # nothing new to say about this head
+        neutral, wrote = state is None, False
+        if neutral:
             # The live head may already carry a signed verdict (a branch moved
             # back to a reviewed commit, or an earlier label write failed): show
-            # that verdict again, never pending over it. Otherwise it waits for QA.
-            state = (classify({"status": signed}) if signed else None) or "pending"
+            # that verdict again, never pending over it. Otherwise the state it
+            # already shows stands, and a head shown nowhere waits for QA.
+            state = (classify({"status": signed}) if signed else None) or _carried(block, head) or "pending"
         info = summary(history, head, ctx.per_pr_usd, qa._counted(history))
         try:
             ci = qa.ci_state(ctx.gh, head)
@@ -395,8 +372,10 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         try:
             for lb in QA_LABELS:
                 if lb in have and lb != want:
+                    wrote = True
                     ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
             if want not in have:
+                wrote = True
                 ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
         except Exception as exc:  # noqa: BLE001
             failed.append(("labels", type(exc).__name__))
@@ -404,6 +383,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             try:
                 _label, status, desc, _nxt = STATES[state]
                 if not _status_unchanged(ctx.gh, head, context_for(n), status, desc[:140]):
+                    wrote = True
                     ctx.gh.write("POST", f"/statuses/{head}", {"state": status, "context": context_for(n),
                                                               "description": desc[:140]})
             except Exception as exc:  # noqa: BLE001
@@ -414,11 +394,14 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
                           labels_done=not any(w == "labels" for w, _ in failed),
                           status="retry" if any(w == "status" for w, _ in failed)
                           else "ok" if can_write_statuses(ctx.gh) else "skipped")
-            if block and block.get("id"):
-                ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
-            else:
-                ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
-            _one_block(ctx, n, body)
+            same = len(blocks) == 1 and str(block.get("body") or "").replace("\r", "").strip() == body.strip()
+            if not same:
+                wrote = True
+                if block and block.get("id"):
+                    ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
+                else:
+                    ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
+                _one_block(ctx, n, body)
         except Exception as exc:  # noqa: BLE001
             failed.append(("comment", type(exc).__name__))
         for what, err in failed:
@@ -445,11 +428,11 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             _retry_labels(ctx, n, live, head, state, info, ci)
         if moved:
             return _repending(ctx, pr, _depth)
+        if neutral and not wrote and not failed and moved is False:
+            return None
         missing = [what for what, _err in failed] + (["head check"] if moved is None else [])
-        wrote = {"labels", "comment"} - set(missing)
-        if can_write_statuses(ctx.gh) and "status" not in missing:
-            wrote.add("status")
-        outcome = "published" if not missing else "partial" if wrote else "failed"
+        parts = {"labels", "comment", *(["status"] if can_write_statuses(ctx.gh) else [])}
+        outcome = "published" if not missing else "partial" if parts - set(missing) else "failed"
         return {"pr": n, "state": state, "label": want, "outcome": outcome, "failed": missing}
     except Exception as exc:  # noqa: BLE001  status is a view; QA itself never fails on it
         ctx.events.append({"pr": n, "status_publish": "failed", "error": type(exc).__name__})
