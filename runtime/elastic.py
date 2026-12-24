@@ -578,11 +578,13 @@ class ElasticQueue:
               runner: str = "local runtime") -> SubClaim | None:
         """Lease the most advanced sub-task this agent may work on, or None.
         Refused before anything is leased: a vendor that is not its model's
-        (IdentityMismatch), a model that is not configured, and an allowance
+        (IdentityMismatch), a model or vendor that is not configured, and an allowance
         that is not a finite amount above zero (ValueError)."""
         vendor, model = identity(vendor, model)
         if self.models is not None and model not in self.models:
             raise IdentityMismatch(f"{model} is not a configured model")
+        if self.vendors is not None and vendor not in self.vendors:
+            raise IdentityMismatch(f"{vendor} is not a configured vendor")      # R3-F1
         reserve_usd = allowance(reserve_usd)
 
         def fn(db):
@@ -717,7 +719,8 @@ class ElasticQueue:
 
     def heartbeat(self, claim: SubClaim) -> SubClaim:
         def fn(db):
-            if self._stopped(db, claim.task, claim.agent, claim.vendor):
+            lease = self._lease(db, claim)         # R3-F4: the stops of the vendor it was issued to
+            if self._stopped(db, claim.task, lease["agent_id"], lease["vendor"]):
                 raise Cancelled(f"{claim.task}#{claim.sid}")
             self._check(db, claim)
             now = self.store.clock()
@@ -755,6 +758,8 @@ class ElasticQueue:
             if row is not None and row["owner"] == claim.agent and row["fence"] == claim.fence:
                 db.execute("UPDATE elastic_subtasks SET owner=NULL, lease_expires=0 WHERE task=? AND sid=?",
                            (claim.task, claim.sid))
+                # The agent may have started, so its vendor stays used: nobody may be left (R3-F3).
+                self._block_if_stuck(db, claim.task, claim.sid, row["stage"], now)
             self.store._audit(db, claim.task, claim.agent, "elastic_abandon", sid=claim.sid,
                               fence=claim.fence, outcome=outcome, usd=spent_usd)
         self.store._tx(fn)
@@ -771,7 +776,12 @@ class ElasticQueue:
         must name the commit it checked: none is an error, and a different one
         is a rejection (the candidate changed). A
         reported spend above the lease's allowance is recorded as reported,
-        the sub-task stops (``failed``) and the overrun is flagged for review."""
+        the sub-task stops (``failed``) and the overrun is flagged for review.
+
+        A result that arrives while a wider stop holds (everything, the elastic
+        layer, this vendor or this agent) is charged but not applied: the
+        sub-task stays where it was and goes on once the stop is lifted. Only
+        stopping the task itself cancels it (R3-F2)."""
         if outcome not in (PASS, REJECT, ERROR):
             raise ValueError(outcome)
         if spent_usd is not None and (not math.isfinite(spent_usd) or spent_usd < 0):
@@ -796,9 +806,10 @@ class ElasticQueue:
                                (claim.fence, claim.task, claim.sid))
                     return row["stage"]
                 raise StaleLease(f"{claim.task}#{claim.sid}: the lease was already settled")
-            stopped = (self._stopped(db, claim.task, lease["agent_id"], lease["vendor"])
-                       or row["stage"] == CANCELLED)
-            if not stopped:
+            cancelled = row["stage"] == CANCELLED or db.execute(
+                "SELECT 1 FROM stops WHERE scope=?", ("task:" + claim.task,)).fetchone() is not None
+            paused = not cancelled and self._stopped(db, claim.task, lease["agent_id"], lease["vendor"])
+            if not cancelled:
                 row = self._check(db, claim)
             elif row["fence"] != claim.fence or row["owner"] not in (claim.agent, None):
                 raise StaleLease(f"{claim.task}#{claim.sid}")
@@ -821,12 +832,15 @@ class ElasticQueue:
                 eff = REJECT                       # checked a different commit than the candidate
             overrun = spent_usd is not None and spent_usd > reserved + 1e-9
             attempts = row["attempts"]
-            if stopped:
+            if cancelled:
                 stage = CANCELLED
             elif overrun:
                 stage = FAILED
                 self.store._audit(db, claim.task, claim.agent, "allowance_overrun", sid=claim.sid,
                                   allowance=reserved, reported=spent_usd, flag="review")
+            elif paused:
+                stage, eff = row["stage"], "stopped"
+                new_branch, new_sha = row["branch"], row["head_sha"]
             elif eff == PASS:
                 stage = NEXT[role]
             elif eff == REJECT and role in CHECK_ROLES:
@@ -1142,6 +1156,8 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
             result = agent_fn(claim, beat) or {}
             outcome = result.get("outcome", ERROR)
             spent = result.get("spent_usd")
+            if spent is not None and not (math.isfinite(spent) and spent >= 0):
+                raise ValueError("the reported spend is not an amount")
             if not offline and spent is not None:
                 measured = beat.budget.spent_usd
                 spent = None if measured is None else max(spent, measured)
@@ -1168,6 +1184,16 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
         except StaleLease:
             stats["stale"] += 1
             continue
+        except (TypeError, ValueError):
+            # The agent's report is malformed (R3-N1): the lease is still settled,
+            # as an error, at what the gate measured, else as unknown.
+            outcome = ERROR
+            try:
+                queue.complete(beat.claim, ERROR, spent_usd=None if offline else beat.budget.spent_usd,
+                               summary="malformed result")
+            except StaleLease:
+                stats["stale"] += 1
+                continue
         stats[{PASS: "passed", REJECT: "rejected"}.get(outcome, "errors")] += 1
     return stats
 
@@ -1216,8 +1242,8 @@ _INTEGRATION = re.compile(r"elastic/[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9a-f]{12}
 def integration_branch(task: str) -> str:
     """The one branch a task's sub-tasks are combined on."""
     # The readable part can collide (issue#10, issue-10); the digest of the
-    # whole key cannot (R2-F10).
-    slug = re.sub(r'[^A-Za-z0-9._-]+', '-', task).strip('-.')[:80] or "task"
+    # whole key cannot (R2-F10). No dots: Git refuses ".." in a name (R3-N2).
+    slug = re.sub(r'[^A-Za-z0-9_-]+', '-', task).strip('-_')[:80] or "task"
     return f"elastic/{slug}-{hashlib.sha256(task.encode()).hexdigest()[:12]}/combined"
 
 
