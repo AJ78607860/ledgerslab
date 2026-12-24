@@ -247,7 +247,7 @@ def test_thirty_machines_drain_one_queue_without_a_double_lease(backend):
     def run(i):
         try:
             q = backend.queue()
-            stats.append(worker_loop(q, _fake_agent, agent=f"w{i}", vendor=vendors[i % 5],
+            stats.append(worker_loop(q, offline=True, agent_fn=_fake_agent, agent=f"w{i}", vendor=vendors[i % 5],
                                      model=vendors[i % 5] + "/m", task="T", reserve_usd=0.1, idle_exit=True))
         except Exception as exc:  # pragma: no cover - reported below
             errors.append(repr(exc))
@@ -428,7 +428,7 @@ def test_a_lease_that_does_not_fit_the_new_week_stops_before_spending(backend):
         beat()
         paid.append("after midnight")
         return {"outcome": PASS, "spent_usd": 0.2, "branch": "b", "head_sha": SHA}
-    stats = worker_loop(q, agent, agent="a", vendor="v1", model="v1/m", task="T", reserve_usd=0.5,
+    stats = worker_loop(q, offline=True, agent_fn=agent, agent="a", vendor="v1", model="v1/m", task="T", reserve_usd=0.5,
                         max_claims=1)
     assert paid == ["before midnight"] and stats["cancelled"] == 1
     assert q.ledger.totals()["reserved_usd"] == pytest.approx(0.5)      # only the other machine's
@@ -451,6 +451,7 @@ def test_the_pool_worker_keeps_using_the_shared_queue(monkeypatch):
     monkeypatch.setattr(cli, "_issue", lambda ctx, n: {"number": n})
     monkeypatch.setattr(cli, "_providers", lambda *a: (None, team, 5.0, None))
     monkeypatch.setattr(cli, "open_queue", lambda *a, **k: shared)
+    monkeypatch.setattr(cli, "_weekly_gate", lambda *a: (lambda claim: True))   # #250 R2-F1
     monkeypatch.setattr(cli, "_agent_fn", lambda ctx, queue, *a: used.append(queue) or (
         lambda c, beat: {"outcome": PASS, "spent_usd": 0.01, "branch": "b", "head_sha": SHA}))
     monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
@@ -459,3 +460,22 @@ def test_the_pool_worker_keeps_using_the_shared_queue(monkeypatch):
                                             once=True, poll=0), env) == 0
     assert used == [shared] and shared.models == {m for _, m in team}
     assert shared.ledger.totals()["spent_usd"] == pytest.approx(0.01)
+
+
+def test_250_r2f5_a_refused_start_gives_the_weekly_reservation_back(backend):
+    q = backend.queue(cap=1.0)
+    q.enqueue(plan_for(1))
+    worker_loop(q, lambda c, beat: {"outcome": PASS}, agent="a", vendor="v1", model="v1/m", task="T",
+                reserve_usd=0.5, reserve=lambda c: False)
+    t = q.ledger.totals()
+    assert t["reserved_usd"] == pytest.approx(0) and t["unknown_usd"] == pytest.approx(0)
+    assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.5) is not None   # v1 still eligible
+
+
+def test_250_r2f3_cancel_settles_the_weekly_reservation_of_a_silent_worker(backend):
+    q = backend.queue(cap=1.0)
+    q.enqueue(plan_for(1))
+    q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.5)
+    q.cancel("T", "stop")
+    t = q.ledger.totals()
+    assert t["reserved_usd"] == pytest.approx(0) and t["unknown_usd"] == pytest.approx(0.5)

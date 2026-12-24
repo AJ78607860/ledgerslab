@@ -401,6 +401,22 @@ class LedgeredQueue(ElasticQueue):
         self.ledger.settle(claim, spent_usd)
         return stage
 
+    def release_unstarted(self, claim, reason="budget refused"):
+        """Nothing ran (#250 R2-F5): the weekly reservation is given back whole."""
+        super().release_unstarted(claim, reason)
+        self.ledger.settle(claim, 0.0)
+
+    def cancel(self, task, reason="", actor="human"):
+        """Cancel settles every open lease at its worst case (#250 R2-F3); so
+        does the weekly ledger, so a worker that never reports leaves no
+        reservation open."""
+        with self.store._lock:
+            open_ = [tuple(r) for r in self.store.db.execute(
+                "SELECT sid, fence FROM elastic_agents WHERE task=? AND finished_at IS NULL", (task,))]
+        super().cancel(task, reason, actor)
+        for sid, fence in open_:
+            self.ledger.settle(SubClaim(task, sid, "", fence, "", "", "", 0, 0), None)
+
     def abandon(self, claim, *, spent_usd, outcome="cancelled"):
         """A stopped or cancelled lease (#250 R1-F7) settles its weekly
         reservation too: a known spend frees the rest, an unknown one keeps
