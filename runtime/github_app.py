@@ -202,11 +202,8 @@ def write_client(app: "GitHubApp", installation: dict, repo_full: str,
     missing = [k for k in WRITE_REQUIRED if granted.get(k) != "write"]
     if missing:
         raise AppAuthError("App lacks write permission: " + ", ".join(sorted(missing)))
-    # Optional write scopes (statuses, for Quadrahelm QA's commit status) are
-    # asked for only at the level the App was granted, so an App without
-    # status write still gets a working token and QA falls back to labels.
-    # Status write is opt-in: only the enabled QA publisher asks for it, and
-    # only when the App was granted it. Everyone else gets status read.
+    # Status write is opt-in: only the enabled QA publisher asks for it, and only
+    # when the App was granted it. Without it QA falls back to labels.
     def level(k, v):
         if k == "statuses":
             return "write" if statuses_write and granted.get(k) == "write" else "read"

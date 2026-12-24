@@ -1,5 +1,7 @@
 """Quadrahelm QA's pull request status: labels, a commit status and one live
 status comment (runtime/pr_status.py), plus the fixer fallback in a pass."""
+from pathlib import Path
+
 import pytest
 
 from runtime import pr_status, qa
@@ -7,6 +9,10 @@ from runtime.github_app import AppAuthError, WriteClient
 from tests.test_qa import CHANGES, GH, HEAD1, HEAD2, LOGIN, PASS, Model, ctx, pr
 
 PASSED = "qa:last-review-passed"
+
+
+def _file(name):
+    return Path(__file__).resolve().parents[1].joinpath(name).read_text()
 
 
 class StatusGH(GH):
@@ -358,22 +364,16 @@ def test_r2f7_a_deferral_on_the_same_head_keeps_the_verdict():
     assert gh.labels() == ["qa:changes"] and len(gh.statuses) == n_status
 
 
-def test_r2f7_a_deferral_after_the_head_moved_refreshes_to_the_new_head():
+def test_r2f7_a_deferral_after_the_head_moved_refreshes_to_the_new_head(monkeypatch):
     gh = StatusGH([pr()])
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])])
     qa.run(c)
-    snapshot = {**gh.prs[7], "head": dict(gh.prs[7]["head"])}
-    gh.prs[7]["head"]["sha"] = HEAD2                                     # moved on since the snapshot
-    original = qa.step
+    gh.prs[7]["head"]["sha"] = HEAD2
 
     def deferring(ctx_, pr_):
         raise qa.Deferred("head moved")
-    qa.step = deferring
-    try:
-        c.gh.get = (lambda get: (lambda url: snapshot if url.endswith("/pulls?state=open&base=staging&per_page=100&page=1") else get(url)))(c.gh.get)
-        qa.run(c, only=7)
-    finally:
-        qa.step = original
+    monkeypatch.setattr(qa, "step", deferring)
+    qa.run(c, only=7)
     assert gh.labels() == ["qa:pending"] and gh.statuses[-1] == (HEAD2, "pending", "Quadrahelm QA (#7)")
     assert f"`{HEAD2[:7]}`" in gh.blocks()[0]
 
@@ -413,7 +413,6 @@ def test_r2f9_earlier_reviewers_and_sign_off_vendors_are_never_chosen_as_fixer()
 def test_r3f2_r3f3_r3f4_there_is_no_separate_pending_job():
     """QA is the only writer of labels and the status, so no job can race a
     verdict, skip a pull request that shares a head, or run with QA off."""
-    from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     assert not root.joinpath(".github/workflows/qa-pending.yml").exists()
     for wf in root.joinpath(".github/workflows").glob("*.yml"):
@@ -451,7 +450,7 @@ def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
     assert out2["state"] == "pass" and gh2.labels(7) == [PASSED]
 
 
-def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over():
+def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over(monkeypatch):
     gh = StatusGH([pr(7)])
     c = status_ctx(gh, [Model("anthropic"), Model("openai")])
     real = qa.step
@@ -463,11 +462,8 @@ def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over():
         moved["head"]["sha"] = HEAD2                    # a push lands before publication
         gh.prs[7] = moved
         return res
-    qa.step = step_then_push
-    try:
-        out = qa.run(c)
-    finally:
-        qa.step = real
+    monkeypatch.setattr(qa, "step", step_then_push)
+    out = qa.run(c)
     assert pr_status.classify(out[0]) is not None          # a real verdict on HEAD1 ...
     assert gh.labels() == ["qa:pending"]                    # ... is not shown on HEAD2
     assert all(sha != HEAD2 or st == "pending" for sha, st, _cx in gh.statuses)
@@ -498,8 +494,7 @@ def test_r3f5_status_write_is_opt_in_and_an_over_scoped_token_is_refused():
 
 
 def test_r3f5_only_the_enabled_qa_publisher_asks_for_status_write():
-    from pathlib import Path
-    main = Path(__file__).resolve().parents[1].joinpath("runtime/__main__.py").read_text()
+    main = _file("runtime/__main__.py")
     assert main.count("statuses_write=") == 1
     seg = main.split("statuses_write=", 1)[1][:200]
     assert 'LEDGERSLAB_QA"' in seg and "LEDGERSLAB_QA_STATUS" in seg
@@ -558,8 +553,7 @@ def test_r4f2_two_pull_requests_on_one_commit_keep_their_own_status(order):
 
 
 def test_r4f4_and_f5_docs_say_publication_is_delayed_and_who_may_fix():
-    from pathlib import Path
-    doc = (Path(__file__).resolve().parents[1] / "docs/quadrahelm-qa.md").read_text()
+    doc = _file("docs/quadrahelm-qa.md")
     assert "qa-pending" in doc and "before any paid work" in doc
     assert "it may be the change's own author" in doc
 
@@ -611,7 +605,7 @@ def test_r5f1_a_read_only_status_token_skips_the_status():
     assert gh.labels() == [PASSED] and gh.statuses == []
 
 
-def test_r5f2_a_new_head_shows_pending_before_any_paid_step_and_never_over_a_verdict():
+def test_r5f2_a_new_head_shows_pending_before_any_paid_step_and_never_over_a_verdict(monkeypatch):
     gh = StatusGH([pr()], ci="passed")
     seen = []
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
@@ -620,13 +614,9 @@ def test_r5f2_a_new_head_shows_pending_before_any_paid_step_and_never_over_a_ver
     def watching(ctx_, pr_):
         seen.append(list(gh.labels()))
         return real(ctx_, pr_)
-    import pytest as _p
-    mp = _p.MonkeyPatch()
-    mp.setattr(qa, "step", watching)
-    try:
-        qa.run(c)
-    finally:
-        mp.undo()
+    monkeypatch.setattr(qa, "step", watching)
+    qa.run(c)
+    monkeypatch.undo()
     assert seen[0] == ["qa:pending"]                     # pending was shown before the paid review
     assert pr_status.publish_pending(c, gh.prs[7]) is None   # a signed verdict on this head: never overwritten
     assert gh.labels() == ["qa:changes"]
@@ -678,8 +668,7 @@ def test_r6f1_a_pass_label_is_taken_back_when_the_final_head_read_fails():
 
 
 def test_r6f1_docs_call_the_label_the_last_reviewed_state():
-    from pathlib import Path
-    doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
+    doc = _file("docs/quadrahelm-qa.md")
     assert "last reviewed state" in doc and "commit status is the authority" in doc
 
 
@@ -689,21 +678,19 @@ def test_r6f2_pending_only_shows_new_heads_with_no_model_call_and_never_over_a_v
     review = Model("openai", [CHANGES])
     c = status_ctx(gh, [Model("anthropic"), review], fixer_kw={"tests": False})
     qa.run(c, only=7)                              # #7 gets a signed qa:changes on HEAD1
-    calls = review.calls if hasattr(review, "calls") else None
+    calls = list(review.calls)
     out = qa.mark_pending(c)
     assert gh.labels(7) == ["qa:changes"]          # never over a verdict
     assert gh.labels(8) == ["qa:pending"]
     assert {o["pr"]: o["status"] for o in out}[8] == "pending shown"
-    if calls is not None:
-        assert review.calls == calls               # no model call
+    assert review.calls == calls                   # no model call
 
 
 def workflow_jobs():
     """The workflow's text before its jobs, and each job's own text. Read by
     indentation, so the test needs no YAML package."""
     import re
-    from pathlib import Path
-    text = Path(__file__).resolve().parents[1].joinpath(".github/workflows/ledgerslab.yml").read_text()
+    text = _file(".github/workflows/ledgerslab.yml")
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
     triggers, body = re.split(r"^jobs:$", code, maxsplit=1, flags=re.M)
     parts = re.split(r"^  ([\w-]+):$", body, flags=re.M)
@@ -883,8 +870,7 @@ def test_r7f6_a_failed_status_lookup_is_retried_later_not_posted_blind():
 
 
 def test_r7f5_the_pending_job_is_told_which_pull_request_woke_it():
-    from pathlib import Path
-    text = (Path(__file__).resolve().parents[1] / ".github/workflows/ledgerslab.yml").read_text()
+    text = _file(".github/workflows/ledgerslab.yml")
     job = text.split("\n  qa-pending:\n", 1)[1].split("\n  requeue:\n", 1)[0]
     assert "QA_PR: ${{ github.event.workflow_run.pull_requests[0].number }}" in job
     assert 'ONLY=(--pr "$QA_PR")' in job and '--pending-only "${ONLY[@]}"' in job
@@ -1091,7 +1077,6 @@ def test_r9f2_a_ci_rerun_on_a_judged_commit_keeps_its_verdict(reply, label, stat
 
 
 def test_r9f3_the_pending_job_asks_for_a_token_that_cannot_write_contents():
-    from pathlib import Path
     from runtime.github_app import GitHubApp, write_client
     from tests.fake_github import PEM
     asked = []
@@ -1104,7 +1089,7 @@ def test_r9f3_the_pending_job_asks_for_a_token_that_cannot_write_contents():
     with pytest.raises(AppAuthError):                # a token that carries it anyway is refused
         write_client(GitHubApp("1", PEM, transport=_token_api(asked, {"contents": "write"})), inst,
                      "AJ78607860/ledgerslab", contents_write=False)
-    main = Path(__file__).resolve().parents[1].joinpath("runtime/__main__.py").read_text()
+    main = _file("runtime/__main__.py")
     qa_command = main.split("def cmd_qa(", 1)[1].split("\ndef ", 1)[0]
     assert "contents_write=not pending_only" in qa_command
 
@@ -1134,17 +1119,15 @@ def test_r9f4_status_runs_never_hide_a_failing_streak():
 
 
 def test_r9f5_the_status_is_never_offered_as_a_required_check():
-    from pathlib import Path
-    doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
+    doc = _file("docs/quadrahelm-qa.md")
     assert "Don't make it a required check" in doc and "can't be a required check" in pr_status.__doc__
 
 
 # -- QA round 10 on #248 ------------------------------------------------------
 def test_r10f1_every_push_wakes_the_pending_job_even_one_that_conflicts():
-    from pathlib import Path
     condition = workflow_jobs()[1]["qa-pending"].split("runs-on", 1)[0]
     assert """contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event)""" in condition
-    ci = Path(__file__).resolve().parents[1].joinpath(".github/workflows/ci.yml").read_text()
+    ci = _file(".github/workflows/ci.yml")
     assert 'push:' in ci and 'branches: ["**", "!checkpoint/**"]' in ci     # a push run for every branch
 
 
@@ -1234,3 +1217,28 @@ def test_r12f3_a_verdict_signed_for_the_head_that_was_written_wins():
     assert pr_status.publish_pending(c, snapshot)["state"] == "pass"
     assert gh.labels() == [PASSED] and gh.statuses[-1] == (HEAD2, "success", "Quadrahelm QA (#7)")
     assert f"`{PASSED}`" in gh.blocks()[0]
+
+
+# -- QA round 13 on #248 ------------------------------------------------------
+def test_r13f2_a_head_moved_back_shows_its_own_checklist():
+    gh = StatusGH([pr()], ci="passed")
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])])
+    qa.run(c)                                        # changes on head 1, with R1-F1 open
+    gh.prs[7]["head"]["sha"] = HEAD2
+    _verdict_record(gh, HEAD2, "pass")
+    qa.mark_pending(c)
+    assert "R1-F1" not in gh.blocks()[0]
+    gh.prs[7]["head"]["sha"] = HEAD1
+    qa.mark_pending(c)
+    assert gh.labels() == ["qa:changes"] and "R1-F1" in gh.blocks()[0]
+
+
+@pytest.mark.parametrize("change", [{"state": "closed"}, {"draft": True}, {"base": {"ref": "main"}}])
+def test_r13f3_nothing_is_written_once_a_pull_request_is_no_longer_eligible(change):
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    snapshot = dict(gh.prs[7])
+    gh.prs[7].update(change)                         # after it was selected, on the same commit
+    assert pr_status.publish(c, snapshot, {"status": "approved", "evaluated": HEAD1}) is None
+    assert pr_status.publish_pending(c, snapshot) is None
+    assert gh.labels() == [] and gh.statuses == [] and gh.blocks() == []
