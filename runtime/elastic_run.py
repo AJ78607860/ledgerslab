@@ -347,10 +347,13 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
 
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
              team: list[tuple[str, str]], *, runner: str = "github matrix",
-             reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000) -> dict:
+             reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000,
+             reserve=None, offline: bool = False) -> dict:
     """One matrix job: every vendor of ``team`` (``(vendor, model)``) takes
     turns on this job's sub-tasks until each is done, failed or cancelled.
-    The queue keeps the independence rules and the budget split."""
+    The queue keeps the independence rules and the budget split. ``reserve``
+    is the shared budget gate each claim must pass before any paid work
+    (#250 R2-F1); only an ``offline`` lane runs without it."""
     sub = only(plan, sids)
     queue.enqueue(sub)
     rounds = 0
@@ -363,7 +366,8 @@ def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
         for i, (vendor, model) in enumerate(team):
             stats = worker_loop(queue, agent_fn, agent=f"{runner}:{plan.task}:{vendor}:{i}",
                                 vendor=vendor, model=model, task=plan.task, runner=runner,
-                                reserve_usd=reserve_usd, max_claims=1, idle_exit=True)
+                                reserve_usd=reserve_usd, max_claims=1, idle_exit=True,
+                                reserve=reserve, offline=offline)
             progressed = progressed or stats["claims"] > 0
             if queue.store.stopped("global", "elastic", "task:" + plan.task):
                 break

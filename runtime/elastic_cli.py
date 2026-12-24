@@ -112,6 +112,23 @@ def _check_ceiling(budget_usd: float, ceiling: float | None) -> None:
                              f"administrator's limit of ${ceiling} for one task: plan it again")
 
 
+def _weekly_gate(ctx: Context, store: Store, env=os.environ):
+    """The shared budget gate a claim passes before any paid work (#250
+    R2-F1): paid calls are on, no stop applies, and the week still has the
+    claim's whole allowance. Read afresh for every claim; each call is then
+    also refused by the claim's own provider budget before it is made."""
+    from .budget import Budget
+    from .pilot_spend import pilot_providers
+
+    def gate(claim) -> bool:
+        budget = Budget(store, ctx.policy, prices={}, env=env)
+        if not budget.enabled or budget.env_stop:
+            return False
+        loaded = pilot_providers(env, budget, workforce=True)
+        return bool(loaded) and claim.reserve_usd <= loaded[0].verify_cap() + 1e-9
+    return gate
+
+
 def _providers(ctx: Context, store: Store, reserve_usd: float, env=os.environ):
     """``(providers, team, weekly remainder, the administrator's task limit)``.
 
@@ -234,7 +251,7 @@ def lane(args, env=os.environ) -> int:
     def stopped(*_):
         store.stop("elastic", "SIGTERM", "runner")
     signal.signal(signal.SIGTERM, stopped)
-    report = run_lane(queue, plan, sids, fn, team, reserve_usd=reserve)
+    report = run_lane(queue, plan, sids, fn, team, reserve_usd=reserve, reserve=_weekly_gate(ctx, store, env))
     _out({"signed": sign_results(ctx.secret, plan.task, args.job, report["results"]),
           "rounds": report["rounds"]}, args.out)
     return 0
@@ -340,7 +357,7 @@ def worker(args, env=os.environ) -> int:
         fn = _agent_fn(ctx, queue, issue, providers, env)
         stats = worker_loop(queue, fn, agent=args.agent, vendor=args.vendor, model=model, task=task,
                             runner=f"worker pool ({os.environ.get('LEDGERSLAB_WORKER_POOL')})",
-                            reserve_usd=reserve, idle_exit=True)
+                            reserve_usd=reserve, idle_exit=True, reserve=_weekly_gate(ctx, store, env))
         for k, v in stats.items():
             stats_total[k] = stats_total.get(k, 0) + v
         if args.once:
