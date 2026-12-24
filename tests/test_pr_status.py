@@ -13,8 +13,18 @@ class StatusGH(GH):
     def __init__(self, prs, **kw):
         super().__init__(prs, **kw)
         self.statuses, self.label_log, self._id, self.events = [], [], 0, {}
+        self.status_desc = {}
 
     def get(self, url):
+        path = url.split("?")[0]
+        if path.endswith("/status") and "/commits/" in path:
+            sha = path.split("/")[-2]
+            latest = {}
+            for s_sha, state, context in self.statuses:
+                if s_sha == sha:
+                    latest[context] = {"context": context, "state": state,
+                                       "description": self.status_desc.get((sha, context), "")}
+            return {"statuses": list(latest.values())}
         if "/events" in url.split("?")[0]:
             n = int(url.split("?")[0].split("/")[-2])
             return self.events.get(n, []) if "&page=1" in url or "page=" not in url else []
@@ -36,6 +46,7 @@ class StatusGH(GH):
             raise AssertionError("no such comment")
         if method == "POST" and rel.startswith("/statuses/"):
             self.statuses.append((rel.rsplit("/", 1)[1], body["state"], body["context"]))
+            self.status_desc[(rel.rsplit("/", 1)[1], body["context"])] = body.get("description", "")
             return {}
         if rel.startswith("/issues/") and "/labels" in rel:
             n = int(rel.split("/")[2])
@@ -103,7 +114,8 @@ def test_a_pass_shows_success_and_clears_stale_labels():
     gh.prs[7]["labels"] = [{"name": "qa:changes"}, {"name": "qa:pending"}]
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])], ws_kw={"test_code": 1})
     qa.run(c)
-    assert gh.labels() == ["qa:pass"] and gh.statuses[-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
+    assert gh.labels() == ["qa:pass"]
+    assert [st for st in gh.statuses if st[0] == HEAD1][-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
 
 
 def test_waiting_for_ci_is_pending():
@@ -529,7 +541,7 @@ def test_r4f2_two_pull_requests_on_one_commit_keep_their_own_status(order):
 def test_r4f4_and_f5_docs_say_publication_is_delayed_and_who_may_fix():
     from pathlib import Path
     doc = (Path(__file__).resolve().parents[1] / "docs/quadrahelm-qa.md").read_text()
-    assert "Publication is delayed, not immediate" in doc and "before any paid work" in doc
+    assert "qa-pending" in doc and "before any paid work" in doc
     assert "it may be the change's own author" in doc
 
 
@@ -618,3 +630,132 @@ def test_r5f5_a_default_write_client_cannot_remove_qa_labels():
     w.qa_publisher = True
     w.transport = lambda method, url, headers, data, timeout: (200, b"{}")
     w.write("DELETE", "/issues/7/labels/qa%3Apass", {})
+
+
+# --- QA round 6 on #248 (R6-F1..R6-F5) and the #249 R4-F1 recovery case ---
+
+def test_r6f1_a_pass_label_is_taken_back_when_the_head_moves_after_the_writes():
+    gh = MovingGH([pr()], 3)                       # moves right after the label write
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert "qa:pass" not in gh.labels()
+
+
+def test_r6f1_a_pass_label_is_taken_back_when_the_final_head_read_fails():
+    class Failing(StatusGH):
+        reads = 0
+
+        def get(self, url):
+            if url.split("?")[0].endswith("/pulls/7"):
+                self.reads += 1
+                if self.reads == 3:
+                    raise OSError("GitHub unreachable")
+            return super().get(url)
+    gh = Failing([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert "qa:pass" not in gh.labels()
+    assert any(e.get("status_publish") == "head check failed" for e in c.events)
+
+
+def test_r6f1_docs_call_the_label_the_last_reviewed_state():
+    from pathlib import Path
+    doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
+    assert "last reviewed state" in doc and "commit status is the authority" in doc
+
+
+def test_r6f2_pending_only_shows_new_heads_with_no_model_call_and_never_over_a_verdict():
+    gh = StatusGH([pr(7), pr(8)])
+    gh.prs[8]["head"]["sha"] = HEAD2
+    review = Model("openai", [CHANGES])
+    c = status_ctx(gh, [Model("anthropic"), review], fixer_kw={"tests": False})
+    qa.run(c, only=7)                              # #7 gets a signed qa:changes on HEAD1
+    calls = review.calls if hasattr(review, "calls") else None
+    out = qa.mark_pending(c)
+    assert gh.labels(7) == ["qa:changes"]          # never over a verdict
+    assert gh.labels(8) == ["qa:pending"]
+    assert {o["pr"]: o["status"] for o in out}[8] == "pending shown"
+    if calls is not None:
+        assert review.calls == calls               # no model call
+
+
+def test_r6f2_the_workflow_wakes_on_pull_request_opens_and_pushes_without_paid_calls():
+    from pathlib import Path
+    import yaml
+    wf = yaml.safe_load(Path(__file__).resolve().parents[1].joinpath(".github/workflows/ledgerslab.yml").read_text())
+    assert "requested" in wf[True]["workflow_run"]["types"]
+    job = wf["jobs"]["qa-pending"]
+    assert "github.event.action == 'requested'" in job["if"] and "refs/heads/main" in job["if"]
+    steps = job["steps"]
+    run = " ".join(str(st.get("run", "")) for st in steps)
+    assert "--pending-only" in run
+    assert all("LEDGERSLAB_PAID_CALLS" not in (st.get("env") or {}) for st in steps)
+    assert all("OPENROUTER" not in k for st in steps for k in (st.get("env") or {}))
+    assert all((st.get("with") or {}).get("ref") is None for st in steps)   # never pull request code
+    assert "github.event.action == 'completed'" in wf["jobs"]["qa"]["if"]
+    assert "github.event.action == 'completed'" in wf["jobs"]["discover"]["if"]
+
+
+def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
+    class FlakyDelete(StatusGH):
+        fail = 1
+
+        def write(self, method, rel, body):
+            if method == "DELETE" and "/labels/" in rel and self.fail:
+                self.fail -= 1
+                raise OSError("label delete failed once")
+            return super().write(method, rel, body)
+    gh = FlakyDelete([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pass"]
+    gh.prs[7]["head"]["sha"] = HEAD2                 # a push: the old qa:pass must go
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
+    assert "labels=retry" in gh.blocks()[0] and "qa:pass" in gh.labels()
+    # The comment already names HEAD2, but the label update never finished: the
+    # pending pass and a deferred step both retry it.
+    assert pr_status.publish_pending(c, gh.prs[7]) is not None
+    assert gh.labels() == ["qa:pending"] and "labels=ok" in gh.blocks()[0]
+
+
+def test_r6f4_an_unchanged_state_posts_no_further_commit_status():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    for _ in range(5):
+        pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert len(gh.statuses) == 1
+    pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    assert len(gh.statuses) == 2 and gh.statuses[-1][1] == "failure"
+
+
+def test_r6f5_only_the_qa_publisher_may_add_qa_labels():
+    from runtime.github_app import AppAuthError
+    w = _client()
+    w.transport = lambda method, url, headers, data, timeout: (200, b"[]")
+    with pytest.raises(AppAuthError):
+        w.write("POST", "/issues/7/labels", {"labels": ["qa:pass"]})
+    with pytest.raises(AppAuthError):
+        w.write("POST", "/issues/7/labels", {"labels": ["working:ledgerslab", "QA:Pass"]})
+    w.qa_publisher = True
+    w.write("POST", "/issues/7/labels", {"labels": ["qa:pass"]})
+
+
+def test_r6f5_ordinary_labels_still_work_for_other_clients():
+    w = _client()
+    w.transport = lambda method, url, headers, data, timeout: (200, b"[]")
+    if any(m == "POST" and pat.match("/issues/7/labels") for m, pat in w.ALLOWED):
+        w.write("POST", "/issues/7/labels", {"labels": ["needs-human"]})
+
+
+def test_249_r4f1_a_head_back_on_an_approved_commit_shows_its_verdict_not_pending():
+    gh = StatusGH([pr()], ci="passed")
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])], ws_kw={"test_code": 1})
+    qa.run(c)
+    assert gh.labels() == ["qa:pass"]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
+    assert gh.labels() == ["qa:pending"]
+    gh.prs[7]["head"]["sha"] = HEAD1                 # back on the reviewed commit
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
+    assert gh.labels() == ["qa:pass"]
+    assert [st for st in gh.statuses if st[0] == HEAD1][-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
