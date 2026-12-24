@@ -1,0 +1,30 @@
+name: qa-opened
+
+# A pull request into staging was opened, pushed to, reopened, marked ready or
+# retargeted: start the free status pass at once, also when no CI starts, as on
+# a conflict (R15-F1) or a commit that skips CI (R16-F1).
+# pull_request_target runs main's own copy of this file: no checkout, no pull
+# request text, no secret. An administrator must allow the event for this file
+# (docs/quadrahelm-qa.md); until then the regular sweep covers it.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+    branches: [staging]
+
+permissions: {}
+
+jobs:
+  show:
+    # Forks are never reviewed. An edit counts only when it changed the base.
+    if: >-
+      vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' && !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (github.event.action != 'edited' || github.event.changes.base)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write  # only to start the status pass
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ledgerslab.yml --repo "$GITHUB_REPOSITORY" --ref main -f status_only=true
