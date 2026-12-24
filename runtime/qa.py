@@ -1697,9 +1697,9 @@ MAX_SWEEP_PAGES = 100       # GitHub calls are free here, so the sweep reads eve
 def mark_pending(ctx: Context, only: int | None = None, base: str = "staging",
                  branch: str | None = None) -> list[dict]:
     """Show each open pull request's live head as qa:pending, with no model
-    call (R6-F2), and never over what QA has signed for that head. ``only`` names the pull request; when
-    GitHub's event leaves the number out, ``branch`` (the event's own branch in
-    this repository) finds it. With neither, every open one is read (R8-F3)."""
+    call (R6-F2), and never over what QA has signed for that head. ``only`` names one pull request;
+    ``branch`` finds those from a branch of this repository. With neither, every
+    open one is read (R8-F3)."""
     from .pr_status import publish_pending
     if ctx.stopped and ctx.stopped():
         return [{"status": "stopped"}]
