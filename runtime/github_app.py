@@ -377,6 +377,7 @@ class WriteClient(InstallationClient):
         # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
         # labels, one commit status and its own status comment, edited in place.
         ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|last-review-passed|pass|needs-human)$")),
+        ("DELETE", re.compile(r"^/issues/\d+/labels/(review%3A1|review%3A2|cto%3Afinal|needs-aj)$")),
         ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
         ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
@@ -398,7 +399,7 @@ class WriteClient(InstallationClient):
     def write(self, method: str, rel: str, body: dict):
         if not any(m == method and pat.match(rel) for m, pat in self.ALLOWED):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
-        if method == "DELETE" and "/labels/qa%3A" in rel and not self.qa_publisher:
+        if method == "DELETE" and re.search(r"/labels/(qa%3A|review%3A|cto%3A|needs-aj$)", rel) and not self.qa_publisher:
             raise AppAuthError("only the enabled QA publisher may remove QA's labels")
         if (method == "POST" and re.fullmatch(r"/issues/\d+/labels", rel)
                 and any(str(lb).lower().startswith("qa:") for lb in (body.get("labels") or []))

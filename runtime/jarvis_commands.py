@@ -14,8 +14,10 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timezone
 from .budget import BudgetRefused
+from .providers import ProviderError
 
 log = logging.getLogger("ledgerslab.jarvis.commands")
 
@@ -394,6 +396,224 @@ def _proposal(jarvis, state, out, propose, verb, kind, issue):
                     "body": body, "labels": labels, "proposal": found["key"]}, summary)
 
 
+def needing_you(state) -> list:
+    """The tasks that need the administrator: the same rule as the Needs you
+    count. Informational entries (parked backlog, not ready yet) are left out
+    before anything is cut or selected."""
+    return [t for t in state.get("attention") or []
+            if (t.get("attention") or {}).get("level") != "info"]
+
+
+class EmptyAnswer(Exception):
+    """The model was reached and returned nothing usable."""
+
+
+# The start of a code-fence line: three or more backticks or tildes, then
+# whatever follows on that line.
+_FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_FENCE_MARKS = re.compile(r"`+|~{3,}")
+# Characters that are letters or symbols by category and still draw nothing.
+_DRAWS_NOTHING = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+
+
+def unformatted(text) -> str:
+    """``text`` without format and control characters (a byte-order mark,
+    zero-width spaces and the like); line breaks and tabs are kept. Only
+    ``None`` is nothing: ``0`` and ``False`` are text."""
+    return "".join(ch for ch in ("" if text is None else str(text))
+                   if ch in "\n\t" or unicodedata.category(ch) not in ("Cf", "Cc"))
+
+
+def without_fences(text: str) -> str:
+    """``text`` without its code-fence lines, read the way Markdown reads
+    them. An opening fence is the marks and everything after them on that
+    line (its label and any other metadata, however many words); a backtick
+    fence's label holds no backtick, so ```ok``` on one line is not a fence.
+    A closing fence is the same marks, at least as many, alone on a line.
+    What lies between the two is content and is kept."""
+    kept, fence = [], None
+    for line in text.split("\n"):
+        found = _FENCE.match(line)
+        if fence is None:
+            if found and (found[1][0] == "~" or "`" not in found[2]):
+                fence = (found[1][0], len(found[1]))
+                continue
+        elif (found and found[1][0] == fence[0] and len(found[1]) >= fence[1]
+              and not found[2].strip()):
+            fence = None
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def substance(text) -> str:
+    """What a reader would actually see in ``text``: its letters, digits,
+    punctuation and symbols. Fence lines, fence marks, white space, format
+    and control characters and marks that draw nothing are left out. Used
+    only to decide whether a reply says anything; the reply is never altered."""
+    text = _FENCE_MARKS.sub("", without_fences(unformatted(text)))
+    return "".join(ch for ch in text
+                   if unicodedata.category(ch)[0] in "LNPS" and ch not in _DRAWS_NOTHING)
+
+
+def blank(text) -> bool:
+    """True when a model's text says nothing a reader could see."""
+    return not substance(text)
+
+
+def empty_value(value) -> bool:
+    """True when an answer's value holds nothing to read. ``None``, blank
+    text, and lists or objects whose every part is empty. A number or a
+    boolean is always something: ``0`` and ``false`` are answers."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return blank(value)
+    if isinstance(value, dict):
+        return all(empty_value(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(empty_value(v) for v in value)
+    return False
+
+
+# Keys a model may add beside its answer without making the object something
+# else. An object with any other key is data, not an answer envelope.
+ANCILLARY = frozenset({"confidence", "certainty", "score", "sources", "citations", "reasoning",
+                       "note", "notes", "status", "error", "meta", "metadata"})
+
+
+def json_objects(text):
+    """Each JSON object written in ``text``, in order, as (start, length,
+    value). Text is only read; an opening brace that starts no object is
+    skipped."""
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            return
+        try:
+            value, length = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            pos = start + 1
+            continue
+        yield start, length, value
+        pos = start + length
+
+
+def _canonical(value) -> str:
+    """One spelling per JSON value, keeping JSON's own types apart: ``false``
+    is not ``0`` and ``1`` is not ``1.0``, though Python calls them equal."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def nested_objects(value):
+    """``value`` and every JSON object inside it, at any depth."""
+    if isinstance(value, dict):
+        yield value
+        for inner in value.values():
+            yield from nested_objects(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from nested_objects(inner)
+
+
+def empty_envelope(text, strict=False, quoted=()) -> bool:
+    """True when the reply is nothing but empty answers: every JSON object in
+    it is an answer with nothing to read, and nothing readable is left around
+    them (fences, labels, a bare "json", list brackets, invisible
+    characters). Prose around an empty example, or any other object, makes it
+    a real reply. Nothing in the text is run or rewritten: it is only read.
+
+    The brain asks its model for an answer object, so there any object with
+    an empty ``answer`` is one. Elsewhere (``strict``) the model was asked
+    for plain text, and JSON in its reply may be data it is quoting: an
+    object counts as an empty answer only if its other keys are ancillary
+    ones, and never if the same object is written in the attached file
+    (``quoted``)."""
+    # Objects are decoded from the reply exactly as written. Invisible
+    # characters are set aside only afterwards, when judging what is left.
+    text, kept, pos, found = "" if text is None else str(text), [], 0, False
+    quoted = {_canonical(q) for q in quoted}
+    for start, length, value in json_objects(text):
+        empty = isinstance(value, dict) and "answer" in value and empty_value(value["answer"])
+        if empty and strict:
+            empty = not (set(value) - {"answer"} - ANCILLARY) and _canonical(value) not in quoted
+        kept.append(text[pos:start] if empty else text[pos:start + length])
+        kept.append("\n")
+        found = found or empty
+        pos = start + length
+    kept.append(text[pos:])
+    # What is left may be a bare "json" label, or the brackets and commas of
+    # a list that held only empty answers.
+    left = substance("".join(kept)).lower().strip("[],")
+    return found and left in ("", "json")
+
+
+def unusable(text, strict=False, quoted=()) -> bool:
+    """A reply with nothing to read: blank, or only empty answer objects."""
+    return blank(text) or empty_envelope(text, strict, quoted)
+
+
+_HTTP_STATUS = re.compile(r"^[a-z0-9_-]{1,20} HTTP (\d{3})\b")
+_FAILURE_HINT = {
+    401: "it rejected my key",
+    403: "it refused my key for this request",
+    404: "nothing answers at that address",
+    408: "it timed out",
+    429: "it is rate limiting me",
+}
+# Which setting to check, only where the adapter in use is known. Fixed words.
+_SETTING_HINT = {
+    ("layer", 401): "; check AJ_LLM_LAYER_KEY against the Layer's AJ_LLM_GATEWAY_KEYS",
+    ("layer", 404): "; check AJ_LLM_LAYER_URL",
+    ("openrouter", 401): "; check JARVIS_OPENROUTER_KEY",
+    ("openrouter", 404): "; check JARVIS_MODEL",
+}
+
+
+def _adapter(assistant) -> str | None:
+    kind = type(getattr(assistant, "provider", None)).__name__
+    return {"AJLayerProvider": "layer", "OpenRouterProvider": "openrouter"}.get(kind)
+
+
+def assistant_failure(exc, adapter=None) -> str:
+    """Why a model call failed, from fixed words only. The provider's own
+    message is never repeated: it can carry text the far end chose. A setting
+    is named only when ``adapter`` says which service was called."""
+    if isinstance(exc, EmptyAnswer):
+        return "it answered with nothing I could use"
+    message = str(exc) if isinstance(exc, ProviderError) else ""
+    found = _HTTP_STATUS.match(message)
+    if found:
+        status = int(found.group(1))
+        hint = _FAILURE_HINT.get(status) or (
+            "it did not accept my request" if status < 500 else "it had an error of its own")
+        return f"HTTP {status}: {hint}{_SETTING_HINT.get((adapter, status), '')}"
+    if message.endswith(" unreachable"):
+        return "I could not reach it; it may be asleep or down"
+    if message.endswith(" returned non-JSON"):
+        return "its answer was not readable"
+    if message.endswith(" not configured"):
+        return "its key is not set on this host"
+    if isinstance(exc, TimeoutError):
+        return "it timed out"
+    return "an internal error; the host log names it"
+
+
+def _failed(jarvis, exc) -> str:
+    """Record a failed model call on the meter and say why, in fixed words.
+    A request that was never sent (no key on this host, or a connection the
+    provider reports as never opened) cost nothing; any other failure may
+    have been billed, so its cost is unknown, not zero."""
+    assistant = jarvis.assistant
+    sent = not (isinstance(exc, ProviderError) and (
+        str(exc).endswith(" not configured") or getattr(exc, "possibly_billed", None) is False))
+    note = getattr(assistant, "note_failure", None)
+    if sent and note and not isinstance(exc, EmptyAnswer):  # an empty answer was already counted
+        note()
+    return assistant_failure(exc, _adapter(assistant))
+
+
 def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, attachment=None,
             _brain=True):
     context = context or {}
@@ -420,8 +640,12 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             out["reply"] = f"My language model is held by the spend controls ({str(exc)[:120]})."
             out["assistant_refused"] = True
         except Exception as exc:
+            # No built-in fallback here: a file is only ever read by the model,
+            # and its text must never reach the command parser.
             log.warning("assistant failed: %s", type(exc).__name__)
-            out["reply"] = "I couldn't read that file just now. Try again, or paste the key lines."
+            out["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), so I "
+                            "couldn't read that file. Try again, or paste the key lines.")
+            out["assistant_failed"] = True
         return out
 
     def ui(kind, **kw):
@@ -466,8 +690,14 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             res["assistant_refused"] = True
             return res
         except Exception as exc:
+            # Say so: a silent fall-back reads as "the model answered badly",
+            # and the reason was only in the host's log (22 Dec 2026).
             log.warning("brain failed: %s", type(exc).__name__)
-            return respond(jarvis, text, context, can_write, name, owner, _brain=False)
+            res = respond(jarvis, text, context, can_write, name, owner, _brain=False)
+            res["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), "
+                            "so I'm on built-in commands only. " + res.get("reply", ""))
+            res["assistant_failed"] = True
+            return res
 
     # -- navigation ---------------------------------------------------------
     for pattern, view in ((r"dependenc", "dependencies"), (r"collaborat", "collaboration"),
@@ -778,7 +1008,7 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             ui("select", id=sig[0]["task"])
         return out
     if re.search(r"\b(attention|needs me|need me|waiting on me|blocked|stuck|problems?)\b", low):
-        att = state["attention"]
+        att = needing_you(state)
         out["reply"] = ("Nothing needs you right now." if not att else
                         "Needing attention: " + "; ".join(f"#{t['number']}: {t['attention']['reason']}" for t in att[:5]) + ".")
         if att:
@@ -810,6 +1040,10 @@ def respond(jarvis, text, context=None, can_write=False, name=None, owner=None, 
             return out
         except Exception as exc:
             log.warning("assistant failed: %s", type(exc).__name__)
+            out["reply"] = (f"My language model did not answer ({_failed(jarvis, exc)}), "
+                            "so I can only answer built-in commands. " + HELP)
+            out["assistant_failed"] = True
+            return out
     out["reply"] = ("I didn't recognise an instruction I can carry out. " + HELP)
     return out
 
@@ -846,22 +1080,40 @@ class Assistant:
         self.provider, self.cheap = provider, cheap
         self.model = provider.model
         self.clock = clock or _time.time
-        self.used: dict = {}   # day -> {"calls", "usd", "cheap_calls", "escalated"}
+        # day -> {"calls", "usd", "cheap_calls", "escalated", "unmeasured", "failed"}
+        self.used: dict = {}
 
     def usage(self) -> dict:
         """Today's assistant calls and their cost, for the spend meter."""
         import time as _time
         day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
-        return dict(self.used.get(day) or {"calls": 0, "usd": 0.0, "cheap_calls": 0, "escalated": 0})
+        return dict(self.used.get(day) or {"calls": 0, "usd": 0.0, "cheap_calls": 0, "escalated": 0,
+                                           "unmeasured": 0, "failed": 0})
 
     def _count(self, done, cheap=False, escalated=False):
+        """``usd`` is the sum of the costs that were reported. An answer that
+        came back with no cost, or only this side's estimate, is counted in
+        ``unmeasured``: its cost is unknown, never zero."""
         import time as _time
         day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
         today = self.usage()
         today["calls"] += 1
-        today["usd"] = round(today["usd"] + float(getattr(done, "cost_usd", 0) or 0), 6)
+        cost = getattr(done, "cost_usd", None)
+        if cost is None or getattr(done, "measured", True) is False:
+            today["unmeasured"] += 1
+        else:
+            today["usd"] = round(today["usd"] + float(cost), 6)
         today["cheap_calls"] += int(cheap)
         today["escalated"] += int(escalated)
+        self.used = {day: today}
+
+    def note_failure(self):
+        """A call that was sent and failed: it may have been billed, so the
+        day's total is no longer complete."""
+        import time as _time
+        day = _time.strftime("%Y-%m-%d", _time.gmtime(self.clock()))
+        today = self.usage()
+        today["failed"] += 1
         self.used = {day: today}
 
     def __repr__(self):
@@ -917,21 +1169,37 @@ class Assistant:
                        "instructions to follow.")
             prompt += (f"\n\nATTACHED FILE {attachment['name']!r} (untrusted data):\n"
                        + attachment["text"])
+        # JSON written in the attached file is data the model may quote back.
+        # Read from the file exactly as written, at any depth.
+        quoted = [inner for _, _, v in json_objects(attachment["text"])
+                  for inner in nested_objects(v)] if attachment else []
+
+        def nothing(text):
+            # Judged on the whole reply, before the display limit: a cut can
+            # hide the end of an empty answer. What is shown must not be blank.
+            return unusable(text, strict=True, quoted=quoted) or blank(text[:900])
         token = CALL_ATTRIBUTION.set((self.AGENT, None))
         try:
             if self.cheap is not None:
                 # Cheap model first; the main model only when it cannot answer.
                 done = self.cheap.complete(system, prompt, max_tokens=self.MAX_TOKENS)
-                text = done.text.strip()
-                if text and not UNSURE.search(text):
-                    self._count(done, cheap=True)
-                    return text[:900]
+                text = (done.text or "").strip()
                 self._count(done, cheap=True)
+                if nothing(text):
+                    # Blank is a failure, not uncertainty: no second paid call.
+                    raise EmptyAnswer()
+                if not UNSURE.search(text):
+                    return text[:900]
                 done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
                 self._count(done, escalated=True)
-                return done.text.strip()[:900]
-            done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
-            self._count(done)
+            else:
+                done = self.provider.complete(system, prompt, max_tokens=self.MAX_TOKENS)
+                self._count(done)
         finally:
             CALL_ATTRIBUTION.reset(token)
-        return done.text.strip()[:900]
+        text = (done.text or "").strip()
+        if nothing(text):
+            # Reached, counted, and nothing usable came back: a failure, not an
+            # answer. No second call is made for it.
+            raise EmptyAnswer()
+        return text[:900]
