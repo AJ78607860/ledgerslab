@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from runtime.budget import BudgetPolicy
 from runtime import pilot_spend, pr_status, qa
 from tests import test_qa
 from runtime.providers import ProviderError
@@ -92,7 +93,7 @@ def test_chaining_is_bounded_and_still_stops_at_the_limit():
 # ------------------------------------- 2. more companies, and a clear reason
 
 class _Budget:
-    policy = type("P", (), {"weekly_cap": 10.0})()
+    policy = BudgetPolicy(weekly_usd=10.0)          # the real policy: a fake one hides new fields
 
 
 def _env(**kw):
