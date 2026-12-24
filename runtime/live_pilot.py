@@ -19,7 +19,7 @@ from . import redteam
 from .handover import (STAGE_WORDS, handover_notes, MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
                        approved_issue)
 from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW1, REVIEW2
-from .workspace import WorkspaceError
+from .workspace import NeedsPerson, WorkspaceError
 
 STAGING = "staging"
 BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
@@ -99,8 +99,8 @@ class PilotRunner(TaskRunner):
             from .workspace import is_safeguard
             ws.governance = is_safeguard
             from .bench import is_held_out_path, names_held_out
-            ws.hidden = is_held_out_path   # held-out tasks never reach a prompt (RSI-4)
-            ws.hidden_text = names_held_out
+            # Held-out tasks never reach a prompt (RSI-4).
+            ws.hidden, ws.hidden_text = is_held_out_path, names_held_out
         if self.checkpoint and branch == (self.revision_branch if self.revision is not None
                                           else self.base_branch):
             self._resume(ws)
@@ -155,7 +155,7 @@ class PilotRunner(TaskRunner):
     def _brief(self, task, ws, mode, diff=""):
         if self.revision is not None and mode == "build":
             ws._git("fetch", "-q", "--depth", "50", "origin", self.base_branch, auth=True)
-            diff = ws.branch_diff()
+            diff, _ = ws.branch_diff()
         brief = super()._brief(task, ws, mode, diff)
         briefs = current().briefs
         if self.revision is not None:
@@ -1154,6 +1154,12 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             store.release(claim, exc.reason)
             out["paused_by_control"] = exc.reason
             return out
+        except NeedsPerson as exc:
+            # Refused before any model was asked: the attempt is returned, and the
+            # task pauses for a person each time until the change can be shown whole.
+            runner.journal.write({**runner.intent, "action": "released"})
+            store.release(claim, "needs a person")
+            raise AppAuthError(str(exc)) from None
         except BudgetRefused as exc:
             # A spending limit, not the model, ended the attempt: retrying
             # cannot help until a maintainer raises the budget.

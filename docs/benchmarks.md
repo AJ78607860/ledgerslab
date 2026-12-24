@@ -57,7 +57,7 @@ the content of the public tasks or review cases differs from their pins. Only
   search those folders, and the container their tests run in does not hold
   them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there tells the suite so). A change to
   one, or to a file that copies or names one, is left out of the diffs the
-  autonomous team is shown, which say only how many files were withheld.
+  autonomous team is shown. No agent may then review it: a person does.
 
 `python -m runtime bench verify` checks the whole set, held-out items included,
 against the pins **and** against the content of each commit they name, and that

@@ -1178,10 +1178,10 @@ def cmd_qa(args) -> int:
             if not ws.test_image:
                 ws.remove()
                 raise ValueError("the fixer runs tests only in the isolated test container")
-            from .bench import is_held_out_path
+            from .bench import is_held_out_path, names_held_out
             from .workspace import is_fixer_safeguard
             ws.governance = is_fixer_safeguard
-            ws.hidden = is_held_out_path
+            ws.hidden, ws.hidden_text = is_held_out_path, names_held_out
             return ws
 
         def make_agent(provider, ws):
@@ -1616,22 +1616,20 @@ def main(argv=None) -> int:
     sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
         fn=cmd_recon)
     s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
-    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-steps", type=int, default=30)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.add_argument("--issue", type=int, help="advance this agent-task issue only (a person picked it, so discovery's trusted-author and claim checks are skipped)")
     s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
     s.add_argument("--slot", type=int, default=0, help="queue mode: this slot (0-based)")
     s.add_argument("--time-budget", type=int, default=4200,
                    help="queue mode: seconds before remaining tasks wait for the next run")
-    s.set_defaults(steps="max_steps")
     s.set_defaults(fn=cmd_agent)
     s = sub.add_parser("dispatch", help="advance one approved Ledger’s Lab pilot task")
     s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
     s.add_argument("--approved-digest", required=True, metavar="SHA256")
     s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
-    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--ci-timeout", type=int, default=1200)
-    s.set_defaults(steps="max_steps_pilot")
     s.set_defaults(fn=cmd_dispatch)
     s = sub.add_parser("run", help="autonomous execution: discover work or advance one issue")
     g = s.add_mutually_exclusive_group(required=True)
@@ -1639,9 +1637,8 @@ def main(argv=None) -> int:
     g.add_argument("--issue", type=int, metavar="NUMBER", help="advance one issue (paid)")
     # Autonomous code tasks get 40 steps per agent run. Spend stays capped by
     # the task's own budget and the weekly ceiling, whatever the step count.
-    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
-    s.set_defaults(steps="max_steps_autonomous")
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("bench", help="the benchmark set: run models on fixed tasks, or compare "
                                      "two runs (docs/benchmarks.md)")
@@ -1652,7 +1649,7 @@ def main(argv=None) -> int:
     b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
     b.add_argument("--models", default="", help="2 to 8 model ids from distinct vendors, comma-separated (default: LEDGERSLAB_PILOT_MODELS)")
-    b.add_argument("--max-steps", type=int, default=None)
+    b.add_argument("--max-steps", type=int, default=30)
     b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
     b.add_argument("--list", action="store_true", help="list the tasks and stop")
@@ -1664,7 +1661,6 @@ def main(argv=None) -> int:
     b.add_argument("candidate")
     b.add_argument("--max-cost-rise", type=float, default=0.2)
     b.add_argument("--max-pass-drop", type=float, default=0.0)
-    s.set_defaults(steps="max_steps")
     s.set_defaults(fn=cmd_bench)
     s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
                                       "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
@@ -1673,12 +1669,11 @@ def main(argv=None) -> int:
     s.add_argument("--poll", type=float, default=300, help="seconds between passes (30-3600)")
     s.add_argument("--task-timeout", type=float, default=240,
                    help="minutes one task may run (10-1440)")
-    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.add_argument("--no-update", action="store_true",
                    help="exit when main moves (for hosts that redeploy) instead of updating")
     s.add_argument("--once", action="store_true", help="one pass, then wait for its tasks")
-    s.set_defaults(steps="max_steps_autonomous")
     s.set_defaults(fn=cmd_worker)
     s = sub.add_parser("economics", help="spend, tokens and waste by stage, vendor and model, "
                                          "from the signed journals")
@@ -1690,9 +1685,8 @@ def main(argv=None) -> int:
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
     g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")
     s.add_argument("--issue", type=int, default=0)
-    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-steps", type=int, default=40)
     s.add_argument("--ci-timeout", type=int, default=900)
-    s.set_defaults(steps="max_steps_autonomous")
     s.set_defaults(fn=cmd_missions)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
     s.add_argument("--host", default="127.0.0.1")
@@ -1747,10 +1741,16 @@ def main(argv=None) -> int:
         s.add_argument("--scope", default="global")
         s.add_argument("--reason", default="")
         s.set_defaults(fn=fn)
+    # agents/harness.json sets every step limit; it replaces the numbers above.
+    for command, limit in {"agent": "max_steps", "dispatch": "max_steps_pilot",
+                           "run": "max_steps_autonomous", "worker": "max_steps_autonomous",
+                           "missions": "max_steps_autonomous"}.items():
+        sub.choices[command].set_defaults(max_steps=None, limit=limit)
+    bsub.choices["run"].set_defaults(max_steps=None, limit="max_steps")
     args = ap.parse_args(argv)
-    if getattr(args, "steps", None) and getattr(args, "max_steps", 0) is None:
+    if getattr(args, "max_steps", 0) is None:
         from .agent_definition import current
-        args.max_steps = current().harness[args.steps]   # agents/harness.json
+        args.max_steps = current().harness[args.limit]
     return args.fn(args)
 
 

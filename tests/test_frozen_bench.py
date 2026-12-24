@@ -10,11 +10,14 @@ from pathlib import Path
 import pytest
 
 from runtime import __main__ as cli
-from runtime import bench, caliber, live_pilot
+from runtime import bench, live_pilot
 from runtime.caliber import TaskRef
+from runtime.github_app import AppAuthError
 from runtime.__main__ import main
 from runtime.workspace import (WITHHELD_ENV, Workspace, WorkspaceError, in_protected_zone,
                                is_fixer_safeguard, is_safeguard)
+from tests.test_caliber_agent import remote  # noqa: F401
+from tests.test_redteam import PASSED, TESTS, build, journal, notes, setup  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 # The runtime leaves held-out files out of the container agents run tests in, and
@@ -89,9 +92,10 @@ def test_agents_working_here_cannot_see_held_out_tasks():
 
 
 @pytest.mark.rule("RSI-4")
-def test_autonomous_workspaces_hide_the_held_out_set():
-    source = Path(live_pilot.__file__).read_text()
-    assert "ws.governance = is_safeguard" in source and "ws.hidden = is_held_out_path" in source
+@pytest.mark.parametrize("module", [live_pilot, cli])
+def test_agent_workspaces_hide_the_held_out_set(module):
+    assert ("ws.hidden, ws.hidden_text = is_held_out_path, names_held_out"
+            in Path(module.__file__).read_text())
 
 
 def readable_files(root):
@@ -254,6 +258,19 @@ def test_an_item_in_both_sets_cannot_hide_one_in_neither(frozen, kind):
 
 
 @needs_held_out
+@pytest.mark.parametrize("part", ["", "task.json", "repo", "repo/tests", "accept"])
+def test_a_link_to_the_same_content_is_refused(frozen, part, monkeypatch, tmp_path):
+    repo, data = frozen
+    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
+    target = repo / "bench" / "tasks" / next(iter(data["public"]["tasks"])) / part
+    target.rename(tmp_path / "moved")
+    target.symlink_to(tmp_path / "moved")
+    for check in (lambda: bench.verify_freeze(repo, data), lambda: bench.frozen_tasks("public")):
+        with pytest.raises(ValueError, match="not match"):
+            check()
+
+
+@needs_held_out
 def test_a_damaged_item_is_refused_without_naming_it(frozen):
     repo, data = frozen
     folder = next(p for p in (repo / "bench" / "tasks").iterdir()
@@ -302,6 +319,7 @@ def revision_brief(ws, resumed=None):
 def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
     ws, name, secret = branch
     secret.write_text("HELD-OUT CONTENT, resumed\n")
+    (ws.root / f"about_{name}.md").write_text("x\n")
     (ws.root / "tower.py").write_text("x = 3\n")
     brief = revision_brief(ws, resumed="a" * 40)
     assert "+x = 2" in brief and "- tower.py" in brief and "1 changed file(s) are withheld" in brief
@@ -355,14 +373,24 @@ def test_a_visible_file_that_held_held_out_material_is_withheld(branch, joint):
 @pytest.mark.rule("RSI-4")
 def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
     ws, name, _ = branch
-    diff = ws.branch_diff()
-    assert "+x = 2" in diff and "withheld" in diff
+    diff, withheld = ws.branch_diff()
+    assert "+x = 2" in diff and withheld == 1
     assert name not in diff and "HELD-OUT CONTENT" not in diff
     ws.hidden = None                       # a repository with nothing to withhold: as before
-    assert ws.branch_diff() == ws._git("diff", "FETCH_HEAD...HEAD")
-    # Both stages build their diff this way; neither may go back to the raw one.
-    for module in (live_pilot, caliber):
-        assert '"diff", "FETCH_HEAD...HEAD"' not in Path(module.__file__).read_text()
+    assert ws.branch_diff() == (ws._git("diff", "FETCH_HEAD...HEAD"), 0)
+
+
+@pytest.mark.rule("RSI-4")
+def test_no_agent_can_pass_a_change_it_was_not_shown_whole(remote, notes, monkeypatch):  # noqa: F811
+    scripts = {"anthropic": build(2), "google": [TESTS, PASSED], "openai": []}
+    api, advance, seen = setup(remote, scripts)
+    # The builder's file turns out to name a held-out item: its content does, not its path.
+    monkeypatch.setattr(bench, "names_held_out", lambda text: text.startswith("docs/notes.md\n"))
+    for _ in range(2):                                 # also when a person only unpauses it
+        with pytest.raises(AppAuthError, match="a person must review"):
+            advance()
+    assert {vendor for vendor, _ in seen} == {"anthropic"}      # the reviewer was never asked
+    assert journal(api)[-1]["action"] == "released" and not api.prs[100]["merged_at"]
 
 
 # -- what an agent's own test code can reach ---------------------------------------
@@ -435,5 +463,4 @@ def test_the_qa_fixer_cannot_change_definitions_or_what_judges_them(tmp_path):
             ws.write(path, "x")
     for path in ("runtime/tower.py", "tests/test_tower.py", "docs/guide.md"):
         ws.write(path, "x")                          # a person's merge still gates these
-    source = Path(cli.__file__).read_text()
-    assert "ws.governance = is_fixer_safeguard" in source and "ws.hidden = is_held_out_path" in source
+    assert "ws.governance = is_fixer_safeguard" in Path(cli.__file__).read_text()

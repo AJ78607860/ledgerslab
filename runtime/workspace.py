@@ -112,6 +112,10 @@ class WorkspaceError(Exception):
     pass
 
 
+class NeedsPerson(Exception):
+    """Only a person can judge this change: no agent may be shown all of it."""
+
+
 class Workspace:
     hidden = None  # predicate: paths agents may neither read nor see listed
     hidden_text = None  # predicate: text that names what is hidden
@@ -166,6 +170,11 @@ class Workspace:
         shutil.rmtree(self.root, ignore_errors=True)
 
     # -- sandboxed file access ---------------------------------------------
+    def _withheld(self, path: str) -> bool:
+        """Whether ``path`` is hidden from agents, or its name gives a hidden item away."""
+        return bool(self.hidden and self.hidden(path)
+                    or self.hidden_text and self.hidden_text(path))
+
     def _path(self, rel: str, write: bool = False) -> Path:
         rel = (rel or ".").strip().lstrip("/")
         if rel.split("/", 1)[0] == ".git":
@@ -178,7 +187,7 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
-        if self.hidden and self.hidden(relp.rstrip("/")):
+        if self._withheld(relp.rstrip("/")):
             raise WorkspaceError("path is protected")
         if write and self.governance and self.governance(relp.rstrip("/")):
             raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it. "
@@ -197,8 +206,7 @@ class Workspace:
             raise WorkspaceError("not a directory")
         entries = []
         for child in sorted(p.iterdir()):
-            if child.name == ".git" or self.hidden and self.hidden(
-                    child.relative_to(self.root).as_posix()):
+            if child.name == ".git" or self._withheld(child.relative_to(self.root).as_posix()):
                 continue
             entries.append(child.name + ("/" if child.is_dir() else
                                          f"  ({child.stat().st_size} bytes)"))
@@ -236,9 +244,9 @@ class Workspace:
         for base, dirs, names in os.walk(folder):
             rel = Path(base).relative_to(self.root)
             dirs[:] = sorted(d for d in dirs if d != ".git"
-                             and not self.hidden((rel / d).as_posix()))
+                             and not self._withheld((rel / d).as_posix()))
             found += [os.path.join(base, n) for n in sorted(names)
-                      if not self.hidden((rel / n).as_posix())
+                      if not self._withheld((rel / n).as_posix())
                       and Path(base, n).is_file() and not Path(base, n).is_symlink()]
         return found
 
@@ -279,14 +287,14 @@ class Workspace:
 
     def _holds_hidden(self) -> bool:
         return bool(self.hidden) and any(
-            self.hidden(p.relative_to(self.root).as_posix()) for p in self.root.rglob("*"))
+            self._withheld(p.relative_to(self.root).as_posix()) for p in self.root.rglob("*"))
 
     def _left_out(self, folder: str, names: list[str]) -> set[str]:
         """What the test container never gets: git's own data, and files hidden
         from agents, which their test code could otherwise open and print."""
         rel = Path(folder).relative_to(self.root)
         return {name for name in names if name == ".git"
-                or self.hidden and self.hidden((rel / name).as_posix())}
+                or self._withheld((rel / name).as_posix())}
 
     def _run_isolated(self, command: str, env: dict, timeout: int) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="ll-test-") as tmp:
@@ -326,13 +334,13 @@ class Workspace:
         self._git("add", "-A")
         return self._git("diff", "--cached", base)
 
-    def branch_diff(self, base: str = "FETCH_HEAD") -> str:
-        """This branch's committed change since ``base``, as a model may see it:
-        files hidden from agents, copies of them and files that name them, before
-        or after the change, are left out, and only their number is told."""
+    def branch_diff(self, base: str = "FETCH_HEAD") -> tuple[str, int]:
+        """This branch's committed change since ``base``, as a model may see it,
+        and how many files are left out of it: files hidden from agents, copies
+        of them and files that name them, before or after the change."""
         span = f"{base}...HEAD"
         if not self.hidden:
-            return self._git("diff", span)
+            return self._git("diff", span), 0
         ends = (self._git("merge-base", base, "HEAD").strip(), "HEAD")
         raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
         changed = {path: set(meta.split()[2:4]) for meta, path in zip(raw[::2], raw[1::2])}
@@ -340,15 +348,14 @@ class Workspace:
                  for entry in self._git("ls-tree", "-rz", end).split("\0")
                  if entry and self.hidden(entry.split("\t", 1)[1])} - {EMPTY_BLOB}
         found = {p for p, ids in changed.items()
-                 if self.hidden(p) or ids & blobs or self._names_hidden(p, ends)}
+                 if self._withheld(p) or ids & blobs or self._names_hidden(p, ends)}
         withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
-            return self._git("diff", span)
-        note = (f"({len(withheld)} changed file(s) are withheld from agents and not "
-                "shown here. Nothing you can see covers them, so a person must review them.)\n")
+            return self._git("diff", span), 0
+        note = f"({len(withheld)} changed file(s) are withheld from agents and not shown here.)\n"
         # Excluded by name: a list of what to show would also match what lies beneath it.
-        return note + self._git("diff", "--no-renames", span, "--", ":(top)",
-                                *(f":(top,exclude,literal){p}" for p in withheld))
+        return note + self._git("diff", "--no-renames", span, "--", ":(top)", *(
+            f":(top,exclude,literal){p}" for p in withheld)), len(withheld)
 
     def _names_hidden(self, path: str, ends: tuple) -> bool:
         words = self._git("grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
@@ -356,10 +363,10 @@ class Workspace:
         return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
 
     def changed_files(self) -> list[str]:
-        """Uncommitted changes by path, without files hidden from agents."""
+        """Uncommitted changes by path, without paths that are or name hidden files."""
         entries = self._git("status", "--porcelain", "-z", "--no-renames",
                             "--untracked-files=all").split("\0")
-        return [e[3:] for e in entries if e and not (self.hidden and self.hidden(e[3:]))]
+        return [e[3:] for e in entries if e and not self._withheld(e[3:])]
 
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())
