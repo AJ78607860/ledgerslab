@@ -12,13 +12,15 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
 3. **New work starts from a claimed issue with acceptance criteria.** There is no implementation work without a linked issue that has acceptance criteria — including in an existing pull request. If there isn't one, open the issue and write the acceptance criteria first. Before taking on implementation work in an existing pull request, confirm that it is linked to an issue with acceptance criteria. A pull request claim never takes precedence over the issue claim for the same implementation: if the two differ, the issue claim wins and the pull request claim is withdrawn.
 4. **Claim it in a comment on the linked issue.** Implementation work is claimed on its issue, and that issue is the authoritative claim thread for the work: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. Claiming a pull request is a separate coordination step for existing work: it says which session is changing that pull request, on top of the issue claim, and adds `working:<tool>` on the pull request. It does not replace, override or outrank the issue claim.
-5. **Read the comments again after claiming.** Only these comments are eligible: an ordinary claim posted while no earlier eligible claim was live, a voluntary handover and a valid takeover (item 6). Among them, the earliest that is neither withdrawn, stale nor retired wins, by GitHub's comment order. An ordinary claim never supersedes a stale claim: once the current claim goes stale, only the first valid takeover naming it retires it and becomes the claim, and an ordinary claim posted after the stale one stays ineligible. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Another session may change a pull request only after the work has been handed over on the linked issue, in one of the three ways in item 6.
+5. **Read the comments again after claiming.** Only these comments are eligible: an ordinary claim posted while no earlier eligible claim was live, a voluntary handover and a valid takeover (item 6). Among them, the earliest that is not withdrawn, handed over, stale or retired wins, by GitHub's comment order. An ordinary claim never supersedes a stale claim: once the current claim goes stale, only the first valid takeover naming it retires it and becomes the claim, and an ordinary claim posted after the stale one stays ineligible. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Another session may change a pull request only after the work has been handed over on the linked issue, in one of the three ways in item 6.
 6. **Handing over.** There are three ways, each a comment on the linked issue. Each one also ends the old session's pull request claim.
-   - **To a named session:** the current session comments `Handover: <random id> to <tool>/<topic>/<new random id>`. The named session replies with that claim before it changes anything.
+   - **To a named session:** the current session comments `Handover: <random id> to <tool>/<topic>/<new random id>`. That one comment ends the old claim and makes the new one live at once, so the issue is never free in between. The named session replies on the issue before it changes anything. If it doesn't reply, its claim goes stale three hours after the handover comment, and a stale takeover is the only way on.
    - **To whoever is next:** the current session comments `Claim withdrawn: <random id>`. That releases both the issue and its open pull request, and the next ordinary claim on the issue wins.
    - **Stale takeover:** a claim is stale after three hours with no push and no comment. Another session may then take it over only with a comment that names the stale claim id: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting.
 
    For example, session `a1` stops with a pull request open and comments `Claim withdrawn: a1` on the issue. Session `b2` then comments its own claim there, adds `working:<tool>` to the same pull request, and may push to it.
+
+   With a named handover, `a1` comments `Handover: a1 to codex/export/b2`. Session `c3` posts an ordinary claim before `b2` has replied. `b2` still has the work, because its claim went live with the handover comment, and `c3` withdraws.
 
 ### The stop-and-hold check
 
@@ -27,7 +29,8 @@ One checklist, run immediately before you start, before every push and before ev
 1. `LEDGERSLAB_STOP` is set (the repository or environment variable the runtime reads);
 2. the control issue says stop;
 3. any open issue in the repository is labelled `team:stop` (it applies to the whole repository, not only to one branch);
-4. the issue or pull request is labelled `hold` or `needs-aj`, unless AJ asked you to work on it.
+4. the issue or pull request is labelled `hold` or `needs-aj`, unless AJ asked you to work on it;
+5. the issue or pull request is labelled `needs-human` or `design:needed`. Say what AJ needs to decide, and wait for that decision.
 
 If you cannot verify an item, treat it as a stop: comment and wait.
 
@@ -56,6 +59,7 @@ These can sit beside the stage label:
 | --- | --- |
 | `working:<tool>` | A session is changing it now. Remove the label when you stop. |
 | `needs-aj` | Only AJ can move it on. Say what the decision is in a comment. |
+| `needs-human`, `design:needed` | Waiting for a person's decision, or for an approved design. Nobody works on it until then. |
 | `hold` | Paused. Nobody works on it. |
 | `built-by-<tool>` | Who wrote it, so that a different model reviews it. |
 | `qa:*` | The QA result. See [Quadrahelm QA](quadrahelm-qa.md). |
@@ -75,7 +79,7 @@ After a new push, an earlier review no longer counts. Labels show progress; they
   - a person authored the change and a person reviewed it, if it changes a governance file such as `AGENTS.md` — human review of an autonomous agent's change is not a substitute for a human-authored, reviewed pull request;
   - you have just run the whole stop-and-hold check again, and nothing in it applies or is unverifiable.
 - **Keep the number of open pull requests being worked on small.** At most three at a time, one session on each ([QH-1](quadrahelm-rsi-bible.md)). Every push can start paid checks or reviews, so collect fixes into one push.
-- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that. Immediately before each push and merge, that gate checks again for an open `team:stop` issue, for `hold`, `needs-aj` and `needs-human` on the task, and for the runtime's own stop record. It does not read `LEDGERSLAB_STOP` or the control issue again at that moment: those are checked when a run starts and stop new model calls. So a stop set there during a run may not hold back a merge that is already verified. To stop merges at once, open a `team:stop` issue. Closing that gap is a runtime change, tracked in [#270](https://github.com/LedgersLabAI/ledgerslab/issues/270).
+- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that. Immediately before each push and merge, that gate checks again for an open `team:stop` issue, for `hold`, `needs-aj`, `needs-human` and `design:needed` on the task, and for the runtime's own stop record. It does not read `LEDGERSLAB_STOP` or the control issue again at that moment: those are checked when a run starts and stop new model calls. So a stop set there during a run may not hold back a merge that is already verified. To stop merges at once, open a `team:stop` issue. Closing that gap is a runtime change, tracked in [#270](https://github.com/LedgersLabAI/ledgerslab/issues/270).
 - **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, run the whole stop-and-hold check again. The autonomous runtime's own gate stays in place.
 
 ## 5. What needs AJ

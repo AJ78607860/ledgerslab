@@ -1,4 +1,11 @@
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from runtime import live_pilot
+from runtime.caliber import BLOCKED_LABELS
+from runtime.github_app import AppAuthError
 
 PROTOCOL = Path(__file__).resolve().parent.parent / "docs" / "agent-protocol.md"
 
@@ -53,7 +60,8 @@ def test_stop_and_hold_rechecked_immediately_before_every_manual_merge_including
     assert "run the whole stop-and-hold check again" in text
 
 
-CHECKLIST = ("`LEDGERSLAB_STOP`", "the control issue", "`team:stop`", "`hold`", "`needs-aj`")
+CHECKLIST = ("`LEDGERSLAB_STOP`", "the control issue", "`team:stop`", "`hold`", "`needs-aj`",
+             "`needs-human`", "`design:needed`")
 
 
 def _section(text, start, end):
@@ -101,11 +109,73 @@ def test_a_manual_staging_merge_needs_aj_asked_after_the_review_passed():
     assert "A standing instruction does not replace asking" in merge
 
 
-def test_the_automatic_merge_gate_is_described_as_the_code_behaves():
+def test_a_named_handover_leaves_one_clear_owner():
+    handing_over = _section(_text(), "6. **Handing over.**", "### The stop-and-hold check")
+    assert "ends the old claim and makes the new one live at once" in handing_over
+    assert "its claim goes stale three hours after the handover comment" in handing_over
+    assert "`b2` still has the work" in handing_over and "`c3` withdraws" in handing_over
+    assert "not withdrawn, handed over, stale or retired wins" in _text()
+
+
+class _GitHub:
+    """Records every read and write of the automatic merge."""
+    base = "/repos/acme/app"
+
+    def __init__(self, issue_labels=(), pr_labels=(), team_stop=False):
+        self.issue_labels, self.pr_labels, self.team_stop = issue_labels, pr_labels, team_stop
+        self.reads, self.merged = [], False
+
+    def get(self, path):
+        self.reads.append(path.removeprefix(self.base))
+        if "labels=team:stop" in path:
+            return [{"number": 1}] if self.team_stop else []
+        if path.endswith("/issues/14"):
+            return {"state": "open",
+                    "labels": [{"name": n} for n in ("agent-task", "ready", *self.issue_labels)]}
+        if path.endswith("/pulls/15"):
+            return {"labels": [{"name": n} for n in self.pr_labels]}
+        raise AssertionError(f"the merge gate now reads {path}: update docs/agent-protocol.md")
+
+    def write(self, method, path, body=None):
+        if (method, path) == ("PUT", "/pulls/15/merge"):
+            self.merged = True
+            raise _Merged
+
+
+class _Merged(Exception):
+    pass
+
+
+def _merge(monkeypatch, gh, stopped=False):
+    monkeypatch.setattr(live_pilot, "approved_issue", lambda *a: None)
+    runner = live_pilot.PilotRunner.__new__(live_pilot.PilotRunner)
+    runner.gh, runner.digest, runner.author_ids = gh, "d" * 64, {9}
+    runner.store = SimpleNamespace(stopped=lambda *scopes: stopped)
+    runner.merge_to_staging(SimpleNamespace(issue=14, title="A task", pr={"number": 15}), "a" * 40)
+
+
+@pytest.mark.parametrize("held", [
+    {"team_stop": True}, {"stopped": True},
+    *({"issue_labels": (label,)} for label in sorted(BLOCKED_LABELS)),
+    *({"pr_labels": (label,)} for label in sorted(BLOCKED_LABELS))])
+def test_the_automatic_merge_is_refused_by_every_control_the_page_names(monkeypatch, held):
+    held = dict(held)
+    stopped = held.pop("stopped", False)
+    gh = _GitHub(**held)
+    with pytest.raises(AppAuthError):
+        _merge(monkeypatch, gh, stopped)
+    assert not gh.merged
+
+
+def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
+    """If the gate starts to read LEDGERSLAB_STOP or the control issue (#270),
+    this fails until the page says so."""
     gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ promotes")
+    for name in ("team:stop", *BLOCKED_LABELS):
+        assert f"`{name}`" in gate, name
     assert "It does not read `LEDGERSLAB_STOP` or the control issue again at that moment" in gate
-    source = (PROTOCOL.parent.parent / "runtime" / "live_pilot.py").read_text(encoding="utf-8")
-    check_live = _section(source, "def check_live(", "\n    def ")
-    merge = _section(source, "def merge_to_staging(", "/merge")
-    assert '"team:stop"' in check_live and "task_held(" in check_live and "store.stopped()" in check_live
-    assert "self.check_live(task)" in merge
+    monkeypatch.setenv("LEDGERSLAB_STOP", "1")
+    gh = _GitHub()
+    with pytest.raises(_Merged):
+        _merge(monkeypatch, gh)
+    assert gh.reads == ["/issues?labels=team:stop&state=open&per_page=100", "/issues/14", "/pulls/15"]
