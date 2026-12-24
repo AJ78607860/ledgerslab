@@ -10,16 +10,15 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 
 1. **Check the stop switches.** If an open issue is labelled `team:stop`, do nothing. Leave any issue or pull request labelled `hold` or `needs-aj` alone, unless AJ asked you to work on it.
 2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
-3. **Start new work from an issue** with acceptance criteria. If there isn't one, open it first. To help on an existing pull request, claim the pull request itself.
-4. **Claim it in a comment** on that issue or pull request: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. On a pull request, also add `working:<tool>`.
-5. **Read the comments again after claiming.** The earliest claim that is neither withdrawn nor stale wins, by GitHub's comment order. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who.
-
-A claim is stale after three hours with no push and no comment. Another session may then say in a comment that the claim is stale, and make its own claim in the same way. To give up a claim, comment `Claim withdrawn: <random id>`.
+3. **New work starts from a claimed issue with acceptance criteria.** There is no implementation work without a linked issue that has acceptance criteria — including in an existing pull request. If there isn't one, open the issue and write the acceptance criteria first. Before taking on implementation work in an existing pull request, confirm that it is linked to an issue with acceptance criteria.
+4. **Claim it in a comment on the linked issue.** Implementation work is claimed on its issue, and that issue is the authoritative claim thread for the work: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. Claiming a pull request is a separate coordination step for existing work: it says which session is changing that pull request, on top of the issue claim, and adds `working:<tool>` on the pull request.
+5. **Read the comments again after claiming.** The earliest claim on the issue that is neither withdrawn nor stale wins, by GitHub's comment order. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who. Before another session changes a pull request, the current session must explicitly hand the work over on the linked issue.
+6. A claim is stale after three hours with no push and no comment. Another session may then say in a comment that the claim is stale, and make its own claim in the same way. To give up a claim, comment `Claim withdrawn: <random id>`.
 
 ## 2. While you build
 
 - **One task, one branch, one pull request.** Branch from the latest working branch (`staging` here) as `<tool>/<topic>`. Give each session its own clone or worktree.
-- **Only push to your own branch.** To change someone else's pull request, claim it first.
+- **Only push to your own branch.** To change someone else's pull request, claim it first — and the linked issue claim is still the authoritative one.
 - **Check again just before every push.** Fetch the branch, and read the stop switch (`team:stop`), the holds on the issue and pull request, and your claim. If the branch moved, a stop or hold applies, or the claim is no longer yours, don't push. Comment and stop.
 - **Keep it small.** Aim for under about 400 changed lines. Split larger work into parts that can merge separately.
 - **Stay in your lane.** If two pull requests must change the same file, agree the merge order and write it in both.
@@ -57,10 +56,10 @@ After a new push, an earlier review no longer counts. Labels show progress; they
   - an independent review passed it;
   - `tests` and every security check that applies to the change passed;
   - AJ has authorised you to merge it, for this pull request or as a standing instruction you can point to;
-  - a person has reviewed it, if it changes a governance file such as `AGENTS.md`;
+  - a person authored the change and a person reviewed it, if it changes a governance file such as `AGENTS.md` — human review of an autonomous agent's change is not a substitute for a human-authored, reviewed pull request;
   - you have just checked again that no `team:stop`, `hold` or `needs-aj` applies to it or its issue.
 - **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that.
-- **Only AJ promotes `staging` to `main`.**
+- **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, recheck that no `team:stop`, `hold` or `needs-aj` applies to the branch, its pull request or its issue. The autonomous runtime's own gate stays in place.
 
 ## 5. What needs AJ
 
@@ -68,10 +67,11 @@ Ask AJ before you:
 
 - release to production, or merge to `main`;
 - spend money, or raise a budget or limit;
-- change repository settings, rulesets, secrets or permissions;
 - delete data, or do anything else that cannot be undone;
 - send or publish anything outside the project;
 - loosen a control, an approval rule or a required test.
+
+Do not change administrator settings — repository settings, rulesets, secrets, variables, budgets, limits or permissions. Describe the required change to AJ in a comment and let AJ make it.
 
 No model makes, approves or releases a payment, even when asked.
 
