@@ -1661,7 +1661,7 @@ def main(argv=None) -> int:
     sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
         fn=cmd_recon)
     s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
-    s.add_argument("--max-steps", type=int, default=30)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.add_argument("--issue", type=int, help="advance this agent-task issue only (a person picked it, so discovery's trusted-author and claim checks are skipped)")
     s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
@@ -1673,7 +1673,7 @@ def main(argv=None) -> int:
     s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
     s.add_argument("--approved-digest", required=True, metavar="SHA256")
     s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
-    s.add_argument("--max-steps", type=int, default=20)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_dispatch)
     s = sub.add_parser("run", help="autonomous execution: discover work or advance one issue")
@@ -1682,7 +1682,7 @@ def main(argv=None) -> int:
     g.add_argument("--issue", type=int, metavar="NUMBER", help="advance one issue (paid)")
     # Autonomous code tasks get 40 steps per agent run. Spend stays capped by
     # the task's own budget and the weekly ceiling, whatever the step count.
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("bench", help="the benchmark set: run models on fixed tasks, or compare "
@@ -1694,7 +1694,7 @@ def main(argv=None) -> int:
     b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
     b.add_argument("--models", default="", help="2 to 8 model ids from distinct vendors, comma-separated (default: LEDGERSLAB_PILOT_MODELS)")
-    b.add_argument("--max-steps", type=int, default=30)
+    b.add_argument("--max-steps", type=int)
     b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
     b.add_argument("--list", action="store_true", help="list the tasks and stop")
@@ -1728,7 +1728,7 @@ def main(argv=None) -> int:
     s.add_argument("--poll", type=float, default=300, help="seconds between passes (30-3600)")
     s.add_argument("--task-timeout", type=float, default=240,
                    help="minutes one task may run (10-1440)")
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.add_argument("--no-update", action="store_true",
                    help="exit when main moves (for hosts that redeploy) instead of updating")
@@ -1744,7 +1744,7 @@ def main(argv=None) -> int:
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
     g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")
     s.add_argument("--issue", type=int, default=0)
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_missions)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
@@ -1800,7 +1800,7 @@ def main(argv=None) -> int:
         s.add_argument("--scope", default="global")
         s.add_argument("--reason", default="")
         s.set_defaults(fn=fn)
-    # agents/harness.json sets every step limit; it replaces the numbers above.
+    # agents/harness.json sets every step limit.
     for command, limit in {"agent": "max_steps", "dispatch": "max_steps_pilot",
                            "run": "max_steps_autonomous", "worker": "max_steps_autonomous",
                            "missions": "max_steps_autonomous"}.items():
