@@ -407,15 +407,18 @@ def test_failed_or_crashed_fixes_are_bounded():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
     qa.run(c)
-    assert qa.run(c)[0]["status"] == "fix failed" and c.made["ws"][-1].pushed is None
+    # The fix fails, and only the reviewer is left: the stop is recorded in the
+    # same pass (#249 R2-F3), with no further paid call.
+    assert qa.run(c)[0]["status"] == "a person decides (no fixer)" and c.made["ws"][-1].pushed is None
     assert c.made["ws"][-1].removed and c.made["fixer_vendor"] == "anthropic"
-    assert qa.run(c)[0]["status"] == "a person decides (no fixer)"   # only the reviewer is left
+    kinds = [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)]
+    assert kinds[-2:] == ["fix", "stop"]
     assert qa.run(c)[0]["status"] == "waiting for a person"
     gh2 = GH([pr()])
     c2 = ctx(gh2, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": OSError("disk")})
     qa.run(c2)
-    assert qa.run(c2)[0]["status"] == "fix error" and "Each of its model calls is counted" in gh2.bodies()[-1]
-    assert qa.run(c2)[0]["status"] == "a person decides (no fixer)"     # another vendor could not be found
+    assert qa.run(c2)[0]["status"] == "a person decides (no fixer)"     # the fix errored; no other vendor
+    assert any("Each of its model calls is counted" in b for b in gh2.bodies())
     # A checkout that could not be prepared spent nothing: deferred, nothing recorded.
     gh3 = GH([pr()])
     c3 = ctx(gh3, [Model("anthropic"), Model("openai", [CHANGES])])
@@ -436,6 +439,7 @@ def test_failed_or_crashed_fixes_are_bounded():
         ws = real(branch)
 
         def refuse(*a, **k):
+            gh4.prs[7]["head"]["sha"] = HEAD2          # someone else's push landed first
             raise RuntimeError("stale info")
         ws.commit_and_push = refuse
         return ws
@@ -635,8 +639,8 @@ def test_round_four_edge_cases():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": BudgetRefused("cap"), "call_first": True})
     qa.run(c)
-    assert qa.run(c)[0]["status"] == "fix error"
-    assert qa.records(gh, 7, LOGIN, SECRET)[-1]["kind"] == "fix"
+    assert qa.run(c)[0]["status"] == "a person decides (no fixer)"     # fix errored; nobody else may fix
+    assert qa.records(gh, 7, LOGIN, SECRET)[-2]["kind"] == "fix"
     # Absurd numbers in a reply are unreadable, not a crash after billing.
     assert qa.parse('{"verdict":"changes","findings":[{"severity":"major","line":1e999,"problem":"p"}]}') is not None
     # One unreadable reply plus one outage defers instead of parking the head.
@@ -973,7 +977,7 @@ def test_qa_command_checks_the_repository_gates_before_any_spend(monkeypatch, ca
     monkeypatch.setattr("runtime.github_app.select_installation", lambda app, i: {"id": 1})
     monkeypatch.setattr("runtime.pilot_gates.verify_pilot_installation", lambda *a: None)
     gh = SimpleNamespace(secret_values=list, repo=REPO, base=f"/repos/{REPO}")
-    monkeypatch.setattr("runtime.github_app.write_client", lambda *a: gh)
+    monkeypatch.setattr("runtime.github_app.write_client", lambda *a, **k: gh)
     seen = []
 
     def gates(client, proj, per_run_approval=True):

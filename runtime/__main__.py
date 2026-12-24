@@ -1101,7 +1101,8 @@ def cmd_qa(args) -> int:
     if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
         _emit({"qa": "off", "hint": "set the repository variable LEDGERSLAB_QA to on"})
         return 0
-    if os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
+    pending_only = bool(getattr(args, "pending_only", False))
+    if not pending_only and os.environ.get("LEDGERSLAB_PAID_CALLS") != "enabled":
         _emit({"error": "paid calls disabled"})
         return 2
     if _env_stop():
@@ -1129,15 +1130,30 @@ def cmd_qa(args) -> int:
                         os.environ.get("LEDGERSLAB_PILOT_APP_PRIVATE_KEY", ""))
         installation = select_installation(app, os.environ.get("LEDGERSLAB_PILOT_INSTALLATION_ID"))
         verify_pilot_installation(app, installation, project.repository)
-        gh = write_client(app, installation, project.repository)
+        gh = write_client(app, installation, project.repository,
+                          statuses_write=(os.environ.get("LEDGERSLAB_QA", "").strip().lower() == "on"
+                                          and os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off"))
         logging.getLogger().handlers[0].addFilter(Redactor(gh.secret_values()))
         login = app.app()["slug"] + "[bot]"
+        gh.bot_login = login            # the status comment may be edited only when QA wrote it
+        # Only the enabled QA publisher may remove QA's own labels.
+        gh.qa_publisher = os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off"
         # The same gates as the agents' unattended dispatch, before anything is
         # spent: production (main) keeps its human merge gate with no bypass, and
         # the paid environment deploys only from the base branch.
         verify_github_gates(gh, project, per_run_approval=False)
         if open_flag(gh, "team:stop"):
             _emit({"stopped": True})
+            return 0
+        if pending_only:
+            # Free: GitHub calls only, no provider, no budget, no workspace (R6-F2).
+            if os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() == "off":
+                _emit({"qa": "status off"})
+                return 0
+            pctx = qa.Context(gh, login, secret, [], trusted, publish_status=True,
+                              stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
+                              per_pr_usd=args.per_pr_usd)
+            _emit({"qa": qa.mark_pending(pctx, only=args.pr or None), "events": pctx.events})
             return 0
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
@@ -1180,6 +1196,11 @@ def cmd_qa(args) -> int:
                          make_agent=make_agent, memory=Memory(gh, login, secret, trusted=trusted),
                          stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
                          gate=budget.control, per_pr_usd=args.per_pr_usd,
+                         publish_status=os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off",
+                         # Fallback fixers are allowed; how many run in one pass is bounded by
+                         # the shared cap (chain), and the rest get their turn in a later pass.
+                         fix_fallbacks=max(qa.FIX_FALLBACKS_PER_PASS, len(providers) - 2),
+                         chain=qa.MAX_CHAIN,
                          ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")
                                   if v.strip()])
         report = qa.run(ctx, only=args.pr or None)
@@ -1341,7 +1362,7 @@ def qa_providers(env, budget, transport=None):
     if qa_repos.provider_mode(env) == "ajllm":
         return qa_repos.layer_providers(env, budget, "non_personal", transport=transport)
     from .pilot_spend import pilot_providers
-    return pilot_providers(env, budget)
+    return pilot_providers(env, budget, qa=True)
 
 
 def unpriced_deferrals(report, others) -> int:
@@ -1692,6 +1713,8 @@ def main(argv=None) -> int:
     s.add_argument("--per-pr-usd", type=float, default=3.0)
     s.add_argument("--others", action="store_true",
                    help="also review AJ's other repositories (LEDGERSLAB_QA_REPOS); scheduled and full manual runs only")
+    s.add_argument("--pending-only", action="store_true",
+                   help="free: show new heads as qa:pending (no model call)")
     s.set_defaults(fn=cmd_qa)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",

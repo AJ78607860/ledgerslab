@@ -27,7 +27,9 @@ on:
     types: [opened, reopened, edited, labeled, unlabeled, closed]
   workflow_run:
     workflows: [ci]
-    types: [completed]
+    # requested: a pull request opened or got a push (CI started). Only the
+    # free qa-pending job runs on it; everything else waits for completed.
+    types: [requested, completed]
   schedule:
     - cron: "17 * * * *"
   # A merge to main (code, or the approver's fixes) re-sweeps the queue.
@@ -54,7 +56,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) &&
-      (github.event_name != 'workflow_run' || startsWith(github.event.workflow_run.head_branch, 'agent/issue-'))
+      (github.event_name != 'workflow_run' || (github.event.action == 'completed' && startsWith(github.event.workflow_run.head_branch, 'agent/issue-')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -214,13 +216,16 @@ jobs:
   # into staging, whoever wrote it. Blocking findings go to a fixer from a
   # different vendor (never the reviewer), then the same independent reviewer
   # checks the new head, until qa:pass or 3 rounds. Wakes when CI finishes on
-  # a pull request, hourly, and by hand. Off unless the repository variable
-  # LEDGERSLAB_QA is "on". It never merges anything.
+  # any pull request (whatever its branch, so a pushed fix is re-reviewed as soon
+  # as its CI finishes), hourly, and by hand. Off unless the repository variable
+  # LEDGERSLAB_QA is "on". It never merges anything: a person (or Claude under
+  # AJ's rule) merges into staging, and only AJ merges into main.
   qa:
     if: >-
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'))
+       (github.event_name == 'workflow_run' && github.event.action == 'completed' &&
+        github.event.workflow_run.event == 'pull_request'))
     runs-on: ubuntu-latest
     timeout-minutes: 55
     environment: ledgerslab-paid-dispatch
@@ -264,6 +269,7 @@ jobs:
           QA_OTHERS: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.qa_pr == '' && fromJSON(github.event.inputs.chain || '0') == 0)) && 'yes' || '' }}
           LEDGERSLAB: ${{ vars.LEDGERSLAB }}
           LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
+          LEDGERSLAB_QA_STATUS: ${{ vars.LEDGERSLAB_QA_STATUS }}
           LEDGERSLAB_QA_RANKING: ${{ vars.LEDGERSLAB_QA_RANKING }}
           # AJ's own LLM Layer instead of OpenRouter, and his other repositories (docs/qa.md).
           LEDGERSLAB_QA_PROVIDER: ${{ vars.LEDGERSLAB_QA_PROVIDER }}
@@ -276,6 +282,7 @@ jobs:
           LEDGERSLAB_QA_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_QA_APP_PRIVATE_KEY }}
           AJ_LLM_LAYER_URL: ${{ vars.AJ_LLM_LAYER_URL }}
           AJ_LLM_LAYER_KEY: ${{ secrets.AJ_LLM_LAYER_KEY }}
+          LEDGERSLAB_QA_MODELS: ${{ vars.LEDGERSLAB_QA_MODELS }}
           LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
           LEDGERSLAB_PILOT_MODELS: ${{ vars.LEDGERSLAB_PILOT_MODELS }}
           LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
@@ -300,6 +307,55 @@ jobs:
           python -m runtime --state "$RUNNER_TEMP/qa.db" qa ${QA_PR:+--pr "$QA_PR"} ${QA_OTHERS:+--others} > qa.json || rc=$?
           { echo "## Quadrahelm QA"; echo; echo '```json'; cat qa.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
+
+  # A pull request opened or got a push: show its new head as qa:pending at
+  # once, before CI finishes (R6-F2). Free: no model call, no budget, and no
+  # pull request code is checked out; it runs the default branch's own code.
+  # It never writes over a verdict QA has signed for that head.
+  qa-pending:
+    if: >-
+      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
+      github.event_name == 'workflow_run' && github.event.action == 'requested' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: ledgerslab-paid-dispatch
+    concurrency:
+      group: ledgerslab-qa-pending
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r .github/pilot-requirements.txt
+      - name: Show new heads as pending
+        env:
+          LEDGERSLAB: ${{ vars.LEDGERSLAB }}
+          LEDGERSLAB_QA: ${{ vars.LEDGERSLAB_QA }}
+          LEDGERSLAB_QA_STATUS: ${{ vars.LEDGERSLAB_QA_STATUS }}
+          LEDGERSLAB_PILOT_BUDGET: ${{ vars.LEDGERSLAB_PILOT_BUDGET }}
+          LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS: ${{ vars.LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS }}
+          LEDGERSLAB_REPOSITORY: ${{ github.repository }}
+          LEDGERSLAB_PILOT_APP_ID: ${{ vars.LEDGERSLAB_PILOT_APP_ID }}
+          LEDGERSLAB_PILOT_INSTALLATION_ID: ${{ vars.LEDGERSLAB_PILOT_INSTALLATION_ID }}
+          LEDGERSLAB_PILOT_APP_PRIVATE_KEY: ${{ secrets.LEDGERSLAB_PILOT_APP_PRIVATE_KEY }}
+          LEDGERSLAB_PILOT_HANDOVER_KEY: ${{ secrets.LEDGERSLAB_PILOT_HANDOVER_KEY }}
+          LEDGERSLAB_CONTROL_ISSUE: ${{ vars.LEDGERSLAB_CONTROL_ISSUE }}
+          LEDGERSLAB_CONTROL_TRUSTED_IDS: ${{ vars.LEDGERSLAB_CONTROL_TRUSTED_IDS }}
+          GITHUB_TOKEN: ${{ github.token }}
+          LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}
+          # The pull request this event is about, so it is updated however many
+          # are open (R7-F5). GitHub leaves it empty in some cases: then sweep.
+          QA_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          ONLY=()
+          if [[ "$QA_PR" =~ ^[1-9][0-9]{0,8}$ ]]; then ONLY=(--pr "$QA_PR"); fi
+          python -m runtime --state "$RUNNER_TEMP/qa-pending.db" qa --pending-only "${ONLY[@]}"
 
   # Retry without waiting for GitHub's best-effort schedule: when work did not
   # all succeed (a gate refused, a stage failed within its bound, a timeout),

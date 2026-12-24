@@ -70,6 +70,13 @@ from .memory import Lesson, brief, clean
 
 MARK = re.compile(r"<!-- qh-qa-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ROUNDS = 3              # fixes per pull request before a person decides
+FIX_FALLBACKS_PER_PASS = 1  # when a fixer gives up, another vendor may try in the same pass
+FIX_GAVE_UP = ("fix failed", "fix not pushed", "fix error")
+# A step that leaves paid work ready for the next step on the same head: the
+# pass carries on (review -> fix, review -> sign-off) instead of waiting for the
+# next run. Every step still checks stop switches, limits and rounds itself.
+CONTINUE = ("reviewed: qa:changes", "reviewed: qa:pass")
+MAX_CHAIN = 2               # extra steps per pull request per pass (the live command)
 PER_PR_USD = 3.0            # all reviews, fixes and sign-offs on one pull request
 MAX_FILES = 60
 MAX_PATCH_CHARS = 120_000
@@ -92,11 +99,24 @@ SEVERITIES = ("blocker", "major", "minor", "nit")
 BINARY = re.compile(r"\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|pdf|mp4|webm|zip|gz|db)$", re.IGNORECASE)
 TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|[^/]*\.test\.js$)")
 RUNNABLE_TEST = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.test\.js|[^/]*\.test\.mjs)$")
+# Every vendor QA may choose (pilot_spend.VENDORS) must be recognisable here as an
+# author, by each name it signs commits with; otherwise its own work could come
+# back to it for review. A test holds the two lists together.
 BRANCH_VENDORS = (("claude/", "anthropic"), ("codex/", "openai"), ("gemini/", "google"),
-                  ("grok/", "x-ai"))
-TRAILER_VENDORS = (("claude", "anthropic"), ("anthropic", "anthropic"), ("codex", "openai"),
-                   ("openai", "openai"), ("chatgpt", "openai"), ("gemini", "google"),
-                   ("grok", "x-ai"))
+                  ("grok/", "x-ai"), ("deepseek/", "deepseek"), ("qwen/", "qwen"),
+                  ("kimi/", "moonshotai"), ("mistral/", "mistralai"))
+AUTHOR_NAMES = {
+    "anthropic": ("claude", "anthropic"),
+    "openai": ("codex", "openai", "chatgpt", "gpt"),
+    "google": ("gemini", "google", "jules"),
+    "x-ai": ("grok", "x-ai", "xai", "x.ai"),
+    "deepseek": ("deepseek",),
+    "qwen": ("qwen", "qwq", "tongyi", "alibaba"),
+    "moonshotai": ("kimi", "moonshot", "moonshotai"),
+    "mistralai": ("mistral", "mistralai", "codestral", "devstral", "magistral", "ministral"),
+}
+AUTHOR_WORDS = tuple((vendor, re.compile(r"(?<![a-z0-9])(?:" + "|".join(map(re.escape, names))
+                                         + r")(?![a-z])")) for vendor, names in AUTHOR_NAMES.items())
 AGENT_BRANCH = re.compile(r"agent/issue-(\d+)$")
 LINKED = re.compile(r"(?:\bfor|\bfix(?:es|ed)?|\bclose[sd]?|\bresolve[sd]?|\brefs?)\s+#(\d{1,6})\b", re.IGNORECASE)
 
@@ -335,6 +355,11 @@ def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None 
 
 # ------------------------------------------------------------ authorship ---
 
+def named_vendors(text: str) -> set[str]:
+    """The vendors a commit's lower-case author or co-author line names."""
+    return {vendor for vendor, words in AUTHOR_WORDS if words.search(text)}
+
+
 def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
     """(vendors that wrote this change, whether authorship is known)."""
     from .handover import AUTHOR_STAGES
@@ -358,14 +383,19 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
                                "QA cannot prove authorship, so a person must review this head.")
     if not complete or type(expected) is not int or expected != len(commits):
         raise Deferred("cannot confirm the complete commit list for authorship")
+    unrecognised = False
     for commit in commits:
-        message = ((commit.get("commit") or {}).get("message") or "").lower()
-        for line in message.splitlines():
+        detail = commit.get("commit") or {}
+        for line in (detail.get("message") or "").lower().splitlines():
             if line.strip().startswith("co-authored-by:"):
-                for word, vendor in TRAILER_VENDORS:
-                    if word in line:
-                        vendors.add(vendor)
-    return vendors, bool(vendors)
+                named = named_vendors(line)
+                vendors |= named
+                unrecognised = unrecognised or not named
+        # A model that commits under its own name needs no trailer to be an author.
+        vendors |= named_vendors(((detail.get("author") or {}).get("name") or "").lower())
+    # A co-author nobody can place may be any vendor's model: the review still
+    # runs, but its pass is advisory and a person confirms it.
+    return vendors, bool(vendors) and not unrecognised
 
 
 def ranked(providers: list, ranking: list | None) -> list:
@@ -969,6 +999,9 @@ class Context:
     # taken only when a paid step is reserved, never for a pull request that
     # has no paid work yet (waiting for CI, a missing check): QA on #247, R1-F1.
     taken: set = field(default_factory=set)
+    publish_status: bool = False   # labels, commit status and a live status comment (runtime/pr_status.py)
+    fix_fallbacks: int = 0         # the live command uses FIX_FALLBACKS_PER_PASS
+    chain: int = 0                 # extra steps per pull request per pass; the live command uses MAX_CHAIN
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -1327,7 +1360,8 @@ def step(ctx: Context, pr: dict) -> dict:
         return {"pr": n, "status": "a person decides (authorship unknown)"}
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
         _learn(ctx, pr, [*reviews, record], fixes)
-    return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor}
+    return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor,
+            **({"signoff": True} if record["needs_signoff"] else {})}
 
 
 def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
@@ -1388,13 +1422,35 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     return {"pr": n, "status": "signed off: qa:changes", "vendor": result.vendor}
 
 
+def _fixer_excluded(last: dict, history: list, failed: set) -> set:
+    """Vendors that may not fix this head: this round's reviewer, every vendor
+    that judged this pull request in any round or sign-off, and every vendor
+    that already failed on this head."""
+    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
+    return {last.get("qa_vendor"), *judges, *failed}
+
+
+def fixer_left(ctx: Context, pr: dict) -> bool:
+    """True when some vendor could still fix this head (no paid call)."""
+    head = pr["head"]["sha"]
+    history = records(ctx.gh, pr["number"], ctx.login, ctx.secret)
+    done = [r for r in history if r.get("head") == head and r.get("kind") == "review"]
+    if not done:
+        return True
+    tried = [f for f in history if f.get("kind") == "fix" and f.get("from_head") == head]
+    failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
+    return pick(ctx.providers, _fixer_excluded(done[-1], history, failed)) is not None
+
+
 def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: list = ()) -> dict:
     n, head = pr["number"], pr["head"]["sha"]
     history = list(history)
     qa_vendor = last.get("qa_vendor")
     authors = sorted(last.get("authors") or [])
-    # The fixer is never the reviewer. Prefer the change's own author: it knows the change.
-    provider = pick(ctx.providers, {qa_vendor, *failed}, prefer=authors[0] if authors else None)
+    # The fixer is never a reviewer: not this round's, and not any earlier
+    # round's or sign-off's on this pull request, so the vendors that judge it
+    # never also change it. Prefer the change's own author: it knows the change.
+    provider = pick(ctx.providers, _fixer_excluded(last, history, failed), prefer=authors[0] if authors else None)
     if provider is None:
         return _stop(ctx, n, head, "a person decides", "no fixer from a vendor other than the reviewer "
                      "could fix this head. The checklist above stands.", "no fixer")
@@ -1595,6 +1651,65 @@ def private_route(ctx: Context) -> None:
         raise QAError("a private repository is reviewed and commented on only: no fixes, no shared memory")
 
 
+def _head_moved(ctx: Context, pr: dict) -> bool:
+    try:
+        live = ctx.gh.get(f"{ctx.gh.base}/pulls/{pr['number']}") or {}
+    except Exception:  # noqa: BLE001  unreadable: treat as moved, so no stop is recorded blind
+        return True
+    return ((live.get("head") or {}).get("sha") or pr["head"]["sha"]) != pr["head"]["sha"]
+
+
+def _advance(ctx: Context, pr: dict) -> dict:
+    """Take one pull request as far as it can go in this pass, with no person
+    in between: review, then fix (or sign off) at once, and when a fixer gives
+    up, the next vendor. Every extra step (a chained fix or sign-off, or a
+    fallback fixer) counts against the same cap, ``ctx.chain`` (MAX_CHAIN in
+    the live command). A pushed fix ends the pass: its new head is reviewed
+    when CI finishes on it, which starts the next run."""
+    res = step(ctx, pr)
+    extra = 0
+    cap = max(0, ctx.chain)
+    while True:
+        status = res.get("status")
+        gave_up = status in FIX_GAVE_UP
+        if gave_up and _head_moved(ctx, pr):
+            return res                      # a push won: the new head starts fresh, nothing to stop
+        if gave_up and not fixer_left(ctx, pr):
+            # Nobody is left to try: record the stop directly (no further step,
+            # no paid call), so qa:needs-human and its reason show in this pass.
+            return _stop(ctx, pr["number"], pr["head"]["sha"], "a person decides",
+                         "no fixer from a vendor other than the reviewer could fix this head. "
+                         "The checklist above stands.", "no fixer")
+        more = gave_up and ctx.fix_fallbacks > 0
+        more = more or (status in CONTINUE and (status == "reviewed: qa:changes" or res.get("signoff")))
+        if not more or extra >= cap:
+            return res
+        extra += 1
+        res = step(ctx, pr)
+
+
+def mark_pending(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
+    """Show each open pull request's live head as qa:pending, with no model
+    call (R6-F2). Run when a pull request opens or gets a push, from the
+    trusted default branch: it never checks out pull request code, and it never
+    writes over a verdict QA has signed for that head (publish_pending re-reads
+    the live head and the signed records)."""
+    from .pr_status import publish_pending
+    if ctx.stopped and ctx.stopped():
+        return [{"status": "stopped"}]
+    prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
+           _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
+    out = []
+    for pr in prs:
+        if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base or pr.get("draft"):
+            continue
+        if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
+            continue
+        res = publish_pending(ctx, pr)
+        out.append({"pr": pr["number"], "status": f"{res['state']} shown" if res else "unchanged"})
+    return out
+
+
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
@@ -1613,10 +1728,27 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             # Paid reviews only for this repository's own trusted authors.
             out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
             continue
+        if ctx.publish_status:
+            # A new head shows qa:pending before any paid work on it (free:
+            # GitHub calls only; never over a verdict QA already signed).
+            from .pr_status import publish_pending
+            publish_pending(ctx, pr)
         try:
-            out.append(step(ctx, pr))
+            res = _advance(ctx, pr)
+            out.append(res)
+            if ctx.publish_status:
+                from .pr_status import publish
+                publish(ctx, pr, res)      # pr is the snapshot step() evaluated: its head binds the verdict
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
+            if ctx.publish_status:
+                from .pr_status import publish
+                try:
+                    # Neutral: publication reloads the pull request and resets the
+                    # state only when the head has moved since the last status.
+                    publish(ctx, pr, {"status": "deferred"})
+                except Exception:  # noqa: BLE001  publication is best effort
+                    pass
             if str(exc) == "stopped":
                 break
         except Exception as exc:  # noqa: BLE001  one pull request never stops the others
