@@ -271,7 +271,7 @@ def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
     """If the gate starts to read LEDGERSLAB_STOP or the control issue (#270),
     this fails until the page says so."""
     gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ merges to `main`")
-    named = re.search(r"for (`hold`.*?) on the task", gate).group(1)
+    named = re.search(r"for (`hold`.*?) on the task's issue or on its pull request", gate).group(1)
     assert set(re.findall(r"`([^`]+)`", named)) == BLOCKED_LABELS
     assert "`team:stop`" in gate and "It cannot cancel a merge that has already passed that check" in gate
     assert "It does not read `LEDGERSLAB_STOP` or the control issue again at that moment" in gate
@@ -302,6 +302,19 @@ def test_only_an_explicit_authorisation_on_the_issue_counts():
     eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
     assert "`Authorised to claim: @<account>`" in eligible
     assert "A mention in any other form authorises nobody" in eligible
+
+
+def test_edited_claim_history_never_decides_who_has_the_work():
+    edits = _section(_text(), "**Comments are never edited.**", "**A pull request from before")
+    assert "An edited comment counts for nothing from the start" in edits
+    assert "ask AJ to name the owner in a new comment" in edits
+    assert "`a1` still has the work" in edits
+
+
+def test_a_pull_request_without_an_issue_claim_can_be_claimed():
+    first = _section(_text(), "**A pull request from before its issue had claims.**", "6. **Handing over.**")
+    assert "the first ordinary claim there wins the pull request too, and no handover is needed" in first
+    assert "It keeps the work if it claims on the issue within three hours" in first
 
 
 def test_a_late_withdrawal_leaves_only_a_takeover():
