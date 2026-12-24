@@ -593,10 +593,19 @@
           run.replaceChildren(...(busy.length ? busy.slice(0, 6).map(runRow) : [h("p", {class: "muted", text: "No agent is mid-stage right now."})]));
           // Waiting: open tasks nobody is working on and that don't need you, so a queued task is never invisible (AJ, 20 Dec).
           const WAIT_WORD = {"not started": "Waiting to start", passed: "Between stages", released: "Queued for the next stage"};
-          const waiting = tasks().filter((t) => isOpen(t) && !needsYou(t) && (t.phase || {}).state !== "working" && (t.phase || {}).state !== "verified");
+          // A held task is never "waiting to start": nothing will start it until the label comes off (AJ, 23 Dec).
+          const HELD = ["hold", "needs-aj", "needs-human", "design:needed"];
+          const onHold = (t) => HELD.some((l) => (t.labels || []).includes(l));
+          // Work that can start comes first; the stable sort keeps each group's order.
+          const waiting = tasks().filter((t) => isOpen(t) && !needsYou(t) && (t.phase || {}).state !== "working" && (t.phase || {}).state !== "verified")
+            .sort((a, b) => onHold(a) - onHold(b));
           wait.replaceChildren(...(waiting.length ? waiting.slice(0, 6).map((t) => h("a", {class: "wait-row", href: taskHref(t)},
             h("span", {class: "num", text: "#" + t.number}), h("b", {text: t.title}), h("span", {class: "muted", text: t.project || ""}), h("span", {class: "spacer"}),
-            h("span", {class: "pill", text: t.attention ? "Not ready yet" : WAIT_WORD[(t.phase || {}).state] || "Waiting"}))) : [h("p", {class: "muted", text: "Nothing is waiting."})]));
+            h("span", {class: "pill", text: onHold(t) ? "On hold" : t.attention ? "Not ready yet" : WAIT_WORD[(t.phase || {}).state] || "Waiting"}))) : [h("p", {class: "muted", text: "Nothing is waiting."})]));
+          // The list is a preview of six: say how many it leaves out, so a row that dropped off is never silently gone.
+          const more = waiting.slice(6), moreHeld = more.filter(onHold).length;
+          if (more.length) wait.append(h("a", {class: "muted wait-more", href: link("tasks"),
+            text: `${more.length} more in All work` + (moreHeld ? ` (${moreHeld} on hold)` : "")}));
           waitPanel.hidden = !waiting.length;
           // Fill from history until the first real row is there (the stream adds rows after that);
           // a placeholder shown before history arrived must not block it.
@@ -2681,12 +2690,22 @@
     for (const p of (state.proposals || []).slice(0, 10)) items.push(`approve proposal ${p.kind} ${p.issue}`);
     list.replaceChildren(...[...new Set(items)].map((v) => h("option", {value: v})));
   }
+  // Unknown is not zero: an answer with no reported cost, or a call that failed
+  // after it was sent, leaves the day's total incomplete, and the meter says so.
+  function assistantCost(a) {
+    const known = "$" + Number(a.usd || 0).toFixed(3);
+    const gaps = [];
+    if (a.unmeasured) gaps.push(plural(a.unmeasured, "answer") + " with no cost reported");
+    if (a.failed) gaps.push(plural(a.failed, "failed call"));
+    if (!gaps.length) return known;
+    return (Number(a.usd) > 0 ? known + " known, plus " : "cost unknown: ") + gaps.join(" and ");
+  }
   function renderSpend() {
     const box = $("spend-meter"), s = state && state.spend_today; if (!box) return;
     if (!s || (!s.voice && !s.assistant)) { box.textContent = ""; return; }
     const parts = [];
     if (s.voice) parts.push(`Voice today: ${s.voice.calls} of ${s.voice.limit} clips, ${s.voice.chars.toLocaleString()} characters billed` + (s.voice.cached ? `, ${s.voice.cached} replayed free` : ""));
-    if (s.assistant) parts.push(`AI answers today: ${s.assistant.calls}, $${s.assistant.usd.toFixed(3)}` + (s.assistant.cheap_calls ? ` (${s.assistant.cheap_calls} by the cheap model)` : ""));
+    if (s.assistant) parts.push(`AI answers today: ${s.assistant.calls}, ${assistantCost(s.assistant)}` + (s.assistant.cheap_calls ? ` (${s.assistant.cheap_calls} by the cheap model)` : ""));
     box.textContent = parts.join(" · ");
   }
   let attached = null;
