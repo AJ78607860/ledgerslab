@@ -104,6 +104,10 @@ class QAError(Exception):
     """A step that could not be taken. Messages never contain secrets."""
 
 
+class AuthorshipUnproven(QAError):
+    """Nobody signed who wrote this head, so no vendor can be called independent."""
+
+
 class CommitListCapped(QAError):
     """GitHub cannot list enough commits to establish authorship on this head."""
 
@@ -286,6 +290,32 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
 
 # ------------------------------------------------------------ authorship ---
 
+ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)/combined$")
+
+
+def elastic_authors(gh, issue: int, branch: str, commits: list, login: str, secret: bytes) -> set[str]:
+    """Who wrote a combined elastic branch: every vendor that built or improved
+    a part, from the runtime's signed record of the combined commit. The commit
+    must be on this pull request; otherwise nobody can say who wrote it, and a
+    person reviews it before any vendor is paid to."""
+    from .economics import read_records
+    on_pr = {c.get("sha") for c in commits if c.get("sha")}
+    vendors, bound = set(), False
+    for record in read_records(gh, issue, login, secret):
+        if record.get("stage") != "elastic":
+            continue
+        if record.get("action") == "combined":
+            if record.get("branch") == branch and record.get("head") in on_pr and record.get("authors"):
+                vendors |= {str(v) for v in record["authors"]}
+                bound = True
+        elif record.get("role") in ("build", "review") and record.get("vendor"):
+            vendors.add(str(record["vendor"]))
+    if not bound:
+        raise AuthorshipUnproven("This combined branch has no signed record of who built it, so QA "
+                                 "cannot choose an independent reviewer. A person must review this head.")
+    return vendors
+
+
 def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
     """(vendors that wrote this change, whether authorship is known)."""
     from .handover import AUTHOR_STAGES
@@ -309,6 +339,9 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
                                "QA cannot prove authorship, so a person must review this head.")
     if not complete or type(expected) is not int or expected != len(commits):
         raise Deferred("cannot confirm the complete commit list for authorship")
+    elastic = ELASTIC_BRANCH.fullmatch(branch)
+    if elastic:
+        vendors |= elastic_authors(gh, int(elastic.group(1)), branch, commits, login, secret)
     for commit in commits:
         message = ((commit.get("commit") or {}).get("message") or "").lower()
         for line in message.splitlines():
@@ -1129,6 +1162,8 @@ def step(ctx: Context, pr: dict) -> dict:
         authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
     except CommitListCapped as exc:
         return _stop(ctx, n, head, "a person decides", str(exc), "too many commits to prove authorship")
+    except AuthorshipUnproven as exc:
+        return _stop(ctx, n, head, "a person decides", str(exc), "authorship not proven")
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
     sticky = next((r.get("qa_vendor") for r in reversed(reviews) if r.get("qa_vendor")), None)

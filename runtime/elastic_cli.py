@@ -13,6 +13,7 @@ enforced on every call and never raised.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import glob
 import json
@@ -94,13 +95,31 @@ def _issue(ctx: Context, number: int) -> dict:
     return issue
 
 
+def _task_ceiling(ctx: Context, budget) -> float | None:
+    """The administrator's lowest per-task limit, from the runtime budget and
+    the Tower's controls, or None. Both are kept per task key, and every elastic
+    claim has its own key, so here the limit is applied to the task as a whole."""
+    found = [ctx.policy.per_task_usd]
+    if budget.control is not None:
+        found.append(budget.control.state()[1]["limits"]["per_task_usd"])
+    found = [v for v in found if v is not None]
+    return min(found) if found else None
+
+
+def _check_ceiling(budget_usd: float, ceiling: float | None) -> None:
+    if ceiling is not None and budget_usd > ceiling + 1e-9:
+        raise ElasticRefused(f"the task was planned with ${budget_usd}, more than the "
+                             f"administrator's limit of ${ceiling} for one task: plan it again")
+
+
 def _providers(ctx: Context, store: Store, reserve_usd: float, env=os.environ):
-    """One budget per process: each claim has its own task key, and the
-    per-task limit is the claim's allowance, so no claim can spend more."""
+    """``(providers, team, weekly remainder, the administrator's task limit)``.
+
+    Every claim gets its own provider, whose budget refuses, before the call,
+    any request that could take that claim past its own allowance."""
     from .budget import Budget
     from .pilot_spend import pilot_providers
-    policy = dataclasses.replace(ctx.policy, per_task_usd=reserve_usd)
-    budget = Budget(store, policy, prices={})
+    budget = Budget(store, ctx.policy, prices={}, env=env)
     loaded = pilot_providers(env, budget, workforce=True)
     by_vendor = {p.model.split("/", 1)[0]: p for p in loaded}
     weekly_left = round(loaded[0].verify_cap(), 4)
@@ -115,10 +134,25 @@ def _providers(ctx: Context, store: Store, reserve_usd: float, env=os.environ):
         p = by_vendor.get(vendor)
         if p is None or p.model != model:
             raise ElasticRefused(f"{vendor} is not a configured model")
-        if cap_usd > reserve_usd:
+        if not 0 < cap_usd <= reserve_usd:
             raise ElasticRefused("a claim may not spend more than its allowance")
-        return p
-    return providers, team, weekly_left
+        limits = [v for v in (cap_usd, ctx.policy.per_task_usd) if v is not None]
+        mine = copy.copy(p)
+        mine.budget = Budget(store, dataclasses.replace(ctx.policy, per_task_usd=min(limits)),
+                             prices=budget.prices, enabled=budget.enabled, env=env,
+                             control=budget.control)
+        return mine
+    return providers, team, weekly_left, _task_ceiling(ctx, budget)
+
+
+def detach(ws, sha: str) -> None:
+    """Put a checkout on exactly ``sha``, whatever its branch points at now."""
+    if not re.fullmatch(r"[0-9a-f]{40}", str(sha or "")):
+        raise ElasticRefused("there is no recorded commit to check")
+    ws._git("fetch", "-q", "--depth", "50", "origin", sha, auth=True)
+    ws._git("checkout", "-q", "--detach", sha)
+    if ws.head() != sha:
+        raise ElasticRefused("the checkout is not at the recorded commit")
 
 
 def _agent_fn(ctx: Context, queue: ElasticQueue, issue: dict, providers, env=os.environ,
@@ -133,6 +167,8 @@ def _agent_fn(ctx: Context, queue: ElasticQueue, issue: dict, providers, env=os.
     def workspace(claim, row):
         branch = ctx.project.base_branch if claim.role == BUILD else row["branch"]
         ws = Workspace.clone(url, branch, ctx.gh.git_auth_header(), ctx.gh.secret_values())
+        if claim.role != BUILD:
+            detach(ws, row["head_sha"])
         ws.test_image = env.get("LEDGERSLAB_TEST_IMAGE") or ctx.project.test_image
         ws.governance = is_safeguard       # agents never change the runtime's safeguards
         return ws
@@ -167,10 +203,10 @@ def fanout(args, env=os.environ) -> int:
     ctx = setup(env)
     issue = _issue(ctx, args.issue)
     store = Store()
-    _, _, weekly_left = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
+    _, _, weekly_left, ceiling = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
     runner = GithubMatrixRunner.from_env(env)
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=runner.max_jobs,
-                     weekly_remaining_usd=weekly_left)
+                     weekly_remaining_usd=weekly_left, ceiling_usd=ceiling)
     check_budget(plan, weekly_left)
     rec = {"plan": plan_record(plan), "digest": task_digest(ctx.gh.repo, issue)}
     signed = sign_results(ctx.secret, plan.task, PLAN_DOMAIN_JOB, [rec])
@@ -188,16 +224,17 @@ def lane(args, env=os.environ) -> int:
     if task_digest(ctx.gh.repo, issue) != digest:
         raise ElasticRefused("the task changed after it was planned: plan it again")
     store = Store(args.state)
-    queue = ElasticQueue(store)
     reserve = _reserve(plan)
-    providers, team, _ = _providers(ctx, store, reserve, env)
+    providers, team, _, ceiling = _providers(ctx, store, reserve, env)
+    _check_ceiling(plan.budget_usd, ceiling)
+    queue = ElasticQueue(store, models=[model for _, model in team])
     fn = _agent_fn(ctx, queue, issue, providers, env)
     sids = [s for s in args.sids.split(",") if s]
 
     def stopped(*_):
         store.stop("elastic", "SIGTERM", "runner")
     signal.signal(signal.SIGTERM, stopped)
-    report = run_lane(queue, plan, sids, fn, team)
+    report = run_lane(queue, plan, sids, fn, team, reserve_usd=reserve)
     _out({"signed": sign_results(ctx.secret, plan.task, args.job, report["results"]),
           "rounds": report["rounds"]}, args.out)
     return 0
@@ -205,10 +242,14 @@ def lane(args, env=os.environ) -> int:
 
 def merge(args, env=os.environ) -> int:
     import tempfile
+    from .handover import Journal, task_digest
     from .workspace import Workspace
     ctx = setup(env)
-    plan, _, number = _signed_plan(ctx, args.plan)
-    _issue(ctx, number)
+    plan, digest, number = _signed_plan(ctx, args.plan)
+    issue = _issue(ctx, number)
+    if task_digest(ctx.gh.repo, issue) != digest:
+        raise ElasticRefused("the task changed after it was planned: plan it again")
+    journal = Journal(ctx.gh, number, digest, ctx.login, ctx.secret, task=issue)
     jobs = []
     for path in sorted(glob.glob(os.path.join(args.results, "**", "*.json"), recursive=True)):
         with open(path, encoding="utf-8") as f:
@@ -239,7 +280,7 @@ def merge(args, env=os.environ) -> int:
                      "maintainer merges the promotion PR.")})
         return pr.get("number")
     report = finish(queue, plan, str(ws.root), ctx.project.base_branch, push_branch=push_branch,
-                    open_pr=open_pr)
+                    open_pr=open_pr, journal=journal.write)
     _out(report, args.out)
     return 0 if report.get("pr") else 1
 
@@ -251,10 +292,10 @@ def enqueue(args, env=os.environ) -> int:
         raise ElasticRefused("no worker pool is configured (LEDGERSLAB_WORKER_POOL)")
     issue = _issue(ctx, args.issue)
     store = Store(args.state)
-    _, _, weekly_left = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
+    _, _, weekly_left, ceiling = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
     pool = WorkerPoolRunner.from_env(env)
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=pool.max_workers,
-                     weekly_remaining_usd=weekly_left)
+                     weekly_remaining_usd=weekly_left, ceiling_usd=ceiling)
     check_budget(plan, weekly_left)
     added = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env).enqueue(plan)
     _out({"task": plan.task, "added": added, "agents": plan.agents, "limited_by": plan.limited_by})
@@ -290,7 +331,9 @@ def worker(args, env=os.environ) -> int:
         plan_rows = queue.subtasks(task)
         reserve = max(MIN_AGENT_RESERVE_USD,
                       round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
-        providers, team, _ = _providers(ctx, store, reserve, env)
+        providers, team, _, ceiling = _providers(ctx, store, reserve, env)
+        _check_ceiling(queue.budget_usd(task), ceiling)
+        queue = ElasticQueue(store, models=[m for _, m in team])
         model = dict(team).get(args.vendor)
         if model is None:
             raise ElasticRefused(f"{args.vendor} is not a configured vendor")
