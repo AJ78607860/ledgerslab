@@ -1309,50 +1309,6 @@ def cmd_bench(args) -> int:
     return 0
 
 
-def cmd_rsi(args) -> int:
-    """Self-improvement (docs/rsi.md). Exit 0: accepted; 1: rejected; 2: refused."""
-    import subprocess
-
-    from . import rsi
-    from .autonomous import SettingsError, apply, settings
-    from .pilot_spend import pilot_providers
-    try:
-        rsi.require_enabled()          # before anything else is read or called
-        plan = rsi.prepare(args.baseline, args.candidate, args.runs, args.proposer, args.target)
-        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
-        if len(secret) < rsi.MIN_SECRET:
-            raise ValueError("configure LEDGERSLAB_PILOT_HANDOVER_KEY: a scorecard must be signed")
-        image = os.environ.get("LEDGERSLAB_TEST_IMAGE")
-        if not image:
-            raise ValueError("model-written code runs only in the isolated test container: "
-                             "set LEDGERSLAB_TEST_IMAGE")
-        if args.state == ":memory:":
-            raise ValueError("a paid evaluation requires a filesystem ledger")
-        apply(settings())   # the single LEDGERSLAB control, as the agent pipeline reads it
-        budget = rsi.EvaluationBudget(Store(args.state), BudgetPolicy.from_env(), prices={})
-        if not budget.enabled:
-            raise ValueError("paid calls disabled")
-        card = rsi.evaluate(plan, pilot_providers(os.environ, budget), budget, secret,
-                            evaluator=args.evaluator, test_image=image)
-    except rsi.Refused as exc:
-        _emit({"refused": exc.reason, "rule": exc.rule})
-        return 2
-    except BudgetRefused as exc:
-        _emit({"refused": str(exc)[:200], "rule": "QH-6"})
-        return 2
-    except (SettingsError, ProviderError, ValueError) as exc:
-        _emit({"error": str(exc)[:200]})
-        return 2
-    except (OSError, subprocess.SubprocessError) as exc:
-        # Their text can hold a path, and a path can name a held-out task.
-        _emit({"error": f"the evaluation failed: {type(exc).__name__}"})
-        return 2
-    if args.out:
-        Path(args.out).write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
-    _emit(card)
-    return 0 if card["verdict"] == "accept" else 1
-
-
 def cmd_stop(args) -> int:
     _store(args).stop(args.scope, args.reason)
     _emit({"stopped": args.scope})
@@ -1514,20 +1470,6 @@ def main(argv=None) -> int:
     b.add_argument("--max-pass-drop", type=float, default=0.0)
     s.set_defaults(steps="max_steps")
     s.set_defaults(fn=cmd_bench)
-    s = sub.add_parser("rsi", help="self-improvement: score a proposed agent version "
-                                   "(docs/rsi.md; off unless LEDGERSLAB_SELF_IMPROVE=on)")
-    rsub = s.add_subparsers(dest="rsi_cmd", required=True)
-    r = rsub.add_parser("evaluate", help="baseline against candidate on the held-out set (paid)")
-    r.add_argument("--baseline", required=True, metavar="TAG", help="agent version, such as agents-v1")
-    r.add_argument("--candidate", required=True, metavar="SHA", help="commit with the proposed agents/")
-    r.add_argument("--runs", type=int, default=3, help="runs of each version (at least 3)")
-    r.add_argument("--proposer", metavar="VENDOR",
-                   help="who proposed it (default: the commit's Proposer-Vendor line)")
-    r.add_argument("--evaluator", metavar="VENDOR",
-                   help="who judges it (default: the first configured vendor but the proposer)")
-    r.add_argument("--target", default="cost_per_success_usd", help="the metric that must improve")
-    r.add_argument("--out", default="", help="also write the signed scorecard here (JSON)")
-    s.set_defaults(fn=cmd_rsi)
     s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
                                       "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
     s.add_argument("--state-dir", default=os.environ.get("LEDGERSLAB_WORKER_STATE",

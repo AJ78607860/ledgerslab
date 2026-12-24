@@ -47,7 +47,7 @@ PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/")
 PROTECTED_ZONE_FILES = frozenset({
     "runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py",
     "tests/test_rsi.py", "tests/test_bench.py", "tests/test_agent_definition.py",
-    "tests/test_bible_rules.py", "docs/quadrahelm-rsi-bible.md"})
+    "tests/test_frozen_bench.py", "tests/test_bible_rules.py", "docs/quadrahelm-rsi-bible.md"})
 
 
 def in_protected_zone(path: str) -> bool:

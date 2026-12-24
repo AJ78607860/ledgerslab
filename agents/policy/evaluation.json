@@ -1,7 +1,0 @@
-{
-  "min_runs": 3,
-  "min_win": 0.1,
-  "max_success_drop": 0.02,
-  "cell_allowance_usd": 1.0,
-  "weekly_share_usd": 20.0
-}

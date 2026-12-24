@@ -43,13 +43,13 @@ plausible wrong answer in `tests/test_bench.py`.
 ## Frozen: pins, the public set and the held-out set
 
 `bench/manifest.json` (version `quadrahelm-bench-v1`) freezes the set for
-[self-improvement](rsi.md). It pins every task to the commit it was frozen at
+[self-improvement](quadrahelm-rsi-bible.md). It pins every task to the commit it was frozen at
 and to digests of its brief, starting repository, visible tests and acceptance
 tests, and pins every review case. A run refuses to start if anything differs.
 
 - **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
-- **Held-out set** (3 tasks and their 2 review cases): used only by
-  `rsi evaluate`. The manifest, logs, ledgers and scorecards hold a hash of
+- **Held-out set** (3 tasks and their 2 review cases): kept for the
+  evaluator, which comes in a separate change. The manifest, logs, ledgers and scorecards hold a hash of
   each id, never the id (RSI-4). `bench run` refuses a held-out task without
   naming it, and autonomous agents working in this repository can neither
   read, list nor search those folders.
