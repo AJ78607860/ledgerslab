@@ -21,6 +21,7 @@ import os
 import re
 import signal
 import sys
+import time
 
 from .elastic import (BUILD, MIN_AGENT_RESERVE_USD, ROLES, ElasticQueue, GithubMatrixRunner,
                       WorkerPoolRunner, size_team, worker_loop)
@@ -61,8 +62,9 @@ def setup(env=os.environ, *, paid: bool = True) -> Context:
     from .live_pilot import STAGING, ensure_staging
     from .pilot_gates import verify_github_gates, verify_pilot_installation
     from .projects import dispatch_project
+    from .qa_repos import LEDGERSLAB_REPOS
     project = dispatch_project("ledgerslab")
-    if project.repository.lower() != "aj78607860/ledgerslab":
+    if project.repository.lower() not in LEDGERSLAB_REPOS:
         raise ElasticRefused("elastic runs are restricted to Ledger's Lab")
     policy = BudgetPolicy.from_env(env)
     if not policy or not policy.weekly_cap:
@@ -129,7 +131,8 @@ def _weekly_gate(ctx: Context, store: Store, env=os.environ):
 
 
 def _providers(ctx: Context, store: Store, reserve_usd: float, env=os.environ):
-    """``(providers, team, weekly remainder, the administrator's task limit)``.
+    """``(providers, team, weekly remainder, the administrator's task limit,
+    the runtime's budget)``.
 
     Every claim gets its own provider, whose budget refuses, before the call,
     any request that could take that claim past its own allowance."""
@@ -158,7 +161,7 @@ def _providers(ctx: Context, store: Store, reserve_usd: float, env=os.environ):
                              prices=budget.prices, enabled=budget.enabled, env=env,
                              control=budget.control)
         return mine
-    return providers, team, weekly_left, _task_ceiling(ctx, budget)
+    return providers, team, weekly_left, _task_ceiling(ctx, budget), budget
 
 
 def detach(ws, sha: str) -> None:
@@ -219,7 +222,7 @@ def fanout(args, env=os.environ) -> int:
     ctx = setup(env)
     issue = _issue(ctx, args.issue)
     store = Store()
-    _, _, weekly_left, ceiling = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
+    _, _, weekly_left, ceiling, _ = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
     runner = GithubMatrixRunner.from_env(env)
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=runner.max_jobs,
                      weekly_remaining_usd=weekly_left, ceiling_usd=ceiling)
@@ -241,7 +244,7 @@ def lane(args, env=os.environ) -> int:
         raise ElasticRefused("the task changed after it was planned: plan it again")
     store = Store(args.state)
     reserve = _reserve(plan)
-    providers, team, _, ceiling = _providers(ctx, store, reserve, env)
+    providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
     _check_ceiling(plan.budget_usd, ceiling)
     queue = ElasticQueue(store, models=[model for _, model in team])
     fn = _agent_fn(ctx, queue, issue, providers, env)
@@ -250,7 +253,8 @@ def lane(args, env=os.environ) -> int:
     def stopped(*_):
         store.stop("elastic", "SIGTERM", "runner")
     signal.signal(signal.SIGTERM, stopped)
-    report = run_lane(queue, plan, sids, fn, team, reserve_usd=reserve, reserve=_weekly_gate(ctx, store, env))
+    report = run_lane(queue, plan, sids, fn, team, budget=budget, reserve_usd=reserve,
+                      reserve=_weekly_gate(ctx, store, env))
     _out({"signed": sign_results(ctx.secret, plan.task, args.job, report["results"]),
           "rounds": report["rounds"]}, args.out)
     return 0
@@ -308,7 +312,7 @@ def enqueue(args, env=os.environ) -> int:
         raise ElasticRefused("no worker pool is configured (LEDGERSLAB_WORKER_POOL)")
     issue = _issue(ctx, args.issue)
     store = Store(args.state)
-    _, _, weekly_left, ceiling = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
+    _, _, weekly_left, ceiling, _ = _providers(ctx, store, MIN_AGENT_RESERVE_USD, env)
     pool = WorkerPoolRunner.from_env(env)
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=pool.max_workers,
                      weekly_remaining_usd=weekly_left, ceiling_usd=ceiling)
@@ -336,7 +340,6 @@ def worker(args, env=os.environ) -> int:
         if task is None:
             if args.once:
                 break
-            import time
             time.sleep(args.poll)
             continue
         number = int(task.split("#", 1)[1])
@@ -344,30 +347,31 @@ def worker(args, env=os.environ) -> int:
         plan_rows = queue.subtasks(task)
         reserve = max(MIN_AGENT_RESERVE_USD,
                       round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
-        providers, team, _, ceiling = _providers(ctx, store, reserve, env)
+        providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
         _check_ceiling(queue.budget_usd(task), ceiling)
         queue = ElasticQueue(store, models=[m for _, m in team])
         model = dict(team).get(args.vendor)
         if model is None:
             raise ElasticRefused(f"{args.vendor} is not a configured vendor")
         fn = _agent_fn(ctx, queue, issue, providers, env)
-        stats = worker_loop(queue, fn, agent=args.agent, vendor=args.vendor, model=model, task=task,
+        stats = worker_loop(queue, fn, budget=budget, agent=args.agent, vendor=args.vendor, model=model, task=task,
                             runner=f"worker pool ({os.environ.get('LEDGERSLAB_WORKER_POOL')})",
                             reserve_usd=reserve, idle_exit=True, reserve=_weekly_gate(ctx, store, env))
         for k, v in stats.items():
             stats_total[k] = stats_total.get(k, 0) + v
         if args.once:
             break
+        if stats["claims"] == stats["refused"]:
+            time.sleep(args.poll)       # nothing this vendor may do or afford yet
     _out({"agent": args.agent, "vendor": args.vendor, **stats_total})
     return 0
 
 
 def _next_task(queue: ElasticQueue) -> str | None:
+    """The oldest task that can still move without a person."""
     with queue.store._lock:
-        row = queue.store.db.execute(
-            "SELECT task FROM elastic_subtasks WHERE stage IN (?,?,?,?) ORDER BY created_at LIMIT 1",
-            ROLES).fetchone()
-    return row[0] if row else None
+        rows = queue.store.db.execute("SELECT task FROM elastic_tasks ORDER BY created_at, task").fetchall()
+    return next((r[0] for r in rows if not queue.finished(r[0])), None)
 
 
 COMMANDS = {"fanout": fanout, "lane": lane, "merge": merge, "enqueue": enqueue, "worker": worker}

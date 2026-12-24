@@ -34,7 +34,7 @@ from typing import Callable
 
 from .budget import BudgetRefused
 from .elastic import (BUILD, CHECK_ROLES, DONE, ERROR, FAILED, PASS, REDTEAM, REJECT, REVIEW,
-                      MIN_AGENT_RESERVE_USD, ROLES, VERIFY, Cancelled, ElasticQueue, SubClaim, TeamPlan,
+                      MIN_AGENT_RESERVE_USD, ROLES, VERIFY, Cancelled, ElasticQueue, LeaseMeter, SubClaim, TeamPlan,
                       identity, integration_branch, merge_back, worker_loop)
 
 ELASTIC_ENV = "LEDGERSLAB_ELASTIC"
@@ -44,7 +44,6 @@ COMBINED = "combined"   # the journal record that names the authors of a combine
 RESULT_DOMAIN = b"ledgerslab-elastic-v1\0"
 _SID = re.compile(r"s[0-9]{1,3}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-_BRANCH_PART = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class ElasticRefused(Exception):
@@ -144,7 +143,8 @@ class BeatingProvider:
 
 
 def subtask_branch(task: str, sid: str) -> str:
-    return f"elastic/{_BRANCH_PART.sub('-', task).strip('-')[:80]}/{sid}"
+    """Beside the task's integration branch, so no two tasks share it (#250 R2-F10)."""
+    return integration_branch(task).removesuffix(COMBINED) + sid
 
 
 def replay_attack(ws, clean) -> tuple[str, str]:
@@ -198,8 +198,9 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                   push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack):
     """The work behind one claim.
 
-    ``providers(vendor, model, task_key, cap_usd)`` returns a provider whose
-    budget never lets this claim spend more than ``cap_usd``;
+    ``providers(vendor, model, task_key, cap_usd)`` returns a provider of this
+    claim's own, which then spends only through the lease's gate
+    (``elastic.LeaseBudget``: the lease's allowance and the weekly limit);
     ``workspace(claim, row)`` returns a fresh checkout (the base for a build,
     the candidate's exact commit, detached, for a check); ``head_of(ws)`` reads
     the commit it is on; ``replay(ws, clean)`` judges a red team's attack on a
@@ -218,7 +219,10 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         if cap <= 0:
             return {"outcome": ERROR, "spent_usd": 0.0, "summary": "no budget left"}
         task_key = f"{claim.task}#{claim.sid}:{claim.role}:{claim.fence}"
-        provider = BeatingProvider(providers(claim.vendor, claim.model, task_key, cap), beat)
+        inner = providers(claim.vendor, claim.model, task_key, cap)
+        if isinstance(beat, LeaseMeter):
+            inner.budget = beat.budget      # every call it makes is reserved there first
+        provider = BeatingProvider(inner, beat)
         ws = workspace(claim, row)
         checking, candidate = claim.role in CHECK_ROLES, row.get("head_sha")
 
@@ -348,12 +352,14 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
              team: list[tuple[str, str]], *, runner: str = "github matrix",
              reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000,
-             reserve=None, offline: bool = False) -> dict:
+             reserve=None, budget=None, offline: bool = False) -> dict:
     """One matrix job: every vendor of ``team`` (``(vendor, model)``) takes
     turns on this job's sub-tasks until each is done, failed or cancelled.
-    The queue keeps the independence rules and the budget split. ``reserve``
-    is the shared budget gate each claim must pass before any paid work
-    (#250 R2-F1); only an ``offline`` lane runs without it."""
+    The queue keeps the independence rules and the budget split. ``budget``
+    is the runtime's own, which every paid call is reserved against, and
+    ``reserve`` a further gate each claim passes before any paid work (#250
+    R2-F1); only an ``offline`` lane runs without a budget. A lane whose next
+    lease can't be funded stops: retrying would not change the week."""
     sub = only(plan, sids)
     queue.enqueue(sub)
     rounds = 0
@@ -367,8 +373,8 @@ def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
             stats = worker_loop(queue, agent_fn, agent=f"{runner}:{plan.task}:{vendor}:{i}",
                                 vendor=vendor, model=model, task=plan.task, runner=runner,
                                 reserve_usd=reserve_usd, max_claims=1, idle_exit=True,
-                                reserve=reserve, offline=offline)
-            progressed = progressed or stats["claims"] > 0
+                                reserve=reserve, budget=budget, offline=offline)
+            progressed = progressed or stats["claims"] > stats["refused"]
             if queue.store.stopped("global", "elastic", "task:" + plan.task):
                 break
         if not progressed or queue.store.stopped("global", "elastic", "task:" + plan.task):

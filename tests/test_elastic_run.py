@@ -558,7 +558,7 @@ def _cli(monkeypatch, per_task=None, control=None):
 
 def test_every_call_is_held_to_the_claims_own_allowance(monkeypatch):
     from runtime.budget import BudgetRefused
-    _, (providers, _, _, ceiling) = _cli(monkeypatch)
+    _, (providers, _, _, ceiling, _) = _cli(monkeypatch)
     assert ceiling is None
     p = providers("openai", "openai/m", "issue#77#s1:build:1", 0.15)
     p.chat("s", [], 1000, "issue#77#s1:build:1")                       # $0.10 of $0.15
@@ -573,7 +573,7 @@ def test_every_call_is_held_to_the_claims_own_allowance(monkeypatch):
 
 def test_the_administrators_task_limit_covers_the_whole_elastic_task(monkeypatch):
     control = types.SimpleNamespace(state=lambda: (1, {"limits": {"per_task_usd": 3.0}}))
-    cli, (_, _, _, ceiling) = _cli(monkeypatch, per_task=0.10, control=control)
+    cli, (_, _, _, ceiling, _) = _cli(monkeypatch, per_task=0.10, control=control)
     assert ceiling == 0.10
     plan = size_team(issue(1, budget=40), task_key="issue#77", slots=5, weekly_remaining_usd=300,
                      ceiling_usd=ceiling)
@@ -605,4 +605,67 @@ def test_250_r2f1_the_paid_lane_and_pool_pass_the_shared_budget_gate():
     from runtime import elastic_cli
     src = inspect.getsource(elastic_cli)
     assert src.count("reserve=_weekly_gate(ctx, store, env)") == 2
+    assert src.count("budget=budget") >= 2
     assert "offline=True" not in src
+
+
+def test_a_real_lane_spends_only_through_the_lease_budget(monkeypatch):
+    """The provider the runtime builds is re-pointed at the lease's own gate:
+    a budget it was given that would allow more cannot be used."""
+    from runtime.elastic import LeaseBudget
+    _, (providers, team, _, _, budget) = _cli(monkeypatch)
+    iss = issue(1)
+    plan = plan_for(iss)
+    q = ElasticQueue(budget.store)
+    seen = []
+
+    def loose(vendor, model, key, cap):
+        p = providers(vendor, model, key, cap)
+        p.budget = budget                           # no per-claim limit at all
+        return p
+
+    def spends(provider, ws, mode, text, task_key):
+        seen.append(type(provider.inner.budget))
+        for _ in range(5):
+            provider.chat("s", [], 1000, "another key")          # $0.10 a call, $0.25 allowed
+    fn = er.make_agent_fn(q, iss, providers=loose, run_agent=spends, **FAKE)
+    er.run_lane(q, plan, ["s1"], fn, team, budget=budget, reserve_usd=0.25, max_rounds=1)
+    row = q.subtasks(plan.task)[0]
+    assert set(seen) == {LeaseBudget} and row["unknown_calls"] == 0
+    assert row["spent_usd"] == pytest.approx(0.2 * len(seen)) == pytest.approx(budget.spent())
+
+
+def test_a_lane_the_week_cannot_fund_stops_instead_of_retrying(monkeypatch):
+    from runtime.budget import Budget, BudgetPolicy
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    poor = Budget(q.store, BudgetPolicy(weekly_usd=0.1), enabled=True, env={})
+    out = er.run_lane(q, plan_for(iss), ["s1"], lambda c, lease: pytest.fail("no work"), TEAM, budget=poor)
+    assert out["rounds"] == 1 and out["results"][0]["touches"] == [] and out["results"][0]["stage"] == BUILD
+
+
+def test_the_pool_skips_a_task_that_waits_for_a_person():
+    from runtime import elastic_cli as cli
+    q = ElasticQueue(Store(":memory:", clock=Clock()), max_attempts=1)
+    body = "- a in `x.py`\n- b in `x.py`"
+    q.enqueue(size_team({"title": "t", "body": body}, task_key="issue#1", slots=5, weekly_remaining_usd=None))
+    q.store.clock.advance(1)
+    q.enqueue(plan_for(issue(1)))
+    assert cli._next_task(q) == "issue#1"
+    q.complete(q.claim("a", "openai", "openai/m", task="issue#1"), ERROR, spent_usd=0.0)
+    assert cli._next_task(q) == "issue#77"          # s2 of the first can never start
+
+
+def test_qa_recognises_the_branch_a_task_is_combined_on():
+    from runtime import qa
+    from runtime.elastic import integration_branch
+    assert qa.ELASTIC_BRANCH.fullmatch(integration_branch("issue#77"))[1] == "77"
+    assert er.subtask_branch("issue#77", "s1") != er.subtask_branch("issue-77", "s1")
+
+
+def test_real_runs_accept_ledgers_lab_under_both_its_names_only(monkeypatch):
+    from runtime import elastic_cli as cli, projects
+    for name, ok in (("LedgersLabAI/ledgerslab", True), ("AJ78607860/ledgerslab", True), ("someone/ledgerslab", False)):
+        monkeypatch.setattr(projects, "dispatch_project", lambda slug, n=name: types.SimpleNamespace(repository=n))
+        # An accepted repository goes on to the next check, the weekly budget.
+        with pytest.raises(er.ElasticRefused, match="weekly budget" if ok else "restricted to"):
+            cli.setup({"LEDGERSLAB_ELASTIC": "on", "LEDGERSLAB_PAID_CALLS": "enabled"})
