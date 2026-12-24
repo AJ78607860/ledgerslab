@@ -119,7 +119,7 @@ def tree_digest(root: Path) -> str:
     """One digest for a folder: every file's path and content. Bytecode and
     test caches left by a run are not part of a task."""
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*")):
+    for path in (root, *sorted(root.rglob("*"))):
         rel = path.relative_to(root)
         if path.is_symlink():
             raise ValueError("a benchmark task may not hold links")
@@ -132,6 +132,8 @@ def tree_digest(root: Path) -> str:
 def task_pins(root: Path) -> dict:
     """What is frozen: the brief and commands, the starting repository, its
     visible tests and the acceptance criteria."""
+    if root.is_symlink() or (root / "task.json").is_symlink():
+        raise ValueError("a benchmark task may not hold links")
     return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest(),
             "repo": tree_digest(root / "repo"),
             "tests": tree_digest(root / "repo" / "tests"),
@@ -177,7 +179,7 @@ def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -
 def _holds(folder: Path, pinned, expected: dict) -> bool:
     try:
         return pinned(folder) == expected
-    except OSError:                    # its message would name the item
+    except (OSError, ValueError):      # an OSError would name the item
         return False
 
 
