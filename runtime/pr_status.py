@@ -173,17 +173,39 @@ def _block(pr: dict, head: str, state: str, info: dict, ci: str, human: bool,
     return "\n".join(lines)
 
 
-def _find_block(gh, n: int, login: str) -> dict | None:
-    page = 1
-    while page <= 10:
+def _blocks(gh, n: int, login: str) -> list[dict]:
+    """QA's own status comments on this pull request, oldest first."""
+    out = []
+    for page in range(1, 11):
         batch = gh.get(f"{gh.base}/issues/{n}/comments?per_page=100&page={page}") or []
-        for c in batch:
-            if (c.get("user") or {}).get("login") == login and BLOCK in str(c.get("body") or ""):
-                return c
+        out += [c for c in batch
+                if (c.get("user") or {}).get("login") == login and BLOCK in str(c.get("body") or "")
+                and RETIRED not in str(c.get("body") or "")]
         if len(batch) < 100:
-            return None
-        page += 1
-    return None
+            break
+    return out
+
+
+def _find_block(gh, n: int, login: str) -> dict | None:
+    found = _blocks(gh, n, login)
+    return found[0] if found else None
+
+
+RETIRED = "<!-- quadrahelm-status superseded -->"
+SUPERSEDED = (f"{BLOCK}\n{RETIRED}\n_Quadrahelm QA status: superseded by the earlier "
+              "status comment on this pull request, which is kept up to date._")
+
+
+def _one_block(ctx, n: int, body: str) -> None:
+    """The paid and pending jobs run at the same time, so both can find no
+    status comment and post one each. After posting, whoever sees two keeps the
+    oldest, brings it up to date and retires the rest: both jobs pick the same
+    one, so exactly one is left whatever the order."""
+    found = _blocks(ctx.gh, n, ctx.login)
+    for extra in found[1:]:
+        ctx.gh.write("PATCH", f"/issues/comments/{extra['id']}", {"body": SUPERSEDED})
+    if len(found) > 1:
+        ctx.gh.write("PATCH", f"/issues/comments/{found[0]['id']}", {"body": body})
 
 
 def _mark(block: dict | None) -> str:
@@ -215,15 +237,18 @@ def _shown(block: dict | None, head: str, signed: str | None) -> bool:
 def _status_unchanged(gh, head: str, context: str, state: str, desc: str) -> bool:
     """True when the latest commit status for this head and context already
     says exactly this (R6-F4): GitHub keeps at most 1,000 statuses per commit
-    and context, so an unchanged state is never posted again. Unknown: post."""
-    try:
-        combined = gh.get(f"{gh.base}/commits/{head}/status") or {}
-    except Exception:  # noqa: BLE001
-        return False
-    for st in combined.get("statuses") or []:
-        if st.get("context") == context:
-            return st.get("state") == state and str(st.get("description") or "") == desc
-    return False
+    and context, so an unchanged state is never posted again. Every page is
+    read until the context is found. A read that fails, or never ends, raises:
+    the caller marks the status for a retry instead of posting a duplicate."""
+    for page in range(1, 11):
+        combined = gh.get(f"{gh.base}/commits/{head}/status?per_page=100&page={page}") or {}
+        batch = combined.get("statuses") or []
+        for st in batch:
+            if st.get("context") == context:
+                return st.get("state") == state and str(st.get("description") or "") == desc
+        if len(batch) < 100:
+            return False
+    raise RuntimeError("too many commit statuses to read whole")
 
 
 def can_write_statuses(gh) -> bool:
@@ -269,6 +294,16 @@ def _verdict_on(history: list, head: str) -> str | None:
     if r.get("verdict") == "pass":
         return "waiting for CI before sign-off (signed review)" if r.get("needs_signoff") else "approved"
     return "reviewed: qa:changes" if r.get("verdict") == "changes" else None
+
+
+def _retry_labels(ctx, n: int, pr: dict, head: str, state: str, info: dict, ci: str) -> None:
+    try:
+        block = _find_block(ctx.gh, n, ctx.login)
+        if block and block.get("id"):
+            ctx.gh.write("PATCH", f"/issues/comments/{block['id']}",
+                         {"body": _block(pr, head, state, info, ci, human=False, labels_done=False)})
+    except Exception as exc:  # noqa: BLE001
+        ctx.events.append({"pr": n, "status_publish": "retry not recorded", "error": type(exc).__name__})
 
 
 def _repending(ctx, pr: dict, depth: int):
@@ -346,6 +381,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
                 ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})
             else:
                 ctx.gh.write("POST", f"/issues/{n}/comments", {"body": body})
+            _one_block(ctx, n, body)
         except Exception as exc:  # noqa: BLE001
             failed.append(("comment", type(exc).__name__))
         for what, err in failed:
@@ -368,6 +404,9 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
                 ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(want, safe='')}", {})
             except Exception as exc:  # noqa: BLE001
                 ctx.events.append({"pr": n, "status_publish": "pass label kept", "error": type(exc).__name__})
+            # Whether or not that worked, the comment says the labels are not
+            # done, so the next pass puts them right (R7-F2).
+            _retry_labels(ctx, n, live, head, state, info, ci)
         if moved:
             return _repending(ctx, pr, _depth)
         if moved is None:
