@@ -193,7 +193,12 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         spent = provider.spent_usd
         branch, head = row.get("branch"), row.get("head_sha")
         edits = getattr(out, "edits", 0)
-        if outcome == PASS and (claim.role == BUILD or (claim.role == REVIEW and edits)):
+        if claim.role in CHECK_ROLES and edits:
+            # Checks are bound to the exact commit the builder made: a checker
+            # never changes it. Its edits are not pushed, and the sub-task goes
+            # back to be rebuilt by a builder with the checker's findings.
+            outcome = REJECT
+        if outcome == PASS and claim.role == BUILD:
             beat()  # a stop between the work and the push means nothing is pushed
             branch = subtask_branch(claim.task, claim.sid)
             head = push(ws, branch, f"elastic {claim.task} {claim.sid}: {claim.role} "
@@ -249,7 +254,7 @@ def plan_record(plan: TeamPlan) -> dict:
     return {"task": plan.task, "agents": plan.agents, "budget_usd": plan.budget_usd,
             "per_subtask_usd": plan.per_subtask_usd, "integration_usd": plan.integration_usd,
             "limited_by": plan.limited_by, "complexity": plan.complexity,
-            "roles_total": plan.roles_total,
+            "roles_total": plan.roles_total, "shares_usd": list(plan.shares_usd),
             "subtasks": [{"sid": s.sid, "title": s.title, "paths": list(s.paths),
                           "depends_on": list(s.depends_on)} for s in plan.subtasks]}
 
@@ -260,7 +265,7 @@ def plan_from_record(rec: dict) -> TeamPlan:
                  for s in rec["subtasks"])
     return TeamPlan(rec["task"], subs, rec["complexity"], rec["agents"], rec["budget_usd"],
                     rec["per_subtask_usd"], rec["integration_usd"], rec["limited_by"],
-                    rec["roles_total"])
+                    rec["roles_total"], tuple(float(x) for x in rec.get("shares_usd") or ()))
 
 
 def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
@@ -269,7 +274,10 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
     if unknown:
         raise ElasticRefused("job names sub-tasks that are not in the plan: "
                              + ", ".join(sorted(unknown)))
-    return dataclasses.replace(plan, subtasks=tuple(s for s in plan.subtasks if s.sid in keep))
+    shares = plan.shares_usd or tuple([plan.per_subtask_usd] * len(plan.subtasks))
+    pairs = [(s_, c) for s_, c in zip(plan.subtasks, shares) if s_.sid in keep]
+    # Each sub-task keeps its own exact share of the task budget.
+    return dataclasses.replace(plan, subtasks=tuple(p[0] for p in pairs), shares_usd=tuple(p[1] for p in pairs))
 
 
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
