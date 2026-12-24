@@ -1,6 +1,13 @@
 # EAMAOL elastic layer
 
-Status: built and tested offline (`runtime/elastic.py`, `tests/test_elastic.py`). It has not yet run a paid task. Issue #10, FB principles on human governance and independent review apply.
+Status: built and tested offline (`runtime/elastic.py`, `tests/test_elastic.py`). It has not yet run a paid task. Issue #10.
+
+Founding Bible principles this applies ([Founding Bible](AGENTIC_PLATFORM_VISION.md)):
+[`FB-L1`](AGENTIC_PLATFORM_VISION.md#2-five-levels-of-ambition) (EAMAOL),
+[`FB-C6`](AGENTIC_PLATFORM_VISION.md#c6-elastic-scaling) (elastic scaling),
+[`FB-C4`](AGENTIC_PLATFORM_VISION.md#c4-adversarial-red-team-and-blue-team-verification) (build, review, red team and verify by different vendors),
+[`FB-C9`](AGENTIC_PLATFORM_VISION.md#c9-model-independence) (model independence) and
+[`FB-G`](AGENTIC_PLATFORM_VISION.md#10-human-governance) (human governance: budgets are AJ's, nothing merges to production without a person).
 
 ## What it does
 
@@ -18,7 +25,7 @@ One task becomes many sub-tasks, and as many agents work on it at once as its co
 
 | Runner | How many at once | State |
 | --- | --- | --- |
-| GitHub Actions matrix (today) | Capped by GitHub's concurrent-job limit, `LEDGERSLAB_GHA_MAX_JOBS` (default 20). Demand beyond it is queued for the next run. | Works now |
+| GitHub Actions matrix | `GithubMatrixRunner` is an **offline allocation helper**: it computes how many of GitHub's concurrent jobs (`LEDGERSLAB_GHA_MAX_JOBS`, default 20) a task would use and how many would wait. Elastic matrix dispatch and next-run queueing are **not deployed** in this PR: no workflow consumes the allocation yet (the next PR, #251, wires it behind a switch that is off). | Helper and tests only |
 | Worker pool (`WorkerPoolRunner`) | Up to `LEDGERSLAB_WORKER_POOL_MAX`; grows at once to the work available and shrinks by at most half a step, never below the workers holding leases. | Code and tests ready; needs AJ to provision |
 
 Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat. Because claims go through one database with `BEGIN IMMEDIATE`, tens or thousands of workers can share it without two holding the same lease (tested with 30 real threads on one file and 1,000 simulated workers).
@@ -56,7 +63,7 @@ Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat.
 2. **Settings** (GitHub environment `ledgerslab-paid-dispatch`):
    - `LEDGERSLAB_GHA_MAX_JOBS`: GitHub's concurrent-job limit for this account (default 20).
    - For a pool: `LEDGERSLAB_WORKER_POOL` (e.g. `render`) and `LEDGERSLAB_WORKER_POOL_MAX`; the pool's workers need the same secrets the agents use today, entered by AJ.
-3. **The first demo** (needs AJ's approval): one issue listing about 25 independent items (for example 25 small docs or test files), run with 20–25 agents at once on GitHub Actions.
+3. **The first demo** (only after the workflow wiring in #251 is merged and switched on, and with AJ's approval): one issue listing about 25 independent items (for example 25 small docs or test files), run with 20–25 agents at once on GitHub Actions.
    - Roles: 25 sub-tasks × 4 roles = 100 agent runs, plus the combined PR's review pipeline.
    - Estimated cost: about $0.20–$0.40 per role run from live references (a small docs task's full cycle cost about $0.30) gives roughly **$20–$40 for the sub-tasks plus about $4 for the combined PR**. Set the issue's `Budget: $40` line; the task stops there whatever happens, and the weekly cap ($300) still applies.
    - A single-agent baseline on the same issue (about $5–$10) gives the comparison #10 asks for.

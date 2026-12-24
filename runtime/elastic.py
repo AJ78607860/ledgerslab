@@ -32,9 +32,11 @@ reserved at its worst case until a known charge settles it.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import subprocess
 import time
@@ -48,6 +50,8 @@ BUILD, REVIEW, REDTEAM, VERIFY = "build", "review", "redteam", "verify"
 ROLES = (BUILD, REVIEW, REDTEAM, VERIFY)
 CHECK_ROLES = (REVIEW, REDTEAM, VERIFY)
 DONE, FAILED, CANCELLED = "done", "failed", "cancelled"
+BLOCKED = "blocked"        # no eligible independent vendor left: a person decides
+_SHA = re.compile(r"[0-9a-f]{40}")
 NEXT = {BUILD: REVIEW, REVIEW: REDTEAM, REDTEAM: VERIFY, VERIFY: DONE}
 # Later roles first: finishing work frees budget and slots sooner.
 PRIORITY = {VERIFY: 4, REDTEAM: 3, REVIEW: 2, BUILD: 1}
@@ -76,8 +80,13 @@ CREATE TABLE IF NOT EXISTS elastic_subtasks (
   budget_usd REAL NOT NULL, spent_usd REAL NOT NULL DEFAULT 0,
   unknown_calls INTEGER NOT NULL DEFAULT 0, unknown_usd REAL NOT NULL DEFAULT 0,
   branch TEXT, head_sha TEXT, last_fence INTEGER, last_result TEXT,
+  rebuild_base TEXT, conflicts INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL, updated_at REAL NOT NULL,
   PRIMARY KEY (task, sid)
+);
+CREATE TABLE IF NOT EXISTS elastic_tasks (
+  task TEXT PRIMARY KEY, max_agents INTEGER NOT NULL, budget_cents INTEGER NOT NULL,
+  plan_digest TEXT NOT NULL, created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS elastic_touches (
   task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL, vendor TEXT NOT NULL,
@@ -114,45 +123,106 @@ class TeamPlan:
     integration_usd: float
     limited_by: str             # "complexity", "runner", "budget" or "weekly"
     roles_total: int            # every role slot the task will need, start to end
+    shares_usd: tuple = ()      # each sub-task's own budget, in sub-task order; sums exactly
+
+
+def _norm(path: str) -> str | None:
+    """A repository-relative path, normalised so aliases compare equal
+    (``./src/a.py`` is ``src/a.py``). Paths leaving the repository are dropped."""
+    p = posixpath.normpath(path.strip().strip("`").replace("\\", "/"))
+    if p in ("", ".") or p.startswith("/") or p == ".." or p.startswith("../"):
+        return None
+    return p
+
+
+def _paths(text: str) -> tuple:
+    return tuple(sorted({q for q in (_norm(m) for m in _PATH.findall(text)) if q}))
 
 
 def decompose(issue: dict) -> list[SubTask]:
     """Deterministic: each listed item in the issue becomes a sub-task. An item
-    naming a file another earlier item names waits for it; "after item N"
-    adds an explicit dependency. No items: one sub-task for the whole task."""
+    naming a file an earlier item names waits for it; "after item N" adds an
+    explicit dependency on any other item, earlier or later. A reference to an
+    item that does not exist, or a cycle, is refused (ValueError): a plan that
+    cannot be ordered never reaches the queue. No items: one sub-task."""
     body = issue.get("body") or ""
-    items = [m.group(1).strip() for m in _ITEM.finditer(body)]
-    items = [i for i in items if len(i) >= 3][:MAX_SUBTASKS]
+    raw = [m.group(1).strip() for m in _ITEM.finditer(body)]
+    items = [i for i in raw if len(i) >= 3]
+    if len(items) > MAX_SUBTASKS:
+        raise ValueError(f"more than {MAX_SUBTASKS} items: split the task")
     if not items:
         title = (issue.get("title") or "task").strip()[:200]
-        return [SubTask("s1", title, tuple(sorted(set(_PATH.findall(body)))))]
+        return [SubTask("s1", title, _paths(body))]
     out: list[SubTask] = []
     last_owner: dict[str, str] = {}
     for n, text in enumerate(items, start=1):
         sid = f"s{n}"
-        paths = tuple(sorted(set(_PATH.findall(text))))
+        paths = _paths(text)
         deps = {last_owner[p] for p in paths if p in last_owner}
         for ref in _AFTER.findall(text):
-            if 1 <= int(ref) < n:
-                deps.add(f"s{int(ref)}")
+            k = int(ref)
+            if not 1 <= k <= len(items) or k == n:
+                raise ValueError(f"item {n} refers to item {k}, which it cannot depend on")
+            deps.add(f"s{k}")
         for p in paths:
             last_owner[p] = sid
         out.append(SubTask(sid, text[:200], paths, tuple(sorted(deps, key=lambda s: int(s[1:])))))
+    _topo(out)                      # raises on a cycle
+    return out
+
+
+def _topo(subtasks: list) -> list:
+    """Dependency order (stable by number); ValueError on a cycle or an unknown id."""
+    by = {s.sid: s for s in subtasks}
+    seen, path, out = set(), set(), []
+
+    def visit(s):
+        if s.sid in seen:
+            return
+        if s.sid in path:
+            raise ValueError("dependency cycle")
+        path.add(s.sid)
+        for d in s.depends_on:
+            if d not in by:
+                raise ValueError(f"unknown dependency {d}")
+            visit(by[d])
+        path.discard(s.sid)
+        seen.add(s.sid)
+        out.append(s)
+    for s in subtasks:
+        visit(s)
     return out
 
 
 def width(subtasks: Iterable[SubTask]) -> int:
-    """The most sub-tasks that can be in progress at once: the largest
-    dependency level (sub-tasks whose longest chain of prerequisites is the
-    same length never wait on each other)."""
-    subtasks = list(subtasks)
-    level: dict[str, int] = {}
-    for s in subtasks:  # decompose orders dependencies before dependants
-        level[s.sid] = 1 + max((level.get(d, 0) for d in s.depends_on), default=0)
-    counts: dict[int, int] = {}
-    for v in level.values():
-        counts[v] = counts.get(v, 0) + 1
-    return max(counts.values(), default=1)
+    """The most sub-tasks that can be in progress at once: the largest set of
+    mutually independent sub-tasks (an antichain of the dependency order). By
+    Dilworth's theorem that is n minus a maximum matching in the bipartite
+    graph of the transitive "must come before" relation. Exact, n <= 64."""
+    subs = _topo(list(subtasks))
+    if not subs:
+        return 1
+    idx = {s.sid: i for i, s in enumerate(subs)}
+    n = len(subs)
+    before = [set() for _ in range(n)]          # before[j]: every i that must precede j
+    for j, s in enumerate(subs):
+        for d in s.depends_on:
+            i = idx[d]
+            before[j] |= {i} | before[i]
+    after = [[j for j in range(n) if i in before[j]] for i in range(n)]
+    match_to = [-1] * n
+
+    def augment(i, seen):
+        for j in after[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if match_to[j] < 0 or augment(match_to[j], seen):
+                match_to[j] = i
+                return True
+        return False
+    matching = sum(1 for i in range(n) if augment(i, set()))
+    return max(1, n - matching)
 
 
 def complexity(issue: dict, subtasks: list[SubTask]) -> dict:
@@ -162,27 +232,42 @@ def complexity(issue: dict, subtasks: list[SubTask]) -> dict:
             "chain": max(1, len(subtasks) - width(subtasks) + 1) if subtasks else 1}
 
 
+def split_cents(budget_usd: float, n: int) -> tuple[int, list[int]]:
+    """The task budget in whole cents: a quarter kept for the combined PR
+    (rounded down), the rest split across ``n`` sub-tasks with no rounding up:
+    the parts always add up to the budget exactly."""
+    total = int(math.floor(round(budget_usd * 100, 6)))
+    integration = int(math.floor(total * INTEGRATION_SHARE))
+    rest = total - integration
+    n = max(1, n)
+    shares = [rest // n + (1 if i < rest % n else 0) for i in range(n)]
+    return integration, shares
+
+
 def size_team(issue: dict, *, task_key: str, slots: int, weekly_remaining_usd: float | None,
               reserve_per_agent_usd: float = MIN_AGENT_RESERVE_USD,
               subtasks: list[SubTask] | None = None) -> TeamPlan:
     """How many agents work at once. Complexity sets the demand; the runner's
     slots, the task's own budget and the weekly remainder bound it. The task
     budget is the one ``workforce.task_budget`` already gives: it is split
-    across sub-tasks, never raised."""
+    across sub-tasks in whole cents, never raised and never rounded up. Only
+    sub-tasks whose own share can fund one agent's allowance count towards the
+    budget bound: pooled money does not make an unaffordable sub-task runnable."""
     subtasks = subtasks if subtasks is not None else decompose(issue)
     comp = complexity(issue, subtasks)
     budget = task_budget(issue)
-    integration = round(budget * INTEGRATION_SHARE, 4)
-    per = round((budget - integration) / max(1, len(subtasks)), 4)
+    integration_c, shares = split_cents(budget, len(subtasks))
+    reserve_c = int(math.ceil(round(max(reserve_per_agent_usd, 0.0) * 100, 6)))
+    affordable = sum(1 for c in shares if c >= max(1, reserve_c))
     demand = comp["parallel_width"]
-    bounds = {"complexity": demand, "runner": max(0, int(slots)),
-              "budget": int((budget - integration) // max(reserve_per_agent_usd, 1e-9))}
+    bounds = {"complexity": demand, "runner": max(0, int(slots)), "budget": affordable}
     if weekly_remaining_usd is not None:
-        bounds["weekly"] = max(0, int(weekly_remaining_usd // max(reserve_per_agent_usd, 1e-9)))
+        bounds["weekly"] = max(0, int((weekly_remaining_usd * 100 + 1e-6) // max(1, reserve_c)))
     agents = max(0, min(bounds.values()))
     limited_by = min(bounds, key=lambda k: (bounds[k], list(bounds).index(k)))
-    return TeamPlan(task_key, tuple(subtasks), comp, agents, budget, per, integration,
-                    limited_by, len(subtasks) * len(ROLES))
+    per = min(shares) / 100 if shares else 0.0
+    return TeamPlan(task_key, tuple(subtasks), comp, agents, budget, per, integration_c / 100,
+                    limited_by, len(subtasks) * len(ROLES), tuple(c / 100 for c in shares))
 
 
 # -- runners ----------------------------------------------------------------
@@ -276,34 +361,59 @@ class Cancelled(Exception):
     """The task or the whole runtime was stopped."""
 
 
+def plan_digest(plan: TeamPlan) -> str:
+    body = json.dumps({"subtasks": [[x.sid, x.title, list(x.paths), list(x.depends_on)] for x in plan.subtasks],
+                       "shares": [round(c * 100) for c in plan.shares_usd], "agents": plan.agents,
+                       "budget": round(plan.budget_usd * 100)}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 class ElasticQueue:
     """Sub-task leases in the runtime's own store, so one SQLite file (and
     ``BEGIN IMMEDIATE``) serialises every claim across threads and processes.
+
+    ``vendors`` is the configured set of companies. When given, a sub-task
+    whose next role has no eligible independent vendor left moves to
+    ``blocked`` (a person decides) instead of waiting for ever.
     """
 
-    def __init__(self, store: Store, max_attempts: int = 3, lease_ttl: float | None = None):
+    def __init__(self, store: Store, max_attempts: int = 3, lease_ttl: float | None = None,
+                 vendors: Iterable[str] | None = None):
         self.store = store
         self.max_attempts = max_attempts
         self.lease_ttl = lease_ttl if lease_ttl is not None else store.lease_ttl
+        self.vendors = tuple(vendors) if vendors else None
         with store._lock:
             store.db.executescript(SCHEMA)
 
     # planning into the queue
     def enqueue(self, plan: TeamPlan) -> int:
-        """Idempotent: a sub-task already queued is left as it is."""
+        """Idempotent only for the identical plan: the same plan again adds
+        nothing; a changed plan for a task already queued is refused
+        (ValueError), so allocations, spend and dependencies from two plans
+        never mix. The plan's agent limit is stored and enforced at claim."""
+        digest = plan_digest(plan)
+        shares = plan.shares_usd or tuple([plan.per_subtask_usd] * len(plan.subtasks))
+
         def fn(db):
             now = self.store.clock()
-            added = 0
-            for s in plan.subtasks:
-                cur = db.execute(
-                    "INSERT OR IGNORE INTO elastic_subtasks(task,sid,title,paths,depends_on,stage,"
+            have = db.execute("SELECT plan_digest FROM elastic_tasks WHERE task=?", (plan.task,)).fetchone()
+            if have is not None:
+                if have[0] != digest:
+                    raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
+                return 0
+            db.execute("INSERT INTO elastic_tasks(task,max_agents,budget_cents,plan_digest,created_at)"
+                       " VALUES (?,?,?,?,?)", (plan.task, int(plan.agents), round(plan.budget_usd * 100),
+                                              digest, now))
+            for s_, share in zip(plan.subtasks, shares):
+                db.execute(
+                    "INSERT INTO elastic_subtasks(task,sid,title,paths,depends_on,stage,"
                     "budget_usd,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                    (plan.task, s.sid, s.title, json.dumps(list(s.paths)),
-                     json.dumps(list(s.depends_on)), BUILD, plan.per_subtask_usd, now, now))
-                added += cur.rowcount
+                    (plan.task, s_.sid, s_.title, json.dumps(list(s_.paths)),
+                     json.dumps(list(s_.depends_on)), BUILD, share, now, now))
             self.store._audit(db, plan.task, "elastic", "enqueue", subtasks=len(plan.subtasks),
                               agents=plan.agents, limited_by=plan.limited_by)
-            return added
+            return len(plan.subtasks)
         return self.store._tx(fn)
 
     def cancel(self, task: str, reason: str = "", actor: str = "human") -> None:
@@ -330,6 +440,66 @@ class ElasticQueue:
         whole allowance the agent was given for that claim."""
         return row["spent_usd"] + row["unknown_usd"]
 
+    @staticmethod
+    def _touched(db, task, sid):
+        past = db.execute("SELECT role, vendor FROM elastic_touches WHERE task=? AND sid=?", (task, sid)).fetchall()
+        return ({v for r, v in past if r == BUILD}, {v for r, v in past if r in CHECK_ROLES})
+
+    @staticmethod
+    def _allowed(stage, vendor, builders, checkers) -> bool:
+        if stage == BUILD:
+            return vendor not in checkers
+        return vendor not in builders and vendor not in checkers
+
+    def _block_if_stuck(self, db, task, sid, stage, now) -> str:
+        """Move a sub-task to ``blocked`` when no configured vendor may take its
+        next role (independence would otherwise be broken, or it would wait for ever)."""
+        if self.vendors is None or stage not in ROLES:
+            return stage
+        builders, checkers = self._touched(db, task, sid)
+        if any(self._allowed(stage, v, builders, checkers) for v in self.vendors):
+            return stage
+        db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0, updated_at=?"
+                   " WHERE task=? AND sid=?", (BLOCKED, now, task, sid))
+        self.store._audit(db, task, "elastic", "subtask_blocked", sid=sid, role=stage,
+                          reason="no independent vendor left")
+        return BLOCKED
+
+    def _finish_runs(self, db, task, sid, fence, now, outcome, spent):
+        db.execute("UPDATE elastic_agents SET finished_at=?, outcome=?, spent_usd=?, spend_known=?,"
+                   " heartbeat_at=? WHERE task=? AND sid=? AND fence=? AND finished_at IS NULL",
+                   (now, outcome, spent, 0 if spent is None else 1, now, task, sid, fence))
+        db.execute("UPDATE worker_runs SET finished_at=?, outcome=?, heartbeat_at=? WHERE"
+                   " id=(SELECT worker_run_id FROM elastic_agents WHERE task=? AND sid=? AND fence=?)"
+                   " AND finished_at IS NULL", (now, outcome, now, task, sid, fence))
+
+    def _reconcile_expired(self, db, now, task: str | None) -> None:
+        """Every expired lease is settled before any replacement is chosen: the
+        lost agent's allowance is charged once as unknown spend (worst case),
+        its run records are closed, the attempt is counted, and the sub-task
+        fails or blocks if it has run out of attempts or vendors."""
+        where, args = "owner IS NOT NULL AND lease_expires<=?", [now]
+        if task:
+            where += " AND task=?"
+            args.append(task)
+        for r in db.execute(f"SELECT * FROM elastic_subtasks WHERE {where}", args).fetchall():
+            lost = db.execute("SELECT COALESCE(SUM(reserve_usd),0) FROM elastic_agents WHERE task=? AND sid=?"
+                              " AND fence=? AND finished_at IS NULL", (r["task"], r["sid"], r["fence"])).fetchone()[0]
+            self._finish_runs(db, r["task"], r["sid"], r["fence"], now, "lost", None)
+            attempts = r["attempts"] + 1
+            stage = r["stage"] if attempts < self.max_attempts else FAILED
+            db.execute("UPDATE elastic_subtasks SET owner=NULL, lease_expires=0, attempts=?, stage=?,"
+                       " unknown_calls=unknown_calls+?, unknown_usd=unknown_usd+?, updated_at=?"
+                       " WHERE task=? AND sid=?",
+                       (attempts, stage, 1 if lost else 0, lost, now, r["task"], r["sid"]))
+            self.store._audit(db, r["task"], "elastic", "lease_lost", sid=r["sid"], fence=r["fence"],
+                              charged_unknown_usd=lost, stage=stage)
+            if stage == FAILED:
+                self.store._audit(db, r["task"], "elastic", "subtask_failed", sid=r["sid"],
+                                  reason="lease expired too often")
+            else:
+                self._block_if_stuck(db, r["task"], r["sid"], stage, now)
+
     def claim(self, agent: str, vendor: str, model: str, *, task: str | None = None,
               reserve_usd: float = MIN_AGENT_RESERVE_USD,
               runner: str = "local runtime") -> SubClaim | None:
@@ -337,71 +507,49 @@ class ElasticQueue:
             if self._stopped(db, task, agent, vendor):
                 return None
             now = self.store.clock()
-            where, args = "stage IN (?,?,?,?)", list(ROLES)
+            self._reconcile_expired(db, now, task)
+            where, args = "stage IN (?,?,?,?) AND owner IS NULL", list(ROLES)
             if task:
                 where += " AND task=?"
                 args.append(task)
-            rows = db.execute(
-                f"SELECT * FROM elastic_subtasks WHERE {where} AND (owner IS NULL OR lease_expires<=?)",
-                (*args, now)).fetchall()
+            rows = db.execute(f"SELECT * FROM elastic_subtasks WHERE {where}", args).fetchall()
             if not rows:
                 return None
+            limits = {r[0]: r[1] for r in db.execute("SELECT task, max_agents FROM elastic_tasks")}
+            live = {r[0]: r[1] for r in db.execute(
+                "SELECT task, COUNT(*) FROM elastic_subtasks WHERE owner IS NOT NULL AND lease_expires>?"
+                " GROUP BY task", (now,))}
             done = {(r[0], r[1]) for r in db.execute(
                 "SELECT task, sid FROM elastic_subtasks WHERE stage=?", (DONE,))}
             stopped_tasks = {r[0][5:] for r in db.execute(
                 "SELECT scope FROM stops WHERE scope LIKE 'task:%'")}
-            touches: dict[tuple, list] = {}
-            for t in db.execute("SELECT task, sid, role, vendor FROM elastic_touches"):
-                touches.setdefault((t[0], t[1]), []).append((t[2], t[3]))
             eligible = []
             for r in rows:
                 if r["task"] in stopped_tasks:
                     continue
-                if not set(json.loads(r["depends_on"])) <= {s for t, s in done if t == r["task"]}:
+                if live.get(r["task"], 0) >= limits.get(r["task"], 0):
+                    continue                     # the plan's agent limit, enforced here
+                if not set(json.loads(r["depends_on"])) <= {s_ for t, s_ in done if t == r["task"]}:
                     continue
-                if r["budget_usd"] - self._committed(r) < reserve_usd:
+                if r["budget_usd"] - self._committed(r) < reserve_usd - 1e-9:
                     continue
-                past = touches.get((r["task"], r["sid"]), [])
-                builders = {v for role, v in past if role == BUILD}
-                checkers = {v for role, v in past if role in CHECK_ROLES}
-                if r["stage"] == BUILD and vendor in checkers:
-                    continue
-                if r["stage"] in CHECK_ROLES and (vendor in builders or vendor in checkers):
+                builders, checkers = self._touched(db, r["task"], r["sid"])
+                if not self._allowed(r["stage"], vendor, builders, checkers):
                     continue
                 eligible.append(r)
             if not eligible:
                 return None
             row = max(eligible, key=lambda r: (PRIORITY[r["stage"]], -r["created_at"],
                                                -int(r["sid"][1:]) if r["sid"][1:].isdigit() else 0))
-            expired = row["owner"] is not None
-            attempts = row["attempts"] + (1 if expired else 0)
-            if attempts >= self.max_attempts:
-                db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0,"
-                           " attempts=?, updated_at=? WHERE task=? AND sid=?",
-                           (FAILED, attempts, now, row["task"], row["sid"]))
-                self.store._audit(db, row["task"], "elastic", "subtask_failed", sid=row["sid"],
-                                  reason="lease expired too often")
-                return None
             fence = row["fence"] + 1
             expires = now + self.lease_ttl
             db.execute("UPDATE elastic_subtasks SET owner=?, vendor=?, lease_expires=?, fence=?,"
-                       " attempts=?, updated_at=? WHERE task=? AND sid=?",
-                       (agent, vendor, expires, fence, attempts, now, row["task"], row["sid"]))
-            if expired:
-                # The lost agent may have spent its whole allowance: count it as
-                # unknown at that worst case, never as zero.
-                lost = db.execute("SELECT COALESCE(SUM(reserve_usd),0), COUNT(*) FROM elastic_agents"
-                                  " WHERE task=? AND sid=? AND finished_at IS NULL",
-                                  (row["task"], row["sid"])).fetchone()
-                db.execute("UPDATE elastic_subtasks SET unknown_calls=unknown_calls+?,"
-                           " unknown_usd=unknown_usd+? WHERE task=? AND sid=?",
-                           (lost[1], lost[0], row["task"], row["sid"]))
-                db.execute("UPDATE elastic_agents SET finished_at=?, outcome='lost', spend_known=0,"
-                           " spent_usd=NULL WHERE task=? AND sid=? AND finished_at IS NULL",
-                           (now, row["task"], row["sid"]))
-                db.execute("UPDATE worker_runs SET finished_at=?, outcome='lost' WHERE task=?"
-                           " AND finished_at IS NULL AND agent_id=?",
-                           (now, f"{row['task']}#{row['sid']}", row["owner"]))
+                       " updated_at=? WHERE task=? AND sid=?",
+                       (agent, vendor, expires, fence, now, row["task"], row["sid"]))
+            # Participation is recorded when the lease is issued: an agent that
+            # was allowed to work counts towards independence even if it is lost.
+            db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,agent,ts) VALUES (?,?,?,?,?,?)",
+                       (row["task"], row["sid"], row["stage"], vendor, agent, now))
             run_id = db.execute(
                 "INSERT INTO worker_runs (task,agent_id,function,provider,vendor,model,runner,"
                 "started_at,heartbeat_at) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -447,16 +595,50 @@ class ElasticQueue:
                             claim.vendor, claim.model, expires, claim.reserve_usd)
         return self.store._tx(fn)
 
+    def abandon(self, claim: SubClaim, *, spent_usd: float | None, outcome: str = "cancelled") -> None:
+        """Finalise a lease without applying any result (a stop, a cancel, or a
+        refused budget reservation), exactly once: the actual spend if known,
+        else the reserved worst case, and both run records closed."""
+        if spent_usd is not None and (not math.isfinite(spent_usd) or spent_usd < 0):
+            raise ValueError("spent_usd must be a known non-negative amount or None")
+
+        def fn(db):
+            open_ = db.execute("SELECT 1 FROM elastic_agents WHERE task=? AND sid=? AND fence=?"
+                               " AND finished_at IS NULL", (claim.task, claim.sid, claim.fence)).fetchone()
+            if not open_:
+                return
+            now = self.store.clock()
+            row = self._row(db, claim)
+            self._finish_runs(db, claim.task, claim.sid, claim.fence, now, outcome, spent_usd)
+            db.execute("UPDATE elastic_subtasks SET spent_usd=spent_usd+?, unknown_calls=unknown_calls+?,"
+                       " unknown_usd=unknown_usd+?, updated_at=? WHERE task=? AND sid=?",
+                       (spent_usd or 0.0, 1 if spent_usd is None else 0,
+                        claim.reserve_usd if spent_usd is None else 0.0, now, claim.task, claim.sid))
+            if row is not None and row["owner"] == claim.agent and row["fence"] == claim.fence:
+                db.execute("UPDATE elastic_subtasks SET owner=NULL, lease_expires=0 WHERE task=? AND sid=?",
+                           (claim.task, claim.sid))
+            self.store._audit(db, claim.task, claim.agent, "elastic_abandon", sid=claim.sid,
+                              fence=claim.fence, outcome=outcome, usd=spent_usd)
+        self.store._tx(fn)
+
     def complete(self, claim: SubClaim, outcome: str, *, spent_usd: float | None,
                  branch: str | None = None, head_sha: str | None = None,
                  summary: str = "") -> str:
         """Record a result under the lease. Idempotent: the same result for the
         same lease, sent twice, is recorded once. ``spent_usd`` None means the
-        charge is unknown: it stays counted at its worst case."""
+        charge is unknown: it stays counted at its worst case.
+
+        Checks are bound to one immutable commit: a passing build must name the
+        exact ``head_sha`` it built, and only a build may set it. A check that
+        names a different commit is a rejection (the candidate changed). A
+        reported spend above the lease's allowance is recorded as reported,
+        the sub-task stops (``failed``) and the overrun is flagged for review."""
         if outcome not in (PASS, REJECT, ERROR):
             raise ValueError(outcome)
         if spent_usd is not None and (not math.isfinite(spent_usd) or spent_usd < 0):
             raise ValueError("spent_usd must be a known non-negative amount or None")
+        if head_sha is not None and not _SHA.fullmatch(str(head_sha)):
+            raise ValueError("head_sha must be a full commit SHA")
 
         def fn(db):
             row = self._row(db, claim)
@@ -464,8 +646,6 @@ class ElasticQueue:
                 raise StaleLease(f"{claim.task}#{claim.sid}")
             if row["last_fence"] == claim.fence:
                 return row["stage"]  # already recorded
-            # After a stop or a cancel the result is not acted on, but what the
-            # agent spent and who touched the sub-task are still recorded.
             stopped = (self._stopped(db, claim.task, claim.agent, claim.vendor)
                        or row["stage"] == CANCELLED)
             if not stopped:
@@ -476,48 +656,92 @@ class ElasticQueue:
             spent = row["spent_usd"] + (spent_usd or 0.0)
             unknown = row["unknown_calls"] + (1 if spent_usd is None else 0)
             unknown_usd = row["unknown_usd"] + (claim.reserve_usd if spent_usd is None else 0.0)
-            db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,agent,ts) VALUES (?,?,?,?,?,?)",
-                       (claim.task, claim.sid, claim.role, claim.vendor, claim.agent, now))
+            new_branch, new_sha = row["branch"], row["head_sha"]
+            eff = outcome
+            if claim.role == BUILD and outcome == PASS:
+                if head_sha is None or not branch:
+                    eff = ERROR                    # a build that names no commit cannot be checked
+                else:
+                    new_branch, new_sha = branch, head_sha
+            elif claim.role in CHECK_ROLES and outcome == PASS and head_sha is not None and head_sha != row["head_sha"]:
+                eff = REJECT                       # checked a different commit than the candidate
+            overrun = spent_usd is not None and spent_usd > claim.reserve_usd + 1e-9
             attempts = row["attempts"]
             if stopped:
                 stage = CANCELLED
-            elif outcome == PASS:
+            elif overrun:
+                stage = FAILED
+                self.store._audit(db, claim.task, claim.agent, "allowance_overrun", sid=claim.sid,
+                                  allowance=claim.reserve_usd, reported=spent_usd, flag="review")
+            elif eff == PASS:
                 stage = NEXT[claim.role]
-            elif outcome == REJECT and claim.role in CHECK_ROLES:
+            elif eff == REJECT and claim.role in CHECK_ROLES:
                 attempts += 1
                 stage = BUILD if attempts < self.max_attempts else FAILED
+                new_sha = None                     # the candidate is rebuilt; old checks do not carry over
             else:
                 attempts += 1
                 stage = claim.role if attempts < self.max_attempts else FAILED
             db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0,"
-                       " attempts=?, spent_usd=?, unknown_calls=?, unknown_usd=?, branch=COALESCE(?,branch),"
-                       " head_sha=COALESCE(?,head_sha), last_fence=?, last_result=?, updated_at=?"
+                       " attempts=?, spent_usd=?, unknown_calls=?, unknown_usd=?, branch=?,"
+                       " head_sha=?, last_fence=?, last_result=?, updated_at=?"
                        " WHERE task=? AND sid=?",
-                       (stage, attempts, spent, unknown, unknown_usd, branch, head_sha, claim.fence,
-                        json.dumps({"role": claim.role, "outcome": outcome,
+                       (stage, attempts, spent, unknown, unknown_usd, new_branch, new_sha, claim.fence,
+                        json.dumps({"role": claim.role, "outcome": eff,
                                     "summary": summary[:500]}), now, claim.task, claim.sid))
-            db.execute("UPDATE elastic_agents SET finished_at=?, outcome=?, spent_usd=?,"
-                       " spend_known=?, heartbeat_at=? WHERE task=? AND sid=? AND fence=?",
-                       (now, outcome, spent_usd, 0 if spent_usd is None else 1, now,
-                        claim.task, claim.sid, claim.fence))
-            db.execute("UPDATE worker_runs SET finished_at=?, outcome=?, heartbeat_at=? WHERE"
-                       " id=(SELECT worker_run_id FROM elastic_agents WHERE task=? AND sid=?"
-                       " AND fence=?)", (now, outcome, now, claim.task, claim.sid, claim.fence))
+            self._finish_runs(db, claim.task, claim.sid, claim.fence, now, eff, spent_usd)
             self.store._audit(db, claim.task, claim.agent, "elastic_complete", sid=claim.sid,
-                              role=claim.role, outcome=outcome, stage=stage,
+                              role=claim.role, outcome=eff, stage=stage,
                               usd=spent_usd, vendor=claim.vendor)
+            if stage in ROLES:
+                stage = self._block_if_stuck(db, claim.task, claim.sid, stage, now)
             return stage
         return self.store._tx(fn)
 
-    def requeue_conflict(self, task: str, sid: str, reason: str) -> None:
+    def requeue_conflict(self, task: str, sid: str, reason: str, rebuild_base: str | None = None) -> str:
         """Merge-back found a conflict: rebuild this sub-task on top of the
-        combined branch. Its review history stays, so independence holds."""
+        exact integration commit ``rebuild_base``. Its finished dependants are
+        invalidated too (they go back to be rebuilt on the new result), and
+        every conflict counts towards the retry limit."""
+        if rebuild_base is not None and not _SHA.fullmatch(rebuild_base):
+            raise ValueError("rebuild_base must be a full commit SHA")
+
         def fn(db):
-            db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0,"
-                       " last_fence=NULL, updated_at=? WHERE task=? AND sid=? AND stage=?",
-                       (BUILD, self.store.clock(), task, sid, DONE))
-            self.store._audit(db, task, "elastic", "requeue_conflict", sid=sid, reason=reason[:200])
-        self.store._tx(fn)
+            now = self.store.clock()
+            row = db.execute("SELECT * FROM elastic_subtasks WHERE task=? AND sid=?", (task, sid)).fetchone()
+            if row is None or row["stage"] != DONE:
+                return row["stage"] if row else "missing"
+            attempts = row["attempts"] + 1
+            stage = BUILD if attempts < self.max_attempts else FAILED
+            db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0, attempts=?,"
+                       " conflicts=conflicts+1, rebuild_base=?, head_sha=NULL, last_fence=NULL, updated_at=?"
+                       " WHERE task=? AND sid=?", (stage, attempts, rebuild_base, now, task, sid))
+            # Dependants (direct and indirect) that already finished are no
+            # longer valid on top of a rebuilt prerequisite.
+            rows = db.execute("SELECT sid, depends_on, stage FROM elastic_subtasks WHERE task=?", (task,)).fetchall()
+            changed = {sid}
+            grew = True
+            while grew:
+                grew = False
+                for r in rows:
+                    if r["sid"] not in changed and set(json.loads(r["depends_on"])) & changed:
+                        changed.add(r["sid"])
+                        grew = True
+            for d in sorted(changed - {sid}):
+                db.execute("UPDATE elastic_subtasks SET stage=?, head_sha=NULL, last_fence=NULL, rebuild_base=?,"
+                           " updated_at=? WHERE task=? AND sid=? AND stage IN (?,?,?,?)",
+                           (BUILD, rebuild_base, now, task, d, DONE, REVIEW, REDTEAM, VERIFY))
+            self.store._audit(db, task, "elastic", "requeue_conflict", sid=sid, reason=reason[:200],
+                              rebuild_base=rebuild_base, invalidated=sorted(changed - {sid}), stage=stage)
+            return stage
+        return self.store._tx(fn)
+
+    def rebuild_base(self, claim: SubClaim) -> str | None:
+        """The exact commit a builder must start from (after a merge-back conflict)."""
+        with self.store._lock:
+            r = self.store.db.execute("SELECT rebuild_base FROM elastic_subtasks WHERE task=? AND sid=?",
+                                      (claim.task, claim.sid)).fetchone()
+        return r[0] if r else None
 
     # reading
     def subtasks(self, task: str) -> list[dict]:
@@ -527,7 +751,7 @@ class ElasticQueue:
 
     def finished(self, task: str) -> bool:
         rows = self.subtasks(task)
-        return bool(rows) and all(r["stage"] in (DONE, FAILED, CANCELLED) for r in rows)
+        return bool(rows) and all(r["stage"] in (DONE, FAILED, CANCELLED, BLOCKED) for r in rows)
 
     def counts(self, task: str | None = None) -> dict:
         now = self.store.clock()
@@ -539,6 +763,7 @@ class ElasticQueue:
         return {"open": open_, "leased": leased, "ready": open_ - leased,
                 "done": sum(1 for r in rows if r["stage"] == DONE),
                 "failed": sum(1 for r in rows if r["stage"] == FAILED),
+                "blocked": sum(1 for r in rows if r["stage"] == BLOCKED),
                 "cancelled": sum(1 for r in rows if r["stage"] == CANCELLED)}
 
 
@@ -550,13 +775,19 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 task: str | None = None, runner: str = "local runtime",
                 reserve_usd: float = MIN_AGENT_RESERVE_USD, max_claims: int | None = None,
                 idle_exit: bool = True, sleep: Callable[[float], None] = time.sleep,
-                poll_seconds: float = 5.0) -> dict:
+                poll_seconds: float = 5.0, reserve: Callable[[SubClaim], bool] | None = None) -> dict:
     """One worker: claim, work (calling ``beat`` to keep the lease), record,
     repeat. ``agent_fn`` returns ``{"outcome", "spent_usd", "branch",
     "head_sha", "summary"}``; an exception counts as an error with an unknown
     charge. Stops on the stop switches, on an empty queue (``idle_exit``) or
-    after ``max_claims``."""
-    stats = {"claims": 0, "passed": 0, "rejected": 0, "errors": 0, "stale": 0, "cancelled": 0}
+    after ``max_claims``.
+
+    ``reserve`` is the authoritative budget gate (for example the runtime's
+    weekly reservation): it is asked before any paid work with the lease's
+    allowance; a refusal releases the lease unspent and stops this worker.
+    A stop or cancel during the work finalises the lease exactly once
+    (actual spend if the agent reported it, else the reserved worst case)."""
+    stats = {"claims": 0, "passed": 0, "rejected": 0, "errors": 0, "stale": 0, "cancelled": 0, "refused": 0}
     while max_claims is None or stats["claims"] < max_claims:
         claim = queue.claim(agent, vendor, model, task=task, reserve_usd=reserve_usd, runner=runner)
         if claim is None:
@@ -570,11 +801,17 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
         def beat():
             holder["claim"] = queue.heartbeat(holder["claim"])
             return holder["claim"]
+        if reserve is not None and not reserve(claim):
+            queue.abandon(claim, spent_usd=0.0, outcome="budget refused")
+            stats["refused"] += 1
+            break
         try:
             result = agent_fn(claim, beat) or {}
             outcome = result.get("outcome", ERROR)
             spent = result.get("spent_usd")
-        except Cancelled:
+        except Cancelled as exc:
+            reported = getattr(exc, "spent_usd", None)
+            queue.abandon(holder["claim"], spent_usd=reported, outcome="cancelled")
             stats["cancelled"] += 1
             continue
         except StaleLease:
@@ -599,6 +836,7 @@ class Integration:
     merged: list = field(default_factory=list)
     conflicts: list = field(default_factory=list)
     missing: list = field(default_factory=list)
+    base_for_rebuild: str | None = None   # the integration commit a conflicting sub-task rebuilds on
 
     @property
     def clean(self) -> bool:
@@ -647,16 +885,22 @@ def integrate(repo_dir: str, base: str, into: str, rows: list[dict],
     out = Integration(into)
     run("checkout", "-q", "-B", into, base)
     for r in merge_order(rows):
-        br = r.get("branch")
-        if not br or not _BRANCH.fullmatch(br) or br.startswith("-"):
+        sha = r.get("head_sha")
+        if not sha or not _SHA.fullmatch(str(sha)):
             out.missing.append(r["sid"])
             continue
-        res = run("merge", "--no-ff", "-q", "-m", f"elastic: merge {r['sid']} ({br})", br, check=False)
+        # Merge the exact commit that reached verified state, never the
+        # branch's current tip: a branch that moved after verification is
+        # not merged.
+        res = run("merge", "--no-ff", "-q", "-m", f"elastic: merge {r['sid']} ({sha[:12]})", sha, check=False)
         if res.returncode == 0:
             out.merged.append(r["sid"])
         else:
             run("merge", "--abort", check=False)
             out.conflicts.append(r["sid"])
+            if not out.base_for_rebuild:
+                tip = run("rev-parse", "HEAD", check=False)
+                out.base_for_rebuild = (getattr(tip, "stdout", "") or "").strip() or None
     return out
 
 
@@ -670,9 +914,11 @@ def merge_back(queue: ElasticQueue, task: str, repo_dir: str, base: str, into: s
     if not rows or any(r["stage"] != DONE for r in rows):
         return None
     out = integrate(repo_dir, base, into, rows, git=git)
+    base = out.base_for_rebuild if out.base_for_rebuild and _SHA.fullmatch(out.base_for_rebuild) else None
     for sid in out.conflicts + out.missing:
         queue.requeue_conflict(task, sid, "merge-back: " + ("conflict" if sid in out.conflicts
-                                                            else "no branch recorded"))
+                                                            else "no verified commit recorded"),
+                               rebuild_base=base)
     queue.store._tx(lambda db: queue.store._audit(
         db, task, "elastic", "merge_back", branch=into, merged=out.merged,
         conflicts=out.conflicts, missing=out.missing, clean=out.clean))
@@ -722,7 +968,7 @@ def simulate(workers: int, subtasks: int, *, store: Store | None = None,
     peak concurrency, outcomes and spend. Used by the tests and by
     ``python -m runtime elastic simulate``."""
     store = store or Store(":memory:", clock=_SimClock())
-    queue = ElasticQueue(store)
+    queue = ElasticQueue(store, vendors=vendors)
     body = "\n".join(f"- item {i} in `pkg/m{i}.py`" for i in range(1, subtasks + 1))
     if budget_line:
         body = budget_line + "\n" + body
@@ -746,7 +992,8 @@ def simulate(workers: int, subtasks: int, *, store: Store | None = None,
             calls += 1
             bad = fail_every and calls % fail_every == 0
             queue.complete(c, ERROR if bad else PASS, spent_usd=None if bad else 0.01,
-                           branch=f"elastic/{seed_task.replace('#', '-')}/{c.sid}")
+                           branch=f"elastic/{seed_task.replace('#', '-')}/{c.sid}",
+                           head_sha=hashlib.sha1(f"{seed_task}/{c.sid}".encode()).hexdigest())
         store.clock.advance(1)
     counts = queue.counts(seed_task)
     snap = snapshot(queue, seed_task)
