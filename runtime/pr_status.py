@@ -1,12 +1,14 @@
 """Pull request status for Quadrahelm QA: one visible state per pull request.
 
-After each QA step, the pull request shows where it stands in three places:
+After each QA step, the pull request shows where it stands in four places:
 
 - one ``qa:*`` label, so the pull request list reads at a glance. A label belongs
   to the pull request, not to a commit, so none of them claims that the current
   head passed: ``qa:last-review-passed`` is history. QA's own stop
   is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
   never adds or removes it;
+- the stage labels of AJ's other repositories beside it (``review:1``,
+  ``review:2``, ``cto:final``, ``needs-aj`` and ``built-by-*``), for reading only;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
   failure), so it sits among the checks. Its name carries the pull request's
   number, so it is informational and can't be a required check in a branch rule;
@@ -75,6 +77,39 @@ def reason(result: dict) -> str | None:
 # passed", which no label can promise (R8-F1): only the commit status does.
 RETIRED_LABELS = ("qa:pass",)
 QA_LABELS = tuple(sorted({*(v[0] for v in STATES.values()), *RETIRED_LABELS}))
+
+
+# Whose turn it is, in the names AJ's other repositories use. QA owns the three
+# stages. ``needs-aj`` is a person's label too, so QA removes only one its own
+# status comment says it added.
+STAGES = ("review:1", "review:2", "cto:final")
+NEEDS_AJ = "needs-aj"
+NEEDS_AJ_MARK = "<!-- quadrahelm-status added needs-aj -->"
+BUILDERS = {"claude": "claude", "codex": "codex", "cursor": "cursor", "grok": "grok", "gemini": "gemini",
+            "agent": "quadrahelm"}
+
+
+def stage_labels(pr: dict, state: str, reviews: int, have: set, shown: str, head: str) -> tuple[list, list, bool]:
+    """(labels to add, labels to remove, whether QA's own needs-aj stands).
+    ``shown`` is QA's status comment as it was before this pass."""
+    done = reviews or have & {"review:2", "cto:final"}      # a review marked by hand counts
+    stage = "cto:final" if state == "pass" else "review:2" if done else "review:1"
+    add = [] if stage in have else [stage]
+    remove = [s for s in STAGES if s in have and s != stage]
+    ours = NEEDS_AJ_MARK in shown
+    if state == "human":
+        taken_away = ours and NEEDS_AJ not in have and f"<!-- quadrahelm-status-head {head} " in shown
+        if NEEDS_AJ not in have and not taken_away:
+            add.append(NEEDS_AJ)
+            ours = True
+    else:
+        if ours and NEEDS_AJ in have:
+            remove.append(NEEDS_AJ)
+        ours = False
+    builder = BUILDERS.get(str((pr.get("head") or {}).get("ref") or "").split("/", 1)[0])
+    if builder and not any(str(lb).startswith("built-by-") for lb in have):
+        add.append(f"built-by-{builder}")
+    return add, remove, ours
 
 
 def classify(result: dict) -> str | None:
@@ -228,10 +263,9 @@ def _carried(block: dict | None, head: str) -> str | None:
 
 def _status_unchanged(gh, head: str, context: str, state: str, desc: str) -> bool:
     """True when the latest commit status for this head and context already
-    says exactly this (R6-F4): GitHub keeps at most 1,000 statuses per commit
-    and context, so an unchanged state is never posted again. Every page is
-    read until the context is found. A read that fails, or never ends, raises:
-    the caller marks the status for a retry instead of posting a duplicate."""
+    says exactly this (R6-F4): GitHub keeps at most 1,000 per commit and
+    context. A read that fails, or never ends, raises: the caller marks the
+    status for a retry."""
     for page in range(1, 11):
         combined = gh.get(f"{gh.base}/commits/{head}/status?per_page=100&page={page}") or {}
         batch = combined.get("statuses") or []
@@ -251,12 +285,10 @@ def can_write_statuses(gh) -> bool:
 
 
 def publish_pending(ctx, pr: dict) -> dict | None:
-    """Bring the shown state in line with the live head (no model call). Used
-    when a pull request opens or gets a push. A new head is shown as
-    ``qa:pending``; a head QA already signed a record for (a verdict, a stop, or
-    the fix that pushed it) shows that state. After writing, the signed records
-    of the head that was really written (R12-F3) are read again: if one landed
-    meanwhile, it is published on top."""
+    """Bring the shown state in line with the live head (no model call): a new
+    head is ``qa:pending``; one QA signed a record for (a verdict, a stop, or
+    the fix that pushed it) shows that. After writing, the records of the head
+    really written (R12-F3) are read again: one that landed meanwhile wins."""
     from . import qa
     n = pr["number"]
     try:
@@ -379,14 +411,15 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         want = STATES[state][0]
         have = {(lb or {}).get("name") for lb in live.get("labels") or []}
         failed = []
+        add, remove, needs_aj = stage_labels(live, state, info["round"], have, str((block or {}).get("body") or ""), head)
         try:
-            for lb in QA_LABELS:
-                if lb in have and lb != want:
-                    wrote = True
-                    ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
-            if want not in have:
+            for lb in [lb for lb in QA_LABELS if lb in have and lb != want] + remove:
                 wrote = True
-                ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
+                ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
+            add = ([] if want in have else [want]) + add
+            if add:
+                wrote = True
+                ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": add})
         except Exception as exc:  # noqa: BLE001
             failed.append(("labels", type(exc).__name__))
         if can_write_statuses(ctx.gh):
@@ -404,6 +437,8 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
                           labels_done=not any(w == "labels" for w, _ in failed),
                           status="retry" if any(w == "status" for w, _ in failed)
                           else "ok" if can_write_statuses(ctx.gh) else "skipped")
+            if needs_aj:
+                body += f"\n{NEEDS_AJ_MARK}"
             same = len(blocks) == 1 and str(block.get("body") or "").replace("\r", "").strip() == body.strip()
             if not same:
                 wrote = True
@@ -430,7 +465,8 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
             # status is the authority (R6-F1, R8-F1). If the head moved, or could
             # not be read again, the label is still taken back.
             try:
-                ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(want, safe='')}", {})
+                for lb in (want, "cto:final"):
+                    ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
             except Exception as exc:  # noqa: BLE001
                 ctx.events.append({"pr": n, "status_publish": "pass label kept", "error": type(exc).__name__})
             # Whether or not that worked, the comment says the labels are not

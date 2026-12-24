@@ -75,7 +75,15 @@ class StatusGH(GH):
         raise AssertionError((method, rel))
 
     def labels(self, n=7):
-        return sorted(l["name"] for l in self.prs[n].get("labels", []))
+        """The labels but the stage ones, which ``stage`` gives."""
+        return sorted(l["name"] for l in self.prs[n].get("labels", []) if not self._is_stage(l["name"]))
+
+    def stage(self, n=7):
+        return sorted(l["name"] for l in self.prs[n].get("labels", []) if self._is_stage(l["name"]))
+
+    @staticmethod
+    def _is_stage(name):
+        return name in (*pr_status.STAGES, pr_status.NEEDS_AJ) or name.startswith("built-by-")
 
     def blocks(self, n=7):
         return [c["body"] for c in self.comments.get(n, [])
@@ -103,6 +111,10 @@ def _outage():
 
 def _labelling(method, rel, body):
     return method == "POST" and rel.endswith("/labels")
+
+
+def models(*vendors):
+    return [Model(v) for v in vendors]
 
 
 def status_ctx(gh, providers, **kw):
@@ -283,10 +295,10 @@ def test_qa_vendors_never_build_or_fix_and_roles_are_shown():
 def test_a_later_round_reviewer_is_never_chosen_as_fixer():
     hist = [{"kind": "review", "qa_vendor": "openai", "head": HEAD1},
             {"kind": "review", "qa_vendor": "x-ai", "head": HEAD2, "authors": ["anthropic"]}]
-    chosen = qa.pick([Model("anthropic"), Model("x-ai"), Model("openai")],
+    chosen = qa.pick(models("anthropic", "x-ai", "openai"),
                      {"x-ai", *{r["qa_vendor"] for r in hist}}, prefer="anthropic")
     assert chosen.vendor == "anthropic"
-    assert qa.pick([Model("x-ai"), Model("openai")], {"x-ai", "openai"}) is None
+    assert qa.pick(models("x-ai", "openai"), {"x-ai", "openai"}) is None
 
 
 # ---- round 2 (Quadrahelm QA review of c9d5d73) ----
@@ -336,7 +348,7 @@ def test_r2f2_a_pushed_fix_is_shown_on_the_pushed_head_not_the_rejected_one():
 
 def test_r2f2_a_push_that_is_not_the_live_head_says_nothing_about_it():
     gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("anthropic")])
+    c = status_ctx(gh, models("anthropic"))
     out = pr_status.publish(c, gh.prs[7], {"status": "fix pushed", "sha": HEAD2})
     # Nothing is said about HEAD2; the live head QA has not marked yet waits for QA.
     assert out and out["state"] == "pending"
@@ -402,7 +414,7 @@ def test_r2f9_earlier_reviewers_and_sign_off_vendors_are_never_chosen_as_fixer()
         gh.comments.setdefault(7, []).append({"id": 900 + len(gh.comments.get(7, [])), "user": {"login": LOGIN},
                                               "body": qa.note_comment("r", "x", SECRET,
                                                                       {"repo": gh.repo.lower(), "pr": 7, **rec})})
-    c = status_ctx(gh, [Model("x-ai"), Model("google"), Model("openai"), Model("mistral")],
+    c = status_ctx(gh, models("x-ai", "google", "openai", "mistral"),
                    fixer_kw={"tests": False})
     c.fix_fallbacks = 0
     qa.run(c)
@@ -425,7 +437,7 @@ def test_r3f3_two_pull_requests_on_one_head_each_get_their_own_pending_label():
     gh = StatusGH([pr(7), pr(8)], ci="pending")
     gh.prs[8]["head"]["sha"] = gh.prs[7]["head"]["sha"]
     gh.statuses.append((gh.prs[7]["head"]["sha"], "success", pr_status.CONTEXT))   # another PR's status
-    c = status_ctx(gh, [Model("x-ai"), Model("openai"), Model("google")])
+    c = status_ctx(gh, models("x-ai", "openai", "google"))
     qa.run(c)
     assert gh.labels(7) == ["qa:pending"] and gh.labels(8) == ["qa:pending"]
     assert len(gh.blocks(7)) == 1 and len(gh.blocks(8)) == 1
@@ -433,7 +445,7 @@ def test_r3f3_two_pull_requests_on_one_head_each_get_their_own_pending_label():
 
 def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
     gh = StatusGH([pr(7)])
-    c = status_ctx(gh, [Model("x-ai"), Model("openai"), Model("google")])
+    c = status_ctx(gh, models("x-ai", "openai", "google"))
     import copy
     snapshot = copy.deepcopy(gh.prs[7])
     gh.prs[7]["head"]["sha"] = HEAD2                       # a push lands after the step, before publication
@@ -442,17 +454,13 @@ def test_r3f1_a_verdict_is_never_published_on_a_head_it_did_not_review():
     assert PASSED not in gh.labels(7)
     assert all(not (sha == HEAD2 and state == "success") for sha, state, _ in gh.statuses)
     assert HEAD2[:7] in gh.blocks(7)[0] and "`qa:pending`" in gh.blocks(7)[0]
-    # Same head: the verdict stands.
-    gh2 = StatusGH([pr(7)])
-    c2 = status_ctx(gh2, [Model("x-ai"), Model("openai"), Model("google")])
-    head = gh2.prs[7]["head"]["sha"]
-    out2 = pr_status.publish(c2, gh2.prs[7], {"pr": 7, "status": "approved", "evaluated": head})
-    assert out2["state"] == "pass" and gh2.labels(7) == [PASSED]
+    out = pr_status.publish(c, gh.prs[7], {"pr": 7, "status": "approved", "evaluated": HEAD2})
+    assert out["state"] == "pass" and gh.labels(7) == [PASSED]         # same head: the verdict stands
 
 
 def test_r3f1_a_head_moving_during_a_run_never_carries_the_verdict_over(monkeypatch):
     gh = StatusGH([pr(7)])
-    c = status_ctx(gh, [Model("anthropic"), Model("openai")])
+    c = status_ctx(gh, models("anthropic", "openai"))
     real = qa.step
 
     def step_then_push(ctx, p):
@@ -532,7 +540,7 @@ def test_r4f1_a_push_during_publication_never_leaves_a_verdict_on_the_new_head(m
     """Head moves after the first reload (before the label write, move_on=2) or
     right after the writes (move_on=3): the new head ends as qa:pending."""
     gh = MovingGH([pr()], move_on)
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert gh.labels() == ["qa:pending"]
     blocks = gh.blocks()
@@ -544,7 +552,7 @@ def test_r4f1_a_push_during_publication_never_leaves_a_verdict_on_the_new_head(m
 def test_r4f2_two_pull_requests_on_one_commit_keep_their_own_status(order):
     gh = StatusGH([pr(7), pr(8)])
     gh.prs[8]["head"]["sha"] = gh.prs[7]["head"]["sha"]
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     verdict = {7: {"status": "approved", "evaluated": HEAD1}, 8: {"status": "reviewed: qa:changes", "evaluated": HEAD1}}
     for n in order:
         pr_status.publish(c, gh.prs[n], verdict[n])
@@ -572,7 +580,7 @@ def test_qas_own_stop_label_is_cleared_by_a_later_state_on_a_new_head():
 def test_r5f3_a_persons_needs_human_survives_every_qa_state_and_head_change():
     gh = StatusGH([pr()])
     gh.prs[7]["labels"] = [{"name": "needs-human"}]
-    c = status_ctx(gh, [Model("anthropic")])
+    c = status_ctx(gh, models("anthropic"))
     for head, result in ((HEAD1, {"status": "a person decides (limit)", "evaluated": HEAD1}),
                          (HEAD2, {"status": "waiting for CI (pending)"}),
                          (HEAD2, {"status": "approved", "evaluated": HEAD2})):
@@ -591,7 +599,7 @@ class StatusRefusedGH(MovingGH):
 
 def test_r5f1_a_refused_status_write_still_runs_the_final_head_check():
     gh = StatusRefusedGH([pr()], 3)                      # the head moves after the writes
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert gh.labels() == ["qa:pending"]                 # the old verdict never stays on the new head
     assert any(e.get("status_publish") == "status failed" for e in c.events)
@@ -600,7 +608,7 @@ def test_r5f1_a_refused_status_write_still_runs_the_final_head_check():
 def test_r5f1_a_read_only_status_token_skips_the_status():
     gh = StatusGH([pr()])
     gh.permissions = {"statuses": "read"}
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert gh.labels() == [PASSED] and gh.statuses == []
 
@@ -645,7 +653,7 @@ def test_r5f5_a_default_write_client_cannot_remove_qa_labels():
 
 def test_r6f1_a_pass_label_is_taken_back_when_the_head_moves_after_the_writes():
     gh = MovingGH([pr()], 3)                       # moves right after the label write
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert PASSED not in gh.labels()
 
@@ -661,7 +669,7 @@ def test_r6f1_a_pass_label_is_taken_back_when_the_final_head_read_fails():
                     raise OSError("GitHub unreachable")
             return super().get(url)
     gh = Failing([pr()])
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert PASSED not in gh.labels()
     assert any(e.get("status_publish") == "head check failed" for e in c.events)
@@ -712,7 +720,7 @@ def test_r6f2_the_workflow_wakes_on_pull_request_opens_and_pushes_without_paid_c
 
 def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
     gh = Hooked([pr()], lambda m, rel, b: m == "DELETE", _outage)
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert gh.labels() == [PASSED]
     gh.prs[7]["head"]["sha"] = HEAD2                 # a push: the old qa:pass must go
@@ -726,7 +734,7 @@ def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
 
 def test_r6f4_an_unchanged_state_posts_no_further_commit_status():
     gh = StatusGH([pr()])
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     for _ in range(5):
         pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
     assert len(gh.statuses) == 1
@@ -785,7 +793,7 @@ def test_a_head_moved_back_shows_its_own_signed_verdict_not_the_other_heads_labe
 
 def test_a_failed_status_write_is_retried_alone_on_the_next_pass():
     gh = Hooked([pr()], lambda m, rel, b: rel.startswith("/statuses/"), _outage)
-    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    c = status_ctx(gh, models("x-ai", "openai"))
     qa.mark_pending(c)
     assert gh.statuses == [] and "status=retry" in gh.blocks()[0]
     labelled = len(gh.label_log)
@@ -1092,7 +1100,7 @@ def test_r9f4_a_push_that_starts_no_ci_is_shown_by_the_free_sweep():
     assert f"github.event.schedule == '{sweep}'" in jobs["qa-pending"]
     for other in ("discover", "qa"):                 # nothing else, paid or not, wakes on it
         assert f"github.event.schedule != '{sweep}'" in jobs[other].split("runs-on", 1)[0]
-    assert 'if [[ "$GITHUB_EVENT_NAME" == schedule ]]' in jobs["qa-pending"]
+    assert 'if [[ "$GITHUB_EVENT_NAME" != workflow_run ]]' in jobs["qa-pending"]
 
 
 def test_r9f4_status_runs_never_hide_a_failing_streak():
@@ -1256,3 +1264,85 @@ def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result():
         pr_status._one_block = one_block
     assert gh.labels() == ["qa:pending"]
     assert [e["status_publish"] for e in c.events] == ["records not read again"]
+
+
+# -- QA round 15 on #248 ------------------------------------------------------
+def test_r15f1_opening_a_conflicting_pull_request_starts_the_free_pass_at_once():
+    code = "\n".join(x for x in _file(".github/workflows/qa-opened.yml").splitlines() if not x.lstrip().startswith("#"))
+    assert "pull_request_target:\n    types: [opened, reopened, ready_for_review, edited]\n    branches: [staging]" in code
+    # A privileged event: no checkout, secret or pull request text.
+    assert "\npermissions: {}\n" in code and code.count("write") == 1 and "actions: write" in code
+    assert "uses:" not in code and "secrets." not in code and "${{" not in code.split("run: ", 1)[1]
+    assert "head.repo.full_name == github.repository" in code
+    assert "gh workflow run ledgerslab.yml" in code and "--ref main -f status_only=true" in code
+    triggers, jobs = workflow_jobs()
+    assert "      status_only:" in triggers and triggers.count("inputs.status_only == 'true'") == 1
+    assert "inputs.status_only == 'true'" in jobs["qa-pending"].split("runs-on", 1)[0]
+    for other in ("discover", "qa"):                 # nothing else, paid or not, wakes on it
+        assert "inputs.status_only != 'true' &&" in jobs[other].split("runs-on", 1)[0]
+
+
+# -- stage labels in the names AJ's other repositories use --------------------
+CLAUDE = "built-by-claude"
+
+
+def test_stage_labels_follow_the_reviews_and_a_push_after_a_pass():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    qa.mark_pending(c)
+    assert gh.stage() == [CLAUDE, "review:1"]
+    _verdict_record(gh, HEAD1, "changes")
+    pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    assert gh.stage() == [CLAUDE, "review:2"]
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.stage() == [CLAUDE, "cto:final"]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    qa.mark_pending(c)
+    assert gh.stage() == [CLAUDE, "review:2"] and gh.labels() == ["qa:pending"]
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+
+
+def test_a_review_marked_by_hand_is_never_taken_back():
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "review:2"}, {"name": "built-by-codex"}]
+    qa.mark_pending(status_ctx(gh, []))
+    assert gh.stage() == ["built-by-codex", "review:2"]
+
+
+def test_needs_aj_is_added_when_qa_stops_and_only_qas_own_is_removed():
+    stop = {"status": "a person decides (limit)", "evaluated": HEAD1}
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], stop)
+    assert gh.stage() == [CLAUDE, "needs-aj", "review:1"]
+    pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    assert "needs-aj" not in gh.stage()
+    # A person's own needs-aj stays, whatever QA does.
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "needs-aj"}]
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], stop)
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert "needs-aj" in gh.stage()
+
+
+def test_needs_aj_taken_away_by_a_person_stays_away_on_that_commit():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    stop = {"status": "a person decides (limit)", "evaluated": HEAD1}
+    pr_status.publish(c, gh.prs[7], stop)
+    gh.prs[7]["labels"] = [l for l in gh.prs[7]["labels"] if l["name"] != "needs-aj"]
+    for _ in range(2):
+        pr_status.publish(c, gh.prs[7], stop)
+        assert "needs-aj" not in gh.stage()
+
+
+def test_only_the_qa_publisher_removes_stage_labels():
+    w = _client()
+    w.transport = lambda method, url, headers, data, timeout: (200, b"[]")
+    for lb in ("review%3A1", "review%3A2", "cto%3Afinal", "needs-aj"):
+        w.qa_publisher = False
+        with pytest.raises(AppAuthError):
+            w.write("DELETE", f"/issues/7/labels/{lb}", {})
+        w.qa_publisher = True
+        w.write("DELETE", f"/issues/7/labels/{lb}", {})

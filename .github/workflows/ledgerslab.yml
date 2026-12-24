@@ -2,7 +2,7 @@ name: ledgerslab
 # Runs that only show pull request status are named, so the watchdog doesn't
 # count them as agent work. Every other run keeps GitHub's own title.
 run-name: >-
-  ${{ (github.event.schedule == '7,22,37,52 * * * *' || (github.event_name == 'workflow_run' && github.event.action == 'requested'))
+  ${{ (github.event.schedule == '7,22,37,52 * * * *' || github.event.inputs.status_only == 'true' || (github.event_name == 'workflow_run' && github.event.action == 'requested'))
   && 'QA status only' || '' }}
 
 # Autonomous execution. When the repository variable LEDGERSLAB has
@@ -37,8 +37,7 @@ on:
     types: [requested, completed]
   schedule:
     - cron: "17 * * * *"
-    # Only the free qa-pending job, as recovery: a pull request opened while it
-    # already conflicts starts no CI, and an event can be lost.
+    # Only the free qa-pending job, as recovery: an event can be lost.
     - cron: "7,22,37,52 * * * *"
   # A merge to main (code, or the approver's fixes) re-sweeps the queue.
   push:
@@ -53,6 +52,9 @@ on:
         description: "Quadrahelm QA: only this pull request number (leave empty for all)"
         required: false
         default: ""
+      status_only:
+        description: "true: only the free qa-pending job (qa-opened.yml)"
+        default: "false"
 
 permissions:
   contents: read
@@ -62,7 +64,7 @@ permissions:
 jobs:
   discover:
     if: >-
-      github.ref == 'refs/heads/main' && github.event.schedule != '7,22,37,52 * * * *' &&
+      github.ref == 'refs/heads/main' && github.event.schedule != '7,22,37,52 * * * *' && github.event.inputs.status_only != 'true' &&
       (github.event_name != 'issues' || contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)) &&
       (github.event_name != 'workflow_run' || (github.event.action == 'completed' && startsWith(github.event.workflow_run.head_branch, 'agent/issue-')))
     runs-on: ubuntu-latest
@@ -230,7 +232,7 @@ jobs:
   # AJ's rule) merges into staging, and only AJ merges into main.
   qa:
     if: >-
-      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && github.event.schedule != '7,22,37,52 * * * *' &&
+      github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && github.event.schedule != '7,22,37,52 * * * *' && github.event.inputs.status_only != 'true' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'workflow_run' && github.event.action == 'completed' &&
         github.event.workflow_run.event == 'pull_request'))
@@ -301,14 +303,13 @@ jobs:
           exit $rc
 
   # A pull request opened or got a push: show its new head as qa:pending at
-  # once, before CI finishes (R6-F2). CI's push run wakes it too: it starts for
-  # every push, also one that conflicts with staging, which starts no
-  # pull_request run (R10-F1). Free: no model call, no budget, and only the
-  # default branch's own code runs.
+  # once (R6-F2). CI's push run wakes it too, also for a push that conflicts
+  # with staging (R10-F1); qa-opened.yml wakes it on an open (R15-F1). Free: no
+  # model call, and only the default branch's own code runs.
   qa-pending:
     if: >-
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
-      (github.event.schedule == '7,22,37,52 * * * *' ||
+      (github.event.schedule == '7,22,37,52 * * * *' || github.event.inputs.status_only == 'true' ||
        (github.event_name == 'workflow_run' && github.event.action == 'requested' &&
         contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event)))
     runs-on: ubuntu-latest
@@ -319,7 +320,7 @@ jobs:
     # regular sweep over all of them has its own.
     concurrency:
       group: >-
-        ledgerslab-qa-pending-${{ github.event_name == 'schedule' && 'sweep' ||
+        ledgerslab-qa-pending-${{ github.event_name != 'workflow_run' && 'sweep' ||
         format('{0}-{1}', github.event.workflow_run.head_repository.id, github.event.workflow_run.head_branch) }}
       cancel-in-progress: false
     steps:
@@ -355,7 +356,7 @@ jobs:
           QA_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           ONLY=()
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then :   # the regular sweep reads every open one
+          if [[ "$GITHUB_EVENT_NAME" != workflow_run ]]; then :   # a sweep reads every open one
           elif [[ "$QA_HEAD_REPO" != "$LEDGERSLAB_REPOSITORY" ]]; then echo "a fork: QA does not review it"; exit 0
           else ONLY=("--branch=${QA_BRANCH:?the event names no branch}"); fi
           python -m runtime --state "$RUNNER_TEMP/qa-pending.db" qa --pending-only "${ONLY[@]}"
