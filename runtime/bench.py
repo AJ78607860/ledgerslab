@@ -150,26 +150,41 @@ def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -
     Errors never name an item."""
     data = manifest() if data is None else data
     for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
-        spec = "task.json" if kind == "tasks" else "case.json"
-        folders = {p.parent.name: p.parent for p in (repo / "bench" / kind).glob(f"*/{spec}")}
+        folders = {p.name: p for p in (repo / "bench" / kind).iterdir() if p.is_dir()}
+        matched: list[str] = []
         for split, key in (("public", str), ("held_out", id_hash)):
             pins = data[split][kind]
             found = {key(name): folder for name, folder in folders.items() if key(name) in pins}
-            if set(found) != set(pins) or any(
-                    pinned(folder) != _expected(pins[k]) for k, folder in found.items()):
+            matched += [folder.name for folder in found.values()]
+            if set(found) != set(pins) or not all(
+                    _holds(folder, pinned, _expected(pins[k])) for k, folder in found.items()):
                 raise ValueError(f"the {split} {kind} do not match bench/manifest.json")
             for k, folder in found.items():
                 if not _was_at(repo, pins[k]["source_commit"], f"bench/{kind}/{folder.name}",
                                pinned, _expected(pins[k])):
                     raise ValueError(f"a pin of the {split} {kind} names a commit that is missing "
                                      "here or holds something else")
-        if len(folders) != len(data["public"][kind]) + len(data["held_out"][kind]):
+        if len(matched) != len(set(matched)):
+            raise ValueError(f"bench/manifest.json pins one of the {kind} in both sets")
+        if set(matched) != set(folders):
             raise ValueError(f"bench/{kind} holds an item that bench/manifest.json does not pin")
+
+
+def _holds(folder: Path, pinned, expected: dict) -> bool:
+    try:
+        return pinned(folder) == expected
+    except OSError:                    # its message would name the item
+        return False
 
 
 def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
     """Whether ``path`` at ``commit`` has the pinned content."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        return False
+    # git archive also takes a tree or a tag, which would not say when it was frozen.
+    kind = subprocess.run(["git", "cat-file", "-t", commit], cwd=repo, capture_output=True,
+                          text=True, timeout=30)
+    if kind.returncode or kind.stdout.strip() != "commit":
         return False
     archive = subprocess.run(["git", "archive", "--format=tar", commit, "--", path], cwd=repo,
                              capture_output=True, timeout=120)
@@ -178,10 +193,7 @@ def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
     with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
         with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
             tar.extractall(tmp, filter="data")
-        try:
-            return pinned(Path(tmp) / path) == expected
-        except OSError:
-            return False
+        return _holds(Path(tmp) / path, pinned, expected)
 
 
 def is_held_out(item: str, kind: str = "tasks") -> bool:

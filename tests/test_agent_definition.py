@@ -133,6 +133,8 @@ def test_a_changed_file_changes_the_digest(folder):
     ("harness.json", lambda d: d.update(max_steps=True)),
     ("harness.json", lambda d: d.update(weekly_usd=1000)),
     ("routing.json", lambda d: d.update(bench_share=float("nan"))),
+    ("harness.json", lambda d: d.update(max_steps=10 ** 400)),
+    ("routing.json", lambda d: d.update(bench_share=10 ** 400)),
     ("tools.json", lambda d: d["modes"]["verify"].append("write")),
     ("tools.json", lambda d: d["modes"]["build"].append("shell")),
     ("manifest.json", lambda d: d.update(version="latest"))])

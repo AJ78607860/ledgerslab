@@ -306,6 +306,30 @@ class Workspace:
         self._git("add", "-A")
         return self._git("diff", "--cached", base)
 
+    def branch_diff(self, base: str = "FETCH_HEAD") -> str:
+        """This branch's committed change since ``base``, as a model may see it:
+        files hidden from agents are left out, and only their number is told."""
+        span = f"{base}...HEAD"
+        if not self.hidden:
+            return self._git("diff", span)
+        paths = [p for p in self._git("diff", "--name-only", "--no-renames", "-z",
+                                      span).split("\0") if p]
+        shown = [p for p in paths if not self.hidden(p)]
+        if len(shown) == len(paths):
+            return self._git("diff", span)
+        note = (f"({len(paths) - len(shown)} changed file(s) are withheld from agents and not "
+                "shown here. Nothing you can see covers them, so a person must review them.)\n")
+        if not shown:
+            return note
+        return note + self._git("diff", "--no-renames", span, "--",
+                                *(f":(top,literal){p}" for p in shown))
+
+    def changed_files(self) -> list[str]:
+        """Uncommitted changes by path, without files hidden from agents."""
+        entries = self._git("status", "--porcelain", "-z", "--no-renames",
+                            "--untracked-files=all").split("\0")
+        return [e[3:] for e in entries if e and not (self.hidden and self.hidden(e[3:]))]
+
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())
 

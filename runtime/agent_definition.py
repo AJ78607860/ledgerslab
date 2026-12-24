@@ -15,7 +15,6 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
-import math
 import re
 import subprocess
 from dataclasses import dataclass
@@ -110,7 +109,7 @@ def _numbers(data: dict, caps: dict, name: str) -> None:
     for key, (low, high) in caps.items():
         value = data[key]
         kinds = (int, float) if isinstance(low, float) else (int,)
-        if type(value) not in kinds or not math.isfinite(value) or not low <= value <= high:
+        if type(value) not in kinds or not low <= value <= high:
             raise DefinitionError(f"agents/{name}: {key} must be from {low} to {high} "
                                   "(agents/policy/caps.json)")
 

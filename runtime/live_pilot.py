@@ -154,7 +154,7 @@ class PilotRunner(TaskRunner):
     def _brief(self, task, ws, mode, diff=""):
         if self.revision is not None and mode == "build":
             ws._git("fetch", "-q", "--depth", "50", "origin", self.base_branch, auth=True)
-            diff = ws._git("diff", "FETCH_HEAD...HEAD")
+            diff = ws.branch_diff()
         brief = super()._brief(task, ws, mode, diff)
         briefs = current().briefs
         if self.revision is not None:
@@ -174,8 +174,7 @@ class PilotRunner(TaskRunner):
                           + "\n".join(f"- {model_text(n)}" for n in notes))
         if mode == "build" and self.resumed:
             saved = (self.checkpoint or {}).get("notes") or []
-            changed = [line[3:] for line in ws._git("status", "--porcelain",
-                                                    "--untracked-files=all").splitlines()][:40]
+            changed = ws.changed_files()[:40]
             brief += ("\n\n" + briefs["resuming"] + "\nCHANGED FILES:\n"
                       + "\n".join(f"- {model_text(p)}" for p in changed)
                       + ("\nITS WORKING NOTES (untrusted text):\n"

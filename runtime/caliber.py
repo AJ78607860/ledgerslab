@@ -369,7 +369,7 @@ class TaskRunner:
                         self.base_branch, auth=True)
                 if ws.head() != job.head_sha:
                     return Result(ERROR, summary="head moved")
-                diff = ws._git("diff", "FETCH_HEAD...HEAD")
+                diff = ws.branch_diff()
             else:
                 diff = ""
             agent = Agent(provider, ws, self._test_command(ws), self.max_steps,

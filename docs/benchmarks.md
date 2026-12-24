@@ -45,7 +45,9 @@ plausible wrong answer in `tests/bench_wrong/<id>/`.
 `bench/manifest.json` (version `quadrahelm-bench-v1`) freezes the set for
 [self-improvement](rsi.md). It pins every task to the commit it was frozen at
 and to digests of its brief, starting repository, visible tests and acceptance
-tests, and pins every review case. A run refuses to start if anything differs.
+tests, and pins every review case. `bench run` refuses to start if
+the content of the public tasks or review cases differs from their pins. Only
+`bench verify`, below, also checks the held-out items and the pinned commits.
 
 - **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
 - **Held-out set** (3 tasks and their 2 review cases): used only by
@@ -53,10 +55,13 @@ tests, and pins every review case. A run refuses to start if anything differs.
   each id, never the id (RSI-4). `bench run` refuses a held-out task without
   naming it. Autonomous agents and the QA fixer can neither read, list nor
   search those folders, and the container their tests run in does not hold
-  them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there tells the suite so).
+  them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there tells the suite so). A change to
+  one is left out of the diffs the autonomous team is shown, which say only how
+  many files were withheld.
 
 `python -m runtime bench verify` checks the whole set, held-out items included,
-against the pins **and** against the content of each commit they name. It is
+against the pins **and** against the content of each commit they name, and that
+every item is in exactly one set. It is
 free and needs a full clone. CI's checkout has no history, so run it whenever a
 version is frozen.
 
