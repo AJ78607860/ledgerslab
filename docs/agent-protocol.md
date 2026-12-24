@@ -30,7 +30,7 @@ A pull request has one stage label at a time.
 | Label | Meaning | Who acts next |
 | --- | --- | --- |
 | `review:1` | Waiting for its first independent review | Any session that did not write it |
-| `review:2` | Review one is done; waiting for the next | A reviewer who has not worked on it yet |
+| `review:2` | Review one is done; waiting for the next, or for its fixes to be checked | A reviewer who has not worked on it yet |
 | `cto:final` | QA passed; waiting for the final check and merge | Whoever AJ has asked to merge |
 
 These can sit beside the stage label:
@@ -42,6 +42,8 @@ These can sit beside the stage label:
 | `hold` | Paused. Nobody works on it. |
 | `built-by-<tool>` | Who wrote it, so that a different model reviews it. |
 | `qa:*` | The QA result. See [Quadrahelm QA](quadrahelm-qa.md). |
+
+Where Quadrahelm QA sets the stage and `built-by-<tool>` labels itself, leave them to it. Elsewhere, set them by hand with the same meanings. Don't add a second workflow that writes them.
 
 After a new push, an earlier review no longer counts. Labels show progress; they are never proof that a commit passed.
 
@@ -69,7 +71,7 @@ Everything else goes ahead without waiting. Put all your questions for AJ in one
 
 ## 6. When you stop
 
-Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label and remove `working:<tool>`.
+Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label, unless QA does it for you, and remove `working:<tool>`.
 
 ## 7. What GitHub can and cannot enforce
 
