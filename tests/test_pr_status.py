@@ -66,7 +66,8 @@ class StatusGH(GH):
         return sorted(l["name"] for l in self.prs[n].get("labels", []))
 
     def blocks(self, n=7):
-        return [c["body"] for c in self.comments.get(n, []) if pr_status.BLOCK in c["body"]]
+        return [c["body"] for c in self.comments.get(n, [])
+                if pr_status.BLOCK in c["body"] and pr_status.RETIRED not in c["body"]]
 
 
 def status_ctx(gh, providers, **kw):
@@ -804,3 +805,110 @@ def test_a_failed_status_write_is_retried_alone_on_the_next_pass():
     assert len(gh.label_log) == labelled             # the label that had landed is not written twice
     qa.mark_pending(c)
     assert len(gh.statuses) == 1
+
+
+# -- QA round 7 on #248 and round 5 on #249 -----------------------------------
+def test_r7f3_two_first_publications_leave_exactly_one_status_comment():
+    """The pending and the paid job both find no comment, then both post."""
+    class Overlap(StatusGH):
+        other = None
+
+        def write(self, method, rel, body):
+            if method == "POST" and rel.endswith("/comments") and pr_status.BLOCK in body["body"] and self.other:
+                run, self.other = self.other, None
+                run()                                    # the other job publishes first, in between
+            return super().write(method, rel, body)
+    gh = Overlap([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    gh.other = lambda: pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD1})
+    assert len(gh.blocks()) == 1 and "`qa:pending`" in gh.blocks()[0]
+    retired = [x["body"] for x in gh.comments[7] if pr_status.RETIRED in x["body"]]
+    assert len(retired) == 1 and pr_status.BLOCK in retired[0]       # the write client only edits marked comments
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert len(gh.blocks()) == 1 and "`qa:pass`" in gh.blocks()[0]
+
+
+def test_r7f2_a_pass_label_that_could_not_be_taken_back_is_retried():
+    class Outage(StatusGH):
+        """Once the comment is posted, reading the pull request and taking the
+        pass label back both fail."""
+        down = False
+
+        def get(self, url):
+            if self.down and url.split("?")[0].endswith("/pulls/7"):
+                raise RuntimeError("502")
+            return super().get(url)
+
+        def write(self, method, rel, body):
+            if self.down and method == "DELETE" and "pass" in rel:
+                raise RuntimeError("502")
+            out = super().write(method, rel, body)
+            self.down = self.down or rel.endswith("/comments")
+            return out
+    gh = Outage([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pass"] and "labels=retry" in gh.blocks()[0]
+    gh.write = lambda *a: StatusGH.write(gh, *a)       # GitHub is back
+    gh.down = False
+    assert pr_status.publish_pending(c, gh.prs[7]) is not None        # put right on the next pass
+    assert gh.labels() == ["qa:pending"] and "labels=ok" in gh.blocks()[0]
+
+
+def _paged(first_page_only=False, fail=False):
+    class Paged(StatusGH):
+        def get(self, url):
+            path = url.split("?")[0]
+            if path.endswith("/status") and "/commits/" in path:
+                if fail:
+                    raise RuntimeError("502")
+                mine = super().get(url)["statuses"]
+                other = [{"context": f"other {i}", "state": "success", "description": ""} for i in range(100)]
+                page = int(url.split("&page=")[1]) if "&page=" in url else 1
+                return {"statuses": other if page == 1 else mine if page == 2 else []}
+            return super().get(url)
+    return Paged
+
+
+def test_r7f6_an_unchanged_status_on_a_later_page_is_not_posted_again():
+    gh = _paged()([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    for _ in range(3):
+        pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD1})
+    assert len(gh.statuses) == 1
+
+
+def test_r7f6_a_failed_status_lookup_is_retried_later_not_posted_blind():
+    gh = _paged(fail=True)([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
+    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (pending)", "evaluated": HEAD1})
+    assert gh.statuses == [] and "status=retry" in gh.blocks()[0]
+
+
+def test_r7f5_the_pending_job_is_told_which_pull_request_woke_it():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[1] / ".github/workflows/ledgerslab.yml").read_text()
+    job = text.split("\n  qa-pending:\n", 1)[1].split("\n  requeue:\n", 1)[0]
+    assert "QA_PR: ${{ github.event.workflow_run.pull_requests[0].number }}" in job
+    assert 'ONLY=(--pr "$QA_PR")' in job and '--pending-only "${ONLY[@]}"' in job
+    # Beyond any sweep's pages, the one named is still updated.
+    gh = StatusGH([pr(n) for n in range(1, 4)])
+    n = 3
+    listing = gh.get
+    gh.get = lambda url: [] if url.split("?")[0].endswith("/pulls") else listing(url)
+    c = status_ctx(gh, [])
+    assert qa.mark_pending(c) == []
+    assert qa.mark_pending(c, only=n) == [{"pr": n, "status": "pending shown"}]
+
+
+def test_249_r5f2_a_signed_verdict_shows_even_when_the_next_step_defers():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
+    c.publish_status = False
+    qa.run(c)                                            # signs qa:changes, shows nothing
+    pr_status.publish(c, gh.prs[7], {"status": "waiting for CI (new head)", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:pending"]
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
+    assert gh.labels() == ["qa:changes"] and gh.statuses[-1][1] == "failure"
+    assert "`qa:changes`" in gh.blocks()[0]
