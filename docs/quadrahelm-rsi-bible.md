@@ -80,7 +80,7 @@ Missing outright:
 
 ## The plan, step by step
 
-The work runs like a train: one station at a time, in this order, and the train leaves a station only when its gate is met. Within a station, one pull request at a time.
+The work runs like a train: one station at a time, in this order, and the train leaves a station only when its gate is met. Within a station, at most three pull requests at a time.
 
 *Diagram: Ten stations in order; each leaves only when its gate is met (the train · 10 stations)*
 
@@ -255,7 +255,7 @@ Self-improvement runs inside the same governance as every other change, plus the
 - **Spend limits.** The loop has its own weekly share inside the existing $300 cap (proposed: $20 a week to start), and every benchmark run reserves before it spends. Reaching the share stops the loop, not the agents.
 - **One-click rollback.** Each agent version is a tagged release; Quadrahelm can revert to the last good version, and any production regression (success rate down, cost up 20%+ over a week) triggers an automatic revert PR and a `needs-human` alert.
 - **Kill switch.** A single setting (proposed `LEDGERSLAB_SELF_IMPROVE=off`) stops proposing, evaluating and lessons writing at once.
-- **Rate limit.** At most one self-improvement PR open at a time, matching the one-PR-at-a-time rule.
+- **Rate limit.** At most one self-improvement PR open at a time, inside the three-PR limit (QH-1).
 - **Untrusted inputs.** Lessons and proposals derived from PR text, issues or web content are treated as data; a lesson becomes active only after an independent review.
 - **No money, no secrets.** The loop never touches payments, keys or Caliber data; those rules are already in force.
 
@@ -265,7 +265,7 @@ Each rule has an ID. Code, tests, PR descriptions and QA findings cite the ID th
 
 | ID | Rule |
 | --- | --- |
-| QH-1 | One pull request at a time; one session works on PRs at a time. |
+| QH-1 | At most three pull requests are worked on at a time, one session per PR (AJ, 24 Dec 2026). |
 | QH-2 | A model never reviews, fixes or signs off work its own company built. |
 | QH-3 | Only a person merges into `main`. Claude merges into `staging` only after an independent QA pass on the exact head and green CI. |
 | QH-4 | No model moves money, enters payment details or handles secrets. |

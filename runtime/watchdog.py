@@ -158,10 +158,17 @@ def diagnose(notes: list[str] | None) -> tuple[str, str] | None:
     return None
 
 
+# The title of a run that only shows pull request status (run-name in
+# .github/workflows/ledgerslab.yml). It does no agent work.
+STATUS_RUN = "QA status only"
+
+
 def _streak(runs: list[dict]) -> list[dict]:
     """The current run of failures, newest first. Skipped and cancelled runs
-    (concurrency) are neither success nor failure."""
-    real = [r for r in runs if r.get("status") == "completed"
+    (concurrency) are neither success nor failure, and a run that only shows
+    pull request status says nothing about the agents, so it never hides a
+    failing streak."""
+    real = [r for r in runs if r.get("status") == "completed" and r.get("display_title") != STATUS_RUN
             and r.get("conclusion") not in ("skipped", "cancelled", None)]
     streak = []
     for r in real:
