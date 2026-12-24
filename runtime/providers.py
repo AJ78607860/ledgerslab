@@ -420,8 +420,12 @@ class AJLayerProvider(Provider):
 
     def _parse(self, data):
         usage = data.get("usage") or {}
-        tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+        # A count that isn't a whole number of 0 or more is unknown, not zero (QA on #247, R6-F1).
+        tin, tout = (n if type(n) is int and n >= 0 else None
+                     for n in (usage.get("input_tokens"), usage.get("output_tokens")))
         self._last.cost = _plausible_cost(data.get("cost_usd"), tin, tout)
+        if self._last.cost is None and tin == 0 and tout == 0:
+            tin = tout = None        # no believable cost and no usage: nothing to price, so unknown
         vendor = data.get("provider")
         if isinstance(vendor, str) and re.fullmatch(r"[a-z0-9_-]{1,40}", vendor):
             self._last.vendor = self.VENDOR_NAMES.get(vendor, vendor)
@@ -451,13 +455,14 @@ MAX_REPORTED_USD = 50.0  # one chat call never costs this; anything above is not
 def _plausible_cost(cost, input_tokens, output_tokens) -> float | None:
     """A cost the Layer reported, or None (then the tokens are priced at the
     ceiling). A boolean, non-finite, negative or absurd value is not believed,
-    and neither is $0 for a call that used tokens."""
+    and neither is $0 unless the Layer also reports exactly zero tokens each
+    way: missing counts mean unknown usage, never no usage (QA on #247, R6-F1)."""
     if isinstance(cost, bool) or not isinstance(cost, (int, float)):
         return None
     cost = float(cost)
     if not math.isfinite(cost) or cost < 0 or cost > MAX_REPORTED_USD:
         return None
-    if cost == 0 and ((input_tokens or 0) > 0 or (output_tokens or 0) > 0):
+    if cost == 0 and not (input_tokens == 0 and output_tokens == 0):
         return None
     return cost
 

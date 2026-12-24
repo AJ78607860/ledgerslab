@@ -1300,15 +1300,18 @@ def qa_layer_week_fits(env, budget, gh, login, secret, *, now=None) -> float:
     """QA on OpenRouter spends from the agents' key, inside their share. What QA
     already spent on the Layer this week is Layer QA's side of the budget, and
     normally fits by construction. It is still read here, on every OpenRouter run
-    of a deployment that states a share, so a share that was enlarged after the
-    Layer spent is refused rather than letting the week pass its budget (QA on
-    #247, R5-F1). Raises ValueError when it does not fit or cannot be read."""
+    with a weekly limit, so a share that was enlarged after the Layer spent is
+    refused rather than letting the week pass its budget (QA on #247, R5-F1).
+    With no stated share the key may use the whole week, so any Layer spend this
+    week is refused: removing the share must not hide it (R6-F2). Raises
+    ValueError when it does not fit or cannot be read."""
     import time as _time
 
     from . import qa, qa_repos
     share, cap = budget.policy.agents_weekly_usd, budget.policy.weekly_cap
-    if share is None:
-        return 0.0                         # never set up for the Layer: nothing to read
+    if cap is None:
+        return 0.0                         # no weekly limit to pass
+    share = cap if share is None else share
     now = _time.time() if now is None else now
     try:
         spent = qa.weekly_spent(gh, login, secret, now, route="ajllm")
@@ -1317,7 +1320,7 @@ def qa_layer_week_fits(env, budget, gh, login, secret, *, now=None) -> float:
     spent += sum(qa_repos.week_elsewhere(env, secret, now=now, route="ajllm").values())
     if spent + share > cap + 1e-9:
         raise ValueError("agents_weekly_usd no longer fits: with what QA already spent on the Layer this "
-                         "week it would pass the weekly budget")
+                         "week it would pass the weekly budget (with no share stated, it is the whole week)")
     return round(spent, 4)
 
 

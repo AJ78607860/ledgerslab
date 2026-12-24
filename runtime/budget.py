@@ -83,11 +83,13 @@ class BudgetPolicy:
             value = getattr(self, name)
             # No hard-coded amount: the administrator configures limits and
             # the provider key's own limit remains the outer bound.
-            if value is not None and not (0 < value < float("inf")):
+            if value is not None and (isinstance(value, bool) or not (0 < value < float("inf"))):
                 raise ValueError(f"{name} must be a positive, finite amount in USD")
         share = self.agents_weekly_usd
-        if share is not None and not (0 <= share < float("inf")):
+        if share is not None and (isinstance(share, bool) or not (0 <= share < float("inf"))):
             raise ValueError("agents_weekly_usd must be a finite amount in USD of 0 or more")
+        if share is not None and self.weekly_usd is not None and share > self.weekly_usd:
+            raise ValueError("agents_weekly_usd cannot be above weekly_usd")
 
     @property
     def key_cap(self) -> float | None:

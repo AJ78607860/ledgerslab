@@ -29,13 +29,15 @@ from __future__ import annotations
 import time
 
 import math
+import os
 import re
 from dataclasses import dataclass
 
 from .github_app import AppAuthError, GitHubApp, WriteClient, select_installation
 from .providers import AJLayerProvider
 
-LEDGERSLAB_REPO = "aj78607860/ledgerslab"
+# Ledger's Lab under its old and its current owner; GitHub redirects the old name.
+LEDGERSLAB_REPOS = frozenset({"aj78607860/ledgerslab", "ledgerslabai/ledgerslab"})
 MAX_REPOS = 20
 DEFAULT_VENDORS = ("openai", "anthropic")
 DEFAULT_REPO_USD = 6.0
@@ -97,11 +99,13 @@ def layer_providers(env, budget, data_class: str, transport=None) -> list:
                             purpose=QA_PURPOSE, pin=v, **kw) for v in vendors]
 
 
-def parse_targets(raw: str) -> list[Target]:
+def parse_targets(raw: str, primary_repo: str | None = None) -> list[Target]:
     """``owner/name[:base[:check[:app]]]`` entries, comma-separated. ``app`` is
     the slug of the App that publishes the check, GitHub Actions by default
-    (QA on #247, R2-F5). Ledger's Lab itself is refused here: its own pass
-    already reviews it."""
+    (QA on #247, R2-F5). Ledger's Lab itself is refused here, under its known
+    names and the configured one (``primary_repo``, else ``LEDGERSLAB_REPOSITORY``):
+    its own pass already reviews it (R6-F3)."""
+    primary = (primary_repo or os.environ.get("LEDGERSLAB_REPOSITORY") or "").strip().lower()
     out, seen = [], set()
     for entry in (raw or "").split(","):
         entry = entry.strip()
@@ -118,7 +122,7 @@ def parse_targets(raw: str) -> list[Target]:
             raise ValueError("LEDGERSLAB_QA_REPOS: a check App must be an App slug such as github-actions")
         if (base is not None and (not _BASE.fullmatch(base) or ".." in base)) or not _CHECK.fullmatch(check):
             raise ValueError("LEDGERSLAB_QA_REPOS: a base branch or check name is not valid")
-        if repo.lower() == LEDGERSLAB_REPO:
+        if repo.lower() in LEDGERSLAB_REPOS or repo.lower() == primary:
             raise ValueError("LEDGERSLAB_QA_REPOS: Ledger's Lab is already reviewed by its own pass")
         if repo.lower() in seen:
             raise ValueError("LEDGERSLAB_QA_REPOS: a repository is listed twice")
@@ -191,7 +195,7 @@ def week_elsewhere(env, secret: bytes, *, app=None, installation=None, now=None,
     ``route``: only what went through that provider. Fails closed: a repository
     whose week cannot be read whole raises ValueError."""
     from . import qa
-    targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""))
+    targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""), env.get("LEDGERSLAB_REPOSITORY"))
     if not targets:
         return {}
     kw = {} if route is None else {"route": route}
@@ -226,7 +230,7 @@ def run_others(env, *, budget, trusted: set, secret: bytes, per_pr_usd: float, s
     repository's result is reported on its own; one failure never stops the rest.
     Their weekly spend was carried before the run began (``carry_others``)."""
     from . import qa
-    targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""))
+    targets = parse_targets(env.get("LEDGERSLAB_QA_REPOS", ""), env.get("LEDGERSLAB_REPOSITORY"))
     if not targets:
         return {}
     if provider_mode(env) != "ajllm":

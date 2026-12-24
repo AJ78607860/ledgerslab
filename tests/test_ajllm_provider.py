@@ -144,6 +144,37 @@ def test_zero_cost_is_believed_only_when_no_tokens_were_used():
     assert layer(FakeTransport(body=body)).complete("s", "hi").cost_usd == 0
 
 
+@pytest.mark.parametrize("usage", [None, {}, {"input_tokens": None, "output_tokens": None}, {"input_tokens": 0},
+                                   {"output_tokens": 0}, {"input_tokens": False, "output_tokens": False},
+                                   {"input_tokens": 0.0, "output_tokens": 0.0},
+                                   {"input_tokens": -5, "output_tokens": 0}])
+def test_r6f1_zero_cost_with_unknown_usage_is_never_counted_as_zero(usage):
+    """$0 with missing token counts is unknown: the reservation stands, and it isn't measured."""
+    b = budget()
+    done = layer(FakeTransport(body=dict(LAYER_OK, cost_usd=0, usage=usage)), budget=b).complete("s", "hi")
+    reserved, = b.store.db.execute("SELECT reserved_usd FROM spend").fetchone()
+    assert reserved > 0 and b.spent() == pytest.approx(reserved)
+    assert done.cost_usd == pytest.approx(reserved)
+
+
+@pytest.mark.parametrize("cost", [None, "0", -1, True])
+def test_r6f1_an_unknown_cost_with_zero_tokens_is_not_priced_at_zero(cost):
+    b = budget()
+    body = dict(LAYER_OK, cost_usd=cost, usage={"input_tokens": 0, "output_tokens": 0})
+    layer(FakeTransport(body=body), budget=b).complete("s", "hi")
+    reserved, = b.store.db.execute("SELECT reserved_usd FROM spend").fetchone()
+    assert b.spent() == pytest.approx(reserved) and reserved > 0
+
+
+def test_r6f1_a_refused_reply_reporting_zero_without_usage_is_unknown():
+    b = budget()
+    with pytest.raises(ProviderError) as e:
+        layer(FakeTransport(body=dict(LAYER_OK, cost_usd=0, usage={})), budget=b, pin="openai").complete("s", "hi")
+    assert e.value.possibly_billed is True and e.value.billed_usd is None
+    reserved, = b.store.db.execute("SELECT reserved_usd FROM spend").fetchone()
+    assert b.spent() == pytest.approx(reserved) and reserved > 0
+
+
 def test_reservation_covers_several_billed_attempts():
     b = budget()
     assert b.price("ajllm", "standard") == (24.0, 120.0)  # six attempts on Opus 5.5 at $4/$20

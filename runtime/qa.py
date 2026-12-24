@@ -1210,10 +1210,7 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
                 # worst case, in its own signed record (QA on #227, B3).
                 # A charge the service reported is measured: it is signed and said as
                 # such; only an unknown one counts at its worst case (QA on #247, R2-F6).
-                billed = getattr(exc, "billed_usd", None)
-                if isinstance(billed, bool) or not isinstance(billed, (int, float)) \
-                        or not math.isfinite(billed) or billed < 0:
-                    billed = None
+                billed = reported_charge(exc)
                 spend.add(billed, worst)
                 charge = (f"the call was billed {money(billed)} (the charge the service reported), "
                           "which is what it counts" if billed is not None else
@@ -1578,6 +1575,16 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     return {"pr": n, "status": "fix pushed", "vendor": provider.vendor, "sha": sha}
 
 
+def reported_charge(exc) -> float | None:
+    """The charge a failed call reported, or None when it is unknown or not a
+    believable amount; an unknown charge counts at its worst case."""
+    billed = getattr(exc, "billed_usd", None)
+    if (isinstance(billed, bool) or not isinstance(billed, (int, float))
+            or not math.isfinite(billed) or billed < 0):
+        return None
+    return billed
+
+
 class _Counted:
     """The fixer's provider. Before every model call it runs ``before`` (stop
     switches, administrator controls, the pull request's remaining allowance);
@@ -1600,7 +1607,7 @@ class _Counted:
             if self._spend is not None and getattr(exc, "possibly_billed", False):
                 # Sent, so possibly billed: it counts at its worst case even if the
                 # agent retries or gives up (QA on #227, B3).
-                self._spend.add(getattr(exc, "billed_usd", None), worst)
+                self._spend.add(reported_charge(exc), worst)
             raise
         self.completed += 1
         if self._spend is not None:

@@ -1128,6 +1128,75 @@ def test_r5f1_openrouter_qa_counts_layer_spend_and_refuses_an_enlarged_share(tmp
     assert m.qa_layer_week_fits({}, enlarged, other, LOGIN, SECRET) == 0.0
 
 
+def test_r6f2_removing_the_share_does_not_hide_layer_spend(tmp_path, monkeypatch):
+    """Layer QA spends, then QA switches to OpenRouter with no share stated: the
+    key may then use the whole week, so the Layer's spend no longer fits."""
+    import runtime.__main__ as m
+    gh = GH([pr(7)])
+    first = _week_budget(tmp_path, "layer6.db", monkeypatch, weekly=50.0, agents=30.0)
+    qa.run(qa.Context(gh, LOGIN, SECRET, m.qa_providers(ENV, first, transport=Pricey(9.0)), {AJ}, per_pr_usd=20.0))
+    removed = _week_budget(tmp_path, "removed6.db", monkeypatch, weekly=50.0, agents=None)
+    with pytest.raises(ValueError, match="no longer fits"):
+        m.qa_layer_week_fits({}, removed, gh, LOGIN, SECRET)
+    # Another repository's Layer spend counts the same way.
+    monkeypatch.setattr(qa_repos, "week_elsewhere", lambda env, secret, **kw: {"a/b": 1.0})
+    with pytest.raises(ValueError, match="no longer fits"):
+        m.qa_layer_week_fits({}, removed, GH([]), LOGIN, SECRET)
+    monkeypatch.undo()
+    # Nothing spent on the Layer: a deployment that never used it runs as before.
+    assert m.qa_layer_week_fits({}, removed, GH([]), LOGIN, SECRET) == 0.0
+    assert m.qa_layer_week_fits({}, m.qa_budget(str(tmp_path / "free6.db"), BudgetPolicy()), gh, LOGIN, SECRET) == 0.0
+
+
+def test_r6f2_an_unreadable_week_refuses_openrouter_qa_without_a_share(tmp_path, monkeypatch):
+    import runtime.__main__ as m
+
+    def unreadable(*a, **kw):
+        raise qa.QAError("listing cut short")
+    monkeypatch.setattr(qa, "weekly_spent", unreadable)
+    with pytest.raises(ValueError, match="could not be read"):
+        m.qa_layer_week_fits({}, _week_budget(tmp_path, "cut6.db", monkeypatch, weekly=50.0, agents=None), GH([]),
+                             LOGIN, SECRET)
+
+
+def test_r6f3_ledgers_lab_is_refused_under_every_name(monkeypatch):
+    monkeypatch.delenv("LEDGERSLAB_REPOSITORY", raising=False)
+    for name in ("LedgersLabAI/ledgerslab", "AJ78607860/ledgerslab"):
+        with pytest.raises(ValueError, match="its own pass"):
+            qa_repos.parse_targets(name)
+    assert qa_repos.parse_targets("new-owner/lab")[0].repo == "new-owner/lab"
+    with pytest.raises(ValueError, match="its own pass"):
+        qa_repos.parse_targets("new-owner/lab", "New-Owner/Lab")
+    # The settings a run was given reach the check, on both paths that read the list.
+    env = {"LEDGERSLAB_QA_REPOS": "new-owner/lab", "LEDGERSLAB_REPOSITORY": "New-Owner/Lab"}
+    with pytest.raises(ValueError, match="its own pass"):
+        qa_repos.week_elsewhere(env, SECRET)
+    with pytest.raises(ValueError, match="its own pass"):
+        qa_repos.run_others(env, budget=None, trusted={AJ}, secret=SECRET, per_pr_usd=3.0, stopped=None, gate=None)
+    monkeypatch.setenv("LEDGERSLAB_REPOSITORY", "new-owner/lab")
+    with pytest.raises(ValueError, match="its own pass"):
+        qa_repos.parse_targets("new-owner/lab")
+
+
+@pytest.mark.parametrize("bad", [True, float("nan"), float("inf"), -1.0, "0.1", None])
+def test_r6_the_fixer_counts_an_unbelievable_charge_at_its_worst_case(bad):
+    class Refusing:
+        def chat(self, *a, **kw):
+            exc = ProviderError("refused")
+            exc.possibly_billed, exc.billed_usd = True, bad
+            raise exc
+    spend = qa.Spend(5.0)
+    with pytest.raises(ProviderError):
+        qa._Counted(Refusing(), lambda *_: 0.5, spend).chat("s", [{"role": "user", "content": "x"}])
+    assert spend.counted == 0.5
+
+
+def test_r6_the_policy_itself_refuses_a_boolean_or_oversized_share():
+    for bad in ({"agents_weekly_usd": True}, {"agents_weekly_usd": 301}, {"weekly_usd": True}):
+        with pytest.raises(ValueError):
+            BudgetPolicy(**{"weekly_usd": 300, **bad})
+
+
 def test_the_agents_share_is_one_setting_and_never_above_the_week():
     from runtime.autonomous import SettingsError, apply, settings
     env = {"LEDGERSLAB": json.dumps({"on": True, "weekly_usd": 300, "agents_weekly_usd": 200})}
