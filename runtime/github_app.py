@@ -409,11 +409,6 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or (pr.get("base") or {}).get("ref") != self.merge_base
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may merge only verified heads into staging")
-        if method == "POST" and rel == "/merges":
-            if (not self.merge_base or set(body) - {"commit_message"} != {"base", "head"}
-                    or body.get("base") != self.merge_base
-                    or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("head")))):
-                raise AppAuthError("QA may merge only an exact head into staging")
         if method == "PATCH" and rel.startswith("/git/refs/"):
             if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):

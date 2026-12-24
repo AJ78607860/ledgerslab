@@ -1188,8 +1188,8 @@ def cmd_qa(args) -> int:
                          stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
                          gate=budget.control, per_pr_usd=args.per_pr_usd,
                          publish_status=os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off",
-                         # Every vendor that is neither the reviewer nor already tried may fix,
-                         # in the same pass: more companies configured, more chances.
+                         # Fallback fixers are allowed; how many run in one pass is bounded by
+                         # the shared cap (chain), and the rest get their turn in a later pass.
                          fix_fallbacks=max(qa.FIX_FALLBACKS_PER_PASS, len(providers) - 2),
                          chain=qa.MAX_CHAIN,
                          ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")

@@ -679,21 +679,29 @@ def test_r6f2_pending_only_shows_new_heads_with_no_model_call_and_never_over_a_v
         assert review.calls == calls               # no model call
 
 
-def test_r6f2_the_workflow_wakes_on_pull_request_opens_and_pushes_without_paid_calls():
+def workflow_jobs():
+    """The workflow's text before its jobs, and each job's own text. Read by
+    indentation, so the test needs no YAML package."""
+    import re
     from pathlib import Path
-    import yaml
-    wf = yaml.safe_load(Path(__file__).resolve().parents[1].joinpath(".github/workflows/ledgerslab.yml").read_text())
-    assert "requested" in wf[True]["workflow_run"]["types"]
-    job = wf["jobs"]["qa-pending"]
-    assert "github.event.action == 'requested'" in job["if"] and "refs/heads/main" in job["if"]
-    steps = job["steps"]
-    run = " ".join(str(st.get("run", "")) for st in steps)
-    assert "--pending-only" in run
-    assert all("LEDGERSLAB_PAID_CALLS" not in (st.get("env") or {}) for st in steps)
-    assert all("OPENROUTER" not in k for st in steps for k in (st.get("env") or {}))
-    assert all((st.get("with") or {}).get("ref") is None for st in steps)   # never pull request code
-    assert "github.event.action == 'completed'" in wf["jobs"]["qa"]["if"]
-    assert "github.event.action == 'completed'" in wf["jobs"]["discover"]["if"]
+    text = Path(__file__).resolve().parents[1].joinpath(".github/workflows/ledgerslab.yml").read_text()
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    triggers, body = re.split(r"^jobs:$", code, maxsplit=1, flags=re.M)
+    parts = re.split(r"^  ([\w-]+):$", body, flags=re.M)
+    return triggers, dict(zip(parts[1::2], parts[2::2]))
+
+
+def test_r6f2_the_workflow_wakes_on_pull_request_opens_and_pushes_without_paid_calls():
+    import re
+    triggers, jobs = workflow_jobs()
+    assert re.search(r"^  workflow_run:\n(?:    .*\n)*?    types: \[requested, completed\]$", triggers, re.M)
+    pending = jobs["qa-pending"]
+    assert "github.event.action == 'requested'" in pending and "refs/heads/main" in pending
+    assert "qa --pending-only" in pending
+    assert "LEDGERSLAB_PAID_CALLS" not in pending and "OPENROUTER" not in pending
+    assert not re.search(r"^\s+ref:", pending, re.M)               # never pull request code
+    assert "github.event.action == 'completed'" in jobs["qa"]
+    assert "github.event.action == 'completed'" in jobs["discover"]
 
 
 def test_r6f3_a_failed_label_write_is_retried_on_the_next_pass():
@@ -759,3 +767,40 @@ def test_249_r4f1_a_head_back_on_an_approved_commit_shows_its_verdict_not_pendin
     pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
     assert gh.labels() == ["qa:pass"]
     assert [st for st in gh.statuses if st[0] == HEAD1][-1] == (HEAD1, "success", "Quadrahelm QA (#7)")
+
+
+def test_a_head_moved_back_shows_its_own_signed_verdict_not_the_other_heads_label():
+    gh = StatusGH([pr()], ci="passed")
+    c = status_ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
+    qa.run(c)                                        # head 1: signed qa:changes
+    assert gh.labels() == ["qa:changes"]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD2})
+    assert gh.labels() == ["qa:pass"]
+    gh.prs[7]["head"]["sha"] = HEAD1                 # back on the commit that needs changes
+    out = qa.mark_pending(c)
+    assert out == [{"pr": 7, "status": "changes shown"}]
+    assert gh.labels() == ["qa:changes"] and HEAD1 in gh.blocks()[0]
+    posted = len(gh.statuses)
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}] and len(gh.statuses) == posted
+
+
+def test_a_failed_status_write_is_retried_alone_on_the_next_pass():
+    class FlakyStatus(StatusGH):
+        fail = 1
+
+        def write(self, method, rel, body):
+            if rel.startswith("/statuses/") and self.fail:
+                self.fail -= 1
+                raise OSError("status refused once")
+            return super().write(method, rel, body)
+    gh = FlakyStatus([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    qa.mark_pending(c)
+    assert gh.statuses == [] and "status=retry" in gh.blocks()[0]
+    labelled = len(gh.label_log)
+    qa.mark_pending(c)                               # writes work again
+    assert [s[1] for s in gh.statuses] == ["pending"] and "status=ok" in gh.blocks()[0]
+    assert len(gh.label_log) == labelled             # the label that had landed is not written twice
+    qa.mark_pending(c)
+    assert len(gh.statuses) == 1

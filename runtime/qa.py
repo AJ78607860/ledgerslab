@@ -98,11 +98,24 @@ SEVERITIES = ("blocker", "major", "minor", "nit")
 BINARY = re.compile(r"\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|pdf|mp4|webm|zip|gz|db)$", re.IGNORECASE)
 TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|[^/]*\.test\.js$)")
 RUNNABLE_TEST = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.test\.js|[^/]*\.test\.mjs)$")
+# Every vendor QA may choose (pilot_spend.VENDORS) must be recognisable here as an
+# author, by each name it signs commits with; otherwise its own work could come
+# back to it for review. A test holds the two lists together.
 BRANCH_VENDORS = (("claude/", "anthropic"), ("codex/", "openai"), ("gemini/", "google"),
-                  ("grok/", "x-ai"))
-TRAILER_VENDORS = (("claude", "anthropic"), ("anthropic", "anthropic"), ("codex", "openai"),
-                   ("openai", "openai"), ("chatgpt", "openai"), ("gemini", "google"),
-                   ("grok", "x-ai"))
+                  ("grok/", "x-ai"), ("deepseek/", "deepseek"), ("qwen/", "qwen"),
+                  ("kimi/", "moonshotai"), ("mistral/", "mistralai"))
+AUTHOR_NAMES = {
+    "anthropic": ("claude", "anthropic"),
+    "openai": ("codex", "openai", "chatgpt", "gpt"),
+    "google": ("gemini", "google", "jules"),
+    "x-ai": ("grok", "x-ai", "xai", "x.ai"),
+    "deepseek": ("deepseek",),
+    "qwen": ("qwen", "qwq", "tongyi", "alibaba"),
+    "moonshotai": ("kimi", "moonshot", "moonshotai"),
+    "mistralai": ("mistral", "mistralai", "codestral", "devstral", "magistral", "ministral"),
+}
+AUTHOR_WORDS = tuple((vendor, re.compile(r"(?<![a-z0-9])(?:" + "|".join(map(re.escape, names))
+                                         + r")(?![a-z])")) for vendor, names in AUTHOR_NAMES.items())
 AGENT_BRANCH = re.compile(r"agent/issue-(\d+)$")
 LINKED = re.compile(r"(?:\bfor|\bfix(?:es|ed)?|\bclose[sd]?|\bresolve[sd]?|\brefs?)\s+#(\d{1,6})\b", re.IGNORECASE)
 
@@ -293,6 +306,11 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
 
 # ------------------------------------------------------------ authorship ---
 
+def named_vendors(text: str) -> set[str]:
+    """The vendors a commit's lower-case author or co-author line names."""
+    return {vendor for vendor, words in AUTHOR_WORDS if words.search(text)}
+
+
 def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
     """(vendors that wrote this change, whether authorship is known)."""
     from .handover import AUTHOR_STAGES
@@ -316,14 +334,19 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
                                "QA cannot prove authorship, so a person must review this head.")
     if not complete or type(expected) is not int or expected != len(commits):
         raise Deferred("cannot confirm the complete commit list for authorship")
+    unrecognised = False
     for commit in commits:
-        message = ((commit.get("commit") or {}).get("message") or "").lower()
-        for line in message.splitlines():
+        detail = commit.get("commit") or {}
+        for line in (detail.get("message") or "").lower().splitlines():
             if line.strip().startswith("co-authored-by:"):
-                for word, vendor in TRAILER_VENDORS:
-                    if word in line:
-                        vendors.add(vendor)
-    return vendors, bool(vendors)
+                named = named_vendors(line)
+                vendors |= named
+                unrecognised = unrecognised or not named
+        # A model that commits under its own name needs no trailer to be an author.
+        vendors |= named_vendors(((detail.get("author") or {}).get("name") or "").lower())
+    # A co-author nobody can place may be any vendor's model: the review still
+    # runs, but its pass is advisory and a person confirms it.
+    return vendors, bool(vendors) and not unrecognised
 
 
 def ranked(providers: list, ranking: list | None) -> list:
@@ -1527,7 +1550,7 @@ def mark_pending(ctx: Context, only: int | None = None, base: str = "staging") -
         if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
             continue
         res = publish_pending(ctx, pr)
-        out.append({"pr": pr["number"], "status": "pending shown" if res else "unchanged"})
+        out.append({"pr": pr["number"], "status": f"{res['state']} shown" if res else "unchanged"})
     return out
 
 

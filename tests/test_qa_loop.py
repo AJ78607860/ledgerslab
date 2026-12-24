@@ -271,3 +271,38 @@ def test_r4f3_docs_say_eligible_companies_try_across_passes_within_the_cap():
     from pathlib import Path
     doc = Path(__file__).resolve().parents[1].joinpath("docs/quadrahelm-qa.md").read_text()
     assert "across successive passes" in doc and "may fix in the same pass" not in doc
+
+
+# ---------------------------- independent review of a202273 on #249, finding 1
+
+def test_every_vendor_qa_may_choose_is_recognised_as_an_author():
+    from runtime.pilot_spend import VENDORS
+    assert set(qa.AUTHOR_NAMES) == set(VENDORS) == {v for _, v in qa.BRANCH_VENDORS}
+    for vendor, names in qa.AUTHOR_NAMES.items():
+        for name in names:
+            assert qa.named_vendors(f"co-authored-by: {name}-4 <bot@example.com>") == {vendor}
+    assert qa.named_vendors("co-authored-by: sam <sam@googlemail.com>") == set()
+
+
+def test_a_co_author_never_reviews_its_own_work():
+    commits = [{"commit": {"message": "x\n\nCo-Authored-By: DeepSeek V4 <bot@deepseek.com>"}}]
+    gh = StatusGH([pr(branch="claude/feature")], commits=commits)
+    deepseek, xai = Model("deepseek", [PASS]), Model("x-ai", [PASS])
+    out = qa.run(status_ctx(gh, [deepseek, Model("anthropic"), xai]))
+    assert out[0]["vendor"] == "x-ai" and deepseek.calls == []
+
+
+def test_a_model_that_commits_under_its_own_name_is_an_author_without_a_trailer():
+    commits = [{"commit": {"message": "x", "author": {"name": "Codex", "email": "a@b.c"}}}]
+    gh = StatusGH([pr(branch="claude/feature")], commits=commits)
+    openai, xai = Model("openai", [PASS]), Model("x-ai", [PASS])
+    out = qa.run(status_ctx(gh, [openai, xai]))
+    assert out[0]["vendor"] == "x-ai" and openai.calls == []
+
+
+def test_an_unrecognised_co_author_keeps_a_pass_advisory():
+    commits = [{"commit": {"message": "x\n\nCo-Authored-By: Mystery Agent <m@example.com>"}}]
+    gh = StatusGH([pr(branch="claude/feature")], commits=commits)
+    out = qa.run(status_ctx(gh, [Model("openai", [PASS])]))
+    assert out[0]["status"] == "a person decides (authorship unknown)"
+    assert "qa:pass" not in gh.labels()
