@@ -1239,7 +1239,7 @@ def test_r14f2_every_staging_pull_request_of_the_branch_is_found_and_no_other():
         {"pr": 8, "status": "pending shown"}]
 
 
-def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result():
+def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result(monkeypatch):
     gh = StatusGH([pr()])
     c = status_ctx(gh, [])
     get = gh.get
@@ -1249,11 +1249,8 @@ def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result():
             raise RuntimeError("502")
         return get(url)
     gh.write = lambda *a: (setattr(gh, "get", get), StatusGH.write(gh, *a), setattr(gh, "get", failing))[1]
-    pr_status._one_block, one_block = (lambda *a: None), pr_status._one_block
-    try:
-        assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
-    finally:
-        pr_status._one_block = one_block
+    monkeypatch.setattr(pr_status, "_one_block", lambda *a: None)
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pending shown"}]
     assert gh.labels() == ["qa:pending"]
     assert [e["status_publish"] for e in c.events] == ["records not read again"]
 
@@ -1261,7 +1258,7 @@ def test_r14f3_a_failed_second_read_of_the_records_keeps_the_written_result():
 # -- QA round 15 on #248 ------------------------------------------------------
 def test_r15f1_opening_a_conflicting_pull_request_starts_the_free_pass_at_once():
     code = "\n".join(x for x in _file(".github/workflows/qa-opened.yml").splitlines() if not x.lstrip().startswith("#"))
-    assert "pull_request_target:\n    types: [opened, reopened, ready_for_review, edited]\n    branches: [staging]" in code
+    assert "pull_request_target:\n    types: [opened, synchronize, reopened, ready_for_review, edited]\n    branches: [staging]" in code
     # A privileged event: no checkout, secret or pull request text.
     assert "\npermissions: {}\n" in code and code.count("write") == 1 and "actions: write" in code
     assert "uses:" not in code and "secrets." not in code and "${{" not in code.split("run: ", 1)[1]
