@@ -836,23 +836,25 @@ def test_r7f3_two_first_publications_leave_exactly_one_status_comment():
     assert len(gh.blocks()) == 1 and f"`{PASSED}`" in gh.blocks()[0]
 
 
+class Outage(StatusGH):
+    """Once the comment is posted, reading the pull request fails, and so does
+    every write with the method ``refuse``."""
+    down, refuse = False, "DELETE"
+
+    def get(self, url):
+        if self.down and url.split("?")[0].endswith("/pulls/7"):
+            raise RuntimeError("502")
+        return super().get(url)
+
+    def write(self, method, rel, body):
+        if self.down and method == self.refuse:
+            raise RuntimeError("502")
+        out = super().write(method, rel, body)
+        self.down = self.down or rel.endswith("/comments")
+        return out
+
+
 def test_r7f2_a_pass_label_that_could_not_be_taken_back_is_retried():
-    class Outage(StatusGH):
-        """Once the comment is posted, reading the pull request and taking the
-        pass label back both fail."""
-        down = False
-
-        def get(self, url):
-            if self.down and url.split("?")[0].endswith("/pulls/7"):
-                raise RuntimeError("502")
-            return super().get(url)
-
-        def write(self, method, rel, body):
-            if self.down and method == "DELETE" and "pass" in rel:
-                raise RuntimeError("502")
-            out = super().write(method, rel, body)
-            self.down = self.down or rel.endswith("/comments")
-            return out
     gh = Outage([pr()])
     c = status_ctx(gh, [Model("anthropic"), Model("openai", [PASS])])
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
@@ -1188,22 +1190,8 @@ def test_r10f2_a_skipped_status_is_added_once_the_permission_is_granted():
 
 
 def test_r10f3_a_label_taken_back_without_a_retry_mark_is_put_right():
-    class Outage(StatusGH):
-        """After the first comment: the head can't be read, nor a comment edited."""
-        down = False
-
-        def get(self, url):
-            if self.down and url.split("?")[0].endswith("/pulls/7"):
-                raise RuntimeError("502")
-            return super().get(url)
-
-        def write(self, method, rel, body):
-            if self.down and method == "PATCH":
-                raise RuntimeError("502")
-            out = super().write(method, rel, body)
-            self.down = self.down or rel.endswith("/comments")
-            return out
     gh = Outage([pr()])
+    gh.refuse = "PATCH"
     c = status_ctx(gh, [])
     _verdict_record(gh, HEAD1, "pass")
     pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
@@ -1217,3 +1205,38 @@ def _verdict_record(gh, head, verdict):
     gh.comments.setdefault(7, []).append({"id": 701, "user": {"login": LOGIN}, "body": qa.note_comment(
         "r", "x", qa_secret(), {"repo": gh.repo.lower(), "pr": 7, "head": head, "kind": "review", "round": 1,
                                 "verdict": verdict, "qa_vendor": "openai", "at": 1.0, "cost_usd": 0.01})})
+
+
+# -- QA round 11 on #248 ------------------------------------------------------
+def test_r11f2_a_stale_commit_status_is_put_right_behind_a_matching_label_and_comment():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    _verdict_record(gh, HEAD1, "pass")
+    qa.mark_pending(c)
+    assert gh.labels() == [PASSED] and gh.statuses[-1][1] == "success"
+    gh.write("POST", f"/statuses/{HEAD1}", {"state": "pending", "context": "Quadrahelm QA (#7)"})   # overlapping job
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "pass shown"}]
+    assert gh.statuses[-1][1] == "success"
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+
+
+def test_r11f3_a_deferral_refreshes_the_ci_line_and_nothing_else():
+    gh = StatusGH([pr()], ci="pending")
+    c = status_ctx(gh, [])
+    qa.mark_pending(c)
+    assert "| CI | pending |" in gh.blocks()[0]
+    written = len(gh.statuses), len(gh.label_log)
+    gh.ci = "passed"
+    pr_status.publish(c, gh.prs[7], {"status": "deferred: stopped"})
+    assert "| CI | passed |" in gh.blocks()[0] and gh.labels() == ["qa:pending"]
+    assert (len(gh.statuses), len(gh.label_log)) == written
+
+
+def test_r11_an_unsigned_state_already_shown_for_the_head_is_kept_but_never_a_pass():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], {"status": "too large", "evaluated": HEAD1})
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}] and gh.labels() == ["qa:needs-human"]
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    qa.mark_pending(c)
+    assert gh.labels() == ["qa:pending"]                 # no signed record says it passed

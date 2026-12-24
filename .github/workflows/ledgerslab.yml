@@ -308,8 +308,7 @@ jobs:
       github.ref == 'refs/heads/main' && vars.LEDGERSLAB_QA == 'on' && vars.LEDGERSLAB_QA_STATUS != 'off' &&
       (github.event.schedule == '7,22,37,52 * * * *' ||
        (github.event_name == 'workflow_run' && github.event.action == 'requested' &&
-        contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event) &&
-        !contains(fromJSON('["main","staging"]'), github.event.workflow_run.head_branch)))
+        contains(fromJSON('["pull_request","push"]'), github.event.workflow_run.event)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: ledgerslab-paid-dispatch
