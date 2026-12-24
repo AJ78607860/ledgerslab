@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,7 +42,7 @@ def test_governance_files_require_human_authored_reviewed_pr():
 
 def test_administrator_settings_are_not_in_ask_aj_permission_list():
     text = _text()
-    ask_section = text.split("## 5. What needs AJ\n\nAsk AJ before you:\n", 1)[1]
+    ask_section = _section(text, "## 5. What needs AJ", "## 6.").split("Ask AJ before you:\n", 1)[1]
     ask_section = ask_section.split("\n\nDo not change administrator settings", 1)[0]
     assert "settings" not in ask_section.lower()
     assert "rulesets" not in ask_section.lower()
@@ -117,6 +118,27 @@ def test_a_named_handover_leaves_one_clear_owner():
     assert "not withdrawn, handed over, stale or retired wins" in _text()
 
 
+def test_only_a_named_renewal_on_the_issue_keeps_a_claim_live():
+    renewing = _section(_text(), "**Renewing.**", "For example, session `a1`")
+    assert "The three hours run from the comment that made the claim live" in renewing
+    assert "`Claim active: <random id>`" in renewing
+    assert "it counts only while the claim is still live" in renewing
+    assert "Nothing else renews a claim" in renewing
+
+
+def test_no_session_merges_to_main_even_with_permission():
+    needs_aj = _section(_text(), "## 5. What needs AJ", "## 6.")
+    assert "**Only AJ merges to `main` or releases to production.**" in needs_aj
+    assert "AJ's permission never lets a session do it instead" in needs_aj
+    assert "`main`" not in _section(needs_aj, "Ask AJ before you:", "Do not change")
+
+
+def test_the_control_issue_is_named_with_what_counts_as_a_stop():
+    check = _section(_text(), "### The stop-and-hold check", "## 2. While you build")
+    assert "issues/23)" in check and "`LEDGERSLAB_CONTROL_ISSUE`" in check
+    assert '`"master_stop": true` is a stop' in check and "A missing record is a stop too" in check
+
+
 class _GitHub:
     """Records every read and write of the automatic merge."""
     base = "/repos/acme/app"
@@ -170,12 +192,20 @@ def test_the_automatic_merge_is_refused_by_every_control_the_page_names(monkeypa
 def test_the_page_names_exactly_what_the_automatic_merge_rechecks(monkeypatch):
     """If the gate starts to read LEDGERSLAB_STOP or the control issue (#270),
     this fails until the page says so."""
-    gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ promotes")
-    for name in ("team:stop", *BLOCKED_LABELS):
-        assert f"`{name}`" in gate, name
+    gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ merges to `main`")
+    named = re.search(r"for (`hold`.*?) on the task", gate).group(1)
+    assert set(re.findall(r"`([^`]+)`", named)) == BLOCKED_LABELS
+    assert "`team:stop`" in gate and "It cannot cancel a merge that has already passed that check" in gate
     assert "It does not read `LEDGERSLAB_STOP` or the control issue again at that moment" in gate
     monkeypatch.setenv("LEDGERSLAB_STOP", "1")
     gh = _GitHub()
     with pytest.raises(_Merged):
         _merge(monkeypatch, gh)
     assert gh.reads == ["/issues?labels=team:stop&state=open&per_page=100", "/issues/14", "/pulls/15"]
+
+
+def test_the_stage_labels_mean_the_same_as_in_the_qa_guide():
+    row = re.compile(r"^\| `(review:1|review:2|cto:final)` \| ([^|]+?) \|", re.M)
+    guide = PROTOCOL.with_name("quadrahelm-qa.md").read_text(encoding="utf-8")
+    ours = dict(row.findall(_text()))
+    assert len(ours) == 3 and ours == dict(row.findall(guide))

@@ -16,7 +16,9 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 6. **Handing over.** There are three ways, each a comment on the linked issue. Each one also ends the old session's pull request claim.
    - **To a named session:** the current session comments `Handover: <random id> to <tool>/<topic>/<new random id>`. That one comment ends the old claim and makes the new one live at once, so the issue is never free in between. The named session replies on the issue before it changes anything. If it doesn't reply, its claim goes stale three hours after the handover comment, and a stale takeover is the only way on.
    - **To whoever is next:** the current session comments `Claim withdrawn: <random id>`. That releases both the issue and its open pull request, and the next ordinary claim on the issue wins.
-   - **Stale takeover:** a claim is stale after three hours with no push and no comment. Another session may then take it over only with a comment that names the stale claim id: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting.
+   - **Stale takeover:** a claim is stale when three hours have passed since it was last renewed (see below). Another session may then take it over only with a comment that names the stale claim id: `Takeover: retiring stale claim <random id>; Claim: <tool>/<topic>/<new random id>`. That comment permanently retires the named claim. The old claim does not revive. A returning session must re-read the issue and obtain a new claim before acting.
+
+   **Renewing.** The three hours run from the comment that made the claim live: the claim, the handover or the takeover. While you work, renew it at least every two hours with a comment on the linked issue that names it: `Claim active: <random id>`. Only the session that holds the claim posts that, and it counts only while the claim is still live. Nothing else renews a claim: not a push, a pull request comment, another session's comment or a comment without the id.
 
    For example, session `a1` stops with a pull request open and comments `Claim withdrawn: a1` on the issue. Session `b2` then comments its own claim there, adds `working:<tool>` to the same pull request, and may push to it.
 
@@ -26,8 +28,8 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 
 One checklist, run immediately before you start, before every push and before every manual merge (promotion of `staging` to `main` included). Each item is a stop:
 
-1. `LEDGERSLAB_STOP` is set (the repository or environment variable the runtime reads);
-2. the control issue says stop;
+1. `LEDGERSLAB_STOP` is `1`, `true`, `yes` or `on` (the repository's Actions variable, or the environment variable on a host);
+2. the control issue says stop. It is [#23](https://github.com/LedgersLabAI/ledgerslab/issues/23), the locked issue that `LEDGERSLAB_CONTROL_ISSUE` points to. Read the newest signed record AJ's account posted there: `"master_stop": true` is a stop, and so is this project showing `"paused": true`. A missing record is a stop too;
 3. any open issue in the repository is labelled `team:stop` (it applies to the whole repository, not only to one branch);
 4. the issue or pull request is labelled `hold` or `needs-aj`, unless AJ asked you to work on it;
 5. the issue or pull request is labelled `needs-human` or `design:needed`. Say what AJ needs to decide, and wait for that decision.
@@ -50,8 +52,8 @@ A pull request has one stage label at a time.
 | Label | Meaning | Who acts next |
 | --- | --- | --- |
 | `review:1` | Waiting for its first independent review | Any session that did not write it |
-| `review:2` | Review one is done; waiting for the next, or for its fixes to be checked | A reviewer who has not worked on it yet |
-| `cto:final` | QA passed; waiting for the final check and merge | Whoever AJ has asked to merge |
+| `review:2` | Review one is done; waiting for the next independent review, or for its fixes to be checked | A reviewer who has not worked on it yet |
+| `cto:final` | QA passed; waiting for the final check and the merge into staging | AJ, or whoever AJ has asked to merge it into `staging` |
 
 These can sit beside the stage label:
 
@@ -79,14 +81,15 @@ After a new push, an earlier review no longer counts. Labels show progress; they
   - a person authored the change and a person reviewed it, if it changes a governance file such as `AGENTS.md` — human review of an autonomous agent's change is not a substitute for a human-authored, reviewed pull request;
   - you have just run the whole stop-and-hold check again, and nothing in it applies or is unverifiable.
 - **Keep the number of open pull requests being worked on small.** At most three at a time, one session on each ([QH-1](quadrahelm-rsi-bible.md)). Every push can start paid checks or reviews, so collect fixes into one push.
-- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that. Immediately before each push and merge, that gate checks again for an open `team:stop` issue, for `hold`, `needs-aj`, `needs-human` and `design:needed` on the task, and for the runtime's own stop record. It does not read `LEDGERSLAB_STOP` or the control issue again at that moment: those are checked when a run starts and stop new model calls. So a stop set there during a run may not hold back a merge that is already verified. To stop merges at once, open a `team:stop` issue. Closing that gap is a runtime change, tracked in [#270](https://github.com/LedgersLabAI/ledgerslab/issues/270).
-- **Only AJ promotes `staging` to `main`.** Immediately before every manual merge, including AJ's promotion of `staging` to `main`, run the whole stop-and-hold check again. The autonomous runtime's own gate stays in place.
+- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that. Immediately before each push and merge, that gate checks again for an open `team:stop` issue, for `hold`, `needs-aj`, `needs-human` and `design:needed` on the task, and for the runtime's own stop record. It does not read `LEDGERSLAB_STOP` or the control issue again at that moment: those are checked when a run starts and stop new model calls. So a stop set there during a run may not hold back a merge that is already verified. An open `team:stop` issue blocks every merge whose last check comes after it was opened. It cannot cancel a merge that has already passed that check. Closing that gap is a runtime change, tracked in [#270](https://github.com/LedgersLabAI/ledgerslab/issues/270).
+- **Only AJ merges to `main`,** whatever the change, the promotion of `staging` included. Immediately before every manual merge, including AJ's promotion of `staging` to `main`, run the whole stop-and-hold check again. The autonomous runtime's own gate stays in place.
 
 ## 5. What needs AJ
 
+**Only AJ merges to `main` or releases to production.** Ask AJ to do it. AJ's permission never lets a session do it instead.
+
 Ask AJ before you:
 
-- release to production, or merge to `main`;
 - spend money, or raise a budget or limit;
 - delete data, or do anything else that cannot be undone;
 - send or publish anything outside the project;
