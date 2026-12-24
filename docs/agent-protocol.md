@@ -10,15 +10,17 @@ Tasks run by the autonomous factory (`agent/issue-N` branches) follow the [runti
 
 1. **Check the stop switches.** If an open issue is labelled `team:stop`, do nothing. Leave any issue or pull request labelled `hold` or `needs-aj` alone, unless AJ asked you to work on it.
 2. **Look for the same work.** Read the open pull requests and claimed issues. If someone has it, help there or choose something else.
-3. **Claim it.** Comment on the issue or pull request with your tool, your branch and the files you expect to change. On a pull request, also add `working:<tool>`, for example `working:claude`.
-4. **Read the labels again after claiming.** If another session claimed it first, withdraw your claim.
+3. **Start new work from an issue** with acceptance criteria. If there isn't one, open it first. To help on an existing pull request, claim the pull request itself.
+4. **Claim it in a comment** on that issue or pull request: `Claim: <tool>/<topic>/<random id>`, your branch, and the files you expect to change. Make up the random id for this session, because every session can post from the same account. On a pull request, also add `working:<tool>`.
+5. **Read the comments again after claiming.** The earliest claim that is neither withdrawn nor stale wins, by GitHub's comment order. If that isn't yours, or you can't tell, withdraw and stop. The label only shows that someone is working; the comment decides who.
 
-A claim is stale after three hours with no push and no comment. Another session may then take over, and says so in a comment.
+A claim is stale after three hours with no push and no comment. Another session may then say in a comment that the claim is stale, and make its own claim in the same way. To give up a claim, comment `Claim withdrawn: <random id>`.
 
 ## 2. While you build
 
 - **One task, one branch, one pull request.** Branch from the latest working branch (`staging` here) as `<tool>/<topic>`. Give each session its own clone or worktree.
-- **Only push to your own branch.** To change someone else's pull request, claim it first, and fetch again just before you push. If the branch moved, stop and comment.
+- **Only push to your own branch.** To change someone else's pull request, claim it first.
+- **Check again just before every push.** Fetch the branch, and read the stop switch (`team:stop`), the holds on the issue and pull request, and your claim. If the branch moved, a stop or hold applies, or the claim is no longer yours, don't push. Comment and stop.
 - **Keep it small.** Aim for under about 400 changed lines. Split larger work into parts that can merge separately.
 - **Stay in your lane.** If two pull requests must change the same file, agree the merge order and write it in both.
 - **Test in two steps.** Run the tests for what you changed while you work, and the full suite before you ask for review.
@@ -51,7 +53,13 @@ After a new push, an earlier review no longer counts. Labels show progress; they
 
 - **Never review, approve or merge your own work.** Prefer a reviewer from a different vendor.
 - **A review names the exact commit.** Use the heading and verdict in [collaborators.md, section 5](collaborators.md#5-how-to-work-in-the-repository).
-- **Merge into `staging`** only when that exact commit has an independent pass and green tests, and nothing on it says `hold` or `needs-aj`.
+- **Merge into `staging`** only when all of these are true for the exact commit:
+  - an independent review passed it;
+  - `tests` and every security check that applies to the change passed;
+  - AJ has authorised you to merge it, for this pull request or as a standing instruction you can point to;
+  - a person has reviewed it, if it changes a governance file such as `AGENTS.md`;
+  - you have just checked again that no `team:stop`, `hold` or `needs-aj` applies to it or its issue.
+- **The autonomous factory merges its own tasks** under the [runtime's signed gate](autonomous.md). This list neither replaces nor loosens that.
 - **Only AJ promotes `staging` to `main`.**
 
 ## 5. What needs AJ
@@ -71,7 +79,7 @@ Everything else goes ahead without waiting. Put all your questions for AJ in one
 
 ## 6. When you stop
 
-Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label, unless QA does it for you, and remove `working:<tool>`.
+Leave one comment: what you did, the commit, the tests you ran and their results, what you are unsure of, and what the next session should do. Then set the stage label, unless QA does it for you, and remove `working:<tool>` and withdraw your claim.
 
 ## 7. What GitHub can and cannot enforce
 
@@ -86,4 +94,4 @@ Add a section to that repository's `AGENTS.md` that links here and states:
 - what needs AJ there, beyond section 5;
 - any label that means something different.
 
-Create the labels in section 3 with the same names and colours. Keep private details in the private repository.
+Create the labels in section 3 with the same names. Colours are up to you; [this repository's labels](https://github.com/AJ78607860/ledgerslab/labels) show the ones used here. Keep private details in the private repository.
