@@ -49,6 +49,10 @@ Every worker runs `worker_loop`: claim, work while heartbeating, record, repeat.
 | Stop switches | Met |
 | One issue-to-reviewed-PR cycle in an authorised pilot | **Not yet**: needs the paid demo below |
 | Compare with a single-agent baseline, record cost and accepted quality | **Not yet**: run alongside the demo |
+
+**Scope of this PR (R2-F11).** This is the offline milestone of #10: the planner, the queue, the worker and merge-back, proven by tests and the simulator with no paid call. It does not complete #10. The two rows above stay "Not yet" until an authorised pilot produces a reviewed PR and a comparable single-agent run records its cost and accepted quality.
+
+**Spending is capped before it happens (R2-F1).** A paid `worker_loop` refuses to start without the budget gate (`reserve`, for example the runtime's weekly reservation); only a worker marked `offline=True` (tests, the simulator) runs without it. The agent calls `beat.charge(usd)` before each paid call: a call that would pass the lease's allowance, or that the shared gate (`call_gate`) refuses, is never made. Overrun detection at completion stays as a second line.
 | No claim of unlimited deployed capacity | Kept: capacity is whatever AJ provisions, and today GitHub's job limit |
 
 ## Not built yet (next PR)
