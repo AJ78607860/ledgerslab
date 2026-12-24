@@ -177,7 +177,7 @@ class GitHubApp:
 
 WRITE_REQUIRED = ("contents", "pull_requests", "issues")
 WRITE_SCOPES = {"metadata": "read", "contents": "write", "pull_requests": "write",
-                "issues": "write", "checks": "read", "statuses": "read"}
+                "issues": "write", "checks": "read", "statuses": "write"}
 
 
 def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
@@ -191,21 +191,34 @@ def select_installation(app: "GitHubApp", installation_id: str | None) -> dict:
     return chosen[0]
 
 
-def write_client(app: "GitHubApp", installation: dict, repo_full: str) -> "WriteClient":
+def write_client(app: "GitHubApp", installation: dict, repo_full: str,
+                 statuses_write: bool = False, contents_write: bool = True) -> "WriteClient":
     """Token scoped to one repository with only the write permissions the
     agents need. Workflow, administration and secret permissions are never
-    requested and the token is refused if it carries any of them."""
+    requested and the token is refused if it carries any of them.
+    ``contents_write=False`` asks for a token that can't change code: for a
+    client that only comments, labels and sets the commit status."""
     granted = installation.get("permissions") or {}
     missing = [k for k in WRITE_REQUIRED if granted.get(k) != "write"]
     if missing:
         raise AppAuthError("App lacks write permission: " + ", ".join(sorted(missing)))
-    wanted = {k: v for k, v in WRITE_SCOPES.items() if k in granted}
+    # Status write is opt-in: only the enabled QA publisher asks for it, and only
+    # when the App was granted it. Without it QA falls back to labels.
+    def level(k, v):
+        if k == "statuses":
+            return "write" if statuses_write and granted.get(k) == "write" else "read"
+        if k == "contents" and not contents_write:
+            return "read"
+        return v if v != "write" or granted.get(k) == "write" else "read"
+    wanted = {k: level(k, v) for k, v in WRITE_SCOPES.items() if k in granted}
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
                      app._jwt(), body={"permissions": wanted,
                                        "repositories": [repo_full.split("/", 1)[1]]})
     perms = resp.get("permissions") or {}
+    # Nothing beyond the exact request: a write the request did not ask for
+    # (status write on a read request included) refuses the token.
     extra = sorted(k for k, v in perms.items()
-                   if v not in READ_LEVELS and WRITE_SCOPES.get(k) != "write")
+                   if v not in READ_LEVELS and wanted.get(k) != "write")
     if extra:
         raise AppAuthError("token carries unexpected write permissions: " + ", ".join(extra))
     repos = resp.get("repositories")
@@ -359,14 +372,23 @@ class WriteClient(InstallationClient):
         ("POST", re.compile(r"^/issues$")),  # the collective-memory issue only
         # Clearing the hold once a task's agent PR has been merged.
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
+        # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
+        # labels, one commit status and its own status comment, edited in place.
+        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|last-review-passed|pass|needs-human)$")),
+        ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
+        ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
     # The one branch this client may merge into or create. None: no merges.
     merge_base: str | None = None
+    # Quadrahelm QA's label publisher: only a client the enabled QA publisher
+    # marks may remove QA's own labels. Every other client is refused.
+    qa_publisher: bool = False
 
-    def __init__(self, token, permissions, transport, repo_full):
+    def __init__(self, token, permissions, transport, repo_full, bot_login=None):
         super().__init__(token, permissions, transport)
         self.repo = repo_full
         self.base = self.repo_path(repo_full)
+        self.bot_login = bot_login
 
     def __repr__(self):
         return "WriteClient(<redacted>)"
@@ -374,6 +396,13 @@ class WriteClient(InstallationClient):
     def write(self, method: str, rel: str, body: dict):
         if not any(m == method and pat.match(rel) for m, pat in self.ALLOWED):
             raise AppAuthError(f"write not allowed: {method} {rel.split('/')[1]}")
+        if method == "DELETE" and "/labels/qa%3A" in rel and not self.qa_publisher:
+            raise AppAuthError("only the enabled QA publisher may remove QA's labels")
+        if (method == "POST" and re.fullmatch(r"/issues/\d+/labels", rel)
+                and any(str(lb).lower().startswith("qa:") for lb in (body.get("labels") or []))
+                and not self.qa_publisher):
+            # QA's state labels have one writer (R6-F5): the enabled QA publisher.
+            raise AppAuthError("only the enabled QA publisher may add QA's labels")
         if rel.endswith("/reviews") and body.get("event") not in ("COMMENT", None):
             raise AppAuthError("agents may not approve or request changes as reviews")
         if method == "PUT":
@@ -385,9 +414,23 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may only restore an agent branch to a verified commit")
+        elif method == "PATCH" and rel.startswith("/issues/comments/"):
+            if set(body) != {"body"} or "<!-- quadrahelm-status v1 -->" not in str(body.get("body")):
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
+            # Exact author match with the authenticated App's identity: another
+            # bot's marked comment is not QA's. No identity: refused.
+            if not self.bot_login:
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
+            own = self.get(f"{self.base}{rel}")
+            if str((own.get("user") or {}).get("login") or "") != self.bot_login or \
+                    "<!-- quadrahelm-status v1 -->" not in str(own.get("body") or ""):
+                raise AppAuthError("agents may only edit Quadrahelm QA's own status comment")
         elif method == "PATCH" and (set(body) != {"state", "state_reason"}
                                     or body["state"] != "closed"):
             raise AppAuthError("agents may only close an issue as completed")
+        if rel.startswith("/statuses/") and (not re.fullmatch(r"Quadrahelm QA \(#[0-9]{1,9}\)", str(body.get("context") or "")) or body.get("state") not in
+                                             ("pending", "success", "failure", "error")):
+            raise AppAuthError("agents may only set the Quadrahelm QA commit status")
         if rel == "/issues" and (not self.merge_base or body.get("labels") != ["ll-memory"]
                                  or body.get("title") != "Ledger's Lab collective memory"):
             raise AppAuthError("agents may only open the collective-memory issue")

@@ -64,11 +64,14 @@ import shlex
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from urllib.parse import quote
 
 from .memory import Lesson, brief, clean
 
 MARK = re.compile(r"<!-- qh-qa-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ROUNDS = 3              # fixes per pull request before a person decides
+FIX_FALLBACKS_PER_PASS = 1  # when a fixer gives up, another vendor may try in the same pass
+FIX_GAVE_UP = ("fix failed", "fix not pushed", "fix error")
 PER_PR_USD = 3.0            # all reviews, fixes and sign-offs on one pull request
 MAX_FILES = 60
 MAX_PATCH_CHARS = 120_000
@@ -838,6 +841,8 @@ def fix_brief(pr: dict, items: list, lessons: str) -> str:
 
 def trusted_pr(pr: dict, repo: str, trusted: set) -> bool:
     head = pr.get("head") or {}
+    if str(head.get("ref") or "").startswith("checkpoint/"):
+        return False                       # failing work saved for a retry: CI doesn't test it, QA doesn't review it
     return (((head.get("repo") or {}).get("full_name") or "").lower() == repo.lower()
             and int((pr.get("user") or {}).get("id") or 0) in trusted)
 
@@ -868,6 +873,8 @@ class Context:
     max_rounds: int = MAX_ROUNDS
     clock: object = time.time
     events: list = field(default_factory=list)
+    publish_status: bool = False   # labels, commit status and a live status comment (runtime/pr_status.py)
+    fix_fallbacks: int = 0         # the live command uses FIX_FALLBACKS_PER_PASS
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -1190,7 +1197,8 @@ def step(ctx: Context, pr: dict) -> dict:
         return {"pr": n, "status": "a person decides (authorship unknown)"}
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
         _learn(ctx, pr, [*reviews, record], fixes)
-    return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor}
+    return {"pr": n, "status": f"reviewed: qa:{result.verdict}", "vendor": result.vendor,
+            **({"signoff": True} if record["needs_signoff"] else {})}
 
 
 def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
@@ -1254,8 +1262,11 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     history = list(history)
     qa_vendor = last.get("qa_vendor")
     authors = sorted(last.get("authors") or [])
-    # The fixer is never the reviewer. Prefer the change's own author: it knows the change.
-    provider = pick(ctx.providers, {qa_vendor, *failed}, prefer=authors[0] if authors else None)
+    # The fixer is never a reviewer: not this round's, and not any earlier
+    # round's or sign-off's on this pull request, so the vendors that judge it
+    # never also change it. Prefer the change's own author: it knows the change.
+    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
+    provider = pick(ctx.providers, {qa_vendor, *judges, *failed}, prefer=authors[0] if authors else None)
     if provider is None:
         return _stop(ctx, n, head, "a person decides", "no fixer from a vendor other than the reviewer "
                      "could fix this head. The checklist above stands.", "no fixer")
@@ -1439,6 +1450,49 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
 
 
+MAX_SWEEP_PAGES = 100       # GitHub calls are free here, so the sweep reads every open pull request
+
+
+def mark_pending(ctx: Context, only: int | None = None, base: str = "staging",
+                 branch: str | None = None) -> list[dict]:
+    """Show each open pull request's live head as qa:pending, with no model
+    call (R6-F2), and never over what QA has signed for that head. ``only`` names one pull request;
+    ``branch`` finds those from a branch of this repository. With neither, every
+    open one is read (R8-F3)."""
+    from .pr_status import publish_pending
+    if ctx.stopped and ctx.stopped():
+        return [{"status": "stopped"}]
+    whole = True
+    if only:
+        prs = [ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")]
+    else:
+        path = f"/pulls?state=open&base={base}"
+        if branch:
+            path += f"&head={quote(ctx.gh.repo.split('/')[0] + ':' + branch, safe='')}"
+        prs, whole = _pages_complete(ctx.gh, path, MAX_SWEEP_PAGES)
+    out = [] if whole else [{"status": "incomplete: too many open pull requests to read whole"}]
+    for pr in prs:
+        if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base or pr.get("draft"):
+            continue
+        if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
+            continue
+        res = publish_pending(ctx, pr)
+        out.append({"pr": pr["number"], "status": _shown_as(res)})
+    return out
+
+
+def _shown_as(res: dict | None) -> str:
+    """What a pending pass reports: only what was really written (R8-F6)."""
+    if res is None:
+        return "unchanged"
+    missing = ", ".join(res.get("failed") or [])
+    if res["outcome"] == "failed":
+        return "not shown" + (f" ({missing} failed)" if missing else "")
+    if res["outcome"] == "partial":
+        return f"{res['state']} partly shown ({missing} failed)"
+    return f"{res['state']} shown"
+
+
 def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[dict]:
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
@@ -1454,12 +1508,37 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             continue
         if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
             # Paid reviews only for this repository's own trusted authors.
-            out.append({"pr": pr["number"], "status": "not a trusted author: not reviewed"})
+            out.append({"pr": pr["number"], "status": "not a trusted author or branch: not reviewed"})
             continue
+        if ctx.publish_status:
+            # A new head shows qa:pending before any paid work on it (free:
+            # GitHub calls only; never over a verdict QA already signed).
+            from .pr_status import publish_pending
+            publish_pending(ctx, pr)
         try:
-            out.append(step(ctx, pr))
+            res = step(ctx, pr)
+            # A fixer that gives up says nothing against the next vendor: let one
+            # more try in this pass rather than waiting for the next run. step()
+            # leaves out vendors that already failed on this head, and every
+            # paid step still checks the pull request's limit and rounds.
+            tries = 0
+            while res.get("status") in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
+                tries += 1
+                res = step(ctx, pr)
+            out.append(res)
+            if ctx.publish_status:
+                from .pr_status import publish
+                publish(ctx, pr, res)      # pr is the snapshot step() evaluated: its head binds the verdict
         except Deferred as exc:
             out.append({"pr": pr["number"], "status": f"deferred: {exc}"[:200]})
+            if ctx.publish_status:
+                from .pr_status import publish
+                try:
+                    # Neutral: publication reloads the pull request and resets the
+                    # state only when the head has moved since the last status.
+                    publish(ctx, pr, {"status": "deferred"})
+                except Exception:  # noqa: BLE001  publication is best effort
+                    pass
             if str(exc) == "stopped":
                 break
         except Exception as exc:  # noqa: BLE001  one pull request never stops the others
