@@ -148,12 +148,13 @@ def _expected(pins: dict) -> dict:
     return {k: v for k, v in pins.items() if k != "source_commit"}
 
 
-def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -> None:
+def verify_freeze(repo: Path | None = None, data: dict | None = None) -> None:
     """The trusted check of the whole frozen set, held-out tasks and review
     cases included: what is on disk matches the pins, and so does the content of
     the commit each pin names. It needs the full history, so it runs when a
     version is frozen and before an evaluation, not where agents run tests.
     Errors never name an item."""
+    repo = repo or BENCH_DIR.parents[1]
     data = manifest() if data is None else data
     for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
         folders = _items(repo / "bench" / kind)
@@ -179,7 +180,10 @@ def verify_freeze(repo: Path = BENCH_DIR.parents[1], data: dict | None = None) -
 def _items(root: Path) -> dict[str, Path]:
     if root.is_symlink() or root.parent.is_symlink():
         raise ValueError("bench/ and the folders in it may not be links")
-    return {p.name: p for p in root.iterdir() if p.is_dir()}
+    try:
+        return {p.name: p for p in root.iterdir() if p.is_dir()}
+    except OSError:
+        raise ValueError(f"bench/{root.name} cannot be read") from None
 
 
 def _holds(folder: Path, pinned, expected: dict) -> bool:

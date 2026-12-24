@@ -1442,10 +1442,14 @@ def cmd_bench(args) -> int:
     verify that it is what was frozen."""
     from . import bench
     if args.bench_cmd == "verify":
+        from subprocess import SubprocessError
         try:
             bench.verify_freeze()
         except ValueError as exc:
             _emit({"ok": False, "error": str(exc)})
+            return 1
+        except (OSError, KeyError, SubprocessError) as exc:   # its text may name an item
+            _emit({"ok": False, "error": f"the benchmark cannot be checked: {type(exc).__name__}"})
             return 1
         _emit({"ok": True, "version": bench.manifest()["version"]})
         return 0

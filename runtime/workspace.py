@@ -237,7 +237,7 @@ class Workspace:
             raise WorkspaceError("not a directory")
         entries = []
         for child in sorted(p.iterdir()):
-            if child.name == ".git" or self._withheld(child.relative_to(self.root).as_posix()):
+            if child.name == ".git" or self._withheld_file(child):
                 continue
             entries.append(child.name + ("/" if child.is_dir() else
                                          f"  ({child.stat().st_size} bytes)"))
@@ -319,8 +319,8 @@ class Workspace:
             return 124, "test command timed out"
 
     def _holds_hidden(self) -> bool:
-        return bool(self.hidden) and any(
-            self._withheld(p.relative_to(self.root).as_posix()) for p in self.root.rglob("*"))
+        return bool(self.hidden) and any(self._withheld_file(p) for p in self.root.rglob("*")
+                                         if ".git" not in p.relative_to(self.root).parts)
 
     def _left_out(self, folder: str, names: list[str]) -> set[str]:
         """What the test container never gets: git's own data, and files hidden
@@ -395,10 +395,10 @@ class Workspace:
         return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
 
     def changed_files(self) -> list[str]:
-        """Uncommitted changes by path, without paths that are or name hidden files."""
+        """Uncommitted changes by path, without the files withheld from agents."""
         entries = self._git("status", "--porcelain", "-z", "--no-renames",
                             "--untracked-files=all").split("\0")
-        return [e[3:] for e in entries if e and not self._withheld(e[3:])]
+        return [e[3:] for e in entries if e and not self._withheld_file(self.root / e[3:])]
 
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())
