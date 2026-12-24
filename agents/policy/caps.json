@@ -1,0 +1,78 @@
+{
+  "harness": {
+    "max_steps": [
+      1,
+      40
+    ],
+    "max_steps_pilot": [
+      1,
+      40
+    ],
+    "max_steps_autonomous": [
+      1,
+      40
+    ],
+    "max_tokens": [
+      256,
+      16000
+    ],
+    "max_result": [
+      500,
+      6000
+    ],
+    "keep_full_results": [
+      1,
+      4
+    ],
+    "context_budget": [
+      1000,
+      48000
+    ],
+    "elided": [
+      0,
+      2000
+    ],
+    "max_notes": [
+      0,
+      24
+    ],
+    "max_note": [
+      50,
+      800
+    ],
+    "max_free_retries": [
+      0,
+      6
+    ],
+    "max_blocked_finishes": [
+      1,
+      2
+    ]
+  },
+  "routing": {
+    "window": [
+      1,
+      100
+    ],
+    "min_attempts": [
+      1,
+      100
+    ],
+    "bench_min": [
+      1,
+      50
+    ],
+    "bench_share": [
+      0.1,
+      1.0
+    ],
+    "explore_every": [
+      2,
+      20
+    ],
+    "prior_weight": [
+      0.1,
+      10.0
+    ]
+  }
+}

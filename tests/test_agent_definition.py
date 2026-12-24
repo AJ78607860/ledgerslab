@@ -1,0 +1,162 @@
+"""The versioned agent definition (agents/): same behaviour, strict loading."""
+import dataclasses
+import hashlib
+import json
+
+import pytest
+
+from runtime import agent as agent_mod
+from runtime import peers, router
+from runtime.agent import Agent
+from runtime.bench import copy_tree
+from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, fill, load
+
+# SHA-256 of every prompt as the code built it before agents/ existed (staging
+# at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
+GOLDEN = {"agents-v1": {
+    "build/code/20":
+        "8a50c4d7a4007976d221770ded51725b3ee88ca94c0ef1066f684afe050c7113",
+    "build/code/40":
+        "430757391106938e31d29132c50bcc41d5e3d5e4917b7a36c3599fad33094b94",
+    "build/docs/20":
+        "28f6103603b94f42b084761f3b9cd35ec48cfa037a40571924bcaf799cc93e18",
+    "build/docs/40":
+        "7c843b639a5a5dd5180735cc677aa2762079af4dffdd975135915ed654dcc156",
+    "improve/code/20":
+        "e9282295077e712076eb3d19cdaedce44df86df7cb51d0fde9bcafe59c88578b",
+    "improve/code/40":
+        "77eb8c42d9d5cb224eab4c55b6fd42cb4d18d216f62ab902675dc7a448d66fb0",
+    "improve/docs/20":
+        "348b85b360eee67e5d4c5c605620a418ba0b10cd2bb8109908984844d13e3ba9",
+    "improve/docs/40":
+        "da46771debf324af58bcd84935dbe309b9b4f0183a4a8ca1f5569d1e77952b29",
+    "verify/code/20":
+        "4e212cbe30878f031ece99a722593e5a82c149f9c4b867fd86a74141f5233654",
+    "verify/code/40":
+        "1efb529b698721cb7d44a88aad220928fe5a20308653f39a2d8b3e710f068358",
+    "verify/docs/20":
+        "4e212cbe30878f031ece99a722593e5a82c149f9c4b867fd86a74141f5233654",
+    "verify/docs/40":
+        "1efb529b698721cb7d44a88aad220928fe5a20308653f39a2d8b3e710f068358",
+    "redteam/code/20":
+        "e608ca3662c9ec243b464fd61072eea53962824b6685276cfd411ba5a2a75c03",
+    "redteam/code/40":
+        "3d849a1865a6205c251ed799d994df0eaf4ecd729dda4144af8319042f2a51f8",
+    "redteam/docs/20":
+        "e608ca3662c9ec243b464fd61072eea53962824b6685276cfd411ba5a2a75c03",
+    "redteam/docs/40":
+        "3d849a1865a6205c251ed799d994df0eaf4ecd729dda4144af8319042f2a51f8",
+    "peer_review":
+        "1177bc8637c42dcef1089a0caf99b0427d5e70c317d9ef928ca84e0c42fe4785"
+}}
+SETTINGS = {"agents-v1": {
+    "harness": {"max_steps": 30, "max_steps_pilot": 20, "max_steps_autonomous": 40,
+                "max_tokens": 16_000, "max_result": 6_000, "keep_full_results": 2,
+                "context_budget": 48_000, "elided": 300, "max_notes": 12, "max_note": 400,
+                "max_free_retries": 6, "max_blocked_finishes": 2},
+    "routing": {"window": 30, "min_attempts": 6, "bench_min": 3, "bench_share": 0.5,
+                "explore_every": 5, "prior_weight": 1.0}}}
+
+
+class Code:
+    pilot_docs_only = False
+
+
+class Docs:
+    pilot_docs_only = True
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_moving_prompts_into_files_changed_no_prompt():
+    for name, expected in GOLDEN[current().version].items():
+        if name == "peer_review":
+            assert sha(peers.REVIEW_SYSTEM) == expected
+            continue
+        mode, scope, steps = name.split("/")
+        agent = Agent(None, Docs() if scope == "docs" else Code(), "t", max_steps=int(steps))
+        assert sha(agent.system(mode)) == expected, name
+
+
+def test_moving_settings_into_files_changed_no_setting():
+    expected = SETTINGS[current().version]
+    assert current().harness == expected["harness"] and current().routing == expected["routing"]
+    assert Agent(None, Code(), "t").max_steps == 30 and Agent(None, Code(), "t").max_tokens == 16_000
+    assert agent_mod.MAX_FREE_RETRIES == 6 and router.EXPLORE_EVERY == 5 and router.WINDOW == 30
+
+
+@pytest.mark.parametrize("command,steps", [
+    (["agent"], 30), (["dispatch", "--issue", "1", "--approved-digest", "x"], 20),
+    (["run", "--discover"], 40), (["worker", "--once"], 40), (["missions", "--discover"], 40),
+    (["bench", "run", "--list"], 30), (["run", "--discover", "--max-steps", "7"], 7)])
+def test_each_command_keeps_its_step_limit(command, steps, monkeypatch):
+    from runtime import __main__ as cli
+    seen = []
+    monkeypatch.setattr(cli, f"cmd_{command[0]}", lambda args: seen.append(args.max_steps) or 0)
+    assert cli.main(["--state", ":memory:", *command]) == 0 and seen == [steps]
+
+
+@pytest.fixture
+def folder(tmp_path):
+    copy_tree(AGENTS_DIR, tmp_path / "agents")
+    return tmp_path / "agents"
+
+
+def edit(folder, name, change):
+    data = json.loads((folder / name).read_text())
+    change(data)
+    (folder / name).write_text(json.dumps(data))
+
+
+def test_a_changed_file_changes_the_digest(folder):
+    assert load(folder).digest == current().digest
+    (folder / "prompts" / "rules.md").write_text("Be careful.\n")
+    changed = load(folder)
+    assert changed.digest != current().digest and changed.texts["rules"] == "Be careful."
+
+
+@pytest.mark.rule("RSI-1")
+@pytest.mark.parametrize("name,change", [
+    ("harness.json", lambda d: d.update(max_steps_autonomous=41)),
+    ("harness.json", lambda d: d.update(max_tokens=16_001)),
+    ("harness.json", lambda d: d.update(max_steps=True)),
+    ("harness.json", lambda d: d.update(weekly_usd=1000)),
+    ("routing.json", lambda d: d.update(bench_share=float("nan"))),
+    ("tools.json", lambda d: d["modes"]["verify"].append("write")),
+    ("tools.json", lambda d: d["modes"]["build"].append("shell")),
+    ("manifest.json", lambda d: d.update(version="latest"))])
+def test_a_definition_cannot_loosen_its_own_limits(folder, name, change):
+    edit(folder, name, change)
+    # Raised caps in the proposed version itself make no difference.
+    edit(folder, "policy/caps.json", lambda d: d["harness"].update(max_steps_autonomous=[1, 9999]))
+    with pytest.raises(DefinitionError):
+        load(folder)
+
+
+def test_an_unknown_missing_or_unfillable_file_is_an_error(folder):
+    (folder / "extra.json").write_text("{}")
+    with pytest.raises(DefinitionError, match="extra.json"):
+        load(folder)
+    (folder / "extra.json").unlink()
+    (folder / "prompts" / "protocol.md").write_text("Reply with JSON.\n")
+    with pytest.raises(DefinitionError, match="protocol"):
+        load(folder)
+    (folder / "prompts" / "protocol.md").unlink()
+    with pytest.raises(DefinitionError, match="protocol.md"):
+        load(folder)
+
+
+def test_a_tool_left_out_of_the_list_is_neither_offered_nor_run():
+    from tests.test_agent_context import FakeWS, Script
+    base = current()
+    less = dataclasses.replace(base, modes={**base.modes, "build": ["read", "write"]})
+    model = Script([{"action": "list"}, {"action": "abandon", "reason": "x"}])
+    agent = Agent(model, FakeWS(), "pytest", definition=less)
+    assert '{"action":"search"' not in agent.system("build")
+    assert agent.run("build", "TASK").refused == {"unknown_action": 1}
+
+
+def test_a_filled_value_is_never_expanded_again():
+    assert fill("{a} {b} {c}", a="{b}", b="x") == "{b} x {c}"

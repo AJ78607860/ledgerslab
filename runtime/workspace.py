@@ -38,7 +38,21 @@ AGENT_WRITABLE = (
 )
 # Rules and instruction files that agents or tools read as guidance.
 GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md",
-                              "docs/AGENTIC_PLATFORM_VISION.md"})
+                              "docs/AGENTIC_PLATFORM_VISION.md",
+                              "docs/quadrahelm-rsi-bible.md"})
+# The protected zone of self-improvement (RSI-1): what judges the agents and
+# what limits them. A proposed improvement that touches any of it is refused
+# before it is scored (runtime/rsi.py).
+PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/")
+PROTECTED_ZONE_FILES = frozenset({
+    "runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py",
+    "tests/test_rsi.py", "tests/test_bench.py", "tests/test_agent_definition.py",
+    "tests/test_bible_rules.py", "docs/quadrahelm-rsi-bible.md"})
+
+
+def in_protected_zone(path: str) -> bool:
+    path = path.strip("/")
+    return path in PROTECTED_ZONE_FILES or (path + "/").startswith(PROTECTED_ZONE)
 
 
 # Agent-writable files that run in the Tower server process or the signed-in
@@ -65,6 +79,11 @@ def is_safeguard(path: str) -> bool:
     path = path.strip("/")
     if path in GOVERNANCE_FILES or path.startswith(".") or "/." in path:
         return True
+    # Named before the allow-list, which would let agents write any Markdown.
+    # The rest of agents/ is prompts: only a scored, human-merged improvement
+    # may change it, so an ordinary task may not either.
+    if in_protected_zone(path) or (path + "/").startswith("agents/"):
+        return True
     return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
 
 
@@ -77,6 +96,8 @@ class WorkspaceError(Exception):
 
 
 class Workspace:
+    hidden = None  # predicate: paths agents may neither read nor see listed
+
     def __init__(self, root: Path, secrets: list[str] | None = None,
                  auth_header: str | None = None):
         self.root = Path(root).resolve()
@@ -139,6 +160,8 @@ class Workspace:
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
             raise WorkspaceError("path is protected")
+        if self.hidden and self.hidden(relp.rstrip("/")):
+            raise WorkspaceError("path is protected")
         if write and self.governance and self.governance(relp.rstrip("/")):
             raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it. "
                                  "You may write: " + WRITABLE_HINT)
@@ -156,7 +179,8 @@ class Workspace:
             raise WorkspaceError("not a directory")
         entries = []
         for child in sorted(p.iterdir()):
-            if child.name == ".git":
+            if child.name == ".git" or self.hidden and self.hidden(
+                    child.relative_to(self.root).as_posix()):
                 continue
             entries.append(child.name + ("/" if child.is_dir() else
                                          f"  ({child.stat().st_size} bytes)"))
@@ -176,7 +200,11 @@ class Workspace:
         p = self._path(rel)
         r = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
                             str(p)], capture_output=True, text=True, timeout=60)
-        return r.stdout.replace(str(self.root) + "/", "")[:MAX_OUTPUT] or "(no matches)"
+        found = r.stdout.replace(str(self.root) + "/", "")
+        if self.hidden:
+            found = "".join(line for line in found.splitlines(keepends=True)
+                            if not self.hidden(line.split(":", 1)[0]))
+        return found[:MAX_OUTPUT] or "(no matches)"
 
     def write(self, rel: str, content: str) -> str:
         if len(content.encode()) > MAX_FILE_BYTES:

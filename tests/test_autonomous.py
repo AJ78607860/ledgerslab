@@ -192,6 +192,7 @@ def test_unattended_runs_require_the_environment_to_deploy_only_from_the_base_br
         verify_github_gates(gh, PROJECT, per_run_approval=False)
 
 
+@pytest.mark.rule("QH-3")
 def test_autonomous_mode_keeps_the_human_merge_gate_without_per_run_approval():
     unattended = Unattended({"protected_branches": True, "custom_branch_policies": False})
     verify_github_gates(unattended, PROJECT, per_run_approval=False)
@@ -653,6 +654,7 @@ def test_agent_branches_can_only_be_restored_not_moved_elsewhere(remote):  # noq
             gh.write("PATCH", rel, body)
 
 
+@pytest.mark.rule("RSI-5")
 def test_memory_ignores_forged_edited_or_unverified_lessons(remote):  # noqa: F811
     from runtime.memory import Lesson, Memory
     api = StagingAPI(remote)

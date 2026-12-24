@@ -40,6 +40,30 @@ Add a task the same way: a folder in `bench/tasks/`, its reference solution
 in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
 plausible wrong answer in `tests/test_bench.py`.
 
+## Frozen: pins, the public set and the held-out set
+
+`bench/manifest.json` (version `quadrahelm-bench-v1`) freezes the set for
+[self-improvement](rsi.md). It pins every task to the commit it was frozen at
+and to digests of its brief, starting repository, visible tests and acceptance
+tests, and pins every review case. A run refuses to start if anything differs.
+
+- **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
+- **Held-out set** (3 tasks and their 2 review cases): used only by
+  `rsi evaluate`. The manifest, logs, ledgers and scorecards hold a hash of
+  each id, never the id (RSI-4). `bench run` refuses a held-out task without
+  naming it, and autonomous agents working in this repository can neither
+  read, list nor search those folders.
+
+**This is not secrecy.** The repository is public and the held-out tasks' files
+are in it, so anyone can hash the folder names and see which they are, and a
+model may have been trained on them. The hashes keep the ids out of text the
+loop reads; they do not stop overfitting by themselves. A held-out set that is
+really unseen needs new tasks written and kept in private storage.
+
+Freezing a new version (adding or retiring tasks) is AJ's decision, in a pull
+request that changes the version name. Do not say in the documentation which
+tasks are held out.
+
 ## Review cases
 
 Builders are half the story: a reviewer that passes a bad change, or rejects
@@ -86,7 +110,7 @@ with a cap and a suite. It uses the agents' own secrets, paid environment and
 isolated test image, so no key is ever handled by hand, and it keeps the full
 results as the `bench-results` artifact for 90 days. Only `main` can run it.
 
-A run gives every task to every configured model as builder. It uses the
+A run gives every public task to every configured model as builder. It uses the
 production agent loop and the [policy](../runtime/policy.py), and for each
 task it records:
 

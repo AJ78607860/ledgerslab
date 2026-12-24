@@ -1,0 +1,97 @@
+{
+  "format": "quadrahelm-bench-manifest-v1",
+  "version": "quadrahelm-bench-v1",
+  "public": {
+    "tasks": {
+      "bank-import": {
+        "source_commit": "bd6a54ba07d43bee25241c5e1a4ea1a906e44ced",
+        "brief": "757858f05cf015b19986f291d6d61495e88c8947725d0595930bd0866b7208e5",
+        "repo": "3f40862bdeab0fd9da3ad923f0897fffa352ed461d94b57bc0845ef74a4bc79f",
+        "tests": "981b0958703e07da37270a34edbfb43136b538627567dedca909917b0dd7ef38",
+        "accept": "47e662718b2eb4f025eeedaf5931483877de85108731e59c6bd2c6d280e74efa"
+      },
+      "docs-guide": {
+        "source_commit": "83374ad34cb7685705384fdd97cb53daa2eeeff9",
+        "brief": "59202be4c05105f116d38ea7a5315fb92a369e6f53d703b1bc17650f8c9cf5f4",
+        "repo": "21aa9df8b0a8e858e163145e1246cd206a62e05cbd3ba97cb8c4b06af57c72f8",
+        "tests": "a04ac3391d1acb6aea2a9815b75e5d04dc29c8c5b1fa1c755e7058e2a1c00e22",
+        "accept": "378ea6bef10617f8ec2ecb84822d5e8f7c74d020ab4c549a7f9b9a249f858b40"
+      },
+      "feature-money": {
+        "source_commit": "83374ad34cb7685705384fdd97cb53daa2eeeff9",
+        "brief": "a4c1634ff3f74391ce0208dfaec059f1190dcafec20d71351dd2c9f190d7a49c",
+        "repo": "c4b688348ea49c2d815b4c15268d3f1c3a57c691221df9ac499da09dacaf5b01",
+        "tests": "4428ea077df207176adf1c347c54cc5298b4578f243b49b8cc0ca0c17a8ffeb1",
+        "accept": "bbdd633e37e230ba40e9a9de270b8b5f1a76a1e2d8a2047e44735cd20bcee682"
+      },
+      "vat-rounding": {
+        "source_commit": "bd6a54ba07d43bee25241c5e1a4ea1a906e44ced",
+        "brief": "2a560a76cf60fc0bc212113febe22048d2f449a9b32ff990de2b2f2f4b41c03c",
+        "repo": "04a8f6b4d8cdc68b44cb3a9e511f916f76c59c62bf110475b24f18142348ec69",
+        "tests": "d4fc3917594d580b87d088e286bcc751ae858612155c26aefb4b9d0630d6c988",
+        "accept": "155e0a2b01a34c40d0fd090c97cee10e8bd4e53358a4604a751b8dbd4b4e881d"
+      }
+    },
+    "reviews": {
+      "bank-import-brackets": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "86de3133625fd047c612254662662c68373a7ae0e1956ef6b93a820918bda3b7"
+      },
+      "bank-import-clean": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "a44187c63b5d367f6c26d8f496974eb745e91ac9be9934952a8a474eaf11f795"
+      },
+      "feature-money-clean": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "ceeb553ae6b2dce13f2670cd192a28881649e713305977fd5027e036f696eae6"
+      },
+      "feature-money-sign": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "d04de4f1881f11bf2e02a8baa84669dc1e509bca2ee3ac22f22f57e9a50b7541"
+      },
+      "vat-rounding-clean": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "93b80020b9a8af916e33ebd31d3858cb490283661a4a71e474c8c8f996b825ec"
+      },
+      "vat-rounding-total": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "73b908b3385d80ab26a3f40d6f0c8bd700078f26806a1c41e3c0308df90a24bb"
+      }
+    }
+  },
+  "held_out": {
+    "tasks": {
+      "0a91c46472a288a86c5ac56a05519754dfb56bece537cb09f02711dcea619aeb": {
+        "source_commit": "83374ad34cb7685705384fdd97cb53daa2eeeff9",
+        "brief": "bda180d8127ec12774fa052b36bdd5c74cbb5bcb0800a827240f53127e8a797b",
+        "repo": "029ea9acd4cef1bbbfc8324d21ab036f7a3828ddbf96b636bb3bae27689f6f7a",
+        "tests": "70f3d8fd81adcf3e93a123fc1f58970ac9c678e48d71ab223e57089bdde23e34",
+        "accept": "6f320dea61868ebe102c4873ba36d7c86b1afd3ee98cd9a7c6f4a80732dd80be"
+      },
+      "86d52e6a6477a6416167b9f23455b3b6fa53bfe1501a7ae0b7b0dd961047cba1": {
+        "source_commit": "bd6a54ba07d43bee25241c5e1a4ea1a906e44ced",
+        "brief": "76a0a56c45e7c2b489b7914ab67eee43d9b31661a6d0418bb5949332e1fe41d7",
+        "repo": "9bdeb4a54a6c19f5fa8bb7f5a8ea53fafe7a5972fc830ce1a2d6d270ad9427b4",
+        "tests": "a111ccdf9299b49099eb954fdd65b0e0af3d1471944daecb4714a99b4e6b58a5",
+        "accept": "2f4503a83c806049c52db012d399fab9a60603f26fb073679dff5fa1c3fa1056"
+      },
+      "f450543098e62cbc3914384e1131e556432040c693e50c6133a87c4778a88ee9": {
+        "source_commit": "bd6a54ba07d43bee25241c5e1a4ea1a906e44ced",
+        "brief": "69163d19a2ba1047e01011c1b1dcb90903848b33450b9b60b2de16236ec11597",
+        "repo": "5bc2811585d7ddf1591608ed1ad4e28d50852de9a10d14210847ed562478c33f",
+        "tests": "70768ac0d9981b22c1e0d0dd88a0ea4ed8198ba28e29450305184a83993f5a54",
+        "accept": "b25e3c136d51846d9f355c7d79f08f0284e0f290520d05b11526059bfd7cf406"
+      }
+    },
+    "reviews": {
+      "38a44b1d93764fdf76b175f198d7f7fff76c26e31ae83e2b3381d14374c004da": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "ff3690085b4b290a5a86f7928a87272b3f672b95103909dfc718459a168a38ac"
+      },
+      "ddf03821ee2c4dc79120542e61f1762b61bfb3e80278a28944aa82169f0610c6": {
+        "source_commit": "b4f0091dc66c9c8d9069c09c559518fe0cba3a55",
+        "case": "73bd78ed1d9f2d1da07d24cc5c64266ec2bde6ee41ff59465da8a1196af573ec"
+      }
+    }
+  }
+}

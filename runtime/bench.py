@@ -24,6 +24,8 @@ credential-looking environment variables.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import shutil
 import subprocess
@@ -41,6 +43,8 @@ from .workspace import Workspace
 BENCH_DIR = Path(__file__).resolve().parents[1] / "bench" / "tasks"
 REVIEW_DIR = BENCH_DIR.parent / "reviews"
 FORMAT = "ledgerslab-bench-v1"
+MANIFEST = BENCH_DIR.parent / "manifest.json"
+MANIFEST_FORMAT = "quadrahelm-bench-manifest-v1"
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,89 @@ def copy_tree(src: Path, dst: Path) -> None:
     for path in (dst, *dst.rglob("*")):
         if not path.is_symlink():
             path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+# -- the frozen benchmark ("Quadrahelm Bench") -----------------------------------
+# bench/manifest.json pins every task and review case to the commit it was
+# frozen at and to digests of its brief, starting repository, visible tests and
+# acceptance tests, and splits them into a public and a held-out set. A held-out
+# item appears there, and in every log and scorecard, only as a hash of its id
+# (RSI-4). The hash keeps ids out of text; it is not secrecy, because the ids
+# are the folder names of a public repository (docs/benchmarks.md).
+
+@functools.cache
+def manifest() -> dict:
+    data = json.loads(MANIFEST.read_text())
+    if data.get("format") != MANIFEST_FORMAT:
+        raise ValueError("bench/manifest.json is not a benchmark manifest")
+    return data
+
+
+def id_hash(item: str) -> str:
+    return hashlib.sha256(b"quadrahelm-bench\0" + item.encode()).hexdigest()
+
+
+def tree_digest(root: Path) -> str:
+    """One digest for a folder: every file's path and content. Bytecode and
+    test caches left by a run are not part of a task."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        if path.is_symlink():
+            raise ValueError("a benchmark task may not hold links")
+        if path.is_file() and not {"__pycache__", ".pytest_cache"} & set(rel.parts):
+            content = path.read_bytes()
+            digest.update(f"{rel.as_posix()}\0{len(content)}\0".encode() + content)
+    return digest.hexdigest()
+
+
+def task_pins(task: BenchTask) -> dict:
+    """What is frozen: the brief and commands, the starting repository, its
+    visible tests and the acceptance criteria."""
+    return {"brief": hashlib.sha256((task.root / "task.json").read_bytes()).hexdigest(),
+            "repo": tree_digest(task.root / "repo"),
+            "tests": tree_digest(task.root / "repo" / "tests"),
+            "accept": tree_digest(task.root / "accept")}
+
+
+def is_held_out(item: str, kind: str = "tasks") -> bool:
+    return id_hash(item) in manifest()["held_out"][kind]
+
+
+def is_held_out_path(path: str) -> bool:
+    """A repository path holding a held-out task, its answer or its cases."""
+    parts = path.strip("/").split("/")
+    if len(parts) < 3:
+        return False
+    return {"bench/tasks": lambda x: is_held_out(x),
+            "tests/bench_solutions": lambda x: is_held_out(x),
+            "bench/reviews": lambda x: is_held_out(x, "reviews"),
+            }.get("/".join(parts[:2]), lambda x: False)(parts[2])
+
+
+def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
+    """The ``public`` or ``held_out`` tasks, each checked against its pins.
+    Errors never name a task: the name could be a held-out one."""
+    pins = manifest()[split]["tasks"]
+    key = id_hash if split == "held_out" else str
+    tasks = [t for t in load_tasks() if key(t.id) in pins]
+    if len(tasks) != len(pins) or any(
+            task_pins(t) != {k: v for k, v in pins[key(t.id)].items() if k != "source_commit"}
+            for t in tasks):
+        raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
+    if only and not set(only) <= {t.id for t in tasks}:
+        raise ValueError("a requested task is not in the public benchmark set")
+    return [t for t in tasks if not only or t.id in only]
+
+
+def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
+    pins = manifest()["public"]["reviews"]
+    cases = [c for c in load_reviews() if c.id in pins]
+    if len(cases) != len(pins) or any(tree_digest(c.root) != pins[c.id]["case"] for c in cases):
+        raise ValueError("the public review cases do not match bench/manifest.json")
+    if only and not set(only) <= {c.id for c in cases}:
+        raise ValueError("a requested review case is not in the public benchmark set")
+    return [c for c in cases if not only or c.id in only]
 
 
 def _git(cwd: Path, *args: str) -> None:

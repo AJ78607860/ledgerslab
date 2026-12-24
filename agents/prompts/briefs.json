@@ -1,0 +1,7 @@
+{
+  "revision_build": "Fix every valid finding on this branch, stay within the task's scope, run the tests, then finish.",
+  "revision_review": "Check that these findings are resolved, as well as the task itself.",
+  "resuming": "RESUMING: your previous attempt at this build stopped before it finished (it ran out of steps or its tests failed). Its unfinished changes are already in the working tree, uncommitted and unverified: check them, finish the work and run the tests.",
+  "earlier_builders": "EARLIER BUILDERS: other models could not finish this build. Their signed failure reasons: {reasons}. Avoid the same trap: send exactly one JSON object per reply, read only what you need, write the change early, run the tests, then finish.",
+  "strategic_reference": "Strategic reference: {bible} (the Ledger's Lab Founding Bible). Read the relevant part if the task touches product direction."
+}
