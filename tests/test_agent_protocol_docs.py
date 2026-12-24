@@ -1,3 +1,4 @@
+import inspect
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ def test_claiming_pr_is_separate_coordination_step_and_issue_claim_is_authoritat
     text = _text()
     assert "Claiming a pull request is a separate coordination step for existing work" in text
     assert "the linked issue claim is still the authoritative one" in text
-    assert "only after the work has been handed over on the linked issue" in text
+    assert "another session may change the pull request only after a handover on the linked issue" in text
 
 
 def test_governance_files_require_human_authored_reviewed_pr():
@@ -287,34 +288,68 @@ def test_only_aj_clears_a_hold_and_being_asked_to_work_does_not():
     assert "Only AJ clears these" in check
     assert "A request to work on something doesn't lift a stop" in check
     assert "Don't prepare the change until it is cleared" in check
-    assert "unless" not in check
+    assert "Never remove one unless AJ told you to, for this item" in check
 
 
-def test_only_authorised_accounts_can_claim_or_change_a_claim():
+def test_only_the_shared_account_can_claim_or_change_a_claim():
     eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
-    assert "Count only comments from an authorised account: AJ's (`AJ78607860`)" in eligible
+    assert "Count only comments from the account the sessions share, AJ's (`AJ78607860`)" in eligible
     assert "claims, renewals, withdrawals, handovers and takeovers" in eligible
     assert "ignore all of these from any other account" in eligible
-    assert "authorised when it posted" in eligible and "`a1` has the work" in eligible
+    assert "It never approves anything" in eligible
 
 
-def test_only_an_explicit_authorisation_on_the_issue_counts():
-    eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
-    assert "`Authorised to claim: @<account>`" in eligible
-    assert "A mention in any other form authorises nobody" in eligible
+def test_the_shared_account_never_proves_a_decision_by_aj():
+    text = _text()
+    needs_aj = _section(text, "## 5. What needs AJ", "## 6.")
+    assert "a comment, review or label from that account doesn't show that AJ decided anything" in needs_aj
+    assert "what AJ tells you directly in your own session" in needs_aj
+    assert "or another session's word, ask AJ and wait" in needs_aj
+    assert text.count("[what counts as AJ's decision](#5-what-needs-aj)") == 2      # holds and merges
 
 
 def test_edited_claim_history_never_decides_who_has_the_work():
-    edits = _section(_text(), "**Comments are never edited.**", "**A pull request from before")
+    edits = _section(_text(), "**Comments are never edited.**", "6. **Handing over.**")
     assert "An edited comment counts for nothing from the start" in edits
-    assert "ask AJ to name the owner in a new comment" in edits
-    assert "`a1` still has the work" in edits
+    assert "nobody has it on that issue any more" in edits
+    assert "the one with the lower number counts" in edits
 
 
-def test_a_pull_request_without_an_issue_claim_can_be_claimed():
-    first = _section(_text(), "**A pull request from before its issue had claims.**", "6. **Handing over.**")
-    assert "the first ordinary claim there wins the pull request too, and no handover is needed" in first
-    assert "It keeps the work if it claims on the issue within three hours" in first
+def test_the_first_issue_claim_also_wins_an_older_pull_request():
+    winner = _section(_text(), "**The winner has the pull request too.**", "**Comments are never edited.**")
+    assert "older than any claim on its issue: the first eligible claim on the issue wins it" in winner
+    assert "reserves nothing" in winner
+
+
+# Each check of the runtime's merge gate, and the words that describe it on the page.
+MERGE_CHECKS = {
+    "pr_open": "the pull request is open",
+    "base_matches_project_branch": "into the right branch",
+    "base_matches_caliber_branch": "into the right branch",
+    "stage_merge_ready": "the commit that was verified",
+    "head_matches_verified_commit": "its head is exactly the commit that was verified",
+    "three_independent_vendors": "three different vendors worked on it",
+    "two_independent_ai_reviewers": "at least two that didn't build it reviewed it",
+    "red_team_could_not_break_head": "the red team attacked that exact commit and could not break it",
+    "repository_checks_green": "every repository check passed on that commit",
+    "runtime_tests_passed_at_head": "the runtime's own test record",
+    "mergeable": "GitHub can merge it",
+    "stop_switch_clear": "no stop is on",
+    "trunk_green": "`trunk:red`",
+    "task_released": "the task is not held",
+}
+
+
+def test_the_page_describes_every_check_of_the_automatic_merge_gate():
+    gate = _section(_text(), "- **The autonomous factory merges its own tasks**", "- **Only AJ merges to `main`")
+    source = inspect.getsource(live_pilot.merge_gate) + inspect.getsource(live_pilot._gate)
+    checks = _section(source, "checks = {", "return {")
+    names = set(re.findall(r'^ +\(?"(\w+)"', checks, re.M)) | set(re.findall(r'else "(\w+)"\)', checks))
+    names |= set(re.findall(r'gate\["checks"\]\["(\w+)"\] =', source))
+    assert names == set(MERGE_CHECKS)
+    for name, words in MERGE_CHECKS.items():
+        assert words in gate, name
+    assert "it changes none of the Tower files that run live" in gate
 
 
 def test_a_late_withdrawal_leaves_only_a_takeover():
