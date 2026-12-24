@@ -75,7 +75,15 @@ class StatusGH(GH):
         raise AssertionError((method, rel))
 
     def labels(self, n=7):
-        return sorted(l["name"] for l in self.prs[n].get("labels", []))
+        """The labels but the stage ones, which ``stage`` gives."""
+        return sorted(l["name"] for l in self.prs[n].get("labels", []) if not self._is_stage(l["name"]))
+
+    def stage(self, n=7):
+        return sorted(l["name"] for l in self.prs[n].get("labels", []) if self._is_stage(l["name"]))
+
+    @staticmethod
+    def _is_stage(name):
+        return name in (*pr_status.STAGES, pr_status.NEEDS_AJ) or name.startswith("built-by-")
 
     def blocks(self, n=7):
         return [c["body"] for c in self.comments.get(n, [])
@@ -204,7 +212,7 @@ def test_a_fixer_that_gives_up_hands_over_to_another_vendor_in_the_same_pass():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("x-ai"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
     qa.run(c)                                            # openai reviews: changes
-    c.fix_fallbacks = 1
+    c.fix_fallbacks, c.chain = 1, 1                      # one extra step: the fallback fixer
     out = qa.run(c)
     fixes = [r for r in qa.records(gh, 7, LOGIN, qa_secret()) if r.get("kind") == "fix"]
     assert len({f.get("fixer_vendor") for f in fixes}) == 2      # two different fixers in one pass
@@ -1269,3 +1277,69 @@ def test_r15f1_opening_a_conflicting_pull_request_starts_the_free_pass_at_once()
     assert "inputs.status_only == 'true'" in jobs["qa-pending"].split("runs-on", 1)[0]
     for other in ("discover", "qa"):                 # nothing else, paid or not, wakes on it
         assert "inputs.status_only != 'true' &&" in jobs[other].split("runs-on", 1)[0]
+
+
+# -- stage labels in the names AJ's other repositories use --------------------
+CLAUDE = "built-by-claude"
+
+
+def test_stage_labels_follow_the_reviews_and_a_push_after_a_pass():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    qa.mark_pending(c)
+    assert gh.stage() == [CLAUDE, "review:1"]
+    _verdict_record(gh, HEAD1, "changes")
+    pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    assert gh.stage() == [CLAUDE, "review:2"]
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert gh.stage() == [CLAUDE, "cto:final"]
+    gh.prs[7]["head"]["sha"] = HEAD2
+    qa.mark_pending(c)
+    assert gh.stage() == [CLAUDE, "review:2"] and gh.labels() == ["qa:pending"]
+    assert qa.mark_pending(c) == [{"pr": 7, "status": "unchanged"}]
+
+
+def test_a_review_marked_by_hand_is_never_taken_back():
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "review:2"}, {"name": "built-by-codex"}]
+    qa.mark_pending(status_ctx(gh, []))
+    assert gh.stage() == ["built-by-codex", "review:2"]
+
+
+def test_needs_aj_is_added_when_qa_stops_and_only_qas_own_is_removed():
+    stop = {"status": "a person decides (limit)", "evaluated": HEAD1}
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], stop)
+    assert gh.stage() == [CLAUDE, "needs-aj", "review:1"]
+    pr_status.publish(c, gh.prs[7], {"status": "reviewed: qa:changes", "evaluated": HEAD1})
+    assert "needs-aj" not in gh.stage()
+    # A person's own needs-aj stays, whatever QA does.
+    gh = StatusGH([pr()])
+    gh.prs[7]["labels"] = [{"name": "needs-aj"}]
+    c = status_ctx(gh, [])
+    pr_status.publish(c, gh.prs[7], stop)
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD1})
+    assert "needs-aj" in gh.stage()
+
+
+def test_needs_aj_taken_away_by_a_person_stays_away_on_that_commit():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [])
+    stop = {"status": "a person decides (limit)", "evaluated": HEAD1}
+    pr_status.publish(c, gh.prs[7], stop)
+    gh.prs[7]["labels"] = [l for l in gh.prs[7]["labels"] if l["name"] != "needs-aj"]
+    for _ in range(2):
+        pr_status.publish(c, gh.prs[7], stop)
+        assert "needs-aj" not in gh.stage()
+
+
+def test_only_the_qa_publisher_removes_stage_labels():
+    w = _client()
+    w.transport = lambda method, url, headers, data, timeout: (200, b"[]")
+    for lb in ("review%3A1", "review%3A2", "cto%3Afinal", "needs-aj"):
+        w.qa_publisher = False
+        with pytest.raises(AppAuthError):
+            w.write("DELETE", f"/issues/7/labels/{lb}", {})
+        w.qa_publisher = True
+        w.write("DELETE", f"/issues/7/labels/{lb}", {})
