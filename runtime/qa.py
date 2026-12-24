@@ -1465,7 +1465,7 @@ def mark_pending(ctx: Context, only: int | None = None, base: str = "staging") -
         if not trusted_pr(pr, ctx.gh.repo, ctx.trusted):
             continue
         res = publish_pending(ctx, pr)
-        out.append({"pr": pr["number"], "status": "pending shown" if res else "unchanged"})
+        out.append({"pr": pr["number"], "status": f"{res['state']} shown" if res else "unchanged"})
     return out
 
 
