@@ -129,7 +129,7 @@ def test_a_25_item_task_runs_on_20_matrix_jobs_and_merges_into_one_pull_request(
     for job in jobs:   # each matrix job has its own runner and its own state
         q = ElasticQueue(Store(":memory:", clock=Clock()))
         fn = agent_fn(q, iss, repo, chats, calls, journal=journal.append)
-        out = er.run_lane(q, plan, job["sids"].split(","), fn, TEAM)
+        out = er.run_lane(q, plan, job["sids"].split(","), fn, TEAM, offline=True)
         signed.append(er.sign_results(SECRET, plan.task, job["job"], out["results"]))
     # every sub-task was built, reviewed, red-teamed and verified: 100 agent runs
     assert len(calls) == 25 * 4
@@ -170,7 +170,7 @@ def test_twenty_pool_workers_share_one_queue(repo):
         if q.finished(plan.task):
             break
         for name, (vendor, model) in workers:
-            worker_loop(q, fn, agent=name, vendor=vendor, model=model, task=plan.task,
+            worker_loop(q, offline=True, agent_fn=fn, agent=name, vendor=vendor, model=model, task=plan.task,
                         max_claims=1, reserve_usd=0.25)
     assert q.counts(plan.task)["done"] == 25
     assert sum(c.calls for c in chats.values()) == 100
@@ -186,7 +186,7 @@ def test_a_crashed_worker_loses_its_lease_and_its_late_result_is_refused(repo):
     lost = q.claim("dead", "openai", "openai/m", task="issue#77", reserve_usd=0.5)
     clock.advance(61)          # it crashed: no heartbeat
     chats, calls = {}, []
-    stats = worker_loop(q, agent_fn(q, iss, repo, chats, calls), agent="alive", vendor="anthropic",
+    stats = worker_loop(q, offline=True, agent_fn=agent_fn(q, iss, repo, chats, calls), agent="alive", vendor="anthropic",
                         model="anthropic/m", task="issue#77", max_claims=1, reserve_usd=0.5)
     assert stats["passed"] == 1
     row = q.subtasks("issue#77")[0]
@@ -208,7 +208,7 @@ def test_a_stop_mid_run_ends_the_work_before_the_next_model_call(repo):
     fn = er.make_agent_fn(q, iss, providers=lambda v, m, k, c: chats.setdefault(v, Chat(on_call=stopped)),
                           workspace=lambda c, r: {}, run_agent=run_agent,
                           push=lambda *a: pushes.append(a), journal=None)
-    stats = worker_loop(q, fn, agent="w", vendor="openai", model="openai/m", task="issue#77",
+    stats = worker_loop(q, offline=True, agent_fn=fn, agent="w", vendor="openai", model="openai/m", task="issue#77",
                         reserve_usd=0.25)
     assert chats["openai"].calls == 1          # nothing after the stop
     assert stats["cancelled"] == 1 and pushes == []
@@ -226,7 +226,7 @@ def test_budget_exhaustion_mid_run_stops_claims_and_opens_no_pull_request(repo):
     fn = agent_fn(q, iss, repo, chats, calls)
     for _ in range(10):
         for vendor, model in TEAM:
-            worker_loop(q, fn, agent=vendor, vendor=vendor, model=model, task=plan.task,
+            worker_loop(q, offline=True, agent_fn=fn, agent=vendor, vendor=vendor, model=model, task=plan.task,
                         max_claims=1, reserve_usd=reserve)
     rows = q.subtasks(plan.task)
     assert all(r["stage"] == REDTEAM for r in rows)   # built and reviewed, then out of money
@@ -507,7 +507,7 @@ def test_an_unmeasured_completion_is_unknown_even_at_zero_and_carries_the_allowa
     journal = []
     fn = er.make_agent_fn(q, iss, providers=lambda *a: Unmeasured(), run_agent=_says("abandoned"),
                           journal=journal.append, **FAKE)
-    worker_loop(q, fn, agent="w", vendor="openai", model="openai/m", task=plan.task, max_claims=1,
+    worker_loop(q, offline=True, agent_fn=fn, agent="w", vendor="openai", model="openai/m", task=plan.task, max_claims=1,
                 reserve_usd=0.4)
     row = er.export(q, plan.task)[0]
     assert row["unknown_calls"] == 1 and row["unknown_usd"] == pytest.approx(0.4)
@@ -594,6 +594,15 @@ def test_the_administrators_task_limit_covers_the_whole_elastic_task(monkeypatch
 def test_a_lane_leases_at_the_allowance_its_providers_enforce():
     q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
     plan = plan_for(iss)
-    er.run_lane(q, plan, ["s1"], lambda c, beat: {"outcome": ERROR, "spent_usd": 0.0}, TEAM, reserve_usd=0.7)
+    er.run_lane(q, plan, ["s1"], lambda c, beat: {"outcome": ERROR, "spent_usd": 0.0}, TEAM, reserve_usd=0.7, offline=True)
     leases = {r[0] for r in q.store.db.execute("SELECT reserve_usd FROM elastic_agents")}
     assert leases == {0.7}
+
+
+def test_250_r2f1_the_paid_lane_and_pool_pass_the_shared_budget_gate():
+    """Both paid entry points hand worker_loop the weekly gate (#250 R2-F1, QH-6)."""
+    import inspect
+    from runtime import elastic_cli
+    src = inspect.getsource(elastic_cli)
+    assert src.count("reserve=_weekly_gate(ctx, store, env)") == 2
+    assert "offline=True" not in src

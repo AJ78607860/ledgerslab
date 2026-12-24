@@ -1400,6 +1400,13 @@ def test_builders_and_improvers_of_a_combined_elastic_branch_never_review_it(mon
     assert out[0]["vendor"] == "x-ai" and openai.calls == [] and deepseek.calls == []
 
 
+def test_250_r2f10_a_digest_named_combined_branch_still_binds_its_authors():
+    from runtime import elastic
+    branch = elastic.integration_branch("issue#77")
+    m = qa.ELASTIC_BRANCH.fullmatch(branch)
+    assert m and m.group(1) == "77"
+
+
 @pytest.mark.parametrize("over", [{"head": "f" * 40}, {"authors": []}, {"branch": "elastic/issue-78/combined"}])
 def test_a_combined_branch_nobody_signed_for_goes_to_a_person_before_any_paid_call(monkeypatch, over):
     p = pr(branch="elastic/issue-77/combined")

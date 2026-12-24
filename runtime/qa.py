@@ -329,7 +329,9 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     return vendors, bool(vendors)
 
 
-ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)/combined$")
+# The integration branch carries a digest of its task key (#250 R2-F10); the
+# old form is still read so an older combined branch keeps its authors.
+ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)(?:-[0-9a-f]{12})?/combined$")
 
 
 def elastic_authors(gh, issue: int, branch: str, commits: list, login: str, secret: bytes) -> set[str]:
