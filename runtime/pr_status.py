@@ -192,10 +192,9 @@ def _carried(block: dict | None, head: str) -> str | None:
 
 def _status_unchanged(gh, head: str, context: str, state: str, desc: str) -> bool:
     """True when the latest commit status for this head and context already
-    says exactly this (R6-F4): GitHub keeps at most 1,000 statuses per commit
-    and context, so an unchanged state is never posted again. Every page is
-    read until the context is found. A read that fails, or never ends, raises:
-    the caller marks the status for a retry instead of posting a duplicate."""
+    says exactly this (R6-F4): GitHub keeps at most 1,000 per commit and
+    context. A read that fails, or never ends, raises: the caller marks the
+    status for a retry."""
     for page in range(1, 11):
         combined = gh.get(f"{gh.base}/commits/{head}/status?per_page=100&page={page}") or {}
         batch = combined.get("statuses") or []
@@ -215,12 +214,10 @@ def can_write_statuses(gh) -> bool:
 
 
 def publish_pending(ctx, pr: dict) -> dict | None:
-    """Bring the shown state in line with the live head (no model call). Used
-    when a pull request opens or gets a push. A new head is shown as
-    ``qa:pending``; a head QA already signed a record for (a verdict, a stop, or
-    the fix that pushed it) shows that state. After writing, the signed records
-    of the head that was really written (R12-F3) are read again: if one landed
-    meanwhile, it is published on top."""
+    """Bring the shown state in line with the live head (no model call): a new
+    head is ``qa:pending``; one QA signed a record for (a verdict, a stop, or
+    the fix that pushed it) shows that. After writing, the records of the head
+    really written (R12-F3) are read again: one that landed meanwhile wins."""
     from . import qa
     n = pr["number"]
     try:
