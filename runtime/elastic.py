@@ -90,13 +90,13 @@ CREATE TABLE IF NOT EXISTS elastic_tasks (
 );
 CREATE TABLE IF NOT EXISTS elastic_touches (
   task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL, vendor TEXT NOT NULL,
-  agent TEXT NOT NULL, ts REAL NOT NULL
+  model TEXT NOT NULL, agent TEXT NOT NULL, ts REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS elastic_touches_sub ON elastic_touches(task, sid);
 CREATE TABLE IF NOT EXISTS elastic_agents (
   agent_id TEXT NOT NULL, task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL,
   vendor TEXT NOT NULL, model TEXT NOT NULL, runner TEXT NOT NULL, fence INTEGER NOT NULL,
-  worker_run_id INTEGER, reserve_usd REAL NOT NULL DEFAULT 0, started_at REAL NOT NULL, heartbeat_at REAL NOT NULL,
+  worker_run_id INTEGER, reserve_usd REAL NOT NULL CHECK (reserve_usd > 0), started_at REAL NOT NULL, heartbeat_at REAL NOT NULL,
   finished_at REAL, outcome TEXT, spent_usd REAL, spend_known INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (task, sid, fence)
 );
@@ -361,6 +361,48 @@ class Cancelled(Exception):
     """The task or the whole runtime was stopped."""
 
 
+class IdentityMismatch(ValueError):
+    """The vendor an agent claims to be is not the vendor of its model."""
+
+
+# Other spellings of one company. Independence is between companies, so each
+# company has exactly one name here: the prefix its models carry on OpenRouter.
+VENDOR_ALIASES = {"xai": "x-ai", "grok": "x-ai", "mistral": "mistralai", "moonshot": "moonshotai",
+                  "kimi": "moonshotai", "gemini": "google", "claude": "anthropic"}
+_MODEL = re.compile(r"([a-z0-9][a-z0-9._-]*)/([a-z0-9][a-z0-9._-]*)")
+
+
+def canonical_vendor(vendor: str) -> str:
+    v = str(vendor or "").strip().lower()
+    return VENDOR_ALIASES.get(v, v)
+
+
+def canonical_model(model: str) -> str:
+    """``vendor/name`` with the company's one name; a variant such as ``:free``
+    is the same model. A model that does not name its vendor is refused."""
+    m = _MODEL.fullmatch(str(model or "").strip().lower().split(":", 1)[0])
+    if m is None:
+        raise IdentityMismatch(f"model must be written vendor/name: {model!r}")
+    return f"{canonical_vendor(m[1])}/{m[2]}"
+
+
+def identity(vendor: str, model: str) -> tuple[str, str]:
+    """The one (vendor, model) an agent counts as. The model decides the vendor;
+    an agent that names a different vendor is refused, never believed."""
+    full = canonical_model(model)
+    owner = full.split("/", 1)[0]
+    if canonical_vendor(vendor) != owner:
+        raise IdentityMismatch(f"{model!r} is not a model of vendor {vendor!r}")
+    return owner, full
+
+
+def allowance(usd) -> float:
+    """A lease's allowance: a finite amount above zero, or ValueError."""
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd <= 0:
+        raise ValueError("a lease's allowance must be a finite amount above zero")
+    return float(usd)
+
+
 def plan_digest(plan: TeamPlan) -> str:
     body = json.dumps({"subtasks": [[x.sid, x.title, list(x.paths), list(x.depends_on)] for x in plan.subtasks],
                        "shares": [round(c * 100) for c in plan.shares_usd], "agents": plan.agents,
@@ -375,14 +417,19 @@ class ElasticQueue:
     ``vendors`` is the configured set of companies. When given, a sub-task
     whose next role has no eligible independent vendor left moves to
     ``blocked`` (a person decides) instead of waiting for ever.
+    ``models`` is the configured set of models (``vendor/name``). When given,
+    only those may claim, and ``vendors`` follows from it.
     """
 
     def __init__(self, store: Store, max_attempts: int = 3, lease_ttl: float | None = None,
-                 vendors: Iterable[str] | None = None):
+                 vendors: Iterable[str] | None = None, models: Iterable[str] | None = None):
         self.store = store
         self.max_attempts = max_attempts
         self.lease_ttl = lease_ttl if lease_ttl is not None else store.lease_ttl
-        self.vendors = tuple(vendors) if vendors else None
+        self.models = frozenset(canonical_model(m) for m in models) if models is not None else None
+        if vendors is None and self.models is not None:
+            vendors = sorted({m.split("/", 1)[0] for m in self.models})
+        self.vendors = tuple(dict.fromkeys(canonical_vendor(v) for v in vendors)) if vendors else None
         with store._lock:
             store.db.executescript(SCHEMA)
 
@@ -429,6 +476,7 @@ class ElasticQueue:
 
     def _stopped(self, db, task: str | None, agent: str, vendor: str) -> bool:
         scopes = ["global", "elastic", "peer:" + agent, "vendor:" + vendor]
+        scopes += ["vendor:" + a for a, v in VENDOR_ALIASES.items() if v == vendor]
         if task:
             scopes.append("task:" + task)
         q = "SELECT 1 FROM stops WHERE scope IN (%s) LIMIT 1" % ",".join("?" * len(scopes))
@@ -442,14 +490,18 @@ class ElasticQueue:
 
     @staticmethod
     def _touched(db, task, sid):
-        past = db.execute("SELECT role, vendor FROM elastic_touches WHERE task=? AND sid=?", (task, sid)).fetchall()
-        return ({v for r, v in past if r == BUILD}, {v for r, v in past if r in CHECK_ROLES})
+        """Who built and who checked: vendors and models together (a model
+        contains a ``/``, a vendor never does)."""
+        past = db.execute("SELECT role, vendor, model FROM elastic_touches WHERE task=? AND sid=?",
+                          (task, sid)).fetchall()
+        return ({x for r, v, m in past if r == BUILD for x in (v, m)},
+                {x for r, v, m in past if r in CHECK_ROLES for x in (v, m)})
 
     @staticmethod
-    def _allowed(stage, vendor, builders, checkers) -> bool:
-        if stage == BUILD:
-            return vendor not in checkers
-        return vendor not in builders and vendor not in checkers
+    def _allowed(stage, who, builders, checkers) -> bool:
+        """``who`` is the agent's vendor and, at a claim, its model."""
+        who = set(who)
+        return not who & checkers and (stage == BUILD or not who & builders)
 
     def _block_if_stuck(self, db, task, sid, stage, now) -> str:
         """Move a sub-task to ``blocked`` when no configured vendor may take its
@@ -457,7 +509,7 @@ class ElasticQueue:
         if self.vendors is None or stage not in ROLES:
             return stage
         builders, checkers = self._touched(db, task, sid)
-        if any(self._allowed(stage, v, builders, checkers) for v in self.vendors):
+        if any(self._allowed(stage, (v,), builders, checkers) for v in self.vendors):
             return stage
         db.execute("UPDATE elastic_subtasks SET stage=?, owner=NULL, lease_expires=0, updated_at=?"
                    " WHERE task=? AND sid=?", (BLOCKED, now, task, sid))
@@ -503,6 +555,15 @@ class ElasticQueue:
     def claim(self, agent: str, vendor: str, model: str, *, task: str | None = None,
               reserve_usd: float = MIN_AGENT_RESERVE_USD,
               runner: str = "local runtime") -> SubClaim | None:
+        """Lease the most advanced sub-task this agent may work on, or None.
+        Refused before anything is leased: a vendor that is not its model's
+        (IdentityMismatch), a model that is not configured, and an allowance
+        that is not a finite amount above zero (ValueError)."""
+        vendor, model = identity(vendor, model)
+        if self.models is not None and model not in self.models:
+            raise IdentityMismatch(f"{model} is not a configured model")
+        reserve_usd = allowance(reserve_usd)
+
         def fn(db):
             if self._stopped(db, task, agent, vendor):
                 return None
@@ -534,7 +595,7 @@ class ElasticQueue:
                 if r["budget_usd"] - self._committed(r) < reserve_usd - 1e-9:
                     continue
                 builders, checkers = self._touched(db, r["task"], r["sid"])
-                if not self._allowed(r["stage"], vendor, builders, checkers):
+                if not self._allowed(r["stage"], (vendor, model), builders, checkers):
                     continue
                 eligible.append(r)
             if not eligible:
@@ -548,13 +609,13 @@ class ElasticQueue:
                        (agent, vendor, expires, fence, now, row["task"], row["sid"]))
             # Participation is recorded when the lease is issued: an agent that
             # was allowed to work counts towards independence even if it is lost.
-            db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,agent,ts) VALUES (?,?,?,?,?,?)",
-                       (row["task"], row["sid"], row["stage"], vendor, agent, now))
+            db.execute("INSERT INTO elastic_touches(task,sid,role,vendor,model,agent,ts) VALUES (?,?,?,?,?,?,?)",
+                       (row["task"], row["sid"], row["stage"], vendor, model, agent, now))
             run_id = db.execute(
                 "INSERT INTO worker_runs (task,agent_id,function,provider,vendor,model,runner,"
                 "started_at,heartbeat_at) VALUES (?,?,?,?,?,?,?,?,?)",
                 (f"{row['task']}#{row['sid']}", agent, TOWER_FUNCTION[row["stage"]],
-                 model.split("/", 1)[0] if "/" in model else vendor, vendor, model, runner,
+                 vendor, vendor, model, runner,
                  now, now)).lastrowid
             db.execute("INSERT INTO elastic_agents(agent_id,task,sid,role,vendor,model,runner,"
                        "fence,worker_run_id,reserve_usd,started_at,heartbeat_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -569,6 +630,15 @@ class ElasticQueue:
     def _row(self, db, claim: SubClaim):
         return db.execute("SELECT * FROM elastic_subtasks WHERE task=? AND sid=?",
                           (claim.task, claim.sid)).fetchone()
+
+    @staticmethod
+    def _allowance(db, claim: SubClaim) -> float:
+        """The allowance stored when the lease was issued, never the caller's."""
+        row = db.execute("SELECT reserve_usd FROM elastic_agents WHERE task=? AND sid=? AND fence=?",
+                         (claim.task, claim.sid, claim.fence)).fetchone()
+        if row is None:
+            raise StaleLease(f"{claim.task}#{claim.sid}")
+        return row[0]
 
     def _check(self, db, claim: SubClaim):
         row = self._row(db, claim)
@@ -613,7 +683,7 @@ class ElasticQueue:
             db.execute("UPDATE elastic_subtasks SET spent_usd=spent_usd+?, unknown_calls=unknown_calls+?,"
                        " unknown_usd=unknown_usd+?, updated_at=? WHERE task=? AND sid=?",
                        (spent_usd or 0.0, 1 if spent_usd is None else 0,
-                        claim.reserve_usd if spent_usd is None else 0.0, now, claim.task, claim.sid))
+                        self._allowance(db, claim) if spent_usd is None else 0.0, now, claim.task, claim.sid))
             if row is not None and row["owner"] == claim.agent and row["fence"] == claim.fence:
                 db.execute("UPDATE elastic_subtasks SET owner=NULL, lease_expires=0 WHERE task=? AND sid=?",
                            (claim.task, claim.sid))
@@ -629,8 +699,9 @@ class ElasticQueue:
         charge is unknown: it stays counted at its worst case.
 
         Checks are bound to one immutable commit: a passing build must name the
-        exact ``head_sha`` it built, and only a build may set it. A check that
-        names a different commit is a rejection (the candidate changed). A
+        exact ``head_sha`` it built, and only a build may set it. A passing check
+        must name the commit it checked: none is an error, and a different one
+        is a rejection (the candidate changed). A
         reported spend above the lease's allowance is recorded as reported,
         the sub-task stops (``failed``) and the overrun is flagged for review."""
         if outcome not in (PASS, REJECT, ERROR):
@@ -655,7 +726,8 @@ class ElasticQueue:
             now = self.store.clock()
             spent = row["spent_usd"] + (spent_usd or 0.0)
             unknown = row["unknown_calls"] + (1 if spent_usd is None else 0)
-            unknown_usd = row["unknown_usd"] + (claim.reserve_usd if spent_usd is None else 0.0)
+            reserved = self._allowance(db, claim)
+            unknown_usd = row["unknown_usd"] + (reserved if spent_usd is None else 0.0)
             new_branch, new_sha = row["branch"], row["head_sha"]
             eff = outcome
             if claim.role == BUILD and outcome == PASS:
@@ -663,16 +735,18 @@ class ElasticQueue:
                     eff = ERROR                    # a build that names no commit cannot be checked
                 else:
                     new_branch, new_sha = branch, head_sha
-            elif claim.role in CHECK_ROLES and outcome == PASS and head_sha is not None and head_sha != row["head_sha"]:
+            elif claim.role in CHECK_ROLES and outcome == PASS and head_sha is None:
+                eff = ERROR                        # a check that names no commit proves nothing
+            elif claim.role in CHECK_ROLES and outcome == PASS and head_sha != row["head_sha"]:
                 eff = REJECT                       # checked a different commit than the candidate
-            overrun = spent_usd is not None and spent_usd > claim.reserve_usd + 1e-9
+            overrun = spent_usd is not None and spent_usd > reserved + 1e-9
             attempts = row["attempts"]
             if stopped:
                 stage = CANCELLED
             elif overrun:
                 stage = FAILED
                 self.store._audit(db, claim.task, claim.agent, "allowance_overrun", sid=claim.sid,
-                                  allowance=claim.reserve_usd, reported=spent_usd, flag="review")
+                                  allowance=reserved, reported=spent_usd, flag="review")
             elif eff == PASS:
                 stage = NEXT[claim.role]
             elif eff == REJECT and claim.role in CHECK_ROLES:
@@ -865,6 +939,12 @@ def merge_order(rows: list[dict]) -> list[dict]:
 
 
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,200}")
+_INTEGRATION = re.compile(r"elastic/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/combined")
+
+
+def integration_branch(task: str) -> str:
+    """The one branch a task's sub-tasks are combined on."""
+    return f"elastic/{re.sub(r'[^A-Za-z0-9._-]+', '-', task).strip('-')[:80]}/combined"
 
 
 def integrate(repo_dir: str, base: str, into: str, rows: list[dict],
@@ -872,10 +952,16 @@ def integrate(repo_dir: str, base: str, into: str, rows: list[dict],
     """Merge every done sub-task's branch, in dependency order, into one new
     branch ``into`` made from ``base``. A conflicting merge is aborted and that
     sub-task is reported, so the caller can rebuild it on top. Nothing is
-    pushed: the caller pushes ``into`` and opens the single PR."""
+    pushed: the caller pushes ``into`` and opens the single PR.
+
+    ``into`` must be a task's own integration branch
+    (``elastic/<task>/combined``). Anything else, ``main`` and ``staging``
+    included, is refused before any Git command runs."""
     for name in (base, into):
         if not _BRANCH.fullmatch(name) or name.startswith("-"):
             raise ValueError(f"unsafe branch name: {name!r}")
+    if not _INTEGRATION.fullmatch(into) or ".." in into or into == base:
+        raise ValueError(f"not a task's integration branch: {into!r}")
 
     def run(*args, check=True):
         if git:
@@ -910,6 +996,8 @@ def merge_back(queue: ElasticQueue, task: str, repo_dir: str, base: str, into: s
     Conflicting sub-tasks go back to be rebuilt on top, and the task is not
     ready until a later merge-back is clean. Returns None while sub-tasks are
     still open or the task was cancelled or failed (a person decides then)."""
+    if into != integration_branch(task):
+        raise ValueError(f"{into!r} is not the integration branch of {task}")
     rows = queue.subtasks(task)
     if not rows or any(r["stage"] != DONE for r in rows):
         return None

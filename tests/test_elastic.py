@@ -284,7 +284,7 @@ def test_thirty_threads_share_one_database_without_double_leases(tmp_path):
         q = ElasticQueue(Store(path, lease_ttl=600))
         worker_loop(q, lambda c, beat: {"outcome": PASS, "spent_usd": 0.01,
                                         "branch": f"elastic/T/{c.sid}", "head_sha": H(c)},
-                    agent=f"w{i}", vendor=vendors[i % 4], model="m", task="T", reserve_usd=0.05,
+                    agent=f"w{i}", vendor=vendors[i % 4], model=vendors[i % 4] + "/m", task="T", reserve_usd=0.05,
                     idle_exit=False, sleep=lambda s: None, max_claims=None, poll_seconds=0)
     # idle_exit=False would spin forever: stop the pool once every sub-task is done
     stopper = ElasticQueue(Store(path))
@@ -484,7 +484,7 @@ def test_r1f3_the_budget_gate_is_asked_before_paid_work_and_a_refusal_spends_not
     q, _, _ = _plan_queue(["only `a.py`"])
     called = []
     stats = worker_loop(q, lambda c, beat: called.append(c) or {"outcome": PASS},
-                        agent="w", vendor="v1", model="m", task="T", reserve_usd=0.1,
+                        agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1,
                         reserve=lambda claim: False)
     assert stats["refused"] == 1 and not called
     row = q.subtasks("T")[0]
@@ -552,7 +552,7 @@ def test_r1f6_a_rejected_check_with_four_vendors_moves_to_blocked_not_a_silent_w
     b = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
     q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
     r = q.claim("r", "v2", "v2/m", task="T", reserve_usd=0.1)
-    q.complete(r, PASS, spent_usd=0.01)
+    q.complete(r, PASS, spent_usd=0.01, head_sha=H(r))
     t = q.claim("t", "v3", "v3/m", task="T", reserve_usd=0.1)
     q.complete(t, REJECT, spent_usd=0.01)                    # back to build
     nb = q.claim("a2", "v1", "v1/m", task="T", reserve_usd=0.1)
@@ -560,7 +560,7 @@ def test_r1f6_a_rejected_check_with_four_vendors_moves_to_blocked_not_a_silent_w
     # rebuilt by v1; v2 and v3 already checked; only v4 is left for review, then nobody for red team.
     q.complete(nb, PASS, spent_usd=0.01, branch="b", head_sha=H(nb))
     r2 = q.claim("r4", "v4", "v4/m", task="T", reserve_usd=0.1)
-    assert q.complete(r2, PASS, spent_usd=0.01) == el.BLOCKED
+    assert q.complete(r2, PASS, spent_usd=0.01, head_sha=H(r2)) == el.BLOCKED
     assert q.counts("T")["blocked"] == 1 and q.finished("T")
 
 
@@ -570,7 +570,7 @@ def test_r1f7_a_cancel_inside_worker_loop_finalises_the_lease_once():
     def agent(c, beat):
         q.cancel("T", "stop")
         beat()                                   # raises Cancelled
-    stats = worker_loop(q, agent, agent="w", vendor="v1", model="m", task="T", reserve_usd=0.1)
+    stats = worker_loop(q, agent, agent="w", vendor="v1", model="v1/m", task="T", reserve_usd=0.1)
     assert stats["cancelled"] == 1
     row = q.subtasks("T")[0]
     assert row["unknown_usd"] == pytest.approx(0.1) and row["unknown_calls"] == 1
@@ -637,7 +637,7 @@ def test_r1f8_end_to_end_a_conflicting_subtask_is_rebuilt_on_the_supplied_base_a
     q.complete(c, PASS, spent_usd=0.01, branch="elastic/T/s2", head_sha=commits["s2"])
     for vendor in ("v5", "v6", "v7"):          # fresh checkers: a vendor never checks the same sub-task twice
         k = q.claim("k-" + vendor, vendor, vendor + "/m", task="T", reserve_usd=0.1)
-        q.complete(k, PASS, spent_usd=0.01)
+        q.complete(k, PASS, spent_usd=0.01, head_sha=commits["s2"])
     _git(repo, "checkout", "-q", "staging")
     out2 = merge_back(q, "T", repo, "staging", "elastic/T/combined")
     assert out2.clean and out2.merged == ["s1", "s2"]
@@ -686,3 +686,92 @@ def test_r1f13_the_doc_says_matrix_dispatch_is_not_deployed():
     from pathlib import Path
     doc = (Path(__file__).resolve().parents[1] / "docs/eamaol-elastic.md").read_text()
     assert "offline allocation helper" in doc and "not deployed" in doc
+
+
+# ---- QA round 2 on #250 (independent review of 29fedba) -------------------
+
+def test_r2f1_one_model_never_counts_as_two_vendors():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    b = q.claim("a", "x-ai", "x-ai/grok-5", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
+    for vendor in ("openai", "anthropic", "v9", ""):               # the same model under another name
+        with pytest.raises(el.IdentityMismatch):
+            q.claim("r", vendor, "x-ai/grok-5", task="T", reserve_usd=0.1)
+    with pytest.raises(el.IdentityMismatch):
+        q.claim("r", "openai", "gpt", task="T", reserve_usd=0.1)   # a model that names no vendor
+    for vendor, model in (("xai", "xai/grok-5"), ("XAI", "x-ai/grok-5:free"), ("grok", "xai/other")):
+        assert q.claim("r", vendor, model, task="T", reserve_usd=0.1) is None
+    assert q.subtasks("T")[0]["stage"] == REVIEW and q.subtasks("T")[0]["owner"] is None
+
+
+def test_r2f1_only_configured_models_may_claim_and_history_holds_vendor_and_model():
+    q = ElasticQueue(Store(":memory:", clock=Clock()), models=["xai/grok-5", "openai/gpt-6"])
+    assert set(q.vendors) == {"x-ai", "openai"}
+    q.enqueue(size_team(issue(["only `a.py`"], 8), task_key="T", slots=5, weekly_remaining_usd=None,
+                        reserve_per_agent_usd=0.1))
+    with pytest.raises(el.IdentityMismatch):
+        q.claim("a", "openai", "openai/gpt-1", task="T", reserve_usd=0.1)
+    assert q.claim("a", "xai", "xai/grok-5", task="T", reserve_usd=0.1).vendor == "x-ai"
+    assert [tuple(r) for r in q.store.db.execute("SELECT vendor, model FROM elastic_touches")] \
+        == [("x-ai", "x-ai/grok-5")]
+    # The model alone is enough to refuse, whatever vendor history says.
+    assert not q._allowed(REVIEW, ("new", "x-ai/grok-5"), {"old", "x-ai/grok-5"}, set())
+
+
+def test_r2f1_stopping_a_vendor_under_either_name_stops_it():
+    q, _, _ = _plan_queue(["only `a.py`"])
+    q.store.stop("vendor:xai", "test")
+    assert q.claim("a", "x-ai", "x-ai/grok-5", task="T", reserve_usd=0.1) is None
+
+
+@pytest.mark.parametrize("usd", [-1, 0, float("nan"), float("inf"), None, True, "1"])
+def test_r2f2_an_allowance_must_be_finite_and_positive(usd):
+    q, _, _ = _plan_queue(["only `a.py`"])
+    with pytest.raises(ValueError):
+        q.claim("a", "v1", "v1/m", task="T", reserve_usd=usd)
+    row = q.subtasks("T")[0]
+    assert row["owner"] is None and row["fence"] == 0 and row["unknown_usd"] == 0
+
+
+@pytest.mark.parametrize("finish", ["complete", "abandon"])
+def test_r2f2_unknown_spend_settles_at_the_stored_allowance(finish):
+    import dataclasses
+    q, _, _ = _plan_queue(["only `a.py`"])
+    c = dataclasses.replace(q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.4), reserve_usd=-1.0)
+    if finish == "complete":
+        q.complete(c, ERROR, spent_usd=None)
+    else:
+        q.abandon(c, spent_usd=None)
+    assert q.subtasks("T")[0]["unknown_usd"] == pytest.approx(0.4)
+
+
+@pytest.mark.parametrize("passed", [0, 1, 2])
+def test_r2f3_every_check_must_name_the_commit_it_checked(passed):
+    q, _, _ = _plan_queue(["only `a.py`"])
+    b = q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.1)
+    q.complete(b, PASS, spent_usd=0.01, branch="b", head_sha=H(b))
+    for i in range(passed):
+        c = q.claim(f"c{i}", f"v{i + 2}", f"v{i + 2}/m", task="T", reserve_usd=0.1)
+        q.complete(c, PASS, spent_usd=0.01, head_sha=H(c))
+    stage = q.subtasks("T")[0]["stage"]
+    c = q.claim("last", "v8", "v8/m", task="T", reserve_usd=0.1)
+    assert q.complete(c, PASS, spent_usd=0.01) == stage            # not advanced
+    assert json.loads(q.subtasks("T")[0]["last_result"])["outcome"] == ERROR
+
+
+@pytest.mark.parametrize("into", ["main", "staging", "refs/heads/main", "elastic/T/s1", "elastic/combined",
+                                  "elastic/../combined", "claude/x"])
+def test_r2f4_only_a_tasks_integration_branch_is_a_destination(into):
+    calls = []
+
+    def git(*args, check=True):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+    with pytest.raises(ValueError):
+        integrate("/repo", "staging", into, [], git=git)
+    q, _, _ = _plan_queue(["only `a.py`"])
+    with pytest.raises(ValueError):
+        merge_back(q, "T", "/repo", "staging", into, git=git)
+    with pytest.raises(ValueError):
+        merge_back(q, "T", "/repo", "staging", "elastic/other/combined", git=git)
+    assert calls == []
