@@ -373,7 +373,11 @@ class WriteClient(InstallationClient):
         ("DELETE", re.compile(r"^/issues/\d+/labels/needs-human$")),
         # Quadrahelm QA's pull request status (runtime/pr_status.py): its own
         # labels, one commit status and its own status comment, edited in place.
-        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass)$")),
+        ("DELETE", re.compile(r"^/issues/\d+/labels/qa%3A(pending|reviewing|changes|fixing|pass|needs-human)$")),
+        # Quadrahelm QA's automatic merge (opt-in): the exact head into the
+        # client's merge base. The destination is in the request itself, so a
+        # pull request retargeted after QA's checks cannot move it.
+        ("POST", re.compile(r"^/merges$")),
         ("POST", re.compile(r"^/statuses/[0-9a-f]{40}$")),
         ("PATCH", re.compile(r"^/issues/comments/\d+$")),
     )
@@ -399,6 +403,11 @@ class WriteClient(InstallationClient):
             if (not self.merge_base or (pr.get("base") or {}).get("ref") != self.merge_base
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):
                 raise AppAuthError("agents may merge only verified heads into staging")
+        if method == "POST" and rel == "/merges":
+            if (not self.merge_base or set(body) - {"commit_message"} != {"base", "head"}
+                    or body.get("base") != self.merge_base
+                    or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("head")))):
+                raise AppAuthError("QA may merge only an exact head into staging")
         if method == "PATCH" and rel.startswith("/git/refs/"):
             if (not self.merge_base or set(body) != {"sha", "force"} or body["force"] is not True
                     or not re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))):

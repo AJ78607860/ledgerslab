@@ -135,8 +135,9 @@ def test_a_fourth_company_fixes_when_three_are_used_up():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("deepseek"), Model("openai")],
             fixer_kw={"tests": False})
-    c.fix_fallbacks = len(c.providers) - 2
-    qa.run(c)
+    c.fix_fallbacks, c.chain = len(c.providers) - 2, qa.MAX_CHAIN
+    qa.run(c)                    # review, then two fixers within the one cap...
+    qa.run(c)                    # ...and the next pass carries on with the third
     fixers = [r.get("fixer_vendor") for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "fix"]
     assert len(set(fixers)) == 3 and "x-ai" not in fixers
 
@@ -147,7 +148,7 @@ def test_when_every_company_is_used_up_a_person_decides_with_the_reason_shown():
     c.fix_fallbacks = 3
     for _ in range(2):
         qa.run(c)
-    assert "needs-human" in gh.labels()
+    assert "qa:needs-human" in gh.labels()
     block = gh.blocks()[-1]
     assert "| Why |" in block and "LEDGERSLAB_QA_MODELS" in block
 
@@ -181,9 +182,9 @@ class MergeGH(StatusGH):
         return super().get(url)
 
     def write(self, method, rel, body):
-        if method == "PUT" and rel.endswith("/merge"):
-            self.merges.append((int(rel.split("/")[2]), body))
-            return {"merged": True}
+        if method == "POST" and rel == "/merges":
+            self.merges.append((body["base"], body["head"]))
+            return {"sha": "m" * 40}
         return super().write(method, rel, body)
 
 
@@ -212,7 +213,7 @@ def test_a_qa_pass_with_green_ci_is_merged_into_staging_pinned_to_its_head():
     gh = MergeGH([pr()])
     _two_passes(gh)                              # a review and a third vendor's sign-off on HEAD1
     out = qa.run(_merge_ctx(gh))
-    assert gh.merges == [(7, {"sha": HEAD1, "merge_method": "merge"})]
+    assert gh.merges == [("staging", HEAD1)]
     assert any(o.get("status") == "merged into staging" for o in out)
 
 
@@ -277,8 +278,8 @@ def test_never_merges_into_main():
 def test_a_refused_merge_is_left_for_a_person_and_does_not_break_qa():
     class Refusing(MergeGH):
         def write(self, method, rel, body):
-            if method == "PUT":
-                raise RuntimeError("405 not mergeable")
+            if method == "POST" and rel == "/merges":
+                raise RuntimeError("409 merge conflict")
             return super().write(method, rel, body)
     gh = Refusing([pr()])
     _two_passes(gh)
@@ -333,23 +334,13 @@ def test_r1f1_two_independent_passes_on_the_exact_head_merge():
                  "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
             {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
     assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"})
-    assert gh.merges == [(7, {"sha": HEAD1, "merge_method": "merge"})]
+    assert gh.merges == [("staging", HEAD1)]
 
 
 def test_r1f1_an_authors_own_pass_never_counts():
     hist = [{"kind": "review", "verdict": "pass", "qa_vendor": "anthropic", "head": HEAD1, "authors": ["anthropic"]},
             {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1}]
     assert not qa.two_independent_passes(hist, HEAD1)
-
-
-def test_r1f2_no_merge_unless_a_ruleset_stops_qa_merging_anywhere_but_staging():
-    gh = MergeGH([pr()], boundary=False)
-    c = _merge_ctx(gh)
-    _signed(gh, {"kind": "review", "round": 1, "verdict": "pass", "qa_vendor": "x-ai", "head": HEAD1,
-                 "authors": ["anthropic"], "needs_signoff": True, "at": 1.0, "cost_usd": 0.01},
-            {"kind": "signoff", "verdict": "pass", "qa_vendor": "openai", "head": HEAD1, "at": 2.0, "cost_usd": 0.01})
-    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
-    assert gh.merges == [] and c.events[-1]["why"].startswith("staging-only boundary not verified")
 
 
 def test_r1f7_chaining_and_fixer_fallbacks_share_one_cap(monkeypatch):
@@ -363,5 +354,94 @@ def test_r1f7_chaining_and_fixer_fallbacks_share_one_cap(monkeypatch):
     monkeypatch.setattr(qa, "step", fake_step)
     c = ctx(GH([pr()]), [Model("anthropic")])
     c.fix_fallbacks = 2
+    monkeypatch.setattr(qa, "fixer_left", lambda ctx, pr: True)
     qa._advance(c, pr())
-    assert len(calls) - 1 <= c.chain + c.fix_fallbacks
+    assert len(calls) - 1 <= c.chain
+
+
+# ---------------------------------- QA round 2 on #249 (R2-F1..R2-F5)
+
+def test_r2f1_the_merge_destination_is_fixed_in_the_request_even_if_retargeted():
+    """The PR is retargeted to main after QA's checks: the merge still goes
+    only into staging, because the destination is in the request itself."""
+    class Retarget(MergeGH):
+        def write(self, method, rel, body):
+            if method == "POST" and rel == "/merges":
+                self.prs[7]["base"] = {"ref": "main"}      # retargeted between check and merge
+            return super().write(method, rel, body)
+    gh = Retarget([pr()])
+    c = _merge_ctx(gh)
+    _two_passes(gh)
+    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"})
+    assert gh.merges == [("staging", HEAD1)]
+
+
+def test_r2f1_the_write_client_allows_merges_only_of_an_exact_head_into_its_base():
+    from runtime.github_app import AppAuthError, WriteClient
+    w = WriteClient("t", {}, None, "AJ78607860/ledgerslab", bot_login="x[bot]")
+    w._send = lambda *a, **k: {}
+    sent = []
+    w.transport = lambda method, url, headers, data, timeout: (sent.append(url) or (201, b"{}"))
+    with pytest.raises(AppAuthError):                  # no merge base: no merges at all
+        w.write("POST", "/merges", {"base": "staging", "head": HEAD1})
+    w.merge_base = "staging"
+    for bad in ({"base": "main", "head": HEAD1}, {"base": "staging", "head": "agent/issue-1"},
+                {"base": "staging", "head": HEAD1, "extra": 1}):
+        with pytest.raises(AppAuthError):
+            w.write("POST", "/merges", bad)
+    w.write("POST", "/merges", {"base": "staging", "head": HEAD1})
+    assert len(sent) == 1
+
+
+def test_r2f2_review_then_failed_fixes_never_exceed_max_chain_extra_steps(monkeypatch):
+    seq = iter(["reviewed: qa:changes", "fix failed", "fix failed", "fix failed", "fix failed"])
+    calls = []
+
+    def fake_step(ctx, pr):
+        calls.append(1)
+        return {"pr": 7, "status": next(seq)}
+    monkeypatch.setattr(qa, "step", fake_step)
+    monkeypatch.setattr(qa, "fixer_left", lambda ctx, pr: True)
+    c = ctx(GH([pr()]), [Model("anthropic")])
+    c.chain, c.fix_fallbacks = qa.MAX_CHAIN, 5
+    qa._advance(c, pr())
+    assert len(calls) == 1 + qa.MAX_CHAIN
+
+
+def test_r2f3_when_the_last_fixer_fails_needs_human_shows_in_the_same_pass():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("openai")], fixer_kw={"tests": False})
+    c.chain, c.fix_fallbacks = qa.MAX_CHAIN, 1
+    qa.run(c)
+    assert "qa:needs-human" in gh.labels()
+    assert "| Why |" in gh.blocks()[-1]
+
+
+def test_r2f4_qa_never_adds_or_removes_a_persons_needs_human():
+    gh = StatusGH([pr()])
+    c = status_ctx(gh, [Model("x-ai"), Model("openai")])
+    pr_status.publish(c, gh.prs[7], {"status": "a person decides (limit)", "evaluated": HEAD1})
+    assert gh.labels() == ["qa:needs-human"]
+    gh.prs[7]["labels"].append({"name": "needs-human"})          # a person's hold, added any time
+    gh.prs[7]["head"]["sha"] = HEAD2
+    pr_status.publish(c, gh.prs[7], {"status": "approved", "evaluated": HEAD2})
+    assert gh.labels() == ["needs-human", "qa:pass"]
+    assert not any("labels/needs-human" in rel for _m, rel in gh.label_log)
+
+
+def test_r2f5_a_refused_merge_is_not_retried_on_the_same_head():
+    class Refusing(MergeGH):
+        tries = 0
+
+        def write(self, method, rel, body):
+            if method == "POST" and rel == "/merges":
+                Refusing.tries += 1
+                raise RuntimeError("409 merge conflict")
+            return super().write(method, rel, body)
+    gh = Refusing([pr()])
+    _two_passes(gh)
+    c = _merge_ctx(gh)
+    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
+    assert qa.automerge(c, gh.prs[7], {"status": "signed off: qa:pass"}) is None
+    assert Refusing.tries == 1
+    assert c.events[-1]["why"] == "a refused merge on this head waits for a person"

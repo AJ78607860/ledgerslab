@@ -2,7 +2,9 @@
 
 After each QA step, the pull request shows where it stands in three places:
 
-- one ``qa:*`` label (or ``needs-human``), so the pull request list reads at a glance;
+- one ``qa:*`` label, so the pull request list reads at a glance. QA's own stop
+  is ``qa:needs-human``; the plain ``needs-human`` label is a person's and QA
+  never adds or removes it;
 - a commit status named ``Quadrahelm QA`` on the head commit (pending, success or
   failure), so it sits among the checks and can be made a required check;
 - one status comment, edited in place, with the round, the verdict, the open
@@ -39,7 +41,7 @@ STATES = {
                   "QA re-reviews the new head once CI has finished."),
     "pass":      ("qa:pass",      "success", "Independent QA passed this head",
                   "A person may merge into staging once CI is green."),
-    "human":     ("needs-human",  "failure", "A person decides",
+    "human":     ("qa:needs-human", "failure", "A person decides",
                   "A person reviews this pull request; QA makes no further paid request on this head."),
 }
 # Why QA handed a pull request to a person, in words for the status comment.
@@ -66,7 +68,7 @@ def reason(result: dict) -> str | None:
     return key or None
 
 
-QA_LABELS = tuple(sorted({v[0] for k, v in STATES.items() if k != "human"}))
+QA_LABELS = tuple(sorted({v[0] for v in STATES.values()}))
 
 
 def classify(result: dict) -> str | None:
@@ -187,27 +189,6 @@ def _block_head(block: dict | None) -> tuple[str | None, bool]:
     return (parts[2] if len(parts) > 2 else None), "human=1" in body[start:start + 120]
 
 
-def _qa_applied_needs_human(gh, n: int, login: str) -> bool:
-    """True only when the latest application of needs-human on this pull
-    request was QA's own. Unreadable history fails closed (False)."""
-    try:
-        events = []
-        page = 1
-        while page <= 10:
-            batch = gh.get(f"{gh.base}/issues/{n}/events?per_page=100&page={page}") or []
-            events.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        else:
-            return False
-    except Exception:  # noqa: BLE001
-        return False
-    applied = [e for e in events if e.get("event") == "labeled"
-               and (e.get("label") or {}).get("name") == "needs-human"]
-    return bool(applied) and (applied[-1].get("actor") or {}).get("login") == login
-
-
 def _repending(ctx, pr: dict, depth: int):
     """The head moved while publishing: publish the new head as pending, once."""
     if depth >= 2:
@@ -227,7 +208,7 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         live = ctx.gh.get(f"{ctx.gh.base}/pulls/{n}") or pr
         head = (live.get("head") or {}).get("sha") or pr["head"]["sha"]
         block = _find_block(ctx.gh, n, ctx.login)
-        old_head, old_human = _block_head(block)
+        old_head, _old_human = _block_head(block)
         state = classify(result)
         # A verdict is about the exact commit it was reached on: the fixer's
         # pushed head for a fix, the evaluated head for everything else. If the
@@ -259,21 +240,9 @@ def publish(ctx, pr: dict, result: dict, _depth: int = 0) -> dict | None:
         for lb in QA_LABELS:
             if lb in have and lb != want:
                 ctx.gh.write("DELETE", f"/issues/{n}/labels/{quote(lb, safe='')}", {})
-        # needs-human is cleared only when QA itself set it for an older head,
-        # and only if QA made the latest application: a person's hold stays.
-        if ("needs-human" in have and want != "needs-human" and old_human and old_head not in (None, head)
-                and _qa_applied_needs_human(ctx.gh, n, ctx.login)):
-            ctx.gh.write("DELETE", f"/issues/{n}/labels/needs-human", {})
-        added = False
         if want not in have:
             ctx.gh.write("POST", f"/issues/{n}/labels", {"labels": [want]})
-            added = True
-        # QA owns needs-human when it added the label itself, or when the label
-        # it set before is still in place and QA made its latest application.
-        # Ownership carries across heads, so a later pass can clear QA's stop.
-        owns = state == "human" and (added or (old_human and "needs-human" in have
-                                               and (old_head == head or _qa_applied_needs_human(ctx.gh, n, ctx.login))))
-        body = _block(live, head, state, info, ci, human=owns,
+        body = _block(live, head, state, info, ci, human=state == "human",
                       why=_why(result, history, head) if state == "human" else None)
         if block and block.get("id"):
             ctx.gh.write("PATCH", f"/issues/comments/{block['id']}", {"body": body})

@@ -1262,6 +1262,26 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     return {"pr": n, "status": "signed off: qa:changes", "vendor": result.vendor}
 
 
+def _fixer_excluded(last: dict, history: list, failed: set) -> set:
+    """Vendors that may not fix this head: this round's reviewer, every vendor
+    that judged this pull request in any round or sign-off, and every vendor
+    that already failed on this head."""
+    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
+    return {last.get("qa_vendor"), *judges, *failed}
+
+
+def fixer_left(ctx: Context, pr: dict) -> bool:
+    """True when some vendor could still fix this head (no paid call)."""
+    head = pr["head"]["sha"]
+    history = records(ctx.gh, pr["number"], ctx.login, ctx.secret)
+    done = [r for r in history if r.get("head") == head and r.get("kind") == "review"]
+    if not done:
+        return True
+    tried = [f for f in history if f.get("kind") == "fix" and f.get("from_head") == head]
+    failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
+    return pick(ctx.providers, _fixer_excluded(done[-1], history, failed)) is not None
+
+
 def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: list = ()) -> dict:
     n, head = pr["number"], pr["head"]["sha"]
     history = list(history)
@@ -1270,8 +1290,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     # The fixer is never a reviewer: not this round's, and not any earlier
     # round's or sign-off's on this pull request, so the vendors that judge it
     # never also change it. Prefer the change's own author: it knows the change.
-    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
-    provider = pick(ctx.providers, {qa_vendor, *judges, *failed}, prefer=authors[0] if authors else None)
+    provider = pick(ctx.providers, _fixer_excluded(last, history, failed), prefer=authors[0] if authors else None)
     if provider is None:
         return _stop(ctx, n, head, "a person decides", "no fixer from a vendor other than the reviewer "
                      "could fix this head. The checklist above stands.", "no fixer")
@@ -1455,28 +1474,39 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
 
 
+def _head_moved(ctx: Context, pr: dict) -> bool:
+    try:
+        live = ctx.gh.get(f"{ctx.gh.base}/pulls/{pr['number']}") or {}
+    except Exception:  # noqa: BLE001  unreadable: treat as moved, so no stop is recorded blind
+        return True
+    return ((live.get("head") or {}).get("sha") or pr["head"]["sha"]) != pr["head"]["sha"]
+
+
 def _advance(ctx: Context, pr: dict) -> dict:
     """Take one pull request as far as it can go in this pass, with no person
     in between: review, then fix (or sign off) at once, and when a fixer gives
-    up, the next vendor. A pushed fix ends the pass for this pull request: its
-    new head is reviewed when CI finishes on it, which starts the next run."""
+    up, the next vendor. Every extra step (a chained fix or sign-off, or a
+    fallback fixer) counts against the same cap, ``ctx.chain`` (MAX_CHAIN in
+    the live command). A pushed fix ends the pass: its new head is reviewed
+    when CI finishes on it, which starts the next run."""
     res = step(ctx, pr)
-    chained = tries = 0
-    # One cap for every extra step in this pass, whatever started it.
-    cap = max(0, ctx.chain) + max(0, ctx.fix_fallbacks)
-    while chained + tries < cap:
+    extra = 0
+    cap = max(0, ctx.chain)
+    while True:
         status = res.get("status")
-        if status in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
-            # A fixer that gives up says nothing against the next vendor. step()
-            # leaves out vendors that already failed on this head.
-            tries += 1
-        elif status in CONTINUE and chained < ctx.chain and (
-                status == "reviewed: qa:changes" or res.get("signoff")):
-            chained += 1
-        else:
+        gave_up = status in FIX_GAVE_UP
+        if gave_up and _head_moved(ctx, pr):
+            return res                      # a push won: the new head starts fresh, nothing to stop
+        if gave_up and not fixer_left(ctx, pr):
+            # Nobody is left to try: record the stop now (no paid call), so the
+            # pull request shows needs-human with its reason in this pass.
+            return step(ctx, pr)
+        more = gave_up and ctx.fix_fallbacks > 0
+        more = more or (status in CONTINUE and (status == "reviewed: qa:changes" or res.get("signoff")))
+        if not more or extra >= cap:
             return res
+        extra += 1
         res = step(ctx, pr)
-    return res
 
 
 def automerge_enabled(env) -> bool:
@@ -1504,32 +1534,6 @@ def two_independent_passes(history: list, head: str) -> bool:
             authors |= {str(a) for a in (r.get("authors") or [])}
     vendors = {str(r.get("qa_vendor")) for r in judged if r.get("verdict") == "pass" and r.get("qa_vendor")}
     return len(vendors - authors) >= 2 and not (vendors & authors)
-
-
-def merge_boundary_verified(gh) -> bool:
-    """Server-side proof that QA can merge into staging and nowhere else: any
-    other branch, main included, is covered by an active ruleset that requires
-    a person's approval of the latest push and that QA's identity can never
-    bypass. A pull request retargeted after QA's checks then still cannot be
-    merged by QA anywhere but staging. Unverifiable: no automatic merge."""
-    from urllib.parse import quote as _q
-    for branch in ("main", "qa-automerge-boundary-probe"):
-        try:
-            rules = gh.get(f"{gh.base}/rules/branches/{_q(branch, safe='')}") or []
-            reviews = [r for r in rules if r.get("type") == "pull_request"
-                       and (r.get("parameters") or {}).get("required_approving_review_count", 0) >= 1
-                       and (r.get("parameters") or {}).get("require_last_push_approval") is True]
-            if not reviews:
-                return False
-            for rid in {r.get("ruleset_id") for r in reviews}:
-                if not rid:
-                    return False
-                rs = gh.get(f"{gh.base}/rulesets/{rid}") or {}
-                if rs.get("enforcement") != "active" or rs.get("current_user_can_bypass") != "never":
-                    return False
-        except Exception:  # noqa: BLE001  unverifiable is refused
-            return False
-    return True
 
 
 def signed_pass(history: list, head: str) -> bool:
@@ -1564,7 +1568,7 @@ def automerge(ctx: Context, pr: dict, result: dict) -> dict | None:
             why = "the head moved"
         elif current.get("draft"):
             why = "draft"
-        elif "needs-human" in labels:
+        elif labels & {"needs-human", "qa:needs-human"}:
             why = "needs-human"
         elif current.get("mergeable") is not True:
             why = "not mergeable"
@@ -1574,17 +1578,33 @@ def automerge(ctx: Context, pr: dict, result: dict) -> dict | None:
             why = "no signed qa:pass on this head"
         elif not two_independent_passes(records(ctx.gh, n, ctx.login, ctx.secret), head):
             why = "fewer than two independent signed AI reviews on this head"
-        elif not merge_boundary_verified(ctx.gh):
-            why = "staging-only boundary not verified (no ruleset stops QA merging elsewhere)"
+        elif any(r.get("kind") == "automerge_refused" and r.get("head") == head
+                 for r in records(ctx.gh, n, ctx.login, ctx.secret)):
+            why = "a refused merge on this head waits for a person"
+            ctx.events.append({"pr": n, "automerge": "not merged", "why": why})
+            return None
         if why is None:
             if ctx.stopped and ctx.stopped():
                 why = "stopped"
             else:
-                ctx.gh.write("PUT", f"/pulls/{n}/merge", {"sha": head, "merge_method": "merge"})
+                # The destination is fixed in the request (base: staging), not
+                # read from the pull request, so a retarget after these checks
+                # cannot send the merge anywhere else.
+                ctx.gh.write("POST", "/merges", {"base": AUTOMERGE_BASE, "head": head,
+                                                 "commit_message": f"Merge #{n} into staging (Quadrahelm QA)"})
                 ctx.events.append({"pr": n, "automerge": "merged", "head": head})
                 return {"pr": n, "status": "merged into staging", "sha": head}
     except Exception as exc:  # noqa: BLE001  a refused merge is left for a person, never retried blind
         why = f"merge refused ({type(exc).__name__})"
+        try:
+            # Remember the refusal on this head, signed, so later passes leave
+            # it for a person. A new head starts fresh.
+            ctx.say(n, note_comment("automatic merge refused", "GitHub refused merging this head into "
+                                    "staging. It is left for a person; a new commit starts over.", ctx.secret,
+                                    {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
+                                     "kind": "automerge_refused", "at": ctx.clock()}))
+        except Exception:  # noqa: BLE001
+            pass
     ctx.events.append({"pr": n, "automerge": "not merged", "why": why})
     return None
 

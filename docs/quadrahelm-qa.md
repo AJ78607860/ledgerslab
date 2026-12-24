@@ -80,12 +80,12 @@ Every pull request into staging shows where it stands in QA, in the pull request
 | `qa:fixing` | pending | A fix was pushed | QA re-reviews the new head |
 | `qa:reviewing` | pending | Passed after fixes; a third vendor signs off | Sign-off |
 | `qa:pass` | success | Independent QA passed this exact head | A person may merge into staging once CI is green |
-| `needs-human` | failure | A person decides (limit, rounds, no independent vendor, too large) | A person |
+| `qa:needs-human` | failure | A person decides (limit, rounds, no independent vendor, too large) | A person |
 
 - QA is the only writer of these labels, the status and the status comment (`runtime/pr_status.py`). A pull request gets `qa:pending` the first time QA sees it (when its CI finishes, or on the hourly run) and whenever its head has moved since QA's last status. Publication is delayed, not immediate: nothing listens for a pull request opening or a push, and when CI is already green QA's first visible state may be its verdict, skipping `qa:pending`. Right before changing labels QA reads the head again, and after writing it checks once more; if a push landed in between, the new head is shown as `qa:pending`. There is no separate pending job, so no other job can race a verdict or reset a label.
 - Finding IDs, severities and file paths in the status comment are rendered inert (QA's comment rules, and no backtick can break a code span).
 - One comment on the pull request, edited in place, shows the round, the last verdict, the open findings, the amount counted against the QA limit (which includes open reservations and allowances for unknown costs, so it is not measured spend), CI and the next step. Only QA's own App may edit it: the author must be exactly that App's account.
-- New commits clear the old `qa:*` label. `needs-human` is removed by QA only when QA itself added it for an older head and the pull request's history shows QA made the latest application; one a person added stays until a person removes it.
+- New commits clear the old `qa:*` label. QA's own stop is `qa:needs-human`, which QA sets and clears like its other labels. The plain `needs-human` label belongs to people: QA never adds or removes it, and while it is on a pull request QA does not merge it.
 - Every verdict is bound to the exact commit it was reached on (the pushed head for a fix, the evaluated head for a review or sign-off). Publication reads the pull request again and shows the verdict only if that commit is still the head; otherwise the verdict is discarded and the new head is shown as `qa:pending`. A deferred run reloads it too, and resets the state only when the head has moved.
 - When a fixer gives up, one more vendor tries in the same pass, within the pull request's limit. The fixer is never a vendor that reviewed or signed off this pull request in any round, nor one that already failed on this head; it may be the change's own author (the author built it, it did not judge it), and the author is preferred.
 - **The commit status is per pull request.** Its name is `Quadrahelm QA (#<number>)`, so two pull requests that share a head commit each keep their own verdict. It is still informational: QA's signed, head-bound record is the authority.
@@ -95,9 +95,9 @@ Every pull request into staging shows where it stands in QA, in the pull request
 ## Hands-off loop
 
 - **Every pull request into `staging`** is picked up when its CI finishes, whatever its branch (not only agent tasks). A fix QA pushes starts CI on the new head, and that CI finishing starts the re-review: no person passes anything on.
-- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most `MAX_CHAIN` (2) chained steps plus the fixer fallbacks, counted against one cap: never more than chain + fallbacks extra steps per pull request per pass. Every step still checks the stop switches, the limit and the rounds.
+- **One pass carries a pull request on:** a review that asks for changes goes straight to a fixer, and a review that passes after fixes goes straight to the third vendor's sign-off, at most `MAX_CHAIN` (2) extra steps per pull request per pass, whatever they are: a chained fix or sign-off and every fallback fixer all count against that one cap. Vendors not tried in this pass get their turn in the next pass. When a fix fails and no eligible fixer is left, QA records the stop at once (no paid call) so `qa:needs-human` and its reason show in the same pass. Every step still checks the stop switches, the limit and the rounds.
 - **More companies:** QA may use its own longer list, **`LEDGERSLAB_QA_MODELS`** (3 to 8 explicit models from different companies, same format as `LEDGERSLAB_PILOT_MODELS`). Without it, QA uses the agents' list. The agents' own list is not changed. Every company that is neither a reviewer nor already tried may fix in the same pass.
-- **When the companies run out,** the pull request gets `needs-human` and the status comment says why (no fixer left, no independent reviewer left, rounds used up, or the limit reached).
+- **When the companies run out,** the pull request gets `qa:needs-human` and the status comment says why (no fixer left, no independent reviewer left, rounds used up, or the limit reached).
 - The vendor that reviews or signs off a pull request never fixes it, in any round.
 
 ## Automatic merge into staging (off until AJ switches it on)
@@ -105,11 +105,11 @@ Every pull request into staging shows where it stands in QA, in the pull request
 Set the repository variable **`LEDGERSLAB_QA_AUTOMERGE`** to exactly `staging` (no spaces, lower case) to let QA merge a pull request into `staging` itself. No other value turns it on, and nothing in it can merge into `main`. It replaces Claude merging into staging by hand, under the same rule. QA merges only when all of these hold on the exact head:
 
 - QA's own signed `qa:pass` on that head, and the merge gate's **two independent AI reviews**: signed passing judgments on that exact head from at least two different vendors, neither an author of the change (a single approval is not enough, so QA merges only after a review and a third vendor's sign-off);
-- the **staging-only boundary is verified server-side**: an active ruleset covering every other branch (main included) requires a person's approval of the latest push, and QA's App can never bypass it, so a pull request retargeted after QA's checks still cannot be merged by QA anywhere else. AJ adds this as a ruleset on all branches except `staging`; without it QA does not merge;
+- the **destination is fixed in the request**: QA merges with GitHub's merge endpoint (`POST /merges`, `base: staging`, `head: <exact sha>`), not the pull request's merge button, so a pull request retargeted after QA's checks still lands only in `staging`. The write client refuses any other base. No extra ruleset is needed for this; if `staging`'s own rules refuse a direct merge, nothing merges;
 - CI (`tests`) passed on that head;
-- the pull request is open, not a draft, its base is `staging`, GitHub says it is mergeable, and it has no `needs-human` label.
+- the pull request is open, not a draft, its base is `staging`, GitHub says it is mergeable, and it has neither `needs-human` nor `qa:needs-human`.
 
-The merge is pinned to the head (`sha`), so a push in between makes GitHub refuse it. A refused merge is left for a person and noted in the run's events. Production (`main`) still changes only when a person merges the promotion.
+The merge takes the exact head SHA, never a branch name, so a later push is not merged. A refused merge is recorded as a signed note on the pull request, bound to that head: later passes leave it for a person, and a new commit starts over. Production (`main`) still changes only when a person merges the promotion.
 
 ## Switching it on (AJ)
 
