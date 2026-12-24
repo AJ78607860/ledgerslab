@@ -685,9 +685,11 @@ class ElasticQueue:
             return
         db.execute("UPDATE elastic_agents SET spent_usd=?, spend_known=1 WHERE task=? AND sid=? AND fence=?",
                    (spent_usd, claim.task, claim.sid, claim.fence))
-        db.execute("UPDATE elastic_subtasks SET spent_usd=spent_usd+?, unknown_calls=MAX(unknown_calls-1,0),"
-                   " unknown_usd=MAX(unknown_usd-?,0) WHERE task=? AND sid=?",
-                   (spent_usd, lease["reserve_usd"], claim.task, claim.sid))
+        # Portable SQL (SQLite and Postgres): no two-argument MAX.
+        db.execute("UPDATE elastic_subtasks SET spent_usd=spent_usd+?,"
+                   " unknown_calls=CASE WHEN unknown_calls>0 THEN unknown_calls-1 ELSE 0 END,"
+                   " unknown_usd=CASE WHEN unknown_usd>? THEN unknown_usd-? ELSE 0 END WHERE task=? AND sid=?",
+                   (spent_usd, lease["reserve_usd"], lease["reserve_usd"], claim.task, claim.sid))
         self.store._audit(db, claim.task, claim.agent, "elastic_settle_known", sid=claim.sid,
                           fence=claim.fence, usd=spent_usd)
 
