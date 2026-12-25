@@ -12,27 +12,9 @@ from runtime.bench import copy_tree
 from runtime.agent_definition import (AGENTS_DIR, DefinitionError, at_commit, current, fill, git,
                                       load)
 
-# SHA-256 (first 16 digits) of every prompt as the code built it before agents/ existed (staging
-# at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
-GOLDEN = {"agents-v1": {
-    "build/code/20": "8a50c4d7a4007976",
-    "build/code/40": "430757391106938e",
-    "build/docs/20": "28f6103603b94f42",
-    "build/docs/40": "7c843b639a5a5dd5",
-    "improve/code/20": "e9282295077e7120",
-    "improve/code/40": "77eb8c42d9d5cb22",
-    "improve/docs/20": "348b85b360eee67e",
-    "improve/docs/40": "da46771debf324af",
-    "verify/code/20": "4e212cbe30878f03",
-    "verify/code/40": "1efb529b698721cb",
-    "verify/docs/20": "4e212cbe30878f03",
-    "verify/docs/40": "1efb529b698721cb",
-    "redteam/code/20": "e608ca3662c9ec24",
-    "redteam/code/40": "3d849a1865a6205c",
-    "redteam/docs/20": "e608ca3662c9ec24",
-    "redteam/docs/40": "3d849a1865a6205c",
-    "peer_review": "1177bc8637c42dce"
-}}
+# One SHA-256 over the digests of all 17 prompts as the code built them before agents/
+# existed (staging at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
+GOLDEN = {"agents-v1": "359cd0ab7704afc19c41ed1ff615a83b2f8b8a0b96419f798decf8ab8784515b"}
 SETTINGS = {"agents-v1": {
     "harness": {"max_steps": 30, "max_steps_pilot": 20, "max_steps_autonomous": 40,
                 "max_tokens": 16_000, "max_result": 6_000, "keep_full_results": 2,
@@ -51,17 +33,14 @@ class Docs:
 
 
 def sha(text):
-    return hashlib.sha256(text.encode()).hexdigest()[:16]
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def test_moving_prompts_into_files_changed_no_prompt():
-    for name, expected in GOLDEN[current().version].items():
-        if name == "peer_review":
-            assert sha(peers.REVIEW_SYSTEM) == expected
-            continue
-        mode, scope, steps = name.split("/")
-        agent = Agent(None, Docs() if scope == "docs" else Code(), "t", max_steps=int(steps))
-        assert sha(agent.system(mode)) == expected, name
+    prompts = [Agent(None, ws(), "t", max_steps=steps).system(mode)
+               for mode in ("build", "improve", "verify", "redteam")
+               for ws in (Code, Docs) for steps in (20, 40)] + [peers.REVIEW_SYSTEM]
+    assert sha("".join(sha(p)[:16] for p in prompts)) == GOLDEN[current().version]
 
 
 def expected():

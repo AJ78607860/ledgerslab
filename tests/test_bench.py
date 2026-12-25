@@ -161,10 +161,20 @@ def test_summary_and_gate():
     assert bench.compare(base, {"format": "x"}) == (False, ["not benchmark results"])
 
 
-# Plausible answers with one real mistake each, kept as files like the solutions
-# so that those of held-out tasks are withheld from agents with them.
-WRONG_DIR = Path(__file__).parent / "bench_wrong"
-PLAUSIBLE_BUT_WRONG = {d.name: _files(d) for d in sorted(WRONG_DIR.iterdir()) if d.is_dir()}
+PLAUSIBLE_BUT_WRONG = {
+    # Decimal, no floats, but rounds once on the invoice total, banker's style.
+    "vat-rounding": {"books/vat.py": '''from decimal import ROUND_HALF_EVEN, Decimal
+
+
+def invoice_vat(lines, rate):
+    r = Decimal(rate)
+    if not 0 <= r <= 1 or any(type(n) is not int for n in lines):
+        raise ValueError("bad input")
+    return int((Decimal(sum(lines)) * r).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
+'''},
+    # A held-out task's is a file, withheld from agents with the task.
+    **{d.name: _files(d) for d in (Path(__file__).parent / "bench_wrong").iterdir() if d.is_dir()},
+}
 
 
 @pytest.mark.parametrize("task_id", sorted(PLAUSIBLE_BUT_WRONG))

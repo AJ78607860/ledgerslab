@@ -205,9 +205,18 @@ class Workspace:
         if self.hidden_text and self.hidden_text(text):
             raise WorkspaceError("that text uses a reserved name; choose another wording")
 
+    def shown(self, text: str) -> str:
+        """``text`` as a model may see it: no line names a hidden item."""
+        if not self.hidden_text or not self.hidden_text(text):
+            return text
+        return "\n".join("[line withheld]" if self.hidden_text(line) else line
+                         for line in text.split("\n"))
+
     def _path(self, rel: str, write: bool = False) -> Path:
         rel = (rel or ".").strip().lstrip("/")
-        if rel.split("/", 1)[0] == ".git":
+        asked = self.root / rel
+        if rel.split("/", 1)[0] == ".git" or self.hidden and any(
+                p.is_symlink() for p in (asked, *asked.parents) if self.root in p.parents):
             raise WorkspaceError("path is protected")
         p = (self.root / rel).resolve()
         if p != self.root and self.root not in p.parents:

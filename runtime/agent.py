@@ -307,6 +307,7 @@ class Agent:
         replies, harness = self.definition.replies, self.harness
         offered = self.definition.offered(mode)
         max_free_retries = harness["max_free_retries"]
+        shown = getattr(self.ws, "shown", str)
         step = 0
         silent = 0
         prose = 0
@@ -316,8 +317,10 @@ class Agent:
         for _ in range(self.max_steps + max_free_retries):
             if step >= self.max_steps:
                 break
-            c = self.provider.chat(system, self._render(brief, turns, out.notes),
-                                   self.max_tokens, self.task_key)
+            # Every word a model is sent passes here, so nothing withheld does.
+            msgs = [{**m, "content": shown(m["content"])}
+                    for m in self._render(brief, turns, out.notes)]
+            c = self.provider.chat(system, msgs, self.max_tokens, self.task_key)
             out.cost_usd += c.cost_usd or 0.0
             usage_add(out.usage, c)
             action, problem, kind_code = _parse(c.text)
