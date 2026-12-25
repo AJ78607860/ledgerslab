@@ -125,5 +125,21 @@ def verify_branch_rules(gh, project) -> None:
             raise AppAuthError("cannot verify that the pilot App has no ruleset bypass")
         # GitHub omits this list for callers without ruleset write access.
         # Maintainers verify the full list when provisioning branch protection.
-        if "bypass_actors" in ruleset and ruleset["bypass_actors"] != []:
-            raise AppAuthError("required ruleset declares bypass actors")
+        actors = ruleset.get("bypass_actors")
+        if "bypass_actors" in ruleset and actors != [] and not (
+                isinstance(actors, list) and len(actors) == 1 and founder_bypass(actors[0])):
+            raise AppAuthError("required ruleset declares bypass actors beyond the founder's "
+                               "pull-request bypass")
+
+
+def founder_bypass(entry) -> bool:
+    """The one ruleset bypass the agents accept (AJ's decision, 25 Dec 2026):
+    organisation admins may merge a pull request past the approval rule when no
+    second person is available, so the rule itself never has to be edited and
+    put back. Pull-request mode only, so a direct push to the base branch stays
+    refused, and a bypassed merge still needs green checks confirmed by the
+    person using it. Any other actor, or an always-on bypass, refuses every run
+    as before. Default: Hamza (or any approver who is not the last pusher)
+    approves; this bypass is the founder's fallback."""
+    return (isinstance(entry, dict) and entry.get("actor_type") == "OrganizationAdmin"
+            and entry.get("bypass_mode") == "pull_request")
