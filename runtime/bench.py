@@ -128,8 +128,10 @@ def id_hash(item: str) -> str:
 
 
 def tree_digest(root: Path) -> str:
-    """One digest for a folder: every file's path and content. Bytecode and
-    test caches left by a run are not part of a task."""
+    """One digest for a folder: every file's path and content, without the
+    caches a run leaves. Shortened to 160 bits, like the commit it goes with."""
+    if not root.is_dir():
+        raise ValueError("a benchmark folder is missing")
     digest = hashlib.sha256()
     for path in (root, *sorted(root.rglob("*"))):
         rel = path.relative_to(root)
@@ -138,7 +140,7 @@ def tree_digest(root: Path) -> str:
         if path.is_file() and not {"__pycache__", ".pytest_cache"} & set(rel.parts):
             content = path.read_bytes()
             digest.update(f"{rel.as_posix()}\0{len(content)}\0".encode() + content)
-    return digest.hexdigest()
+    return digest.hexdigest()[:40]
 
 
 def task_pins(root: Path) -> dict:
@@ -146,7 +148,7 @@ def task_pins(root: Path) -> dict:
     visible tests and the acceptance criteria."""
     if root.is_symlink() or (root / "task.json").is_symlink():
         raise ValueError("a benchmark task may not hold links")
-    return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest(),
+    return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest()[:40],
             "repo": tree_digest(root / "repo"),
             "tests": tree_digest(root / "repo" / "tests"),
             "accept": tree_digest(root / "accept")}
@@ -156,8 +158,7 @@ def review_pins(root: Path) -> dict:
     return {"case": tree_digest(root)}
 
 
-def _expected(pins: dict) -> dict:
-    return {k: v for k, v in pins.items() if k != "source_commit"}
+PINNED = {"tasks": task_pins, "reviews": review_pins}
 
 
 def verify_freeze(repo: Path | None = None, data: dict | None = None) -> None:
@@ -166,24 +167,20 @@ def verify_freeze(repo: Path | None = None, data: dict | None = None) -> None:
     the full history. Errors never name an item."""
     repo = repo or BENCH_DIR.parents[1]
     data = manifest() if data is None else _shaped(data)
-    for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
-        folders = _items(repo / "bench" / kind)
+    for kind in PINNED:
+        root = repo / "bench" / kind
         matched: list[str] = []
-        for split, key in (("public", str), ("held_out", id_hash)):
-            pins = data[split][kind]
-            found = {key(name): folder for name, folder in folders.items() if key(name) in pins}
-            matched += [folder.name for folder in found.values()]
-            if set(found) != set(pins) or not all(
-                    _holds(folder, pinned, _expected(pins[k])) for k, folder in found.items()):
+        for split in ("public", "held_out"):
+            found = _pinned(root, split, data)
+            if found is None:
                 raise ValueError(f"the {split} {kind} do not match bench/manifest.json")
-            for k, folder in found.items():
-                if not _was_at(repo, pins[k]["source_commit"], f"bench/{kind}/{folder.name}",
-                               pinned, _expected(pins[k])):
-                    raise ValueError(f"a pin of the {split} {kind} names a commit that is missing "
-                                     "here or holds something else")
+            matched += [folder.name for folder, _ in found]
+            if not all(_was_at(repo, f"bench/{kind}/{folder.name}", pins) for folder, pins in found):
+                raise ValueError(f"a pin of the {split} {kind} names a commit that is missing "
+                                 "here or holds something else")
         if len(matched) != len(set(matched)):
             raise ValueError(f"bench/manifest.json pins one of the {kind} in both sets")
-        if set(matched) != set(folders):
+        if set(matched) != set(_items(root)):
             raise ValueError(f"bench/{kind} holds an item that bench/manifest.json does not pin")
 
 
@@ -196,16 +193,17 @@ def _items(root: Path) -> dict[str, Path]:
         raise ValueError(f"bench/{root.name} cannot be read") from None
 
 
-def _holds(folder: Path, pinned, expected: dict) -> bool:
+def _holds(folder: Path, kind: str, pins: dict) -> bool:
     try:
-        return pinned(folder) == expected
+        return {**PINNED[kind](folder), "source_commit": pins["source_commit"]} == pins
     except (OSError, ValueError):      # an OSError would name the item
         return False
 
 
-def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
-    """Whether ``path`` at ``commit`` has the pinned content."""
-    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+def _was_at(repo: Path, path: str, pins: dict) -> bool:
+    """Whether ``path`` has the pinned content at the commit its pins name."""
+    commit = pins["source_commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
         return False
 
     def git(*args) -> bytes:
@@ -227,7 +225,7 @@ def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
                 file = Path(tmp, os.fsdecode(name))
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_bytes(git("cat-file", "blob", blob))
-            return _holds(Path(tmp) / path, pinned, expected)
+            return _holds(Path(tmp) / path, path.split("/")[1], pins)
     except subprocess.SubprocessError:         # its text would name the item
         return False
 
@@ -259,24 +257,23 @@ def names_held_out(text: str) -> bool:
     return False
 
 
-def _pinned(root: Path, split: str, kind: str, pinned) -> set[str] | None:
-    """The folders of one split, chosen by name and checked against their pins
-    before anything in them is parsed; None when they do not match."""
-    pins = manifest()[split][kind]
+def _pinned(root: Path, split: str, data: dict | None = None) -> list | None:
+    """One split's folders with their pins, chosen by name and checked before
+    anything in them is parsed; None when they do not match."""
+    pins = (data or manifest())[split][root.name]
     key = id_hash if split == "held_out" else str
-    found = {key(name): p for name, p in _items(root).items() if key(name) in pins}
-    if set(found) != set(pins) or not all(
-            _holds(p, pinned, _expected(pins[k])) for k, p in found.items()):
-        return None
-    return {p.name for p in found.values()}
+    found = [(p, pins[key(name)]) for name, p in _items(root).items() if key(name) in pins]
+    return found if len(found) == len(pins) and all(
+        _holds(p, root.name, want) for p, want in found) else None
 
 
 def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
     """The ``public`` or ``held_out`` tasks, each checked against its pins.
     Errors never name a task: the name could be a held-out one."""
-    names = _pinned(BENCH_DIR, split, "tasks", task_pins)
-    if names is None:
+    found = _pinned(BENCH_DIR, split)
+    if found is None:
         raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
+    names = {p.name for p, _ in found}
     tasks = load_tasks(BENCH_DIR, among=names)
     if only and not set(only) <= names:
         raise ValueError("a requested task is not in the public benchmark set")
@@ -285,9 +282,10 @@ def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
 
 def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
     frozen_tasks("public")               # what the cases are applied to
-    names = _pinned(REVIEW_DIR, "public", "reviews", review_pins)
-    if names is None:
+    found = _pinned(REVIEW_DIR, "public")
+    if found is None:
         raise ValueError("the public review cases do not match bench/manifest.json")
+    names = {p.name for p, _ in found}
     cases = load_reviews(REVIEW_DIR, among=names)
     if only and not set(only) <= names:
         raise ValueError("a requested review case is not in the public benchmark set")

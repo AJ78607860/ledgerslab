@@ -1,9 +1,7 @@
 """The versioned agent definition: what an agent is told and how it is run.
 
-Prompts, tool lists, routing settings and harness settings live in data files
-under ``agents/`` with one version tag (``agents/manifest.json``), so two
-versions can be compared on the benchmark and rolled back (RSI-6). The runtime
-loads them here instead of carrying them in code.
+Prompts, tool lists, routing and harness settings are data files under
+``agents/`` with one version tag, so two versions can be compared (RSI-6).
 
 What limits an agent is not in the definition. Which actions a mode may ever
 use is fixed below, and the range each number must stay in is read from

@@ -30,9 +30,9 @@ pytestmark = pytest.mark.skipif(os.environ.get(WITHHELD_ENV) == "1",
 
 ZONE = ["runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py", "bench/manifest.json",
         "bench/tasks/new/repo/README.md", "bench/reviews/new/notes.md", "bench",
-        "agents/policy/caps.json", "agents/policy/evaluation.json", "agents/policy/notes.md",
-        "tests/bench_solutions/new/guide.md", "tests/bench_wrong/new/x.py", "tests/test_rsi.py", "tests/test_bible_rules.py",
-        "tests/test_frozen_bench.py",
+        "agents/policy/caps.json", "agents/policy/notes.md",
+        "tests/bench_solutions/new/guide.md", "tests/bench_wrong/new/x.py",
+        "tests/test_rsi.py", "tests/test_bible_rules.py", "tests/test_frozen_bench.py",
         "docs/quadrahelm-rsi-bible.md"]
 
 
@@ -252,6 +252,12 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
     blob = git(repo, "rev-parse", "HEAD:" + empty.relative_to(repo).as_posix())
     (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
     refused(pins[task]["source_commit"])
+
+
+def test_a_missing_folder_is_not_an_empty_one(tmp_path):
+    empty = bench.tree_digest(tmp_path)
+    assert not bench._holds(tmp_path / "gone", "reviews",
+                            {"case": empty, "source_commit": "x"})
 
 
 @pytest.mark.rule("RSI-4")
@@ -485,6 +491,26 @@ def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, co
         ws.write("docs/tower.md", f"see {name}")
     with pytest.raises(WorkspaceError, match="reserved name"):
         ws.replace("docs/tower.md", "notes", name)
+
+
+@pytest.mark.rule("RSI-4")
+def test_a_held_out_file_moved_elsewhere_is_still_withheld(branch, container, tmp_path):
+    ws, name, secret = branch
+    secret.rename(ws.root / "moved.md")
+    git(ws.root, "add", "-A")
+    git(ws.root, "commit", "-qm", "moved")             # only history says what it was
+    answer = next((ROOT / "tests" / "bench_solutions" / name).rglob("*.py"))
+    (ws.root / "known.md").write_bytes(answer.read_bytes())       # only the running checkout does
+    (tmp_path / "private").write_text("not opened")
+    secret.symlink_to(tmp_path / "private")            # looking for copies follows no link
+    (ws.root / "same.md").write_text("not opened")
+    ws.test_image = "image"
+    for path in ("moved.md", "known.md"):
+        with pytest.raises(WorkspaceError, match="protected"):
+            ws.read(path)
+    assert "not opened" in ws.read("same.md")
+    assert ws.search("").count(".md:") == 1 and ws.list().count(".md") == 1
+    assert ws.run("ls")[1].split() == ["bench", "same.md", "tower.py"]
 
 
 @pytest.mark.rule("RSI-4")
