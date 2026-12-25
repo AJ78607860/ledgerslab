@@ -29,15 +29,23 @@ DEFAULT_PRICES: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-sonnet-5-5"): (2.00, 10.00),
     ("anthropic", "claude-haiku-5-5"): (0.10, 0.50),
     ("openrouter", "google/gemini-3.6-flash"): (1.35, 6.75),
-    # AJ's LLM Layer picks the model, and within one call may retry, fall back
-    # or escalate to a stronger tier, billing each attempt. A reservation
-    # therefore assumes three attempts on its dearest catalogue model (Claude
-    # Opus 5.5 at $4/$20, checked 2026-11-25). The cost the Layer reports is
-    # what gets recorded.
-    ("ajllm", "fast"): (12.00, 60.00),
-    ("ajllm", "standard"): (12.00, 60.00),
-    ("ajllm", "smart"): (12.00, 60.00),
 }
+
+# AJ's LLM Layer picks the model, and within one request may retry, fall back or
+# escalate to a stronger tier, billing each attempt. The most it can bill for one
+# request is six attempts: one retry per model (RETRY_KINDS, attempt 1 and 2) and
+# escalation only to a stronger tier, of which there are three (fast, standard,
+# smart). See AJ-LLM-Layer aj_llm_layer/gateway/router.py. The Layer's price here
+# is therefore that whole bound: six attempts on its dearest catalogue model
+# (Claude Opus 5.5 at $4/$20, checked 2026-11-25). Because it is the price itself,
+# every check (task, pull request, day, week, total, administrator controls) and
+# every stored reservation carries the full bound, so requests in flight together
+# cannot pass a limit either (QA on #247, R5-F3). The cost the Layer reports is
+# what gets recorded, and settling gives the unused part back.
+LAYER_MAX_BILLED_ATTEMPTS = 6
+LAYER_DEAREST_MODEL = (4.00, 20.00)
+for _tier in ("fast", "standard", "smart"):
+    DEFAULT_PRICES[("ajllm", _tier)] = tuple(LAYER_MAX_BILLED_ATTEMPTS * p for p in LAYER_DEAREST_MODEL)
 
 PAID_FLAG = "LEDGERSLAB_PAID_CALLS"
 WEEK_SECONDS = 7 * 24 * 3600
@@ -65,14 +73,30 @@ class BudgetPolicy:
     per_task_usd: float | None = None
     max_output_tokens: int | None = None
     weekly_usd: float | None = None
+    # The fixed part of the weekly budget the agents' OpenRouter key may use. The
+    # rest is Layer QA's. Stated, not read from the key, so adding, replacing or
+    # enlarging a key never changes either share (QA on #247, R5-F1).
+    agents_weekly_usd: float | None = None
 
     def __post_init__(self):
         for name in ("total_usd", "weekly_usd"):
             value = getattr(self, name)
             # No hard-coded amount: the administrator configures limits and
             # the provider key's own limit remains the outer bound.
-            if value is not None and not (0 < value < float("inf")):
+            if value is not None and (isinstance(value, bool) or not (0 < value < float("inf"))):
                 raise ValueError(f"{name} must be a positive, finite amount in USD")
+        share = self.agents_weekly_usd
+        if share is not None and (isinstance(share, bool) or not (0 <= share < float("inf"))):
+            raise ValueError("agents_weekly_usd must be a finite amount in USD of 0 or more")
+        if share is not None and self.weekly_usd is not None and share > self.weekly_usd:
+            raise ValueError("agents_weekly_usd cannot be above weekly_usd")
+
+    @property
+    def key_cap(self) -> float | None:
+        """The most the agents' OpenRouter key may be allowed: their stated share
+        of the week when there is one, never above the weekly limit."""
+        caps = [v for v in (self.weekly_cap, self.agents_weekly_usd) if v is not None]
+        return min(caps) if caps and self.weekly_cap is not None else None
 
     @property
     def weekly_cap(self) -> float | None:
@@ -96,7 +120,8 @@ class BudgetPolicy:
                 return None if data.get(k) is None else conv(data[k])
             return cls(num("total_usd"),
                        {k: float(v) for k, v in data.get("per_provider_daily_usd", {}).items()},
-                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"))
+                       num("per_task_usd"), num("max_output_tokens", int), num("weekly_usd"),
+                       num("agents_weekly_usd"))
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("LEDGERSLAB_BUDGET is not valid JSON limits") from exc
 
@@ -118,7 +143,9 @@ def cost(prices: tuple[float, float], input_tokens: int, output_tokens: int) -> 
     return (input_tokens * prices[0] + output_tokens * prices[1]) / 1_000_000
 
 
-_SUM = ("COALESCE(SUM(CASE WHEN status='settled' THEN COALESCE(actual_usd,0)"
+# Carried spend (status 'carried', see Budget.carry) counts towards every
+# limit, but is not a call: usage_report keeps it out of call and token totals.
+_SUM = ("COALESCE(SUM(CASE WHEN status IN ('settled','carried') THEN COALESCE(actual_usd,0)"
         " WHEN status='reserved' THEN COALESCE(reserved_usd,0) ELSE 0 END),0)")
 
 
@@ -230,6 +257,24 @@ class Budget:
             return Reservation(cur.lastrowid, provider, model, worst)
         return self.store._tx(fn)
 
+    def carry(self, usd: float, source: str) -> None:
+        """Spend made outside this process that counts against this budget's
+        total and weekly limits: a durable record read at the start of a run
+        (QA's signed records on GitHub, a provider key's own weekly usage), so
+        a fresh local ledger never means a fresh allowance (QA on #247, R3-F1).
+
+        Stored as ``status='carried'``, apart from invocation records: it counts
+        towards every limit, never as a call or as tokens, and usage_report
+        shows it as carried spend (QA on #247, R4-F3)."""
+        if not isinstance(usd, (int, float)) or isinstance(usd, bool) or not math.isfinite(usd) or usd < 0:
+            raise ValueError("carried spend must be a finite amount of 0 or more")
+        if usd == 0:
+            return
+        clock, day = self.store.clock(), self._day()
+        self.store._tx(lambda db: db.execute(
+            "INSERT INTO spend(ts,day,provider,model,task,reserved_usd,actual_usd,status)"
+            " VALUES (?,?,?,?,?,?,?,'carried')", (clock, day, "carried", source[:80], None, usd, usd)))
+
     def settle(self, res: Reservation, input_tokens: int | None,
                output_tokens: int | None, *, response_model: str | None = None,
                duration: float | None = None, status: str = "success",
@@ -238,8 +283,15 @@ class Budget:
         (``actual_usd``) wins; otherwise missing usage is charged at the
         reservation estimate (or left unpriced)."""
         prices = self.price(res.provider, res.model)
-        if actual_usd is not None and status == "success":
+        if actual_usd is not None:
+            # The service's own figure: a success, or a reply that was billed and
+            # then refused by the caller (providers.AJLayerProvider).
             actual = float(actual_usd)
+            if res.provider == "ajllm" and res.reserved_usd is not None and actual > res.reserved_usd + 1e-9:
+                # Above the bound the limits were checked against: the
+                # charge is recorded, and this provider takes no further call
+                # until a person looks (fail closed, QA on #247, R5-F3).
+                self.store.stop("provider:" + res.provider, "charge above the verified per-request bound")
         elif input_tokens is None or output_tokens is None:
             actual = res.reserved_usd
         elif prices is None:
@@ -290,6 +342,9 @@ class Budget:
                 " COALESCE(SUM(actual_usd),0) AS usd, MIN(day) AS first, MAX(day) AS last"
                 " FROM spend WHERE status='settled' GROUP BY provider, model"
                 " ORDER BY provider, model").fetchall()
+            carried = self.store.db.execute(
+                "SELECT model AS source, COALESCE(SUM(actual_usd),0) AS usd FROM spend"
+                " WHERE status='carried' GROUP BY model ORDER BY model").fetchall()
         models = [{"provider": r["provider"], "model": r["model"], "calls": r["calls"],
                    "input_tokens": r["tin"], "output_tokens": r["tout"],
                    "unpriced_calls": r["unpriced"], "estimated_usd": round(r["usd"], 6),
@@ -302,4 +357,8 @@ class Budget:
                     "per_task_usd": self.policy.per_task_usd},
                 "models": models,
                 "total_calls": sum(m["calls"] for m in models),
-                "total_estimated_usd": round(sum(m["estimated_usd"] for m in models), 6)}
+                "total_estimated_usd": round(sum(m["estimated_usd"] for m in models), 6),
+                # Spend made elsewhere and counted towards the limits, not calls
+                # made here (QA on #247, R4-F3).
+                "carried": [{"source": r["source"], "usd": round(r["usd"], 6)} for r in carried],
+                "carried_usd": round(sum(r["usd"] for r in carried), 6)}

@@ -42,7 +42,8 @@ SECRET_ENVS = ("LEDGERSLAB_ENVIRONMENT_READ_TOKEN", "OPENAI_API_KEY", "ANTHROPIC
                "LEDGERSLAB_PILOT_OPENROUTER_KEY", "LEDGERSLAB_PILOT_HANDOVER_KEY",
                "LEDGERSLAB_CONTROL_KEY", "LEDGERSLAB_CONTROL_PUBLISH_TOKEN",
                "LEDGERSLAB_ADMIN_TOKEN", "LEDGERSLAB_ADMIN_TOKEN_SHA256", "LEDGERSLAB_TOWER_INGEST_SECRET",
-               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET")
+               "JARVIS_OPENROUTER_KEY", "AJ_LLM_LAYER_KEY", "LEDGERSLAB_SESSION_SECRET",
+               "LEDGERSLAB_QA_APP_PRIVATE_KEY")
 
 
 def _setup_logging():
@@ -1095,9 +1096,8 @@ def cmd_qa(args) -> int:
     from .caliber import open_flag
     from .github_app import select_installation, write_client
     from .pilot_gates import verify_github_gates, verify_pilot_installation, verify_workflow_context
-    from .pilot_spend import pilot_providers
     from .projects import dispatch_project
-    from . import qa
+    from . import qa, qa_repos
     if os.environ.get("LEDGERSLAB_QA", "").strip().lower() != "on":
         _emit({"qa": "off", "hint": "set the repository variable LEDGERSLAB_QA to on"})
         return 0
@@ -1158,8 +1158,17 @@ def cmd_qa(args) -> int:
             return 0
         if args.state == ":memory:":
             raise ValueError("paid QA requires a filesystem ledger")
-        budget = Budget(Store(args.state), policy, prices={})
-        providers = pilot_providers(os.environ, budget)
+        budget = qa_budget(args.state, policy)
+        providers = qa_providers(os.environ, budget)
+        from . import qa_repos as _qr
+        if _qr.provider_mode(os.environ) == "ajllm":
+            # The durable weekly ledger, not this runner's fresh qa.db (QA on #247, R3-F1),
+            # and every configured repository's week, before any paid call, whatever
+            # this run reviews: the accounting scope is not the review scope (R4-F1).
+            qa_carry(os.environ, budget, gh, login, secret)
+            qa_repos.carry_others(os.environ, budget, secret)
+        else:
+            qa_layer_week_fits(os.environ, budget, gh, login, secret)
 
         def make_ws(branch):
             from .workspace import Workspace
@@ -1189,15 +1198,195 @@ def cmd_qa(args) -> int:
                          stopped=lambda: _env_stop() or open_flag(gh, "team:stop"),
                          gate=budget.control, per_pr_usd=args.per_pr_usd,
                          publish_status=os.environ.get("LEDGERSLAB_QA_STATUS", "on").strip().lower() != "off",
-                         fix_fallbacks=qa.FIX_FALLBACKS_PER_PASS,
+                         # Fallback fixers are allowed; how many run in one pass is bounded by
+                         # the shared cap (chain), and the rest get their turn in a later pass.
+                         fix_fallbacks=max(qa.FIX_FALLBACKS_PER_PASS, len(providers) - 2),
+                         chain=qa.MAX_CHAIN,
                          ranking=[v.strip() for v in os.environ.get("LEDGERSLAB_QA_RANKING", "").split(",")
                                   if v.strip()])
         report = qa.run(ctx, only=args.pr or None)
+        others = {}
+        if sweeps_other_repositories(args, os.environ):
+            # AJ's other repositories: review and comment only, through the AJ LLM Layer only.
+            others = qa_repos.run_others(
+                os.environ, budget=budget, trusted=trusted, secret=secret, per_pr_usd=args.per_pr_usd,
+                stopped=lambda: _env_stop() or open_flag(gh, "team:stop"), gate=budget.control,
+                redact=lambda values: logging.getLogger().handlers[0].addFilter(Redactor(values)))
     except (ValueError, AppAuthError, ProviderError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
         return 2
-    _emit({"qa": report, "events": ctx.events})
-    return 0
+    out, code = qa_outcome(report, others, ctx.events)
+    _emit(out)
+    return code
+
+
+def qa_outcome(report, others, events) -> tuple[dict, int]:
+    """The QA command's report and exit status."""
+    out = {"qa": report, "other_repositories": others, "events": events}
+    unpriced = unpriced_deferrals(report, others)
+    if unpriced:
+        # A review the budget cannot price never runs: a configuration fault,
+        # reported as one and not as a quiet deferral (QA on #247, F1).
+        out["error"] = f"{unpriced} review(s) deferred: the budget has no price for the model"
+        return out, 2
+    failed = sweep_errors(others)
+    if failed:
+        # Every repository is still tried and reported; a sweep with any error is
+        # not reported as a success (QA on #247, R3-F4).
+        out["error"] = f"{failed} other-repository result(s) ended in an error"
+        return out, 2
+    return out, 0
+
+
+def qa_budget(state, policy):
+    """The QA command's budget, as production builds it. Prices are loaded by
+    the provider path in use: OpenRouter's live list, or the Layer's tiers."""
+    from .budget import Budget
+    from .store import Store
+    return Budget(Store(state), policy, prices={})
+
+
+def qa_carry(env, budget, gh, login, secret, *, now=None, transport=None) -> float:
+    """Count what already spent this week against QA's weekly limit before
+    anything new is spent: QA's own signed records on Ledger's Lab (earlier
+    runs, whatever their runner) and the most the agents can spend this week.
+    Fails closed: a week that cannot be read whole spends nothing (QA on #247,
+    R3-F1). The OpenRouter route needs no carry: its key's weekly usage is
+    checked before every call.
+
+    One weekly budget in two fixed shares (R4-F2, R5-F1, R5-F2). The agents'
+    share is ``agents_weekly_usd``, stated in the ``LEDGERSLAB`` setting and
+    enforced by OpenRouter through their key's credit limit: every consumer of
+    the key refuses one whose limit is above the share. Layer QA's share is the
+    weekly budget minus it. Neither is derived from a key, so having no key yet,
+    adding one mid-week, enlarging it, or switching QA between providers changes
+    neither share, and the two together never pass the weekly budget. Without a
+    stated share Layer QA spends nothing. The week is the key's when it resets
+    weekly (Monday 00:00 UTC), otherwise the last 7 days."""
+    import time as _time
+
+    from . import qa
+    from .pilot_spend import PilotOpenRouter, masked_key_matches, urllib_transport
+    now = _time.time() if now is None else now
+    key, label = env.get("LEDGERSLAB_PILOT_OPENROUTER_KEY"), env.get("LEDGERSLAB_PILOT_KEY_LABEL")
+    agents, data = budget.policy.agents_weekly_usd, None
+    if agents is None:
+        raise ValueError("QA on the AJ LLM Layer needs agents_weekly_usd in LEDGERSLAB: the agents' fixed "
+                         "share of the weekly budget")
+    if key:
+        if not label:
+            raise ValueError("the agents' OpenRouter key needs its label to count its weekly usage")
+        meta = PilotOpenRouter("openrouter/usage", budget, key, label, budget.policy.weekly_cap,
+                               transport or urllib_transport)
+        data = meta.metadata("/api/v1/key")
+        if (not isinstance(data, dict) or (label not in (data.get("label"), data.get("name"))
+                                           and not masked_key_matches(data.get("label"), key))):
+            raise ValueError("the agents' OpenRouter key does not match LEDGERSLAB_PILOT_KEY_LABEL")
+        if agents_week_ceiling(data) > agents:
+            raise ValueError("the agents' OpenRouter key limit is above their share, agents_weekly_usd")
+    # Layer QA's week: the key's week when it resets weekly, else 7 days.
+    budget.week_start = layer_week_start((data or {}).get("limit_reset"), now)
+    try:
+        earlier = qa.weekly_spent(gh, login, secret, now, budget.week_start)
+    except qa.QAError as exc:
+        raise ValueError(f"QA's weekly spend could not be read: {exc}") from None
+    budget.carry(earlier, "qa:ledgerslab")
+    if agents:
+        budget.carry(agents, "agents:openrouter")
+    return round(earlier + agents, 4)
+
+
+def qa_layer_week_fits(env, budget, gh, login, secret, *, now=None) -> float:
+    """QA on OpenRouter spends from the agents' key, inside their share. What QA
+    already spent on the Layer this week is Layer QA's side of the budget, and
+    normally fits by construction. It is still read here, on every OpenRouter run
+    with a weekly limit, so a share that was enlarged after the Layer spent is
+    refused rather than letting the week pass its budget (QA on #247, R5-F1).
+    With no stated share the key may use the whole week, so any Layer spend this
+    week is refused: removing the share must not hide it (R6-F2). Raises
+    ValueError when it does not fit or cannot be read."""
+    import time as _time
+
+    from . import qa, qa_repos
+    share, cap = budget.policy.agents_weekly_usd, budget.policy.weekly_cap
+    if cap is None:
+        return 0.0                         # no weekly limit to pass
+    share = cap if share is None else share
+    now = _time.time() if now is None else now
+    try:
+        spent = qa.weekly_spent(gh, login, secret, now, route="ajllm")
+    except qa.QAError as exc:
+        raise ValueError(f"QA's weekly Layer spend could not be read: {exc}") from None
+    spent += sum(qa_repos.week_elsewhere(env, secret, now=now, route="ajllm").values())
+    if spent + share > cap + 1e-9:
+        raise ValueError("agents_weekly_usd no longer fits: with what QA already spent on the Layer this "
+                         "week it would pass the weekly budget (with no share stated, it is the whole week)")
+    return round(spent, 4)
+
+
+def agents_week_ceiling(data) -> float:
+    """The most the agents' OpenRouter key can spend in one week: its credit
+    limit, which OpenRouter enforces atomically per key period, not usage plus
+    what is left (QA on #247, R5-F2).
+
+    Only a key whose limit never resets, or resets weekly (Monday 00:00 UTC,
+    OpenRouter), bounds one week; BYOK charges must count inside that limit.
+    Raises ValueError when the key cannot bound the agents' week."""
+    def amount(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+    if not isinstance(data, dict):
+        raise ValueError("the agents' OpenRouter key metadata is missing")
+    limit, left = data.get("limit"), data.get("limit_remaining")
+    if not (amount(limit) and limit > 0 and amount(left) and left <= limit):
+        raise ValueError("the agents' OpenRouter key needs a credit limit to share the weekly budget")
+    if not (amount(data.get("usage_weekly")) and amount(data.get("byok_usage_weekly"))):
+        raise ValueError("the agents' OpenRouter weekly usage is missing")
+    if data.get("include_byok_in_limit") is not True:
+        raise ValueError("BYOK charges are outside the agents' key limit; the week cannot be bounded")
+    if "limit_reset" not in data or data.get("limit_reset") not in (None, "weekly"):
+        raise ValueError("the agents' key limit must reset weekly or never to share a weekly budget")
+    return round(float(limit), 4)
+
+
+def layer_week_start(reset, now: float) -> float | None:
+    """Where Layer QA's week starts: with a weekly key, the same week as the
+    key (Monday 00:00 UTC), so the agents' limit and Layer QA's share cover
+    the same period; otherwise the last 7 days (None)."""
+    if reset != "weekly":
+        return None
+    import datetime as _dt
+    day = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+    monday = (day - _dt.timedelta(days=day.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    return monday.timestamp()
+
+
+def qa_providers(env, budget, transport=None):
+    """OpenRouter as before, or AJ's own LLM Layer, one pinned vendor per reviewer."""
+    from . import qa_repos
+    if qa_repos.provider_mode(env) == "ajllm":
+        return qa_repos.layer_providers(env, budget, "non_personal", transport=transport)
+    from .pilot_spend import pilot_providers
+    return pilot_providers(env, budget, qa=True)
+
+
+def unpriced_deferrals(report, others) -> int:
+    """How many pull requests were deferred because the budget had no price."""
+    rows = list(report or []) + [r for rows in (others or {}).values() for r in (rows or [])]
+    return sum(1 for r in rows if "no price for" in str(r.get("status", "")))
+
+
+def sweep_errors(others) -> int:
+    """How many results of the other-repository sweep ended in an error."""
+    return sum(1 for rows in (others or {}).values() for r in (rows or []) if r.get("status") == "error")
+
+
+def sweeps_other_repositories(args, env) -> bool:
+    """AJ's other repositories are swept only when asked for explicitly
+    (``--others``: the workflow passes it on scheduled runs and on a manual run
+    with no pull request named), never on a run started by one pull request's
+    CI, and never with ``--pr`` (QA on #247, R1-F2)."""
+    return bool(getattr(args, "others", False) and not args.pr
+                and (env.get("LEDGERSLAB_QA_REPOS") or "").strip())
 
 
 def cmd_watchdog(args) -> int:
@@ -1526,6 +1715,8 @@ def main(argv=None) -> int:
     s.add_argument("--pr", type=int, default=0, help="only this pull request")
     s.add_argument("--max-steps", type=int, default=20)
     s.add_argument("--per-pr-usd", type=float, default=3.0)
+    s.add_argument("--others", action="store_true",
+                   help="also review AJ's other repositories (LEDGERSLAB_QA_REPOS); scheduled and full manual runs only")
     s.add_argument("--branch", default="",
                    help="with --pending-only: only the pull request from this branch of the repository")
     s.add_argument("--pending-only", action="store_true",
@@ -1536,6 +1727,19 @@ def main(argv=None) -> int:
                                                     "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
     s.add_argument("--dry-run", action="store_true", help="print alerts without sending them")
     s.set_defaults(fn=cmd_watchdog)
+    s = sub.add_parser("elastic", help="EAMAOL elastic layer: plan a team, show live agents, "
+                       "or simulate workers (no model calls)")
+    esub = s.add_subparsers(dest="elastic_cmd", required=True)
+    e = esub.add_parser("plan", help="split an issue (JSON file) into sub-tasks and size the team")
+    e.add_argument("issue_json")
+    e.add_argument("--task", default=None)
+    e.add_argument("--weekly-remaining", type=float, default=None)
+    e = esub.add_parser("status", help="live agents and sub-tasks from the state database")
+    e.add_argument("--task", default=None)
+    e = esub.add_parser("simulate", help="fake workers drain one task; zero paid calls")
+    e.add_argument("--workers", type=int, default=30)
+    e.add_argument("--subtasks", type=int, default=30)
+    s.set_defaults(fn=lambda a: __import__("runtime.elastic", fromlist=["cli"]).cli(a))
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")
