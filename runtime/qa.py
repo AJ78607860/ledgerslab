@@ -1088,7 +1088,9 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
                                              "counted_usd": cap, "at": ctx.clock()}))
     except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
         spend.nonce = None
-        raise Deferred(f"could not write the reservation ({type(exc).__name__})") from None
+        detail = str(exc)[:120]
+        raise Deferred("could not write the reservation "
+                       f"({type(exc).__name__}{': ' + detail if detail else ''})") from None
     if ctx.max_prs is not None and n not in ctx.taken:
         ctx.taken.add(n)
         spend.took_slot = True
@@ -1783,5 +1785,6 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             if str(exc) == "stopped":
                 break
         except Exception as exc:  # noqa: BLE001  one pull request never stops the others
-            out.append({"pr": pr["number"], "status": "error", "error": type(exc).__name__})
+            out.append({"pr": pr["number"], "status": "error", "error": type(exc).__name__,
+                        "detail": str(exc)[:160]})
     return out
