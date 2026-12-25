@@ -17,18 +17,33 @@ def script():
     return "\n".join(line[10:] for line in body.splitlines())
 
 
-def decide(tmp_path, pr, labelled, slots="2", api_ok=True, timed=True, running=(), passed=0, raw=False):
-    """``labelled``: the open pull requests in the order they were given ci:go.
-    ``running``: pull requests (open or closed) whose `tests` job is running now.
-    ``passed``: passing `tests` checks already on this head."""
+def decide(tmp_path, pr, labelled, slots="2", api_ok=True, timed=True, running=(), passed=0, raw=False,
+           reserved=(), promotion=None, passed_runs=None):
+    """A fake `gh` answers each call with what its --jq would print.
+
+    ``labelled``: the open pull requests in the order they were given ci:go.
+    ``running``: pull requests (open or closed) whose `tests` job is pending or running now.
+    ``reserved``: runs whose slot check said go but whose suite GitHub hasn't listed yet.
+    ``passed``: passing `tests` jobs from this workflow, for this pull request, head and base.
+    ``passed_runs``: the run ids the completed-runs query returns (default: one per pass).
+    ``promotion``: a pull request number that is the staging-to-main promotion."""
     gh = tmp_path / "gh"
     lines = ["#!/bin/bash", 'case "$*" in']
     if api_ok:
-        lines.append(f'  *"/check-runs"*) echo {passed} ;;')
-        runs = "".join(f"{900 + i} {n}\\n" for i, n in enumerate(running)) + "1 " + str(pr) + "\\n"
-        lines.append(f'  *"/workflows/ci.yml/runs"*) printf "{runs}" ;;')
-        lines.append('  *"/runs/1/jobs"*) echo 1 ;;')
-        lines.append('  *"/jobs"*) echo 1 ;;')
+        lines.append(f'  *"/pulls/{pr} "*) echo b{"0" * 39} ;;')
+        ids = passed_runs if passed_runs is not None else [700 + i for i in range(passed)]
+        lines.append(f'  *"status=completed"*) printf "{"".join(f"{i}\\n" for i in ids)}" ;;')
+        lines += [f'  *"/runs/{i}/jobs"*) echo {1 if i < 700 + passed else 0} ;;' for i in ids]
+        promo = [promotion] if promotion else []
+        others = [(900 + i, n) for i, n in enumerate(running)] + [(950 + i, n) for i, n in enumerate(reserved)]
+        rows = "".join(f"{i} {n} {'staging main' if n in promo else 'x staging'}\\n" for i, n in others)
+        lines.append(f'  *"status=in_progress"*) printf "{rows}1 {pr} x staging\\n" ;;')
+        lines.append('  *"status=queued"*) printf "" ;;')
+        lines += [f'  *"/runs/{900 + i}/jobs"*) echo "1 1 1" ;;' for i in range(len(running))]
+        lines += [f'  *"/runs/{950 + i}/jobs"*) echo "0 1 0" ;;' for i in range(len(reserved))]
+        for n in labelled:
+            ref = "staging main o/r" if n == promotion else "x staging o/r"
+            lines.append(f'  *"/pulls/{n} "*) echo "{ref}" ;;')
     for i, n in enumerate(labelled):
         # labelled twice: only the latest time counts
         when = f"2026-12-01T00:00:00Z\\n2026-12-24T10:{i // 60:02d}:{i % 60:02d}Z\\n" if timed else ""
@@ -59,7 +74,7 @@ def test_the_first_ones_labelled_hold_the_slots(tmp_path, pr, labelled, slots, g
 
 
 def test_a_bad_limit_or_an_unreachable_github_never_grants_a_slot(tmp_path):
-    for kwargs in ({"slots": "50"}, {"slots": "0"}, {"api_ok": False}, {"timed": False}):
+    for kwargs in ({"slots": "50"}, {"slots": "0"}, {"slots": "4"}, {"api_ok": False}, {"timed": False}):
         code, out = decide(tmp_path, 1, [1], **kwargs)
         assert code != 0 and "true" not in out
 
@@ -110,3 +125,40 @@ def test_a_working_branch_push_wakes_qa_but_runs_no_suite():
     """Kept together: #248's push wake-up (R10-F1) and this PR's once per commit."""
     assert 'branches: ["**", "!checkpoint/**"]' in CI
     assert "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging'))" in CI
+
+
+# ---- QA round 1 on 5773b06 (R1-F1..F3)
+
+def test_r1f1_one_slot_check_at_a_time_and_a_granted_slot_counts_before_its_suite_starts(tmp_path):
+    flow = yaml_flow()
+    assert flow["jobs"]["check"]["concurrency"] == {"group": "ci-slot-admission", "cancel-in-progress": False}
+    # #20 was just given go; its suite isn't listed yet, so the only slot is taken.
+    assert decide(tmp_path, 10, [10], "1", reserved=[20]) == (0, "go=false")   # #20 unlabelled since
+    assert decide(tmp_path, 10, [10], "2", reserved=[20]) == (0, "go=true")
+
+
+def test_r1f2_only_this_workflows_own_pass_for_this_head_and_base_is_reused(tmp_path):
+    # a completed run whose suite did not pass (or was a waiting run) is not reuse
+    code, out = decide(tmp_path, 10, [10], passed=0, passed_runs=[800], raw=True)
+    assert "tested=false" in out and "go=true" in out
+    code, out = decide(tmp_path, 10, [10], passed=1, raw=True)
+    assert "tested=true" in out and "go=false" in out
+    s = script()
+    assert ".number == $PR and .base.sha == \\\"$base\\\"" in s and "event=pull_request&head_sha=$SHA" in s
+    assert "check-runs" not in s                                   # a branch push's `tests` check never counts
+
+
+def test_r1f3_the_promotion_never_takes_or_holds_a_slot(tmp_path):
+    # labelled first, but it is the promotion: the ordinary pull request gets the only slot
+    assert decide(tmp_path, 10, [5, 10], "1", promotion=5) == (0, "go=true")
+    # its running suite does not count either
+    assert decide(tmp_path, 10, [10], "1", running=[5], promotion=5) == (0, "go=true")
+
+
+def test_three_slots_are_allowed():
+    assert "1|2|3)" in script()
+
+
+def yaml_flow():
+    import yaml
+    return yaml.safe_load(SLOT)
