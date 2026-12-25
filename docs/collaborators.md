@@ -142,7 +142,7 @@ Priorities move daily, so read them live rather than from here:
 - **`docs/roadmap.md` and `docs/agent-economics.md`** for the phased plans.
 - **Tasks labelled `needs-human`:** these wait on AJ. Say what he needs to decide; do not decide it for him.
 
-When several collaborators work at once, each **claims an issue first** (a comment saying who is taking it, on which branch) and stays in its own lane: separate files where possible, and a stated merge order where PRs touch the same code.
+When several collaborators work at once, each **claims an issue first** (a comment saying who is taking it, on which branch) and stays in its own lane: separate files where possible, and a stated merge order where PRs touch the same code. The [shared agent protocol](agent-protocol.md) has the steps and the labels.
 
 ## 8. Useful commands
 
