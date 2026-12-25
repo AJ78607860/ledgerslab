@@ -294,7 +294,8 @@ def test_elastic_runs_are_off_until_switched_on():
 def test_every_real_command_refuses_while_off_with_no_model_calls(capsys, monkeypatch):
     from runtime import elastic_cli
     monkeypatch.delenv("LEDGERSLAB_ELASTIC", raising=False)
-    for cmd in elastic_cli.COMMANDS:
+    # A stop or resume pays for nothing and must always work (#252).
+    for cmd in elastic_cli.COMMANDS.keys() - {"stop", "resume"}:
         assert elastic_cli.cli(types.SimpleNamespace(elastic_cmd=cmd)) == 2
         assert json.loads(capsys.readouterr().out)["model_calls"] == 0
 

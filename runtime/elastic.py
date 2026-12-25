@@ -449,12 +449,16 @@ class ElasticQueue:
         self.store = store
         self.max_attempts = max_attempts
         self.lease_ttl = lease_ttl if lease_ttl is not None else store.lease_ttl
+        self.configure(models, vendors)
+        with store._lock:
+            store.db.executescript(SCHEMA)
+
+    def configure(self, models: Iterable[str] | None, vendors: Iterable[str] | None = None) -> None:
+        """Say which models may claim from now on (and so which vendors)."""
         self.models = frozenset(canonical_model(m) for m in models) if models is not None else None
         if vendors is None and self.models is not None:
             vendors = sorted({m.split("/", 1)[0] for m in self.models})
         self.vendors = tuple(dict.fromkeys(canonical_vendor(v) for v in vendors)) if vendors else None
-        with store._lock:
-            store.db.executescript(SCHEMA)
 
     # planning into the queue
     def enqueue(self, plan: TeamPlan, issue_digest: str | None = None) -> int:

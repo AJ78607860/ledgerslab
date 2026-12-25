@@ -1844,6 +1844,12 @@ def main(argv=None) -> int:
     e.add_argument("--task", default=None)
     e.add_argument("--poll", type=float, default=15.0)
     e.add_argument("--once", action="store_true")
+    for name, what in (("stop", "stop elastic workers, wherever their queue is"),
+                       ("resume", "lift a stop set with elastic stop")):
+        e = esub.add_parser(name, help=what)
+        e.add_argument("--scope", default="elastic",
+                       help="elastic (all), peer:<agent> or vendor:<vendor>")
+        e.add_argument("--reason", default="")
 
     def _elastic(a):
         if a.elastic_cmd in ("plan", "status", "simulate"):

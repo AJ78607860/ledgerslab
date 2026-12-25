@@ -23,6 +23,7 @@ import signal
 import sys
 import time
 
+from .elastic_db import open_queue, open_store
 from .elastic import (BUILD, DONE, MIN_AGENT_RESERVE_USD, ROLES, Cancelled, ElasticQueue, GithubMatrixRunner,
                       WorkerPoolRunner, size_team, worker_loop)
 from .elastic_run import (ElasticRefused, RepositoryStopped, assignments, check_assignment, check_budget,
@@ -462,12 +463,21 @@ def enqueue(args, env=os.environ) -> int:
     plan = size_team(issue, task_key=f"issue#{issue['number']}", slots=pool.max_workers,
                      weekly_remaining_usd=weekly_left, ceiling_usd=ceiling)
     check_budget(plan, weekly_left)
+    queue = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env)
     try:
-        added = ElasticQueue(store).enqueue(plan, task_digest(ctx.gh.repo, issue))
+        added = queue.enqueue(plan, task_digest(ctx.gh.repo, issue))
     except ValueError as exc:
         raise ElasticRefused(str(exc)) from None
+    finally:
+        _close_shared(queue, store)
     _out({"task": plan.task, "added": added, "agents": plan.agents, "limited_by": plan.limited_by})
     return 0
+
+
+def _close_shared(queue, store) -> None:
+    """The shared database's connection is closed when the command ends (#252 N2)."""
+    if queue.store is not store and hasattr(queue.store, "close"):
+        queue.store.close()
 
 
 def worker(args, env=os.environ) -> int:
@@ -476,61 +486,67 @@ def worker(args, env=os.environ) -> int:
     ctx = setup(env)
     if WorkerPoolRunner.from_env(env) is None:
         raise ElasticRefused("no worker pool is configured (LEDGERSLAB_WORKER_POOL)")
-    store = Store(args.state)
-    queue = ElasticQueue(store)
-    halted = Shutdown()
-    stats_total: dict = {}
-    refused: dict = {}
-    while not halted() and not store.stopped("global", "elastic", "peer:" + args.agent):
-        worked = False
-        for task in [args.task] if args.task else _open_tasks(queue):
-            if halted():
+    store = Store(args.state)          # this machine's own spend records
+    # The queue, its stop switches and the weekly ledger: shared by every
+    # machine when LEDGERSLAB_ELASTIC_DB_URL is set, else the same local file.
+    queue = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env)
+    shared = queue.store
+    try:
+        halted = Shutdown()
+        stats_total: dict = {}
+        refused: dict = {}
+        while not halted() and not shared.stopped("global", "elastic", "peer:" + args.agent):
+            worked = False
+            for task in [args.task] if args.task else _open_tasks(queue):
+                if halted():
+                    break
+                try:
+                    issue, live = _pool_issue(ctx, queue, task)
+                except RepositoryStopped:
+                    raise                                    # everything stops, not one task
+                except ElasticRefused as exc:
+                    if args.task:
+                        raise
+                    _skip(queue, args.agent, task, str(exc), refused)
+                    continue
+                plan_rows = queue.subtasks(task)
+                reserve = max(MIN_AGENT_RESERVE_USD,
+                              round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
+                try:
+                    providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
+                except ProviderError as exc:         # the key or its week can't be used now: wait, lease nothing
+                    _skip(queue, args.agent, task, str(exc), refused)
+                    continue
+                try:
+                    _check_ceiling(queue.budget_usd(task), ceiling)
+                except ElasticRefused as exc:
+                    if args.task:
+                        raise
+                    _skip(queue, args.agent, task, str(exc), refused)
+                    continue
+                refused.pop(task, None)
+                queue.configure(m for _, m in team)       # the same queue: shared, if it is shared
+                model = dict(team).get(args.vendor)
+                if model is None:
+                    raise ElasticRefused(f"{args.vendor} is not a configured vendor")
+                fn = _agent_fn(ctx, queue, issue, providers, env, live=live)
+                stats = worker_loop(queue, fn, budget=budget, agent=args.agent, vendor=args.vendor, model=model,
+                                    task=task, runner=f"worker pool ({env.get('LEDGERSLAB_WORKER_POOL')})",
+                                    reserve_usd=reserve, idle_exit=True,
+                                    reserve=_weekly_gate(ctx, store, env, live=live), halted=halted)
+                for k, v in stats.items():
+                    stats_total[k] = stats_total.get(k, 0) + v
+                if stats["claims"] > stats["refused"]:
+                    worked = True
+                    break                                    # the oldest task first again
+            if args.once:
                 break
-            try:
-                issue, live = _pool_issue(ctx, queue, task)
-            except RepositoryStopped:
-                raise                                    # everything stops, not one task
-            except ElasticRefused as exc:
-                if args.task:
-                    raise
-                _skip(queue, args.agent, task, str(exc), refused)
-                continue
-            plan_rows = queue.subtasks(task)
-            reserve = max(MIN_AGENT_RESERVE_USD,
-                          round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
-            try:
-                providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
-            except ProviderError as exc:         # the key or its week can't be used now: wait, lease nothing
-                _skip(queue, args.agent, task, str(exc), refused)
-                continue
-            try:
-                _check_ceiling(queue.budget_usd(task), ceiling)
-            except ElasticRefused as exc:
-                if args.task:
-                    raise
-                _skip(queue, args.agent, task, str(exc), refused)
-                continue
-            refused.pop(task, None)
-            queue = ElasticQueue(store, models=[m for _, m in team])
-            model = dict(team).get(args.vendor)
-            if model is None:
-                raise ElasticRefused(f"{args.vendor} is not a configured vendor")
-            fn = _agent_fn(ctx, queue, issue, providers, env, live=live)
-            stats = worker_loop(queue, fn, budget=budget, agent=args.agent, vendor=args.vendor, model=model,
-                                task=task, runner=f"worker pool ({env.get('LEDGERSLAB_WORKER_POOL')})",
-                                reserve_usd=reserve, idle_exit=True,
-                                reserve=_weekly_gate(ctx, store, env, live=live), halted=halted)
-            for k, v in stats.items():
-                stats_total[k] = stats_total.get(k, 0) + v
-            if stats["claims"] > stats["refused"]:
-                worked = True
-                break                                    # the oldest task first again
-        if args.once:
-            break
-        if not worked:
-            halted.wait(args.poll)      # nothing this vendor may do or afford yet
-    _out({"agent": args.agent, "vendor": args.vendor, "skipped": refused, **stats_total})
-    return 0
+            if not worked:
+                halted.wait(args.poll)      # nothing this vendor may do or afford yet
+        _out({"agent": args.agent, "vendor": args.vendor, "skipped": refused, **stats_total})
+        return 0
+    finally:
+        _close_shared(queue, store)
 
 
 def _pool_issue(ctx: Context, queue: ElasticQueue, task: str) -> tuple:
@@ -557,7 +573,30 @@ def _open_tasks(queue: ElasticQueue) -> list[str]:
     return [r[0] for r in rows if not queue.finished(r[0])]
 
 
-COMMANDS = {"fanout": fanout, "lane": lane, "merge": merge, "enqueue": enqueue, "worker": worker}
+_SCOPE = re.compile(r"elastic|(peer|vendor):\S+")
+
+
+def switch(args, env=os.environ) -> int:
+    """Set or lift a stop switch where the workers read it: the shared database,
+    if there is one. Always available: stopping work must not depend on any gate."""
+    if not _SCOPE.fullmatch(args.scope):
+        raise ElasticRefused("the scope is elastic, peer:<agent> or vendor:<vendor>")
+    local = Store(args.state)
+    shared = open_store(local, env)
+    try:
+        if args.elastic_cmd == "stop":
+            shared.stop(args.scope, args.reason)
+        else:
+            shared.resume(args.scope)
+    finally:
+        if shared is not local:
+            shared.close()
+    _out({"stopped" if args.elastic_cmd == "stop" else "resumed": args.scope, "shared": shared is not local})
+    return 0
+
+
+COMMANDS = {"fanout": fanout, "lane": lane, "merge": merge, "enqueue": enqueue, "worker": worker,
+            "stop": switch, "resume": switch}
 
 
 def cli(args) -> int:
