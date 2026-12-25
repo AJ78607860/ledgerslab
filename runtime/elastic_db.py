@@ -460,12 +460,18 @@ def db_url(env=os.environ) -> str | None:
     return url
 
 
+def open_store(local_store, env=os.environ):
+    """Where the workers' queue and stop switches live: the shared database when
+    one is set, else the local store."""
+    url = db_url(env)
+    return local_store if url is None else PgStore(url, lease_ttl=local_store.lease_ttl)
+
+
 def open_queue(local_store, *, weekly_cap_usd: float | None, env=os.environ, **kw):
     """The queue every elastic command should use. Without a shared database
     it is today's queue on the local SQLite store. With one, it is the same
     queue on Postgres, ledgered against the weekly ceiling."""
-    url = db_url(env)
-    if url is None:
+    store = open_store(local_store, env)
+    if store is local_store:
         return ElasticQueue(local_store, **kw)
-    store = PgStore(url, lease_ttl=local_store.lease_ttl)
     return LedgeredQueue(store, WeeklyLedger(store, weekly_cap_usd), **kw)

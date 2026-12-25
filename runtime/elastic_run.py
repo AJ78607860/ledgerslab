@@ -39,7 +39,7 @@ from .elastic import (BUILD, CHECK_ROLES, DONE, ERROR, FAILED, PASS, REDTEAM, RE
 
 ELASTIC_ENV = "LEDGERSLAB_ELASTIC"
 MODES = {BUILD: "build", REVIEW: "improve", REDTEAM: "redteam", VERIFY: "verify"}
-BLOCKING_LABELS = {"hold", "needs-human", "team:stop"}
+BLOCKING_LABELS = {"hold", "needs-aj", "needs-human", "design:needed", "team:stop"}
 COMBINED = "combined"   # the journal record that names the authors of a combined commit
 RESULT_DOMAIN = b"ledgerslab-elastic-v1\0"
 _SID = re.compile(r"s[0-9]{1,3}")
@@ -391,18 +391,20 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
              team: list[tuple[str, str]], *, runner: str = "github matrix",
              reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000,
-             reserve=None, budget=None, offline: bool = False) -> dict:
+             reserve=None, budget=None, offline: bool = False,
+             halted: Callable[[], bool] = lambda: False) -> dict:
     """One matrix job: every vendor of ``team`` (``(vendor, model)``) takes
     turns on this job's sub-tasks until each is done, failed or cancelled.
     The queue keeps the independence rules and the budget split. ``budget``
     is the runtime's own, which every paid call is reserved against, and
     ``reserve`` a further gate each claim passes before any paid work (#250
     R2-F1); only an ``offline`` lane runs without a budget. A lane whose next
-    lease can't be funded stops: retrying would not change the week."""
+    lease can't be funded stops: retrying would not change the week.
+    ``halted`` says this process was told to shut down (see ``worker_loop``)."""
     sub = only(plan, sids)
     queue.enqueue(sub)
     rounds = 0
-    while rounds < max_rounds:
+    while rounds < max_rounds and not halted():
         rounds += 1
         rows = [r for r in queue.subtasks(plan.task) if r["sid"] in set(sids)]
         if all(r["stage"] not in ROLES for r in rows):
@@ -412,9 +414,9 @@ def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
             stats = worker_loop(queue, agent_fn, agent=f"{runner}:{plan.task}:{vendor}:{i}",
                                 vendor=vendor, model=model, task=plan.task, runner=runner,
                                 reserve_usd=reserve_usd, max_claims=1, idle_exit=True,
-                                reserve=reserve, budget=budget, offline=offline)
+                                reserve=reserve, budget=budget, offline=offline, halted=halted)
             progressed = progressed or stats["claims"] > stats["refused"]
-            if queue.store.stopped("global", "elastic", "task:" + plan.task):
+            if halted() or queue.store.stopped("global", "elastic", "task:" + plan.task):
                 break
         if not progressed or queue.store.stopped("global", "elastic", "task:" + plan.task):
             break

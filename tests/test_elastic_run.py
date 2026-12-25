@@ -294,7 +294,8 @@ def test_elastic_runs_are_off_until_switched_on():
 def test_every_real_command_refuses_while_off_with_no_model_calls(capsys, monkeypatch):
     from runtime import elastic_cli
     monkeypatch.delenv("LEDGERSLAB_ELASTIC", raising=False)
-    for cmd in elastic_cli.COMMANDS:
+    # A stop or resume pays for nothing and must always work (#252).
+    for cmd in elastic_cli.COMMANDS.keys() - {"stop", "resume"}:
         assert elastic_cli.cli(types.SimpleNamespace(elastic_cmd=cmd)) == 2
         assert json.loads(capsys.readouterr().out)["model_calls"] == 0
 
@@ -1136,3 +1137,75 @@ def test_251_r2n2_a_checkout_that_cannot_be_prepared_is_removed_too(monkeypatch)
     with pytest.raises(er.ElasticRefused, match="no recorded commit"):
         fn(c, lambda: c)
     assert removed == [1]
+
+
+# ---- shutting one worker down, and labels only AJ clears (#251) -------------
+
+@pytest.mark.parametrize("label", ["hold", "needs-aj", "needs-human", "design:needed", "team:stop"])
+def test_251_an_issue_waiting_for_a_person_is_never_started(label):
+    with pytest.raises(er.ElasticRefused, match=label):
+        er.check_issue({**_gh_issue(1), "labels": [{"name": label}]}, {1})
+
+
+def _sigterm():
+    import os
+    import signal
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+@pytest.fixture
+def sigterm():
+    """Puts the test process's own handler back afterwards."""
+    import signal
+    before = signal.getsignal(signal.SIGTERM)
+    yield _sigterm
+    signal.signal(signal.SIGTERM, before)
+
+
+def test_251_a_worker_shut_down_and_started_again_carries_on(monkeypatch, tmp_path, sigterm):
+    worked = []
+
+    def work(claim, beat):
+        if not worked:
+            worked.append("shut down")
+            sigterm()
+            beat()                                      # what every paid call and push asks first
+            pytest.fail("work went on after the shutdown")
+        worked.append(claim.role)
+        return {"outcome": PASS, "spent_usd": 0.0, "branch": "b", "head_sha": "a" * 40}
+    _, run, state, _ = _pool(monkeypatch, tmp_path, Hub(_gh_issue(1)), work, 77)
+    assert run() == 0 and worked == ["shut down"]
+    _untouched(Store(state))                            # nothing was paid: the lease is given back whole
+    assert not Store(state).stopped("elastic", "peer:w")
+    assert run() == 0 and worked == ["shut down", BUILD]
+
+
+def test_251_a_shutdown_ends_the_wait_between_polls(sigterm):
+    import threading
+    import time
+    from runtime.elastic_cli import Shutdown
+    halted = Shutdown()
+    threading.Timer(0.1, sigterm).start()
+    began = time.monotonic()
+    halted.wait(60)
+    assert halted() and time.monotonic() - began < 10
+
+
+def test_251_a_shutdown_after_a_paid_call_charges_it_and_stops_nothing_else(monkeypatch):
+    _, (providers, *_, budget) = _cli(monkeypatch)
+    q = ElasticQueue(budget.store)
+    q.enqueue(plan_for(issue(1)))
+    down = []
+
+    def agent(claim, beat):
+        res = beat.budget.reserve("openrouter", "openai/m", "hello", 10)
+        beat.budget.settle(res, 1, 1, actual_usd=0.01)
+        down.append(True)
+        beat()
+        pytest.fail("work went on after the shutdown")
+    stats = worker_loop(q, agent, budget=budget, agent="w", vendor="openai", model="openai/m", task="issue#77",
+                        reserve_usd=0.25, halted=lambda: bool(down))
+    assert stats["cancelled"] == 1
+    row = q.subtasks("issue#77")[0]
+    assert row["stage"] == BUILD and row["owner"] is None and row["spent_usd"] == pytest.approx(0.01)
+    assert q.claim("w2", "anthropic", "anthropic/m", task="issue#77") is not None

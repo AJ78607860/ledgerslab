@@ -380,6 +380,10 @@ class Cancelled(Exception):
     """The task or the whole runtime was stopped."""
 
 
+class ShutDown(Cancelled):
+    """Only this worker's process was told to end: nothing else is stopped."""
+
+
 class IdentityMismatch(ValueError):
     """The vendor an agent claims to be is not the vendor of its model."""
 
@@ -1127,12 +1131,15 @@ class LeaseMeter:
     """What ``agent_fn`` gets as ``beat``: calling it keeps the lease;
     ``beat.budget`` is the only budget its paid calls may use (R2-F1)."""
 
-    def __init__(self, queue: "ElasticQueue", claim: SubClaim, budget: Budget | None):
-        self.queue, self.claim = queue, claim
+    def __init__(self, queue: "ElasticQueue", claim: SubClaim, budget: Budget | None,
+                 halted: Callable[[], bool] = lambda: False):
+        self.queue, self.claim, self.halted = queue, claim, halted
         self.budget = _Offline() if budget is None else LeaseBudget(budget, claim, self)
 
     def __call__(self) -> SubClaim:
         self.claim = self.queue.heartbeat(self.claim)
+        if self.halted():
+            raise ShutDown(f"{self.claim.task}#{self.claim.sid}")
         return self.claim
 
 
@@ -1141,7 +1148,8 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 reserve_usd: float = MIN_AGENT_RESERVE_USD, max_claims: int | None = None,
                 idle_exit: bool = True, sleep: Callable[[float], None] = time.sleep,
                 poll_seconds: float = 5.0, reserve: Callable[[SubClaim], bool] | None = None,
-                budget: Budget | None = None, offline: bool = False) -> dict:
+                budget: Budget | None = None, offline: bool = False,
+                halted: Callable[[], bool] = lambda: False) -> dict:
     """One worker: claim, work (calling ``beat`` to keep the lease), record,
     repeat. ``agent_fn`` returns ``{"outcome", "spent_usd", "branch",
     "head_sha", "summary"}``; an exception counts as an error with an unknown
@@ -1159,7 +1167,12 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
 
     Only an explicitly ``offline`` worker (simulations, tests) runs without a
     budget, and its paid calls are refused. A stop or cancel during the work
-    finalises the lease exactly once: what was measured, else the worst case."""
+    finalises the lease exactly once: what was measured, else the worst case.
+
+    ``halted`` says this one process was told to end (SIGTERM). It is kept in
+    memory, never as a stop switch, so the same worker started again carries on.
+    The work ends before its next paid call or push; a lease that made no paid
+    call is given back whole."""
     if offline and budget is not None:
         raise ValueError("offline work takes no budget")
     if not offline:
@@ -1168,7 +1181,7 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                              "for work that makes no paid call")
         weekly_limit(budget)                      # refused before anything is leased
     stats = {"claims": 0, "passed": 0, "rejected": 0, "errors": 0, "stale": 0, "cancelled": 0, "refused": 0}
-    while max_claims is None or stats["claims"] < max_claims:
+    while not halted() and (max_claims is None or stats["claims"] < max_claims):
         claim = queue.claim(agent, vendor, model, task=task, reserve_usd=reserve_usd, runner=runner)
         if claim is None:
             if idle_exit or queue.store.stopped("elastic"):
@@ -1176,7 +1189,7 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
             sleep(poll_seconds)
             continue
         stats["claims"] += 1
-        beat = LeaseMeter(queue, claim, budget)
+        beat = LeaseMeter(queue, claim, budget, halted)
         if (reserve is not None and not reserve(claim)) or (not offline and not beat.budget.affordable()):
             # Nothing ran: no charge, no attempt, and the vendor stays eligible (R2-F5).
             queue.release_unstarted(claim, "budget refused")
@@ -1192,6 +1205,10 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 measured = beat.budget.spent_usd
                 spent = None if measured is None else max(spent, measured)
         except Cancelled as exc:
+            if isinstance(exc, ShutDown) and not offline and beat.budget.calls == 0:
+                queue.release_unstarted(beat.claim, "worker shut down")
+                stats["refused"] += 1
+                break
             reported = getattr(exc, "spent_usd", None) if offline else beat.budget.spent_usd
             queue.abandon(beat.claim, spent_usd=reported, outcome="cancelled")
             stats["cancelled"] += 1

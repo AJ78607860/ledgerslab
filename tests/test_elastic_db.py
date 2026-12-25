@@ -540,3 +540,60 @@ def test_nested_transactions_commit_or_roll_back_together(tmp_path):
     assert s.db.execute("SELECT count(*) FROM audit WHERE action='x'").fetchone()[0] == 0
     s._tx(lambda db: s._tx(lambda d: s._audit(d, "k", "a", "y")))
     assert s.db.execute("SELECT count(*) FROM audit WHERE action='y'").fetchone()[0] == 1
+
+
+# -- stopping workers: a shutdown is one process, a stop switch is shared (#252) --
+def _command(backend, monkeypatch, *argv):
+    """``python -m runtime elastic ...`` against this backend's database."""
+    from runtime.__main__ import main
+    if backend.kind == "postgres":
+        monkeypatch.setenv(edb.DB_URL_ENV, PG_URL)
+    else:
+        monkeypatch.delenv(edb.DB_URL_ENV, raising=False)
+    monkeypatch.delenv("LEDGERSLAB_ELASTIC", raising=False)     # works while elastic runs are off
+    return main(["--state", backend.path, "elastic", *argv])
+
+
+@pytest.mark.parametrize("scope", ["elastic", "peer:w", "vendor:v1"])
+def test_252_the_stop_commands_reach_the_queue_the_workers_use(backend, monkeypatch, scope):
+    q = backend.queue(cap=1.0)
+    q.enqueue(plan_for(1))
+    assert _command(backend, monkeypatch, "stop", "--scope", scope, "--reason", "test") == 0
+    assert q.store.stopped(scope) and q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1) is None
+    assert _command(backend, monkeypatch, "resume", "--scope", scope) == 0
+    assert not q.store.stopped(scope) and q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1) is not None
+
+
+def test_252_a_misspelt_scope_is_refused_not_ignored(backend, monkeypatch, capsys):
+    assert _command(backend, monkeypatch, "stop", "--scope", "worker-3") == 2
+    assert "scope" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_252_a_shutdown_inside_a_transaction_neither_hangs_nor_is_lost(backend, fails):
+    """SIGTERM lands while the worker is writing, and that write may roll back."""
+    import os
+    import signal
+    from runtime.elastic_cli import Shutdown
+    q = backend.queue(cap=1.0)
+    q.enqueue(plan_for(2))
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        halted, calls = Shutdown(), []
+
+        def write(db):
+            db.execute("SELECT 1 FROM stops").fetchone()
+            os.kill(os.getpid(), signal.SIGTERM)
+            db.execute("SELECT 1 FROM stops").fetchone()
+            if fails:
+                raise RuntimeError("the step failed")
+        try:
+            q.store._tx(write)
+        except RuntimeError:
+            assert fails
+        stats = worker_loop(q, lambda c, beat: calls.append(c), offline=True, agent="w", vendor="v1", model="v1/m",
+                            task="T", reserve_usd=0.1, halted=halted)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    assert halted() and stats["claims"] == 0 and calls == []
+    assert q.claim("w", "v1", "v1/m", task="T", reserve_usd=0.1) is not None      # started again, it works

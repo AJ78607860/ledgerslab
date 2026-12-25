@@ -5,7 +5,7 @@ Every paid command first does what the existing paid runtime does: it checks
 the stop switches, ``LEDGERSLAB_PAID_CALLS=enabled``, the dedicated GitHub App
 installation, the branch rules on ``main`` (a person approves the latest push,
 stale approvals dismissed, required checks, no bypass) and the task itself
-(open, trusted author, not held, not ``needs-human``, unchanged since it was
+(open, trusted author, no label that waits for a person, unchanged since it was
 planned). Models come from ``LEDGERSLAB_WORKFORCE_MODELS`` or
 ``LEDGERSLAB_PILOT_MODELS`` through the capped OpenRouter key; the weekly cap
 in ``LEDGERSLAB_PILOT_BUDGET`` and each sub-task's share of the task budget are
@@ -23,7 +23,7 @@ import signal
 import sys
 import time
 
-from .elastic_db import open_queue
+from .elastic_db import open_queue, open_store
 from .elastic import (BUILD, DONE, MIN_AGENT_RESERVE_USD, ROLES, Cancelled, ElasticQueue, GithubMatrixRunner,
                       WorkerPoolRunner, size_team, worker_loop)
 from .elastic_run import (ElasticRefused, RepositoryStopped, assignments, check_assignment, check_budget,
@@ -350,6 +350,29 @@ def fanout(args, env=os.environ) -> int:
     return 0
 
 
+class Shutdown:
+    """SIGTERM asks this one process to end. The handler only sets a flag: it
+    can run in the middle of a database call, where a second one could hang or
+    be rolled back with the first. Nothing is stored, so the same worker started
+    again works; stopping a worker for good is what the stop switches are for."""
+
+    def __init__(self):
+        self.asked = False
+        signal.signal(signal.SIGTERM, self._ask)
+
+    def _ask(self, *_):
+        self.asked = True
+
+    def __call__(self) -> bool:
+        return self.asked
+
+    def wait(self, seconds: float) -> None:
+        """Sleep, but notice a shutdown within a second."""
+        until = time.monotonic() + seconds
+        while not self.asked and (left := until - time.monotonic()) > 0:
+            time.sleep(min(1.0, left))
+
+
 def lane(args, env=os.environ) -> int:
     ctx = setup(env)
     signed = _signed_plan(ctx, args.plan, env)
@@ -370,12 +393,8 @@ def lane(args, env=os.environ) -> int:
     queue = ElasticQueue(store, models=[model for _, model in team])
     fn = _agent_fn(ctx, queue, issue, providers, env, live=live)
     sids = [s for s in args.sids.split(",") if s]
-
-    def stopped(*_):
-        store.stop("elastic", "SIGTERM", "runner")
-    signal.signal(signal.SIGTERM, stopped)
     report = run_lane(queue, plan, sids, fn, team, budget=budget, reserve_usd=reserve,
-                      reserve=_weekly_gate(ctx, store, env, live=live))
+                      reserve=_weekly_gate(ctx, store, env, live=live), halted=Shutdown())
     _out({"signed": sign_results(ctx.secret, plan.task, args.job, report["results"], signed.mac),
           "rounds": report["rounds"]}, args.out)
     return 0
@@ -473,15 +492,14 @@ def worker(args, env=os.environ) -> int:
     queue = open_queue(store, weekly_cap_usd=ctx.policy.weekly_cap, env=env)
     shared = queue.store
     try:
-
-        def stopped(*_):
-            shared.stop("peer:" + args.agent, "SIGTERM", "runner")
-        signal.signal(signal.SIGTERM, stopped)
+        halted = Shutdown()
         stats_total: dict = {}
         refused: dict = {}
-        while not shared.stopped("global", "elastic", "peer:" + args.agent):
+        while not halted() and not shared.stopped("global", "elastic", "peer:" + args.agent):
             worked = False
             for task in [args.task] if args.task else _open_tasks(queue):
+                if halted():
+                    break
                 try:
                     issue, live = _pool_issue(ctx, queue, task)
                 except RepositoryStopped:
@@ -515,7 +533,7 @@ def worker(args, env=os.environ) -> int:
                 stats = worker_loop(queue, fn, budget=budget, agent=args.agent, vendor=args.vendor, model=model,
                                     task=task, runner=f"worker pool ({env.get('LEDGERSLAB_WORKER_POOL')})",
                                     reserve_usd=reserve, idle_exit=True,
-                                    reserve=_weekly_gate(ctx, store, env, live=live))
+                                    reserve=_weekly_gate(ctx, store, env, live=live), halted=halted)
                 for k, v in stats.items():
                     stats_total[k] = stats_total.get(k, 0) + v
                 if stats["claims"] > stats["refused"]:
@@ -524,7 +542,7 @@ def worker(args, env=os.environ) -> int:
             if args.once:
                 break
             if not worked:
-                time.sleep(args.poll)       # nothing this vendor may do or afford yet
+                halted.wait(args.poll)      # nothing this vendor may do or afford yet
         _out({"agent": args.agent, "vendor": args.vendor, "skipped": refused, **stats_total})
         return 0
     finally:
@@ -555,7 +573,30 @@ def _open_tasks(queue: ElasticQueue) -> list[str]:
     return [r[0] for r in rows if not queue.finished(r[0])]
 
 
-COMMANDS = {"fanout": fanout, "lane": lane, "merge": merge, "enqueue": enqueue, "worker": worker}
+_SCOPE = re.compile(r"elastic|(peer|vendor):\S+")
+
+
+def switch(args, env=os.environ) -> int:
+    """Set or lift a stop switch where the workers read it: the shared database,
+    if there is one. Always available: stopping work must not depend on any gate."""
+    if not _SCOPE.fullmatch(args.scope):
+        raise ElasticRefused("the scope is elastic, peer:<agent> or vendor:<vendor>")
+    local = Store(args.state)
+    shared = open_store(local, env)
+    try:
+        if args.elastic_cmd == "stop":
+            shared.stop(args.scope, args.reason)
+        else:
+            shared.resume(args.scope)
+    finally:
+        if shared is not local:
+            shared.close()
+    _out({"stopped" if args.elastic_cmd == "stop" else "resumed": args.scope, "shared": shared is not local})
+    return 0
+
+
+COMMANDS = {"fanout": fanout, "lane": lane, "merge": merge, "enqueue": enqueue, "worker": worker,
+            "stop": switch, "resume": switch}
 
 
 def cli(args) -> int:
