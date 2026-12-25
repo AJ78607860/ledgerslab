@@ -182,7 +182,7 @@ def current() -> Definition:
 
 
 def git(repo: Path, *args: str) -> bytes:
-    run = subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=120)
+    run = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, capture_output=True, timeout=120)
     if run.returncode:
         raise DefinitionError(f"git {args[0]} failed")
     return run.stdout
