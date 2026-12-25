@@ -170,7 +170,10 @@ def load(root: Path = AGENTS_DIR) -> Definition:
         if path.is_symlink():
             raise DefinitionError("agents/ may hold only plain files")
         if path.is_file():
-            raw[name] = path.read_bytes()
+            raw[name] = b""                  # parse refuses a name it does not know
+            if name in FILES:
+                with path.open("rb") as file:
+                    raw[name] = file.read(MAX_FILE + 1)
     return parse(raw)
 
 

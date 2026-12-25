@@ -97,9 +97,12 @@ def test_a_definition_cannot_loosen_its_own_limits(folder, name, change):
 
 
 def test_an_unknown_missing_or_unfillable_file_is_an_error(folder):
-    (folder / "extra.json").write_text("{}")
-    with pytest.raises(DefinitionError, match="extra.json"):
-        load(folder)
+    for name, error in (("harness.json", "too large"), ("extra.json", "extra.json")):
+        with open(folder / name, "ab") as file:
+            file.truncate(10 ** 12)                    # sparse: reading it all would fail
+        with pytest.raises(DefinitionError, match=error):
+            load(folder)
+    (folder / "harness.json").write_bytes((AGENTS_DIR / "harness.json").read_bytes())
     (folder / "extra.json").unlink()
     (folder / "prompts" / "protocol.md").write_text("Reply with JSON.\n")
     with pytest.raises(DefinitionError, match="protocol"):
