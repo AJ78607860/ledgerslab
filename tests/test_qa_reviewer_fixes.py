@@ -87,3 +87,72 @@ def test_the_earlier_flow_stays_available():
     assert c.reviewer_fixes is False
     qa.run(c)
     assert c.made["fixer_vendor"] != "x-ai"
+
+
+# ---- Grok review of d2cd95e: unknown authorship, multi-author, restarts, transition
+
+def test_unknown_authorship_is_never_fixed_automatically():
+    gh = GH([pr(branch="feature/mystery")])                  # no vendor prefix, no trailers
+    c = ctx(gh, [Model("x-ai", [CHANGES]), Model("openai"), Model("deepseek")])
+    out = qa.run(c)
+    assert "agent" not in c.made                             # no fixer was ever started
+    assert not [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "fix"]
+    assert "a person decides" in out[0]["status"]
+    assert any("not known" in x["body"] for x in gh.comments[7])
+    assert qa.fixer_left(c, gh.prs[7]) is False
+
+
+def test_an_unrecognised_co_author_alongside_a_known_one_is_still_unknown():
+    commits = [{"commit": {"message": "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}},
+               {"commit": {"message": "y\n\nCo-authored-by: Someone <someone@example.com>"}}]
+    gh = GH([pr(branch="feature/x")], commits=commits)
+    c = ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("openai")])
+    qa.run(c)
+    review = next(r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review")
+    if review["authors_known"] is False:
+        assert "agent" not in c.made
+    else:                                                    # recognised authors only: they never fix
+        assert c.made.get("fixer_vendor") not in review["authors"]
+
+
+def test_no_author_of_a_multi_author_change_ever_fixes():
+    commits = [{"commit": {"message": "x\n\nCo-Authored-By: Claude <noreply@anthropic.com>"}},
+               {"commit": {"message": "y\n\nCo-authored-by: Codex <codex@openai.com>"}}]
+    gh = GH([pr(branch="feature/x")], commits=commits)
+    c = ctx(gh, [Model("anthropic"), Model("openai"), Model("x-ai", [CHANGES]), Model("deepseek")])
+    c.ranking = ["anthropic", "openai", "x-ai", "deepseek"]
+    qa.run(c)
+    assert c.made["fixer_vendor"] == "x-ai"
+
+
+def test_a_restart_remembers_who_fixed_from_the_signed_history():
+    gh = GH([pr()])
+    first = ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("openai", [PASS])])
+    qa.run(first)                                            # x-ai reviews and fixes
+    gh.prs[7]["head"]["sha"] = HEAD2
+    fresh = ctx(gh, [Model("anthropic"), Model("x-ai", [PASS]), Model("openai", [PASS])])
+    fresh.ranking = ["x-ai", "openai"]                       # x-ai first, but it fixed: excluded
+    qa.run(fresh)
+    second = [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review" and r["head"] == HEAD2]
+    assert second[-1]["qa_vendor"] == "openai"
+
+
+def test_when_every_independent_judge_is_used_up_a_person_decides():
+    gh = GH([pr()])
+    c = ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES])])
+    qa.run(c)                                                # x-ai reviews and fixes
+    gh.prs[7]["head"]["sha"] = HEAD2
+    out = qa.run(c)                                          # nobody left who neither wrote nor fixed it
+    assert not [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review" and r["head"] == HEAD2]
+    assert "person" in out[0]["status"]
+
+
+def test_a_fix_from_the_earlier_flow_still_gets_a_third_vendor_sign_off():
+    gh = GH([pr()])
+    old = test_qa_loop.ctx(gh, [Model("anthropic"), Model("x-ai", [CHANGES]), Model("openai")])
+    qa.run(old)                                              # earlier flow: a different vendor fixed
+    gh.prs[7]["head"]["sha"] = HEAD2
+    new = ctx(gh, [Model("anthropic"), Model("x-ai", [RESOLVED]), Model("openai"), Model("deepseek", [PASS])])
+    qa.run(new)
+    review = [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "review" and r["head"] == HEAD2][-1]
+    assert review["verdict"] == "pass" and review["needs_signoff"] is True
