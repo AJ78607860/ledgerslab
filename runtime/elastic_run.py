@@ -34,7 +34,7 @@ from typing import Callable
 
 from .budget import BudgetRefused
 from .elastic import (BUILD, CHECK_ROLES, DONE, ERROR, FAILED, PASS, REDTEAM, REJECT, REVIEW,
-                      MIN_AGENT_RESERVE_USD, ROLES, VERIFY, Cancelled, ElasticQueue, SubClaim, TeamPlan,
+                      MIN_AGENT_RESERVE_USD, ROLES, VERIFY, Cancelled, ElasticQueue, LeaseMeter, SubClaim, TeamPlan,
                       identity, integration_branch, merge_back, worker_loop)
 
 ELASTIC_ENV = "LEDGERSLAB_ELASTIC"
@@ -44,11 +44,14 @@ COMBINED = "combined"   # the journal record that names the authors of a combine
 RESULT_DOMAIN = b"ledgerslab-elastic-v1\0"
 _SID = re.compile(r"s[0-9]{1,3}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
-_BRANCH_PART = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class ElasticRefused(Exception):
     """A gate said no: nothing is spent."""
+
+
+class RepositoryStopped(ElasticRefused):
+    """A person stopped the whole repository, not one task."""
 
 
 def enabled(env) -> bool:
@@ -120,8 +123,11 @@ class BeatingProvider:
             c = self.inner.chat(*args, **kwargs)
         except Exception as exc:
             # A failed call may still have been billed: its charge is unknown,
-            # unless the budget refused it or it certainly never left.
-            if not isinstance(exc, BudgetRefused) and getattr(exc, "possibly_billed", True) is not False:
+            # unless the budget refused it or it certainly never left. Then it
+            # was no call at all, so a lease with only that has not started.
+            if isinstance(exc, BudgetRefused) or getattr(exc, "possibly_billed", True) is False:
+                self.calls -= 1
+            else:
                 self.unknown_calls += 1
             raise
         cost = getattr(c, "cost_usd", None)
@@ -144,7 +150,8 @@ class BeatingProvider:
 
 
 def subtask_branch(task: str, sid: str) -> str:
-    return f"elastic/{_BRANCH_PART.sub('-', task).strip('-')[:80]}/{sid}"
+    """Beside the task's integration branch, so no two tasks share it (#250 R2-F10)."""
+    return integration_branch(task).removesuffix(COMBINED) + sid
 
 
 def replay_attack(ws, clean) -> tuple[str, str]:
@@ -195,20 +202,34 @@ def remaining(row: dict) -> float:
 
 
 def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run_agent,
-                  push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack):
+                  push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack,
+                  live=None):
     """The work behind one claim.
 
-    ``providers(vendor, model, task_key, cap_usd)`` returns a provider whose
-    budget never lets this claim spend more than ``cap_usd``;
+    ``providers(vendor, model, task_key, cap_usd)`` returns a provider of this
+    claim's own, which then spends only through the lease's gate
+    (``elastic.LeaseBudget``: the lease's allowance and the weekly limit);
     ``workspace(claim, row)`` returns a fresh checkout (the base for a build,
     the candidate's exact commit, detached, for a check); ``head_of(ws)`` reads
     the commit it is on; ``replay(ws, clean)`` judges a red team's attack on a
     second, unchanged checkout; ``run_agent(provider, ws, mode, brief,
     task_key)`` runs ``runtime.agent.Agent`` and returns its outcome;
     ``push(ws, branch, message)`` commits and returns the new head;
-    ``journal(record)`` writes a signed journal record."""
+    ``journal(record)`` writes a signed journal record; ``live(pushing)`` reads
+    the stops people set on GitHub, before every model call and right before a
+    push, and raises ``Cancelled`` when one applies."""
 
     def fn(claim: SubClaim, beat) -> dict:
+        opened: list = []
+        try:
+            return work(claim, beat, opened)
+        finally:
+            for ws in opened:           # a long-lived worker would fill its disk
+                remove = getattr(ws, "remove", None)
+                if remove:
+                    remove()
+
+    def work(claim: SubClaim, beat, opened: list) -> dict:
         row = next((r for r in queue.subtasks(claim.task) if r["sid"] == claim.sid), None)
         if row is None:
             raise ElasticRefused(f"{claim.task}#{claim.sid} is not queued")
@@ -218,8 +239,17 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         if cap <= 0:
             return {"outcome": ERROR, "spent_usd": 0.0, "summary": "no budget left"}
         task_key = f"{claim.task}#{claim.sid}:{claim.role}:{claim.fence}"
-        provider = BeatingProvider(providers(claim.vendor, claim.model, task_key, cap), beat)
+        inner = providers(claim.vendor, claim.model, task_key, cap)
+        if isinstance(beat, LeaseMeter):
+            inner.budget = beat.budget      # every call it makes is reserved there first
+
+        def go_on():
+            if live:
+                live(False)
+            return beat()
+        provider = BeatingProvider(inner, go_on)
         ws = workspace(claim, row)
+        opened.append(ws)
         checking, candidate = claim.role in CHECK_ROLES, row.get("head_sha")
 
         def at_candidate(checkout) -> bool:
@@ -251,6 +281,7 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                 # The red team must write tests, so its edits are expected. The
                 # runtime decides, by running them on the unchanged candidate.
                 clean = workspace(claim, row)
+                opened.append(clean)
                 if not at_candidate(clean):
                     outcome, summary = ERROR, "the replay checkout is not at the candidate"
                 else:
@@ -265,6 +296,8 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                 outcome = REJECT
         if outcome == PASS and claim.role == BUILD:
             beat()  # a stop between the work and the push means nothing is pushed
+            if live:
+                live(True)
             branch = subtask_branch(claim.task, claim.sid)
             head = push(ws, branch, f"elastic {claim.task} {claim.sid}: {claim.role} "
                         f"({claim.vendor})") if push else head
@@ -315,6 +348,16 @@ def matrix(plan: TeamPlan, max_jobs: int) -> list[dict]:
     return [{"job": i + 1, "sids": ",".join(j)} for i, j in enumerate(pack(lanes(plan), max_jobs))]
 
 
+def assignments(plan: TeamPlan, max_jobs: int) -> list[dict]:
+    """Which sub-tasks each job runs and the most it may spend. The job limits
+    are the sub-tasks' own shares, so together they never pass the task budget,
+    which was checked against the week before any job starts."""
+    share = dict(zip((s.sid for s in plan.subtasks),
+                     plan.shares_usd or [plan.per_subtask_usd] * len(plan.subtasks)))
+    return [{**j, "usd": round(sum(share[s] for s in j["sids"].split(",")), 4)}
+            for j in matrix(plan, max_jobs)]
+
+
 def plan_record(plan: TeamPlan) -> dict:
     return {"task": plan.task, "agents": plan.agents, "budget_usd": plan.budget_usd,
             "per_subtask_usd": plan.per_subtask_usd, "integration_usd": plan.integration_usd,
@@ -348,12 +391,14 @@ def only(plan: TeamPlan, sids: list[str]) -> TeamPlan:
 def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
              team: list[tuple[str, str]], *, runner: str = "github matrix",
              reserve_usd: float = MIN_AGENT_RESERVE_USD, max_rounds: int = 1000,
-             reserve=None, offline: bool = False) -> dict:
+             reserve=None, budget=None, offline: bool = False) -> dict:
     """One matrix job: every vendor of ``team`` (``(vendor, model)``) takes
     turns on this job's sub-tasks until each is done, failed or cancelled.
-    The queue keeps the independence rules and the budget split. ``reserve``
-    is the shared budget gate each claim must pass before any paid work
-    (#250 R2-F1); only an ``offline`` lane runs without it."""
+    The queue keeps the independence rules and the budget split. ``budget``
+    is the runtime's own, which every paid call is reserved against, and
+    ``reserve`` a further gate each claim passes before any paid work (#250
+    R2-F1); only an ``offline`` lane runs without a budget. A lane whose next
+    lease can't be funded stops: retrying would not change the week."""
     sub = only(plan, sids)
     queue.enqueue(sub)
     rounds = 0
@@ -367,8 +412,8 @@ def run_lane(queue: ElasticQueue, plan: TeamPlan, sids: list[str], agent_fn,
             stats = worker_loop(queue, agent_fn, agent=f"{runner}:{plan.task}:{vendor}:{i}",
                                 vendor=vendor, model=model, task=plan.task, runner=runner,
                                 reserve_usd=reserve_usd, max_claims=1, idle_exit=True,
-                                reserve=reserve, offline=offline)
-            progressed = progressed or stats["claims"] > 0
+                                reserve=reserve, budget=budget, offline=offline)
+            progressed = progressed or stats["claims"] > stats["refused"]
             if queue.store.stopped("global", "elastic", "task:" + plan.task):
                 break
         if not progressed or queue.store.stopped("global", "elastic", "task:" + plan.task):
@@ -394,16 +439,18 @@ def export(queue: ElasticQueue, task: str, sids: list[str] | None = None) -> lis
     return out
 
 
-def sign_results(secret: bytes, task: str, job: int, results: list[dict]) -> dict:
+def sign_results(secret: bytes, task: str, job: int, results: list[dict], plan: str = "") -> dict:
+    """``plan`` is the signature of the plan these results were made under. A
+    plan names its own dispatch, so results never pass for another run's."""
     if len(secret) < 32:
         raise ElasticRefused("a signing secret of at least 32 bytes is required")
-    body = json.dumps({"task": task, "job": job, "results": results}, sort_keys=True,
+    body = json.dumps({"task": task, "job": job, "results": results, "plan": plan}, sort_keys=True,
                       separators=(",", ":")).encode()
     return {"body": body.decode(), "mac": hmac.new(secret, RESULT_DOMAIN + body,
                                                    hashlib.sha256).hexdigest()}
 
 
-def verify_results(secret: bytes, record: dict, task: str) -> dict:
+def verify_results(secret: bytes, record: dict, task: str, plan: str = "") -> dict:
     body = (record.get("body") or "").encode()
     want = hmac.new(secret, RESULT_DOMAIN + body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(want, record.get("mac") or ""):
@@ -411,7 +458,18 @@ def verify_results(secret: bytes, record: dict, task: str) -> dict:
     data = json.loads(body)
     if data.get("task") != task:
         raise ElasticRefused("a job's results belong to another task")
+    if data.get("plan", "") != plan:
+        raise ElasticRefused("a job's results belong to another plan or run")
     return data
+
+
+def check_assignment(assigned: list[dict], job: dict) -> None:
+    """A job reports only the sub-tasks the signed plan gave it."""
+    mine = [set(a["sids"].split(",")) for a in assigned if a["job"] == job.get("job")]
+    if len(mine) != 1:
+        raise ElasticRefused(f"job {job.get('job')!r} is not in the plan")
+    if not {r.get("sid") for r in job["results"]} <= mine[0]:
+        raise ElasticRefused(f"job {job['job']} reports a sub-task it was not given")
 
 
 def import_results(queue: ElasticQueue, plan: TeamPlan, jobs: list[dict]) -> None:
@@ -440,6 +498,9 @@ def import_results(queue: ElasticQueue, plan: TeamPlan, jobs: list[dict]) -> Non
             checkers = [v for role, v, _ in touches if role in CHECK_ROLES]
             if r["stage"] == DONE and not _COMMIT.fullmatch(str(r.get("head_sha") or "")):
                 raise ElasticRefused(f"sub-task {sid} names no verified commit")
+            roles = {role for role, _, _ in touches}
+            if r["stage"] == DONE and (not builders or not set(CHECK_ROLES) <= roles):
+                raise ElasticRefused(f"sub-task {sid} was not built and checked in every role")
             if r["stage"] == DONE and (builders & set(checkers) or len(set(checkers)) < len(CHECK_ROLES)):
                 raise ElasticRefused(f"sub-task {sid} was not checked by three other vendors")
             rows.append((r, touches))

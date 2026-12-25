@@ -52,6 +52,7 @@ the pilot handover key); only the App's own, correctly signed records count.
 from __future__ import annotations
 
 import base64
+from urllib.parse import quote
 import binascii
 import contextlib
 import hashlib
@@ -72,6 +73,11 @@ MARK = re.compile(r"<!-- qh-qa-v1 ([A-Za-z0-9_-]+) ([a-f0-9]{64}) -->")
 MAX_ROUNDS = 3              # fixes per pull request before a person decides
 FIX_FALLBACKS_PER_PASS = 1  # when a fixer gives up, another vendor may try in the same pass
 FIX_GAVE_UP = ("fix failed", "fix not pushed", "fix error")
+# A step that leaves paid work ready for the next step on the same head: the
+# pass carries on (review -> fix, review -> sign-off) instead of waiting for the
+# next run. Every step still checks stop switches, limits and rounds itself.
+CONTINUE = ("reviewed: qa:changes", "reviewed: qa:pass")
+MAX_CHAIN = 2               # extra steps per pull request per pass (the live command)
 PER_PR_USD = 3.0            # all reviews, fixes and sign-offs on one pull request
 MAX_FILES = 60
 MAX_PATCH_CHARS = 120_000
@@ -94,11 +100,24 @@ SEVERITIES = ("blocker", "major", "minor", "nit")
 BINARY = re.compile(r"\.(png|jpe?g|gif|webp|ico|woff2?|ttf|otf|pdf|mp4|webm|zip|gz|db)$", re.IGNORECASE)
 TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|[^/]*\.test\.js$)")
 RUNNABLE_TEST = re.compile(r"(^|/)(test_[^/]*\.py|[^/]*_test\.py|[^/]*\.test\.js|[^/]*\.test\.mjs)$")
+# Every vendor QA may choose (pilot_spend.VENDORS) must be recognisable here as an
+# author, by each name it signs commits with; otherwise its own work could come
+# back to it for review. A test holds the two lists together.
 BRANCH_VENDORS = (("claude/", "anthropic"), ("codex/", "openai"), ("gemini/", "google"),
-                  ("grok/", "x-ai"))
-TRAILER_VENDORS = (("claude", "anthropic"), ("anthropic", "anthropic"), ("codex", "openai"),
-                   ("openai", "openai"), ("chatgpt", "openai"), ("gemini", "google"),
-                   ("grok", "x-ai"))
+                  ("grok/", "x-ai"), ("deepseek/", "deepseek"), ("qwen/", "qwen"),
+                  ("kimi/", "moonshotai"), ("mistral/", "mistralai"))
+AUTHOR_NAMES = {
+    "anthropic": ("claude", "anthropic"),
+    "openai": ("codex", "openai", "chatgpt", "gpt"),
+    "google": ("gemini", "google", "jules"),
+    "x-ai": ("grok", "x-ai", "xai", "x.ai"),
+    "deepseek": ("deepseek",),
+    "qwen": ("qwen", "qwq", "tongyi", "alibaba"),
+    "moonshotai": ("kimi", "moonshot", "moonshotai"),
+    "mistralai": ("mistral", "mistralai", "codestral", "devstral", "magistral", "ministral"),
+}
+AUTHOR_WORDS = tuple((vendor, re.compile(r"(?<![a-z0-9])(?:" + "|".join(map(re.escape, names))
+                                         + r")(?![a-z])")) for vendor, names in AUTHOR_NAMES.items())
 AGENT_BRANCH = re.compile(r"agent/issue-(\d+)$")
 LINKED = re.compile(r"(?:\bfor|\bfix(?:es|ed)?|\bclose[sd]?|\bresolve[sd]?|\brefs?)\s+#(\d{1,6})\b", re.IGNORECASE)
 
@@ -143,8 +162,11 @@ class Spend:
         self.last = 0.0          # what the latest request counts as, for its own signed record
         self.nonce = None        # this step's reservation, carried by each of its records
         self.posted = 0.0        # how much of `counted` this step's records have already carried
+        self.requests = 0        # paid requests this step sent (or that may have been billed)
+        self.took_slot = False   # whether this step took the pass's slot for its pull request
 
     def add(self, cost, worst=None) -> None:
+        self.requests += 1
         if cost is None:
             self.unknown += 1
             self.last = _ceil4(self.reserve(worst))     # against the limit, never rounded down
@@ -291,7 +313,57 @@ def records(gh, pr: int, login: str, secret: bytes) -> list[dict]:
     return out
 
 
+WEEK = 7 * 24 * 3600
+MAX_WEEK_PR_PAGES = 5
+
+
+def _updated(pr: dict) -> float:
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(str(pr.get("updated_at") or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return float("inf")          # unreadable: counted, never skipped
+
+
+def weekly_spent(gh, login: str, secret: bytes, now: float, since: float | None = None,
+                 route: str | None = None) -> float:
+    """What QA's signed records on this repository count for the last week:
+    the durable ledger, read whole at the start of a run, so each run does
+    not start with a fresh weekly allowance (QA on #247, R3-F1). Every pull
+    request updated in the week is read; a record with no time counts. An
+    unresolved reservation counts in full, as on its pull request. Raises
+    QAError when the week cannot be read whole: nothing is then spent."""
+    # ``route``: only steps whose reservation names that provider (``ajllm``); a
+    # reservation that names none was made before QA could use the Layer.
+    # The window: the last 7 days, or from ``since`` when the caller aligns it
+    # with the agents' key period (QA on #247, R5-F2).
+    cutoff, total = (now - WEEK if since is None else min(since, now)), 0.0
+    for page in range(1, MAX_WEEK_PR_PAGES + 1):
+        prs = gh.get(f"{gh.base}/pulls?state=all&sort=updated&direction=desc&per_page=100&page={page}")
+        if not isinstance(prs, list):
+            raise QAError("the week's pull requests could not be read")
+        for pr in prs:
+            if _updated(pr) < cutoff:
+                return _ceil4(total)
+            history = records(gh, pr["number"], login, secret)
+            if route is not None:
+                steps = {r.get("nonce") for r in history if r.get("kind") == "reserve" and r.get("route") == route}
+                history = [r for r in history
+                           if (r.get("nonce") if r.get("kind") == "reserve" else r.get("reserve")) in steps]
+            recent = [r for r in history
+                      if not isinstance(r.get("at"), (int, float)) or r["at"] >= cutoff]
+            total += _counted(recent)
+        if len(prs) < 100:
+            return _ceil4(total)
+    raise QAError("too many pull requests this week to read QA's spend whole")
+
+
 # ------------------------------------------------------------ authorship ---
+
+def named_vendors(text: str) -> set[str]:
+    """The vendors a commit's lower-case author or co-author line names."""
+    return {vendor for vendor, words in AUTHOR_WORDS if words.search(text)}
+
 
 def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], bool]:
     """(vendors that wrote this change, whether authorship is known)."""
@@ -313,20 +385,25 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     expected = current.get("commits")
     elastic = ELASTIC_BRANCH.fullmatch(branch)
     if elastic and complete and expected == len(commits):      # else refused just below
-        vendors |= elastic_authors(gh, int(elastic.group(1)), branch, commits, login, secret)
+        vendors |= elastic_authors(gh, int(elastic.group(1)), pr, login, secret)
     if complete and len(commits) == 250 and type(expected) is int and expected > 250:
         raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
                                "QA cannot prove authorship, so a person must review this head.")
     if not complete or type(expected) is not int or expected != len(commits):
         raise Deferred("cannot confirm the complete commit list for authorship")
+    unrecognised = False
     for commit in commits:
-        message = ((commit.get("commit") or {}).get("message") or "").lower()
-        for line in message.splitlines():
+        detail = commit.get("commit") or {}
+        for line in (detail.get("message") or "").lower().splitlines():
             if line.strip().startswith("co-authored-by:"):
-                for word, vendor in TRAILER_VENDORS:
-                    if word in line:
-                        vendors.add(vendor)
-    return vendors, bool(vendors)
+                named = named_vendors(line)
+                vendors |= named
+                unrecognised = unrecognised or not named
+        # A model that commits under its own name needs no trailer to be an author.
+        vendors |= named_vendors(((detail.get("author") or {}).get("name") or "").lower())
+    # A co-author nobody can place may be any vendor's model: the review still
+    # runs, but its pass is advisory and a person confirms it.
+    return vendors, bool(vendors) and not unrecognised
 
 
 # The integration branch carries a digest of its task key (#250 R2-F10); the
@@ -334,20 +411,32 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
 ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)(?:-[0-9a-f]{12})?/combined$")
 
 
-def elastic_authors(gh, issue: int, branch: str, commits: list, login: str, secret: bytes) -> set[str]:
+def elastic_authors(gh, issue: int, pr: dict, login: str, secret: bytes) -> set[str]:
     """Who wrote a combined elastic branch: every vendor that built or improved
-    a part, from the runtime's signed record of the combined commit. The commit
-    must be on this pull request; otherwise nobody can say who wrote it, and a
-    person reviews it before any vendor is paid to."""
+    a part, from the runtime's signed record of the combined commit. That record
+    must be for the head under review, or be joined to it by QA's own signed
+    fixes, whose vendors are authors too. After any other later commit nobody
+    can say who wrote the head, and a person reviews it before any vendor is
+    paid to."""
     from .economics import read_records
-    on_pr = {c.get("sha") for c in commits if c.get("sha")}
+    branch, head = pr["head"]["ref"], pr["head"]["sha"]
+    fixes = {r["pushed"]: r for r in records(gh, pr["number"], login, secret)
+             if r.get("kind") == "fix" and r.get("ok") and r.get("pushed") and r.get("fixer_vendor")}
+    fixers: dict = {}          # each head back to the combined commit -> who wrote what came after it
+    after: set[str] = set()
+    while head and head not in fixers:
+        fixers[head] = set(after)
+        fix = fixes.get(head)
+        if fix:
+            after.add(str(fix["fixer_vendor"]))
+        head = fix.get("from_head") if fix else None
     vendors, bound = set(), False
     for record in read_records(gh, issue, login, secret):
         if record.get("stage") != "elastic":
             continue
         if record.get("action") == "combined":
-            if record.get("branch") == branch and record.get("head") in on_pr and record.get("authors"):
-                vendors |= {str(v) for v in record["authors"]}
+            if record.get("branch") == branch and record.get("head") in fixers and record.get("authors"):
+                vendors |= {str(v) for v in record["authors"]} | fixers[record["head"]]
                 bound = True
         elif record.get("role") in ("build", "review") and record.get("vendor"):
             vendors.add(str(record["vendor"]))
@@ -377,7 +466,7 @@ def pick(providers: list, excluded: set, prefer: str | None = None):
 
 # --------------------------------------------------------------- evidence ---
 
-def ci_state(gh, head: str) -> str:
+def ci_state(gh, head: str, check: str = REQUIRED_CHECK, app: str = CI_APP) -> str:
     """passed, failed, pending or missing: GitHub Actions' required check on
     ``head``. Every run of it counts (the workflow runs it for the push and
     for the pull request): one failure is a failure, one unfinished run is
@@ -392,9 +481,13 @@ def ci_state(gh, head: str) -> str:
             break
     else:
         return "pending"                   # more than 1,000 runs: not read whole, so not a pass
-    mine = [r for r in runs if r.get("name") == REQUIRED_CHECK
-            and (r.get("app") or {}).get("slug", CI_APP) == CI_APP
-            and r.get("head_sha", head) == head]
+    # The check's source counts as well as its name: a same-named check from
+    # another integration cannot satisfy the gate (QA on #247, R2-F5).
+    # Both must be stated: a run that does not name its App or its head
+    # cannot satisfy the gate (QA on #247, R3-F2).
+    mine = [r for r in runs if r.get("name") == check
+            and isinstance(r.get("app"), dict) and r["app"].get("slug") == app
+            and r.get("head_sha") == head]
     if not mine:
         return "missing"
     suites: dict = {}
@@ -428,7 +521,7 @@ def same_head(gh, pr: dict, head: str) -> dict:
 
 def _content(gh, path: str, ref: str) -> str | None:
     try:
-        data = gh.get(f"{gh.base}/contents/{path}?ref={ref}")
+        data = gh.get(f"{gh.base}/contents/{path}?ref={quote(ref, safe='')}")
         if not isinstance(data, dict) or data.get("encoding") != "base64":
             return None
         return base64.b64decode(data.get("content") or "").decode("utf-8")
@@ -462,6 +555,40 @@ def criteria(gh, pr: dict, trusted: set) -> tuple[list, str, list, list]:
                              flags=re.MULTILINE)                       # top level only
             blocks.append(f"Issue #{n}: {issue.get('title') or ''}\n{section}")
     return numbers, "\n\n".join(blocks), ids, ignored
+
+
+def _rules_file(gh, path: str, ref: str) -> str | None:
+    """A rules file's text (possibly empty), or None only when GitHub confirms
+    it does not exist. Any other failure defers: an outage or a refused read
+    never silently swaps in different rules (QA on #247, R3-F5)."""
+    try:
+        data = gh.get(f"{gh.base}/contents/{path}?ref={quote(ref, safe='')}")
+    except Exception as exc:  # noqa: BLE001  only a confirmed absence falls through
+        if getattr(exc, "status", None) == 404:
+            return None
+        raise Deferred(f"could not read {path} ({type(exc).__name__}); a later pass tries again") from None
+    if not isinstance(data, dict) or data.get("type", "file") != "file" or data.get("encoding") != "base64":
+        raise Deferred(f"{path} is not a readable file; a later pass tries again")
+    content = data.get("content")
+    if not isinstance(content, str):
+        # A missing or non-text content field is a malformed response, never an
+        # empty rules file (QA on #247, R4-F4).
+        raise Deferred(f"{path} came back without its content; a later pass tries again")
+    try:
+        # Only GitHub's own line wrapping is removed; anything else that is not
+        # base64 is refused, never silently dropped (validate=True).
+        return base64.b64decode(content.replace("\n", ""), validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        raise Deferred(f"{path} could not be decoded; a later pass tries again") from None
+
+
+def _rules(gh, base: str) -> str:
+    """AGENTS.md on the base branch, even when empty; CLAUDE.md only when
+    AGENTS.md does not exist; nothing when neither does."""
+    text = _rules_file(gh, "AGENTS.md", base)
+    if text is None:
+        text = _rules_file(gh, "CLAUDE.md", base)
+    return text or ""
 
 
 def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
@@ -501,7 +628,8 @@ def material(gh, pr: dict, head: str, trusted: set = frozenset()) -> dict:
     linked, accept, ids, ignored = criteria(gh, pr, trusted)
     return {"files": files, "names": [f["filename"] for f in files], "diff": diff,
             "context": "\n\n".join(context), "binary": binary,
-            "rules": (_content(gh, "AGENTS.md", base) or "")[:12_000],
+            "rules": _rules(gh, base)[:12_000],
+            "check": REQUIRED_CHECK,
             "title": pr.get("title") or "", "body": (pr.get("body") or "")[:6000],
             "linked": linked, "criteria": accept, "criteria_ids": ids, "criteria_count": len(ids),
             "ignored_issues": ignored}
@@ -531,8 +659,9 @@ SIGNOFF = ("\n\nThis is the FINAL SIGN-OFF. Earlier rounds were reviewed and fix
 
 
 def prompt(m: dict, ci: str, lessons: str, author_known: bool, previous: list) -> str:
-    parts = [f"REQUIRED CI CHECK `{REQUIRED_CHECK}` ON THIS HEAD: {ci}.",
-             "REPOSITORY RULES (AGENTS.md on the base branch, trusted):\n" + m["rules"]]
+    parts = [f"REQUIRED CI CHECK `{m.get('check') or REQUIRED_CHECK}` ON THIS HEAD: {ci}.",
+             "REPOSITORY RULES (AGENTS.md on the base branch, or CLAUDE.md where there is none; "
+             "trusted):\n" + m["rules"]]
     if m["criteria"]:
         parts.append("ACCEPTANCE CRITERIA OF THE LINKED ISSUE (written by a trusted maintainer; answer "
                      "each by its id in square brackets):\n" + m["criteria"])
@@ -747,7 +876,8 @@ def review(provider, m: dict, ci: str, lessons: str, author_known: bool, previou
     if ci == "failed":
         result.verdict = "changes"
         result.findings.insert(0, {"severity": "blocker", "file": "", "line": None,
-                                   "problem": f"The required `{REQUIRED_CHECK}` check failed on this head.",
+                                   "problem": f"The required `{m.get('check') or REQUIRED_CHECK}` check "
+                                              "failed on this head.",
                                    "fix": "Make the test suite pass."})
     return result, cost
 
@@ -772,17 +902,18 @@ def costs(measured: float | None, counted: float, limit: float) -> str:
 
 def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measured: float | None,
                    secret: bytes, record: dict, limit: float = PER_PR_USD, signoff: bool = False,
-                   mut: dict | None = None, chosen_by: str = "", counted: float | None = None) -> str:
+                   mut: dict | None = None, chosen_by: str = "", counted: float | None = None,
+                   check: str = REQUIRED_CHECK) -> str:
     model = r.model.split("/")[-1]
     verdict = "pass" if r.verdict == "pass" else "changes"
     kind = "Final sign-off by a third vendor" if signoff else "Independent QA review"
     lines = [f"## {kind} (Quadrahelm QA · `{safe(r.vendor)}/{safe(model)}`, not the author) of {head}", "",
-             (f"**Verdict: `qa:{verdict}`** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · "
+             (f"**Verdict: `qa:{verdict}`** · round {rnd} · CI `{safe(check)}`: {ci} · "
               f"author: {author}" + (f" · reviewer chosen by {chosen_by}" if chosen_by else "")),
              "", safe(r.summary)]
     if record.get("verdict") == "advisory":
         lines[0] = f"## Advisory QA review (Quadrahelm QA · `{safe(r.vendor)}/{safe(model)}`) of {head}"
-        lines[2] = f"**Advisory only** · round {rnd} · CI `{REQUIRED_CHECK}`: {ci} · author: {author}"
+        lines[2] = f"**Advisory only** · round {rnd} · CI `{safe(check)}`: {ci} · author: {author}"
     if r.previous:
         lines += ["", "**Checklist from the last round**", ""]
         lines += [f"- [{'x' if i['status'] == 'resolved' else ' '}] `{i['id']}` {safe(i['problem'])}"
@@ -908,8 +1039,19 @@ class Context:
     max_rounds: int = MAX_ROUNDS
     clock: object = time.time
     events: list = field(default_factory=list)
+    # Another of AJ's repositories (#220 follow-up, AJ 23 Dec 2026): its own
+    # required check, reviewed through the AJ LLM Layer only, comments only.
+    required_check: str = REQUIRED_CHECK
+    check_app: str = CI_APP      # the App that publishes the required check (its slug)
+    private: bool = False
+    max_prs: int | None = None    # pull requests given paid work per pass (the repository's dollar limit)
+    # Pull requests that already took one of this pass's paid slots. A slot is
+    # taken only when a paid step is reserved, never for a pull request that
+    # has no paid work yet (waiting for CI, a missing check): QA on #247, R1-F1.
+    taken: set = field(default_factory=set)
     publish_status: bool = False   # labels, commit status and a live status comment (runtime/pr_status.py)
     fix_fallbacks: int = 0         # the live command uses FIX_FALLBACKS_PER_PASS
+    chain: int = 0                 # extra steps per pull request per pass; the live command uses MAX_CHAIN
 
     def say(self, pr: int, body: str) -> None:
         try:
@@ -964,12 +1106,23 @@ def _moved(ctx: Context, pr: dict, head: str, result, spend: Spend, kind: str) -
                                " the review", "vendor": result.vendor}
 
 
+def _route(providers: list) -> str:
+    """Which provider's account this pass spends from: the AJ LLM Layer or OpenRouter."""
+    return "ajllm" if any(getattr(p, "name", "") == "ajllm" for p in providers or []) else "openrouter"
+
+
 def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: list) -> None:
     """A signed reservation, posted BEFORE a step's first paid request, for all
     this step may spend. Every record the step posts carries it (``reserve``),
     which resolves it; while unresolved it counts in full, so a paid call whose
     result could not be posted is never free (QA on #227, B1). If even this
     cannot be posted, nothing is spent."""
+    # Capacity is checked before posting, but the slot is taken only once the
+    # reservation is written: a failed write spends nothing and must not use up
+    # the slot a later pull request could have (QA on #247, R2-F3).
+    if ctx.max_prs is not None and n not in ctx.taken and len(ctx.taken) >= ctx.max_prs:
+        # The repository's dollar limit for one pass: nothing reserved, nothing spent.
+        raise Deferred("this repository's limit for one pass")
     spend.nonce = f"{head[:7]}-{step}-{int(ctx.clock())}-{secrets.token_hex(4)}"
     cap = max(round(ctx.per_pr_usd - _counted(history), 4), 0.0)
     try:
@@ -978,9 +1131,23 @@ def _reserve(ctx: Context, n: int, head: str, step: str, spend: Spend, history: 
                                 "the reservation keeps counting until a person clears the pull request.",
                                 ctx.secret, {"repo": ctx.gh.repo.lower(), "pr": n, "head": head,
                                              "kind": "reserve", "step": step, "nonce": spend.nonce,
+                                             "route": _route(ctx.providers),
                                              "counted_usd": cap, "at": ctx.clock()}))
     except Exception as exc:  # noqa: BLE001  fail closed: no durable reservation, no paid call
+        spend.nonce = None
         raise Deferred(f"could not write the reservation ({type(exc).__name__})") from None
+    if ctx.max_prs is not None and n not in ctx.taken:
+        ctx.taken.add(n)
+        spend.took_slot = True
+
+
+def _return_slot(ctx: Context, n: int, spend: Spend, sent: bool | None = None) -> None:
+    """A step that ended without sending a paid call (a budget refusal, a stop,
+    an outage before any request) gives back the pass's slot it took, so a
+    later pull request whose request fits can still be reviewed (QA on #247, R3-F3)."""
+    if spend.took_slot and not (spend.requests > 0 if sent is None else sent):
+        ctx.taken.discard(n)
+        spend.took_slot = False
 
 
 def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
@@ -988,6 +1155,7 @@ def _release(ctx: Context, n: int, head: str, spend: Spend) -> None:
     step's records already carry (usually nothing), so a wait for a budget or
     an outage never eats the pull request's limit. If this cannot be posted,
     the reservation stays counted: conservative, never free."""
+    _return_slot(ctx, n, spend)
     if not spend.nonce:
         return
     with contextlib.suppress(Exception):
@@ -1087,15 +1255,20 @@ def _ask(ctx, pr, m, ci, lessons, known, previous, excluded, prefer, head, count
             if getattr(exc, "possibly_billed", False):
                 # The request was sent, so it may have been billed: it counts at its
                 # worst case, in its own signed record (QA on #227, B3).
-                spend.add(None, worst)
+                # A charge the service reported is measured: it is signed and said as
+                # such; only an unknown one counts at its worst case (QA on #247, R2-F6).
+                billed = reported_charge(exc)
+                spend.add(billed, worst)
+                charge = (f"the call was billed {money(billed)} (the charge the service reported), "
+                          "which is what it counts" if billed is not None else
+                          "the call may have been billed, so it counts at its worst case")
                 ctx.say(n, note_comment(f"`{provider.vendor}` failed after the request was sent",
-                                        f"{type(exc).__name__}: the call may have been billed, so it counts "
-                                        "at its worst case. The next independent vendor reviews.",
+                                        f"{type(exc).__name__}: {charge}. The next independent vendor reviews.",
                                         ctx.secret, spend.note({"repo": ctx.gh.repo.lower(), "pr": n,
                                                                 "head": head, "kind": "attempt",
                                                                 "vendor": provider.vendor, "signoff": signoff,
                                                                 "error": type(exc).__name__,
-                                                                "cost_usd": None, "at": ctx.clock()})))
+                                                                "cost_usd": billed, "at": ctx.clock()})))
             continue
         spend.add(cost, worst)
         if result is not None:
@@ -1157,11 +1330,12 @@ def step(ctx: Context, pr: dict) -> dict:
         # A fix cut short by a stop switch says nothing against its vendor.
         failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
         return _fix(ctx, pr, last, len(fixes), failed, history)
-    ci = ci_state(ctx.gh, head)
+    ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
+        m["check"] = ctx.required_check
     except QAError as exc:
         ctx.say(n, note_comment(f"not reviewed {head[:7]}", f"{safe(exc)}. A person reviews this head; the "
                                 "change is never reviewed in part.", ctx.secret,
@@ -1229,7 +1403,8 @@ def step(ctx: Context, pr: dict) -> dict:
     spend.note(record)
     ctx.say(n, review_comment(result, head, rnd, ci, author, _measured(history, spend.measured), ctx.secret,
                               record, ctx.per_pr_usd, mut=mut, counted=round(total + spend.counted, 4),
-                              chosen_by="benchmark catch rate" if ctx.ranking else ""))
+                              chosen_by="benchmark catch rate" if ctx.ranking else "",
+                              check=ctx.required_check))
     if record["verdict"] == "advisory":
         return {"pr": n, "status": "a person decides (authorship unknown)"}
     if result.verdict == "pass" and not record["needs_signoff"] and fixes:
@@ -1247,11 +1422,12 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     fixers = {r.get("fixer_vendor") for r in history if r.get("kind") == "fix"}
     silent = {r.get("vendor") for r in history if r.get("kind") == "attempt" and r.get("head") == head}
     excluded = set(last.get("authors") or []) | reviewers | fixers | silent
-    ci = ci_state(ctx.gh, head)
+    ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci != "passed":
         return {"pr": n, "status": f"waiting for CI before sign-off ({ci})"}
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
+        m["check"] = ctx.required_check
     except QAError as exc:
         return _stop(ctx, n, head, "sign-off by a person", f"{safe(exc)}.", "too large")
     same_head(ctx.gh, pr, head)
@@ -1282,7 +1458,8 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     spend.note(record, remainder=True)
     ctx.say(n, review_comment(result, head, rnd, ci, ", ".join(last.get("authors") or []) or "unknown",
                               _measured(history, spend.measured), ctx.secret, record, ctx.per_pr_usd,
-                              signoff=True, counted=round(total + spend.counted, 4)))
+                              signoff=True, counted=round(total + spend.counted, 4),
+                              check=ctx.required_check))
     if result.verdict == "pass":
         _learn(ctx, pr, [r for r in history if r.get("kind") == "review"],
                [r for r in history if r.get("kind") == "fix"])
@@ -1294,6 +1471,26 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     return {"pr": n, "status": "signed off: qa:changes", "vendor": result.vendor}
 
 
+def _fixer_excluded(last: dict, history: list, failed: set) -> set:
+    """Vendors that may not fix this head: this round's reviewer, every vendor
+    that judged this pull request in any round or sign-off, and every vendor
+    that already failed on this head."""
+    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
+    return {last.get("qa_vendor"), *judges, *failed}
+
+
+def fixer_left(ctx: Context, pr: dict) -> bool:
+    """True when some vendor could still fix this head (no paid call)."""
+    head = pr["head"]["sha"]
+    history = records(ctx.gh, pr["number"], ctx.login, ctx.secret)
+    done = [r for r in history if r.get("head") == head and r.get("kind") == "review"]
+    if not done:
+        return True
+    tried = [f for f in history if f.get("kind") == "fix" and f.get("from_head") == head]
+    failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
+    return pick(ctx.providers, _fixer_excluded(done[-1], history, failed)) is not None
+
+
 def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: list = ()) -> dict:
     n, head = pr["number"], pr["head"]["sha"]
     history = list(history)
@@ -1302,8 +1499,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     # The fixer is never a reviewer: not this round's, and not any earlier
     # round's or sign-off's on this pull request, so the vendors that judge it
     # never also change it. Prefer the change's own author: it knows the change.
-    judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
-    provider = pick(ctx.providers, {qa_vendor, *judges, *failed}, prefer=authors[0] if authors else None)
+    provider = pick(ctx.providers, _fixer_excluded(last, history, failed), prefer=authors[0] if authors else None)
     if provider is None:
         return _stop(ctx, n, head, "a person decides", "no fixer from a vendor other than the reviewer "
                      "could fix this head. The checklist above stands.", "no fixer")
@@ -1367,6 +1563,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
                                     ctx.secret, {**base_record, "pushed": None, **charged(), "ok": False}))
             return {"pr": n, "status": "fix not pushed", "vendor": provider.vendor}
     except Deferred as exc:
+        _return_slot(ctx, n, spend, sent=incurred())
         # A stop switch or an administrator control during the fix: nothing is pushed.
         # What was already paid for stays in the signed history, with the attempted
         # round; the vendor is not blamed, and the fix waits for the stop to lift.
@@ -1397,6 +1594,7 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
         from .budget import BudgetRefused
         from .providers import ProviderError
         if isinstance(exc, (BudgetRefused, ProviderError)) and not incurred():
+            _return_slot(ctx, n, spend, sent=False)
             # Refused or unreachable with nothing spent and nothing possibly billed:
             # nothing is charged, and a later pass tries again. The reservation, if
             # already posted, is resolved at zero so it cannot eat the limit.
@@ -1426,6 +1624,16 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     return {"pr": n, "status": "fix pushed", "vendor": provider.vendor, "sha": sha}
 
 
+def reported_charge(exc) -> float | None:
+    """The charge a failed call reported, or None when it is unknown or not a
+    believable amount; an unknown charge counts at its worst case."""
+    billed = getattr(exc, "billed_usd", None)
+    if (isinstance(billed, bool) or not isinstance(billed, (int, float))
+            or not math.isfinite(billed) or billed < 0):
+        return None
+    return billed
+
+
 class _Counted:
     """The fixer's provider. Before every model call it runs ``before`` (stop
     switches, administrator controls, the pull request's remaining allowance);
@@ -1448,7 +1656,7 @@ class _Counted:
             if self._spend is not None and getattr(exc, "possibly_billed", False):
                 # Sent, so possibly billed: it counts at its worst case even if the
                 # agent retries or gives up (QA on #227, B3).
-                self._spend.add(None, worst)
+                self._spend.add(reported_charge(exc), worst)
             raise
         self.completed += 1
         if self._spend is not None:
@@ -1485,6 +1693,58 @@ def _learn(ctx: Context, pr: dict, reviews: list, fixes: list) -> None:
             except Exception:  # noqa: BLE001  memory is advisory
                 ok = False
             ctx.events.append({"pr": pr["number"], "lesson": "recorded" if ok else "not recorded"})
+
+
+def private_route(ctx: Context) -> None:
+    """Another of AJ's repositories (Caliber, AJ Assistant, ...) is private: its
+    code goes to models only through the AJ LLM Layer, each reviewer pinned to
+    one vendor, as personal data. Nothing from it is pushed, fixed or written
+    to Ledger's Lab's memory. Raises QAError otherwise: refused, never degraded."""
+    if not ctx.private:
+        return
+    if not ctx.providers or any(getattr(p, "name", "") != "ajllm" or not getattr(p, "pin", None)
+                                or getattr(p, "data_class", "") != "personal" for p in ctx.providers):
+        raise QAError("a private repository is reviewed only through the AJ LLM Layer, "
+                      "one pinned vendor per reviewer, as personal data")
+    if ctx.make_ws is not None or ctx.make_agent is not None or ctx.memory is not None:
+        raise QAError("a private repository is reviewed and commented on only: no fixes, no shared memory")
+
+
+def _head_moved(ctx: Context, pr: dict) -> bool:
+    try:
+        live = ctx.gh.get(f"{ctx.gh.base}/pulls/{pr['number']}") or {}
+    except Exception:  # noqa: BLE001  unreadable: treat as moved, so no stop is recorded blind
+        return True
+    return ((live.get("head") or {}).get("sha") or pr["head"]["sha"]) != pr["head"]["sha"]
+
+
+def _advance(ctx: Context, pr: dict) -> dict:
+    """Take one pull request as far as it can go in this pass, with no person
+    in between: review, then fix (or sign off) at once, and when a fixer gives
+    up, the next vendor. Every extra step (a chained fix or sign-off, or a
+    fallback fixer) counts against the same cap, ``ctx.chain`` (MAX_CHAIN in
+    the live command). A pushed fix ends the pass: its new head is reviewed
+    when CI finishes on it, which starts the next run."""
+    res = step(ctx, pr)
+    extra = 0
+    cap = max(0, ctx.chain)
+    while True:
+        status = res.get("status")
+        gave_up = status in FIX_GAVE_UP
+        if gave_up and _head_moved(ctx, pr):
+            return res                      # a push won: the new head starts fresh, nothing to stop
+        if gave_up and not fixer_left(ctx, pr):
+            # Nobody is left to try: record the stop directly (no further step,
+            # no paid call), so qa:needs-human and its reason show in this pass.
+            return _stop(ctx, pr["number"], pr["head"]["sha"], "a person decides",
+                         "no fixer from a vendor other than the reviewer could fix this head. "
+                         "The checklist above stands.", "no fixer")
+        more = gave_up and ctx.fix_fallbacks > 0
+        more = more or (status in CONTINUE and (status == "reviewed: qa:changes" or res.get("signoff")))
+        if not more or extra >= cap:
+            return res
+        extra += 1
+        res = step(ctx, pr)
 
 
 MAX_SWEEP_PAGES = 100       # GitHub calls are free here, so the sweep reads every open pull request
@@ -1534,8 +1794,9 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
     """One pass over the open pull requests into ``base`` (or just ``only``)."""
     if ctx.stopped and ctx.stopped():
         return [{"status": "stopped"}]
+    private_route(ctx)
     prs = ([ctx.gh.get(f"{ctx.gh.base}/pulls/{only}")] if only else
-           _pages(ctx.gh, f"/pulls?state=open&base={base}", 2))
+           _pages(ctx.gh, f"/pulls?state=open&base={quote(base, safe='')}", 2))
     out = []
     for pr in prs:
         if pr.get("state") != "open" or (pr.get("base") or {}).get("ref") != base:
@@ -1553,15 +1814,7 @@ def run(ctx: Context, only: int | None = None, base: str = "staging") -> list[di
             from .pr_status import publish_pending
             publish_pending(ctx, pr)
         try:
-            res = step(ctx, pr)
-            # A fixer that gives up says nothing against the next vendor: let one
-            # more try in this pass rather than waiting for the next run. step()
-            # leaves out vendors that already failed on this head, and every
-            # paid step still checks the pull request's limit and rounds.
-            tries = 0
-            while res.get("status") in FIX_GAVE_UP and tries < ctx.fix_fallbacks:
-                tries += 1
-                res = step(ctx, pr)
+            res = _advance(ctx, pr)
             out.append(res)
             if ctx.publish_status:
                 from .pr_status import publish

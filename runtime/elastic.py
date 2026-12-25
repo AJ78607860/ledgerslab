@@ -40,9 +40,10 @@ import posixpath
 import re
 import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable
 
+from .budget import WEEK_SECONDS, Budget, BudgetRefused, Reservation
 from .store import Store, StaleLease
 from .workforce import task_budget, task_size
 
@@ -93,6 +94,9 @@ CREATE TABLE IF NOT EXISTS elastic_subtasks (
 CREATE TABLE IF NOT EXISTS elastic_tasks (
   task TEXT PRIMARY KEY, max_agents INTEGER NOT NULL, budget_cents INTEGER NOT NULL,
   plan_digest TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS elastic_issues (
+  task TEXT PRIMARY KEY, digest TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS elastic_touches (
   task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL, vendor TEXT NOT NULL,
@@ -376,11 +380,6 @@ class Cancelled(Exception):
     """The task or the whole runtime was stopped."""
 
 
-class AllowanceExceeded(Exception):
-    """A paid call was refused before it was made: it would pass the lease's
-    allowance, or the shared budget gate said no (R2-F1)."""
-
-
 class IdentityMismatch(ValueError):
     """The vendor an agent claims to be is not the vendor of its model."""
 
@@ -458,20 +457,25 @@ class ElasticQueue:
         self.vendors = tuple(dict.fromkeys(canonical_vendor(v) for v in vendors)) if vendors else None
 
     # planning into the queue
-    def enqueue(self, plan: TeamPlan) -> int:
+    def enqueue(self, plan: TeamPlan, issue_digest: str | None = None) -> int:
         """Idempotent only for the identical plan: the same plan again adds
         nothing; a changed plan for a task already queued is refused
         (ValueError), so allocations, spend and dependencies from two plans
-        never mix. The plan's agent limit is stored and enforced at claim."""
+        never mix. The plan's agent limit is stored and enforced at claim.
+        ``issue_digest`` names the exact issue text the plan was made from;
+        queueing the same plan again records the text it was checked against."""
         digest = plan_digest(plan)
         shares = plan.shares_usd or tuple([plan.per_subtask_usd] * len(plan.subtasks))
 
         def fn(db):
             now = self.store.clock()
             have = db.execute("SELECT plan_digest FROM elastic_tasks WHERE task=?", (plan.task,)).fetchone()
+            if have is not None and have[0] != digest:
+                raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
+            if issue_digest is not None:
+                db.execute("DELETE FROM elastic_issues WHERE task=?", (plan.task,))
+                db.execute("INSERT INTO elastic_issues(task,digest) VALUES (?,?)", (plan.task, issue_digest))
             if have is not None:
-                if have[0] != digest:
-                    raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
                 return 0
             db.execute("INSERT INTO elastic_tasks(task,max_agents,budget_cents,plan_digest,created_at)"
                        " VALUES (?,?,?,?,?)", (plan.task, int(plan.agents), round(plan.budget_usd * 100),
@@ -592,18 +596,20 @@ class ElasticQueue:
               runner: str = "local runtime") -> SubClaim | None:
         """Lease the most advanced sub-task this agent may work on, or None.
         Refused before anything is leased: a vendor that is not its model's
-        (IdentityMismatch), a model that is not configured, and an allowance
+        (IdentityMismatch), a model or vendor that is not configured, and an allowance
         that is not a finite amount above zero (ValueError)."""
         vendor, model = identity(vendor, model)
         if self.models is not None and model not in self.models:
             raise IdentityMismatch(f"{model} is not a configured model")
+        if self.vendors is not None and vendor not in self.vendors:
+            raise IdentityMismatch(f"{vendor} is not a configured vendor")      # R3-F1
         reserve_usd = allowance(reserve_usd)
 
         def fn(db):
+            now = self.store.clock()
+            self._reconcile_expired(db, now, task)     # also when stopped: a lost lease is still charged
             if self._stopped(db, task, agent, vendor):
                 return None
-            now = self.store.clock()
-            self._reconcile_expired(db, now, task)
             where, args = "stage IN (?,?,?,?) AND owner IS NULL", list(ROLES)
             if task:
                 where += " AND task=?"
@@ -731,7 +737,8 @@ class ElasticQueue:
 
     def heartbeat(self, claim: SubClaim) -> SubClaim:
         def fn(db):
-            if self._stopped(db, claim.task, claim.agent, claim.vendor):
+            lease = self._lease(db, claim)         # R3-F4: the stops of the vendor it was issued to
+            if self._stopped(db, claim.task, lease["agent_id"], lease["vendor"]):
                 raise Cancelled(f"{claim.task}#{claim.sid}")
             self._check(db, claim)
             now = self.store.clock()
@@ -769,6 +776,8 @@ class ElasticQueue:
             if row is not None and row["owner"] == claim.agent and row["fence"] == claim.fence:
                 db.execute("UPDATE elastic_subtasks SET owner=NULL, lease_expires=0 WHERE task=? AND sid=?",
                            (claim.task, claim.sid))
+                # The agent may have started, so its vendor stays used: nobody may be left (R3-F3).
+                self._block_if_stuck(db, claim.task, claim.sid, row["stage"], now)
             self.store._audit(db, claim.task, claim.agent, "elastic_abandon", sid=claim.sid,
                               fence=claim.fence, outcome=outcome, usd=spent_usd)
         self.store._tx(fn)
@@ -785,7 +794,12 @@ class ElasticQueue:
         must name the commit it checked: none is an error, and a different one
         is a rejection (the candidate changed). A
         reported spend above the lease's allowance is recorded as reported,
-        the sub-task stops (``failed``) and the overrun is flagged for review."""
+        the sub-task stops (``failed``) and the overrun is flagged for review.
+
+        A result that arrives while a wider stop holds (everything, the elastic
+        layer, this vendor or this agent) is charged but not applied: the
+        sub-task stays where it was and goes on once the stop is lifted. Only
+        stopping the task itself cancels it (R3-F2)."""
         if outcome not in (PASS, REJECT, ERROR):
             raise ValueError(outcome)
         if spent_usd is not None and (not math.isfinite(spent_usd) or spent_usd < 0):
@@ -810,9 +824,10 @@ class ElasticQueue:
                                (claim.fence, claim.task, claim.sid))
                     return row["stage"]
                 raise StaleLease(f"{claim.task}#{claim.sid}: the lease was already settled")
-            stopped = (self._stopped(db, claim.task, lease["agent_id"], lease["vendor"])
-                       or row["stage"] == CANCELLED)
-            if not stopped:
+            cancelled = row["stage"] == CANCELLED or db.execute(
+                "SELECT 1 FROM stops WHERE scope=?", ("task:" + claim.task,)).fetchone() is not None
+            paused = not cancelled and self._stopped(db, claim.task, lease["agent_id"], lease["vendor"])
+            if not cancelled:
                 row = self._check(db, claim)
             elif row["fence"] != claim.fence or row["owner"] not in (claim.agent, None):
                 raise StaleLease(f"{claim.task}#{claim.sid}")
@@ -835,12 +850,15 @@ class ElasticQueue:
                 eff = REJECT                       # checked a different commit than the candidate
             overrun = spent_usd is not None and spent_usd > reserved + 1e-9
             attempts = row["attempts"]
-            if stopped:
+            if cancelled:
                 stage = CANCELLED
             elif overrun:
                 stage = FAILED
                 self.store._audit(db, claim.task, claim.agent, "allowance_overrun", sid=claim.sid,
                                   allowance=reserved, reported=spent_usd, flag="review")
+            elif paused:
+                stage, eff = row["stage"], "stopped"
+                new_branch, new_sha = row["branch"], row["head_sha"]
             elif eff == PASS:
                 stage = NEXT[role]
             elif eff == REJECT and role in CHECK_ROLES:
@@ -925,6 +943,12 @@ class ElasticQueue:
         return r[0] if r else None
 
     # reading
+    def issue_digest(self, task: str) -> str | None:
+        """The issue text this task was planned from, if it was recorded."""
+        with self.store._lock:
+            r = self.store.db.execute("SELECT digest FROM elastic_issues WHERE task=?", (task,)).fetchone()
+        return r[0] if r else None
+
     def budget_usd(self, task: str) -> float:
         """The whole task's budget, as planned."""
         with self.store._lock:
@@ -937,31 +961,69 @@ class ElasticQueue:
                 "SELECT * FROM elastic_subtasks WHERE task=? ORDER BY created_at, sid", (task,))]
 
     def finished(self, task: str) -> bool:
+        """Nothing more happens here without a person: every sub-task is over, or
+        can never start because something it depends on didn't succeed."""
         rows = self.subtasks(task)
-        return bool(rows) and all(r["stage"] in (DONE, FAILED, CANCELLED, BLOCKED) for r in rows)
+        dead = self._dead_ends(rows)
+        return bool(rows) and all(r["stage"] not in ROLES or (r["task"], r["sid"]) in dead for r in rows)
 
-    def counts(self, task: str | None = None) -> dict:
+    @staticmethod
+    def _dead_ends(rows) -> set:
+        """Open sub-tasks, as (task, sid), that can never start: something they
+        depend on, directly or not, failed, was cancelled, is blocked or is missing."""
+        stage = {(r["task"], r["sid"]): r["stage"] for r in rows}
+        dead, grew = set(), True
+        while grew:
+            more = {(r["task"], r["sid"]) for r in rows
+                    if r["stage"] in ROLES and (r["task"], r["sid"]) not in dead
+                    and any((r["task"], d) in dead or stage.get((r["task"], d)) in (None, FAILED, BLOCKED, CANCELLED)
+                            for d in json.loads(r["depends_on"]))}
+            dead |= more
+            grew = bool(more)
+        return dead
+
+    def counts(self, task: str | None = None, reserve_usd: float = MIN_AGENT_RESERVE_USD) -> dict:
+        """Where the sub-tasks are. ``ready`` is what a worker with this
+        allowance could lease now, by the checks ``claim`` makes: no stop,
+        prerequisites done, money left for the allowance once a lost lease is
+        charged, and room under the plan's agent limit (R2-F8). The rest is
+        said apart: ``waiting`` is held up by a prerequisite, a stop or that
+        limit, and ``blocked_by_prerequisite`` needs a person."""
         now = self.store.clock()
         q = "SELECT * FROM elastic_subtasks" + (" WHERE task=?" if task else "")
         with self.store._lock:
-            rows = self.store.db.execute(q, (task,) if task else ()).fetchall()
-        # R2-F8: "ready" uses the claim's own tests (prerequisites done, no
-        # lease, at least the smallest allowance left); the rest is said apart.
+            db = self.store.db
+            rows = db.execute(q, (task,) if task else ()).fetchall()
+            limits = {r[0]: r[1] for r in db.execute("SELECT task, max_agents FROM elastic_tasks")}
+            lost = {(r[0], r[1]): r[2] for r in db.execute(
+                "SELECT task, sid, reserve_usd FROM elastic_agents WHERE finished_at IS NULL")}
+            stops = {r[0] for r in db.execute("SELECT scope FROM stops")}
         stage = {(r["task"], r["sid"]): r["stage"] for r in rows}
+        dead = self._dead_ends(rows)
+        room = dict(limits)
+        for r in rows:
+            if r["owner"] and r["lease_expires"] > now:
+                room[r["task"]] = room.get(r["task"], 0) - 1
         leased = ready = waiting = unaffordable = stuck = 0
         for r in rows:
+            key = (r["task"], r["sid"])
             if r["stage"] not in ROLES:
                 continue
-            deps = [stage.get((r["task"], d)) for d in json.loads(r["depends_on"])]
+            # An expired lease is charged before its sub-task is leased again.
+            gone = lost.get(key, 0.0) if r["owner"] else 0.0
             if r["owner"] and r["lease_expires"] > now:
                 leased += 1
-            elif any(d in (FAILED, BLOCKED, CANCELLED, None) for d in deps):
+            elif key in dead:
                 stuck += 1                         # a prerequisite will never be done: a person decides
-            elif any(d != DONE for d in deps):
+            elif any(stage[(r["task"], d)] != DONE for d in json.loads(r["depends_on"])):
                 waiting += 1
-            elif r["budget_usd"] - self._committed(r) < MIN_AGENT_RESERVE_USD - 1e-9:
+            elif r["budget_usd"] - self._committed(r) - gone < reserve_usd - 1e-9:
                 unaffordable += 1
+            elif (stops & {"global", "elastic", "task:" + r["task"]} or room.get(r["task"], 0) < 1
+                  or (r["owner"] and r["attempts"] + 1 >= self.max_attempts)):
+                waiting += 1
             else:
+                room[r["task"]] -= 1
                 ready += 1
         open_ = sum(1 for r in rows if r["stage"] in ROLES)
         return {"open": open_, "leased": leased, "ready": ready, "waiting": waiting,
@@ -976,30 +1038,102 @@ class ElasticQueue:
 AgentFn = Callable[[SubClaim, Callable[[], SubClaim]], dict]
 
 
+class _Offline:
+    """The budget of work marked ``offline``: every paid call is refused."""
+    spent_usd, calls = 0.0, 0
+
+    def reserve(self, *_, **__):
+        raise BudgetRefused("offline work may not make paid calls")
+
+
+def weekly_limit(budget: Budget) -> float:
+    """The shared weekly limit paid work runs under; ValueError without one."""
+    cap = budget.policy.weekly_cap if budget.policy is not None else None
+    if cap is None:
+        raise ValueError("paid workers need a weekly budget")
+    return cap
+
+
+class LeaseBudget:
+    """The spending gate for the paid work of one lease. Give it to the model
+    provider as its ``budget`` (``runtime/providers.py`` asks for a reservation
+    before each request): every call first renews the lease, which reads the
+    stop switches, then reserves its worst case, in one transaction, against
+    both what is left of the lease's allowance and the runtime's shared weekly
+    limit. A call that does not fit either is refused before it is sent."""
+
+    def __init__(self, budget: Budget, claim: SubClaim, beat: Callable[[], SubClaim]):
+        weekly_limit(budget)
+        policy = budget.policy
+        limits = [v for v in (claim.reserve_usd, policy.per_task_usd) if v is not None]
+        self._budget = Budget(budget.store, replace(policy, per_task_usd=min(limits)), prices=budget.prices,
+                              enabled=budget.enabled, env=budget._env, control=budget.control)
+        self._claim, self._beat = claim, beat
+        # One key per lease, so the per-task limit is this lease's allowance.
+        self.key = f"{claim.task}#{claim.sid}:{claim.role}:{claim.fence}"
+        self.calls, self._held, self._known, self._unknown = 0, set(), 0.0, 0
+
+    def affordable(self) -> bool:
+        """Before any work: are paid calls on, and does the whole allowance fit
+        in what is left of the week? Each call is still reserved on its own."""
+        b, policy = self._budget, self._budget.policy
+        if not b.enabled or b.env_stop or b.store.stopped():
+            return False
+        room = [policy.weekly_usd - b.spent(since=b.store.clock() - WEEK_SECONDS)
+                if policy.weekly_usd is not None else None,
+                policy.total_usd - b.spent() if policy.total_usd is not None else None]
+        return all(self._claim.reserve_usd <= r + 1e-9 for r in room if r is not None)
+
+    def reserve(self, provider: str, model: str, prompt: str, max_output_tokens: int,
+                task: str | None = None) -> Reservation:
+        """``task`` is ignored: a call always counts towards its own lease."""
+        if canonical_model(model if "/" in model else f"{provider}/{model}") != self._claim.model:
+            raise BudgetRefused(f"{model} is not the model this lease was issued to")
+        self._beat()
+        res = self._budget.reserve(provider, model, prompt, max_output_tokens, self.key)
+        self.calls += 1
+        self._held.add(res.id)
+        return res
+
+    def settle(self, res: Reservation, input_tokens, output_tokens, *, actual_usd=None, **kw):
+        spent = self._budget.settle(res, input_tokens, output_tokens, actual_usd=actual_usd, **kw)
+        if res.id in self._held:
+            self._held.discard(res.id)
+            measured = actual_usd is not None or (input_tokens is not None and output_tokens is not None)
+            if measured and spent is not None:
+                self._known += spent
+            else:
+                self._unknown += 1      # an estimate is not a measurement
+        return spent
+
+    def release(self, res: Reservation) -> None:
+        self._budget.release(res)
+        if res.id in self._held:
+            self._held.discard(res.id)
+            self.calls -= 1
+
+    @property
+    def spent_usd(self) -> float | None:
+        """What this lease's calls cost, or None while any charge is unknown."""
+        return None if self._unknown or self._held else round(self._known, 6)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._budget, name)
+
+
 class LeaseMeter:
     """What ``agent_fn`` gets as ``beat``: calling it keeps the lease;
-    ``charge(usd)`` must be called before each paid call with that call's most
-    it can cost. The charge is refused (AllowanceExceeded) before the call is
-    made when it would pass the lease's allowance or the shared budget gate
-    (``gate(claim, usd)``, for example the weekly reservation) says no, so the
-    allowance is a hard limit, not an overrun found afterwards (R2-F1)."""
+    ``beat.budget`` is the only budget its paid calls may use (R2-F1)."""
 
-    def __init__(self, queue: "ElasticQueue", claim: SubClaim,
-                 gate: Callable[[SubClaim, float], bool] | None):
-        self.queue, self.claim, self.gate = queue, claim, gate
-        self.charged = 0.0
+    def __init__(self, queue: "ElasticQueue", claim: SubClaim, budget: Budget | None):
+        self.queue, self.claim = queue, claim
+        self.budget = _Offline() if budget is None else LeaseBudget(budget, claim, self)
 
     def __call__(self) -> SubClaim:
         self.claim = self.queue.heartbeat(self.claim)
         return self.claim
-
-    def charge(self, usd: float) -> None:
-        usd = allowance(usd)
-        if self.charged + usd > self.claim.reserve_usd + 1e-9:
-            raise AllowanceExceeded(f"{self.claim.task}#{self.claim.sid}: the lease's allowance is spent")
-        if self.gate is not None and not self.gate(self.claim, usd):
-            raise AllowanceExceeded(f"{self.claim.task}#{self.claim.sid}: the budget gate refused the call")
-        self.charged += usd
 
 
 def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: str, model: str,
@@ -1007,28 +1141,32 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 reserve_usd: float = MIN_AGENT_RESERVE_USD, max_claims: int | None = None,
                 idle_exit: bool = True, sleep: Callable[[float], None] = time.sleep,
                 poll_seconds: float = 5.0, reserve: Callable[[SubClaim], bool] | None = None,
-                call_gate: Callable[[SubClaim, float], bool] | None = None,
-                offline: bool = False) -> dict:
+                budget: Budget | None = None, offline: bool = False) -> dict:
     """One worker: claim, work (calling ``beat`` to keep the lease), record,
     repeat. ``agent_fn`` returns ``{"outcome", "spent_usd", "branch",
     "head_sha", "summary"}``; an exception counts as an error with an unknown
     charge. Stops on the stop switches, on an empty queue (``idle_exit``) or
     after ``max_claims``.
 
-    ``reserve`` is the authoritative budget gate (for example the runtime's
-    weekly reservation): it is asked before any paid work with the lease's
-    allowance; a refusal releases the lease unspent and stops this worker.
-    A stop or cancel during the work finalises the lease exactly once
-    (actual spend if the agent reported it, else the reserved worst case).
+    ``budget`` is the runtime's own ``Budget``, which must carry a weekly
+    limit. The agent's provider spends through ``beat.budget``, so every call is
+    held to the lease's allowance and to the weekly limit before it is sent, by
+    the gate and not by the agent's word (R2-F1). What is recorded is what that
+    gate measured, or the agent's own figure when that is higher or unknown. If
+    the allowance doesn't fit in the week, nothing runs: the lease is given back
+    and this worker stops. ``reserve`` adds a further gate, for example one shared
+    between machines, asked before any paid work.
 
-    R2-F1: a paid worker must have the budget gate (``reserve``); only an
-    explicitly ``offline`` worker (simulations, tests) may run without it.
-    ``beat.charge(usd)`` is checked against the lease's allowance and
-    ``call_gate`` before each paid call. A refused charge ends the work as an
-    error with what was charged so far as its known spend."""
-    if reserve is None and not offline:
-        raise ValueError("a paid worker needs the budget gate (reserve); pass offline=True only "
-                         "for work that makes no paid call")
+    Only an explicitly ``offline`` worker (simulations, tests) runs without a
+    budget, and its paid calls are refused. A stop or cancel during the work
+    finalises the lease exactly once: what was measured, else the worst case."""
+    if offline and budget is not None:
+        raise ValueError("offline work takes no budget")
+    if not offline:
+        if not isinstance(budget, Budget):
+            raise ValueError("a paid worker needs the runtime's Budget; pass offline=True only "
+                             "for work that makes no paid call")
+        weekly_limit(budget)                      # refused before anything is leased
     stats = {"claims": 0, "passed": 0, "rejected": 0, "errors": 0, "stale": 0, "cancelled": 0, "refused": 0}
     while max_claims is None or stats["claims"] < max_claims:
         claim = queue.claim(agent, vendor, model, task=task, reserve_usd=reserve_usd, runner=runner)
@@ -1038,9 +1176,8 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
             sleep(poll_seconds)
             continue
         stats["claims"] += 1
-        beat = LeaseMeter(queue, claim, call_gate)
-        holder = beat.__dict__                    # holder["claim"] is the live lease
-        if reserve is not None and not reserve(claim):
+        beat = LeaseMeter(queue, claim, budget)
+        if (reserve is not None and not reserve(claim)) or (not offline and not beat.budget.affordable()):
             # Nothing ran: no charge, no attempt, and the vendor stays eligible (R2-F5).
             queue.release_unstarted(claim, "budget refused")
             stats["refused"] += 1
@@ -1049,24 +1186,44 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
             result = agent_fn(claim, beat) or {}
             outcome = result.get("outcome", ERROR)
             spent = result.get("spent_usd")
-        except AllowanceExceeded as exc:
-            result, outcome, spent = {"summary": str(exc)}, ERROR, beat.charged
+            if spent is not None and not (math.isfinite(spent) and spent >= 0):
+                raise ValueError("the reported spend is not an amount")
+            if not offline and spent is not None:
+                measured = beat.budget.spent_usd
+                spent = None if measured is None else max(spent, measured)
         except Cancelled as exc:
-            reported = getattr(exc, "spent_usd", None)
-            queue.abandon(holder["claim"], spent_usd=reported, outcome="cancelled")
+            reported = getattr(exc, "spent_usd", None) if offline else beat.budget.spent_usd
+            queue.abandon(beat.claim, spent_usd=reported, outcome="cancelled")
             stats["cancelled"] += 1
             continue
         except StaleLease:
             stats["stale"] += 1
             continue
-        except Exception as exc:  # the agent failed; its charge is unknown
-            result, outcome, spent = {"summary": f"{type(exc).__name__}"}, ERROR, None
+        except Exception as exc:
+            if not offline and isinstance(exc, BudgetRefused) and beat.budget.calls == 0:
+                # Refused before its first call: no model did any work (R2-F5).
+                queue.release_unstarted(beat.claim, "budget refused")
+                stats["refused"] += 1
+                break
+            # The agent failed: its charge is what the gate measured, else unknown.
+            result, outcome = {"summary": f"{type(exc).__name__}"}, ERROR
+            spent = None if offline else beat.budget.spent_usd
         try:
-            queue.complete(holder["claim"], outcome, spent_usd=spent, branch=result.get("branch"),
+            queue.complete(beat.claim, outcome, spent_usd=spent, branch=result.get("branch"),
                            head_sha=result.get("head_sha"), summary=result.get("summary", ""))
         except StaleLease:
             stats["stale"] += 1
             continue
+        except (TypeError, ValueError):
+            # The agent's report is malformed (R3-N1): the lease is still settled,
+            # as an error, at what the gate measured, else as unknown.
+            outcome = ERROR
+            try:
+                queue.complete(beat.claim, ERROR, spent_usd=None if offline else beat.budget.spent_usd,
+                               summary="malformed result")
+            except StaleLease:
+                stats["stale"] += 1
+                continue
         stats[{PASS: "passed", REJECT: "rejected"}.get(outcome, "errors")] += 1
     return stats
 
@@ -1080,6 +1237,7 @@ class Integration:
     missing: list = field(default_factory=list)
     base_for_rebuild: str | None = None   # the integration commit the first conflict rebuilds on
     bases: dict = field(default_factory=dict)  # sid -> the exact tip its own merge was tried on (R2-F7)
+    skipped: list = field(default_factory=list)      # depend on a conflicting or missing one: rebuilt after it
 
     @property
     def clean(self) -> bool:
@@ -1114,8 +1272,8 @@ _INTEGRATION = re.compile(r"elastic/[A-Za-z0-9][A-Za-z0-9._-]{0,99}-[0-9a-f]{12}
 def integration_branch(task: str) -> str:
     """The one branch a task's sub-tasks are combined on."""
     # The readable part can collide (issue#10, issue-10); the digest of the
-    # whole key cannot (R2-F10).
-    slug = re.sub(r'[^A-Za-z0-9._-]+', '-', task).strip('-.')[:80] or "task"
+    # whole key cannot (R2-F10). No dots: Git refuses ".." in a name (R3-N2).
+    slug = re.sub(r'[^A-Za-z0-9_-]+', '-', task).strip('-_')[:80] or "task"
     return f"elastic/{slug}-{hashlib.sha256(task.encode()).hexdigest()[:12]}/combined"
 
 
@@ -1143,6 +1301,9 @@ def integrate(repo_dir: str, base: str, into: str, rows: list[dict],
     out = Integration(into)
     run("checkout", "-q", "-B", into, base)
     for r in merge_order(rows):
+        if set(json.loads(r["depends_on"])) & {*out.conflicts, *out.missing, *out.skipped}:
+            out.skipped.append(r["sid"])          # its prerequisite is about to change
+            continue
         sha = r.get("head_sha")
         if not sha or not _SHA.fullmatch(str(sha)):
             out.missing.append(r["sid"])
@@ -1186,7 +1347,7 @@ def merge_back(queue: ElasticQueue, task: str, repo_dir: str, base: str, into: s
                                rebuild_base=base)
     queue.store._tx(lambda db: queue.store._audit(
         db, task, "elastic", "merge_back", branch=into, merged=out.merged,
-        conflicts=out.conflicts, missing=out.missing, clean=out.clean))
+        conflicts=out.conflicts, missing=out.missing, skipped=out.skipped, clean=out.clean))
     return out
 
 

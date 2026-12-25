@@ -27,6 +27,12 @@ permissions:
   contents: read
   issues: read
 
+# One run at a time: a run's budget is set aside from what the week has left when
+# it is planned, so the next run is planned only after this one has been charged.
+concurrency:
+  group: ledgerslab-elastic
+  cancel-in-progress: false
+
 jobs:
   plan:
     if: vars.LEDGERSLAB_ELASTIC == 'on' && github.ref == 'refs/heads/main'

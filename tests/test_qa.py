@@ -41,7 +41,9 @@ class GH:
         if "/check-runs" in path:
             states = [self.ci] if isinstance(self.ci, str) else list(self.ci)
             conclusion = {"passed": "success", "failed": "failure", "cancelled": "cancelled"}
+            sha = path.split("/commits/", 1)[1].split("/", 1)[0]
             return {"check_runs": [{"name": "tests", "started_at": f"t{i}", "app": {"slug": self.ci_app},
+                                    "head_sha": sha,
                                     "check_suite": {"id": i},
                                     "status": "in_progress" if state == "pending" else "completed",
                                     "conclusion": conclusion.get(state)}
@@ -405,15 +407,18 @@ def test_failed_or_crashed_fixes_are_bounded():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"tests": False})
     qa.run(c)
-    assert qa.run(c)[0]["status"] == "fix failed" and c.made["ws"][-1].pushed is None
+    # The fix fails, and only the reviewer is left: the stop is recorded in the
+    # same pass (#249 R2-F3), with no further paid call.
+    assert qa.run(c)[0]["status"] == "a person decides (no fixer)" and c.made["ws"][-1].pushed is None
     assert c.made["ws"][-1].removed and c.made["fixer_vendor"] == "anthropic"
-    assert qa.run(c)[0]["status"] == "a person decides (no fixer)"   # only the reviewer is left
+    kinds = [r["kind"] for r in qa.records(gh, 7, LOGIN, SECRET)]
+    assert kinds[-2:] == ["fix", "stop"]
     assert qa.run(c)[0]["status"] == "waiting for a person"
     gh2 = GH([pr()])
     c2 = ctx(gh2, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": OSError("disk")})
     qa.run(c2)
-    assert qa.run(c2)[0]["status"] == "fix error" and "Each of its model calls is counted" in gh2.bodies()[-1]
-    assert qa.run(c2)[0]["status"] == "a person decides (no fixer)"     # another vendor could not be found
+    assert qa.run(c2)[0]["status"] == "a person decides (no fixer)"     # the fix errored; no other vendor
+    assert any("Each of its model calls is counted" in b for b in gh2.bodies())
     # A checkout that could not be prepared spent nothing: deferred, nothing recorded.
     gh3 = GH([pr()])
     c3 = ctx(gh3, [Model("anthropic"), Model("openai", [CHANGES])])
@@ -434,6 +439,7 @@ def test_failed_or_crashed_fixes_are_bounded():
         ws = real(branch)
 
         def refuse(*a, **k):
+            gh4.prs[7]["head"]["sha"] = HEAD2          # someone else's push landed first
             raise RuntimeError("stale info")
         ws.commit_and_push = refuse
         return ws
@@ -633,8 +639,8 @@ def test_round_four_edge_cases():
     gh = GH([pr()])
     c = ctx(gh, [Model("anthropic"), Model("openai", [CHANGES])], fixer_kw={"boom": BudgetRefused("cap"), "call_first": True})
     qa.run(c)
-    assert qa.run(c)[0]["status"] == "fix error"
-    assert qa.records(gh, 7, LOGIN, SECRET)[-1]["kind"] == "fix"
+    assert qa.run(c)[0]["status"] == "a person decides (no fixer)"     # fix errored; nobody else may fix
+    assert qa.records(gh, 7, LOGIN, SECRET)[-2]["kind"] == "fix"
     # Absurd numbers in a reply are unreadable, not a crash after billing.
     assert qa.parse('{"verdict":"changes","findings":[{"severity":"major","line":1e999,"problem":"p"}]}') is not None
     # One unreadable reply plus one outage defers instead of parking the head.
@@ -854,7 +860,8 @@ def test_every_required_check_run_must_pass_on_the_exact_head():
 
     def state(runs):
         fake = SimpleNamespace(base="", get=lambda url: {"check_runs": [
-            {"name": "tests", "app": {"slug": "github-actions"}, "status": "completed", **r} for r in runs]})
+            {"name": "tests", "app": {"slug": "github-actions"}, "status": "completed", "head_sha": HEAD1, **r}
+            for r in runs]})
         return qa.ci_state(fake, HEAD1)
     # A re-run replaces the earlier run of the same check suite; another suite's failure still counts.
     assert state([{"check_suite": {"id": 1}, "started_at": "1", "conclusion": "failure"},
@@ -1003,7 +1010,7 @@ def test_promotion_qa_findings():
     # 4. A failure on the second page of check runs, and a queued re-run with no start time.
     runs = [{"name": "other", "status": "completed", "conclusion": "success"}] * 100
     pages = {1: runs, 2: [{"name": "tests", "status": "completed", "conclusion": "failure",
-                           "app": {"slug": "github-actions"}}]}
+                           "app": {"slug": "github-actions"}, "head_sha": HEAD1}]}
 
     class Paged:
         base = "https://x"
@@ -1011,10 +1018,11 @@ def test_promotion_qa_findings():
         def get(self, url):
             return {"check_runs": pages.get(int(url.rsplit("page=", 1)[1]), [])}
     assert qa.ci_state(Paged(), HEAD1) == "failed"
-    pages = {1: [{"name": "tests", "status": "completed", "conclusion": "success",
-                  "started_at": "2026-12-22T01:00:00Z", "check_suite": {"id": 1}},
+    pages = {1: [{"name": "tests", "status": "completed", "conclusion": "success", "head_sha": HEAD1,
+                  "app": {"slug": "github-actions"}, "started_at": "2026-12-22T01:00:00Z",
+                  "check_suite": {"id": 1}},
                  {"name": "tests", "status": "queued", "conclusion": None, "started_at": None,
-                  "check_suite": {"id": 1}}]}
+                  "head_sha": HEAD1, "app": {"slug": "github-actions"}, "check_suite": {"id": 1}}]}
     assert qa.ci_state(Paged(), HEAD1) == "pending"
     # 5. The head moves during the review: no verdict for the old head, the cost is still recorded.
     gh = GH([pr()])
@@ -1416,3 +1424,33 @@ def test_a_combined_branch_nobody_signed_for_goes_to_a_person_before_any_paid_ca
     xai = Model("x-ai", [PASS])
     out = qa.run(ctx(gh, [xai]))
     assert out[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
+
+
+def _fix(head, pushed, vendor="x-ai", **over):
+    return {"kind": "fix", "ok": True, "from_head": head, "pushed": pushed, "fixer_vendor": vendor, **over}
+
+
+@pytest.mark.parametrize("fixes,want", [
+    ([], None),                                                        # an unsigned commit was added on top
+    ([_fix("c" * 40, HEAD1)], {"deepseek", "openai", "x-ai"}),         # QA's own signed fix: its vendor is an author
+    ([_fix("c" * 40, "d" * 40), _fix("d" * 40, HEAD1, "google")], {"deepseek", "openai", "x-ai", "google"}),
+    ([_fix("d" * 40, HEAD1)], None),                                   # a fix of something else
+    ([_fix("c" * 40, HEAD1, ok=False)], None)])
+def test_251_r1f3_a_signed_ancestor_does_not_prove_who_wrote_a_later_head(monkeypatch, fixes, want):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic("c" * 40))
+    monkeypatch.setattr(qa, "records", lambda *a: fixes)
+    if want is None:
+        with pytest.raises(qa.AuthorshipUnproven):
+            qa.elastic_authors(None, 77, p, LOGIN, SECRET)
+    else:
+        assert qa.elastic_authors(None, 77, p, LOGIN, SECRET) == want
+
+
+def test_251_r1f3_an_unsigned_commit_on_a_combined_branch_goes_to_a_person_unpaid(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic("c" * 40) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": "c" * 40, "commit": {"message": "elastic: merge s1"}},
+                          {"sha": p["head"]["sha"], "commit": {"message": "one more thing"}}])
+    xai = Model("x-ai", [PASS])
+    assert qa.run(ctx(gh, [xai]))[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
