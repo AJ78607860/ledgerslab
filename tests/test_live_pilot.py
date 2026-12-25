@@ -229,6 +229,7 @@ class Gates:
         return self.rules
 
 
+@pytest.mark.rule("QH-3")
 def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     gh = Gates()
     verify_github_gates(gh, PROJECT)
@@ -242,6 +243,24 @@ def test_gates_require_verifiable_reviews_checks_and_no_bypass():
         verify_github_gates(unsafe, PROJECT)
     unsafe = Gates()
     unsafe.ruleset["bypass_actors"] = [{"actor_type": "Integration", "actor_id": 42}]
+    with pytest.raises(AppAuthError, match="declares bypass actors"):
+        verify_github_gates(unsafe, PROJECT)
+    # The founder's fallback (25 Dec 2026): organisation admins may merge a pull
+    # request past the approval rule; pull-request mode only, and alone.
+    founder = Gates()
+    founder.ruleset["bypass_actors"] = [{"actor_type": "OrganizationAdmin", "actor_id": 1,
+                                         "bypass_mode": "pull_request"}]
+    verify_github_gates(founder, PROJECT)
+    unsafe = Gates()
+    unsafe.ruleset["bypass_actors"] = [{"actor_type": "OrganizationAdmin", "actor_id": 1,
+                                        "bypass_mode": "always"}]
+    with pytest.raises(AppAuthError, match="declares bypass actors"):
+        verify_github_gates(unsafe, PROJECT)
+    unsafe = Gates()
+    unsafe.ruleset["bypass_actors"] = [{"actor_type": "OrganizationAdmin", "actor_id": 1,
+                                        "bypass_mode": "pull_request"},
+                                       {"actor_type": "Integration", "actor_id": 42,
+                                        "bypass_mode": "pull_request"}]
     with pytest.raises(AppAuthError, match="declares bypass actors"):
         verify_github_gates(unsafe, PROJECT)
     unsafe = Gates()

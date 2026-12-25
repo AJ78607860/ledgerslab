@@ -22,8 +22,10 @@ Caliber is the intended first proving ground, not a dependency or a commitment t
 - [Durable worker](docs/worker.md)
 - [Agent economics](docs/agent-economics.md)
 - [Benchmark set](docs/benchmarks.md)
+- [Self-improvement (RSI), phase 0](docs/rsi.md): the versioned [agent definition](agents/README.md), the evaluator and its rules, from the [RSI Bible](docs/quadrahelm-rsi-bible.md)
 - [Quadrahelm command centre](docs/jarvis.md)
 - [Quadrahelm QA](docs/quadrahelm-qa.md): independent review, fix and re-review of every pull request
+- [CI slots](docs/ci-slots.md): at most two pull requests tested at a time
 - [UI Bible](docs/ui-bible/README.md): the design system for every Ledger's Lab interface
 - [Proposed architecture](docs/architecture.md)
 - [Roadmap](docs/roadmap.md)

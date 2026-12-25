@@ -52,9 +52,15 @@ _LEVEL = {"none": 0, "read": 1, "write": 2, "admin": 3}
 # pull request, its files and its checks, and comments on it. Nothing else.
 # Exactly the documented App setup: an installation granting anything more,
 # such as Actions or commit statuses, is refused (QA on #247, R2-F4).
-QA_SCOPES = {"metadata": "read", "contents": "read", "pull_requests": "read", "issues": "write",
+QA_SCOPES = {"metadata": "read", "contents": "read", "pull_requests": "write", "issues": "write",
              "checks": "read"}
-QA_REQUIRED = {"contents": "read", "pull_requests": "read", "issues": "write", "checks": "read"}
+# GitHub judges a comment on a pull request by the pull_requests permission,
+# in practice whatever the token's issues level says, so commenting needs
+# pull_requests:write (both pilot runs of 25 Dec 2026 were refused with 403
+# until it was granted). The runtime still allows nothing but comments: the
+# ReviewClient's allow-list has one endpoint, and review events other than
+# COMMENT are refused before the request is sent.
+QA_REQUIRED = {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read"}
 
 
 @dataclass(frozen=True)
@@ -154,32 +160,64 @@ def verify_qa_installation(app, installation: dict, targets: list[Target]) -> No
     if not _within(granted, QA_SCOPES):
         raise AppAuthError("the QA App may only read and comment (permissions exceed the QA scope)")
     if any(_LEVEL.get(granted.get(k, "none"), 0) < _LEVEL[v] for k, v in QA_REQUIRED.items()):
-        raise AppAuthError("the QA App needs read contents, pull requests and checks, and write issues")
+        raise AppAuthError("the QA App needs read contents and checks, and write pull requests and issues")
     names = {r.get("full_name", "").lower() for r in app.installation_repositories(installation)}
     if names != {t.repo.lower() for t in targets}:
         raise AppAuthError("the QA App installation must see exactly the repositories in LEDGERSLAB_QA_REPOS")
 
 
 class ReviewClient(WriteClient):
-    """One repository; may read, and may only add comments. No merges, no pushes."""
+    """One repository; may read, and may only add comments. No merges, no pushes.
+
+    Comments are sent with a separate token that can only comment: issues:write
+    and pull_requests:write, never contents or checks. GitHub judges a comment on
+    a pull request by the pull_requests permission, so issues:write alone is
+    refused with HTTP 403 (both pilot runs of 25 Dec 2026)."""
     ALLOWED = (("POST", re.compile(r"^/issues/\d+/comments$")),)
     merge_base = None
+
+    def __init__(self, token, permissions, transport, repo_full, comment_token: str = ""):
+        super().__init__(token, permissions, transport, repo_full)
+        self._comment_token = comment_token or token
+
+    def _write_token(self) -> str:
+        return self._comment_token
+
+    def secret_values(self) -> list:
+        import base64 as _b64
+        return super().secret_values() + [
+            self._comment_token,
+            _b64.b64encode(f"x-access-token:{self._comment_token}".encode()).decode()]
 
     def __repr__(self):
         return "ReviewClient(<redacted>)"
 
 
+# The comments-only token: issues:write and pull_requests:write (a comment on a pull
+# request needs both), and the metadata GitHub always adds.
+COMMENT_SCOPES = {"issues": "write", "pull_requests": "write", "metadata": "read"}
+
+
 def review_client(app, installation: dict, repo: str) -> ReviewClient:
     granted = installation.get("permissions") or {}
     wanted = {k: QA_SCOPES[k] for k in granted if k in QA_SCOPES}
+    name = [repo.split("/", 1)[1]]
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
-                     app._jwt(), body={"permissions": wanted, "repositories": [repo.split("/", 1)[1]]})
+                     app._jwt(), body={"permissions": wanted, "repositories": name})
     if not _within(resp.get("permissions") or {}, QA_SCOPES):
         raise AppAuthError("the QA token carries more than read and comment permissions")
     repos = resp.get("repositories")
     if repos is None or [r.get("full_name", "").lower() for r in repos] != [repo.lower()]:
         raise AppAuthError("the QA token is not restricted to the target repository")
-    return ReviewClient(resp["token"], resp.get("permissions") or {}, app.transport, repo)
+    say = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
+                    app._jwt(), body={"permissions": {"issues": "write", "pull_requests": "write"}, "repositories": name})
+    if not _within(say.get("permissions") or {}, COMMENT_SCOPES):
+        raise AppAuthError("the QA comment token carries more than commenting permissions")
+    say_repos = say.get("repositories")
+    if say_repos is None or [r.get("full_name", "").lower() for r in say_repos] != [repo.lower()]:
+        raise AppAuthError("the QA comment token is not restricted to the target repository")
+    return ReviewClient(resp["token"], resp.get("permissions") or {}, app.transport, repo,
+                        comment_token=say["token"])
 
 
 def review_app(env) -> tuple[GitHubApp, dict]:

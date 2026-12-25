@@ -443,15 +443,22 @@ class WriteClient(InstallationClient):
                          and re.fullmatch(r"[0-9a-f]{40}", str(body.get("sha")))))):
             # Staging, or a task branch placed at a competition's signed winner.
             raise AppAuthError("agents may only create the staging branch or a task branch")
-        headers = {"Authorization": f"token {self._token}",
+        headers = {"Authorization": f"token {self._write_token()}",
                    "Accept": "application/vnd.github+json",
                    "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "ledgerslab-runtime",
                    "Content-Type": "application/json"}
         status, raw = self.transport(method, API + self.base + rel, headers,
                                      json.dumps(body).encode(), 30.0)
         if status >= 400:
-            raise AppAuthError(f"GitHub {method} returned HTTP {status}", status)
+            said = " ".join((raw or b"").decode("utf-8", "replace").split())[:160]
+            raise AppAuthError(f"GitHub {method} returned HTTP {status}" + (f": {said}" if said else ""),
+                               status)
         return json.loads(raw) if raw else {}
+
+    def _write_token(self) -> str:
+        """The token writes are sent with. A client may hold a separate,
+        narrower token for its writes (ReviewClient does)."""
+        return self._token
 
     def git_auth_header(self) -> str:
         cred = base64.b64encode(f"x-access-token:{self._token}".encode()).decode()
