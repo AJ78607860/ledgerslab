@@ -60,12 +60,10 @@ class BenchTask:
     root: Path
 
 
-def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None,
-               among: set[str] | None = None) -> list[BenchTask]:
-    """The tasks in ``root``. With ``among``, no other task's files are opened."""
+def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None) -> list[BenchTask]:
     tasks = []
     for spec in sorted(root.glob("*/task.json")):
-        if among is not None and spec.parent.name not in among:
+        if only is not None and spec.parent.name not in only:
             continue
         data = json.loads(spec.read_text())
         task = BenchTask(data["id"], data.get("size", "small"), data.get("kind", ""),
@@ -95,10 +93,8 @@ def copy_tree(src: Path, dst: Path) -> None:
 
 
 # -- the frozen benchmark ("Quadrahelm Bench") -----------------------------------
-# bench/manifest.json pins every task and review case, and splits them into a
-# public and a held-out set. A held-out item appears there, and in every log and
-# scorecard, only as a hash of its id (RSI-4). That is not secrecy: the ids are
-# folder names in a public repository (docs/benchmarks.md).
+# bench/manifest.json pins every task and review case, and names a held-out one
+# only by a hash of its id (RSI-4). That is not secrecy: see docs/benchmarks.md.
 
 @functools.cache
 def manifest() -> dict:
@@ -249,7 +245,7 @@ def names_held_out(text: str) -> bool:
            if is_held_out(p.name, root.name)):
         return True
     held = {h for pins in manifest()["held_out"].values() for h in pins}
-    for name in set(re.findall(r"[a-z0-9]+(?:[-_ ][a-z0-9]+)+", text)):
+    for name in set(re.findall(r"(?<![a-z0-9])[a-z0-9]++(?:[-_ ][a-z0-9]++)+", text)):
         words = re.split("[-_ ]", name)
         if any(id_hash("-".join(words[i:j])) in held for i in range(len(words))
                for j in range(i + 2, min(i + 6, len(words)) + 1)):
@@ -273,11 +269,10 @@ def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
     found = _pinned(BENCH_DIR, split)
     if found is None:
         raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
-    names = {p.name for p, _ in found}
-    tasks = load_tasks(BENCH_DIR, among=names)
-    if only and not set(only) <= names:
+    names = [p.name for p, _ in found]
+    if only and not set(only) <= set(names):
         raise ValueError("a requested task is not in the public benchmark set")
-    return [t for t in tasks if not only or t.id in only]
+    return load_tasks(BENCH_DIR, only or names)
 
 
 def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
@@ -285,11 +280,10 @@ def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
     found = _pinned(REVIEW_DIR, "public")
     if found is None:
         raise ValueError("the public review cases do not match bench/manifest.json")
-    names = {p.name for p, _ in found}
-    cases = load_reviews(REVIEW_DIR, among=names)
-    if only and not set(only) <= names:
+    names = [p.name for p, _ in found]
+    if only and not set(only) <= set(names):
         raise ValueError("a requested review case is not in the public benchmark set")
-    return [c for c in cases if not only or c.id in only]
+    return load_reviews(REVIEW_DIR, only or names)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -353,11 +347,10 @@ class ReviewCase:
     root: Path
 
 
-def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None,
-                 among: set[str] | None = None) -> list[ReviewCase]:
+def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None) -> list[ReviewCase]:
     cases = []
     for spec in sorted(root.glob("*/case.json")):
-        if among is not None and spec.parent.name not in among:
+        if only is not None and spec.parent.name not in only:
             continue
         data = json.loads(spec.read_text())
         case = ReviewCase(data["id"], data["task"], data["expect"], data.get("note", ""), spec.parent)

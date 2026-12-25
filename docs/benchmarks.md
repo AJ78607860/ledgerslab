@@ -17,8 +17,7 @@ Each task lives in `bench/tasks/<id>/`:
 | `repo/` | A small working repository, with visible tests |
 | `accept/` | Hidden acceptance tests. They are copied in only **after** the agent has finished, so it cannot see or game them |
 
-The public tasks (the held-out ones are not described here, because agents read
-this page):
+The public tasks (agents read this page, so it does not describe the others):
 
 | Task | Size | Kind | What it checks |
 |---|---|---|---|

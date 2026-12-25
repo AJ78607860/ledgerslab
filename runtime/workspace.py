@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 PROTECTED_PREFIXES = (".git/", ".github/")
@@ -111,6 +112,7 @@ def blob_id(data: bytes) -> str:
 
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
+MAX_GREP = 200_000     # read from one search, paths included
 MAX_SCREENED = 20_000_000  # a larger file is withheld, not read to see what it holds
 
 
@@ -182,13 +184,13 @@ class Workspace:
                     or self.hidden_text and self.hidden_text(path))
 
     def _hidden_blobs(self) -> set[str]:
-        """Git ids of every hidden file here, in the running checkout and in this
-        history, so a copy is recognised even where the original has gone."""
+        """Git ids of every hidden file here, in the running checkout and in
+        this history: a copy is known even where the original has gone."""
         found = {blob_id(p.read_bytes()) for root in (self.root, CODE_ROOT)
                  for p in root.rglob("*") if self.hidden(p.relative_to(root).as_posix())
                  and not p.is_symlink() and p.is_file() and p.stat().st_size <= MAX_SCREENED}
         log = self._git("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m", "--root",
-                        "--no-renames", "-z", check=False).split("\0")
+                        "--no-renames", "-z", check=(self.root / ".git").exists()).split("\0")
         for meta, path in zip(log, log[1:]):
             if meta.lstrip().startswith(":") and self.hidden(path):
                 found |= set(meta.split()[2:4])
@@ -282,15 +284,25 @@ class Workspace:
         if self.hidden and p.is_dir():
             # grep never opens a hidden file: filtering its output could be fooled.
             files = self._visible_files(p)
-            out = "".join(subprocess.run(
-                ["grep", "-nIH", "-m", "20", "-e", pattern, "--", *files[i:i + 500]],
-                capture_output=True, text=True, timeout=60).stdout
-                for i in range(0, len(files), 500))
+            out = ""
+            for i in range(0, len(files), 500):
+                out += self._grep("-nIH", pattern, files[i:i + 500], MAX_GREP - len(out))
         else:
-            out = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
-                                  str(p)], capture_output=True, text=True, timeout=60).stdout
+            out = self._grep("-rnI", pattern, [str(p)], MAX_GREP)
         found = out.replace(str(self.root) + "/", "")
         return found[:MAX_OUTPUT] or "(no matches)"
+
+    @staticmethod
+    def _grep(flags: str, pattern: str, files: list[str], limit: int) -> str:
+        """grep's output, read only up to ``limit`` bytes."""
+        with subprocess.Popen(["grep", flags, "--exclude-dir=.git", "-m", "20", "-e", pattern, "--",
+                               *files], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as grep:
+            timer = threading.Timer(60, grep.kill)
+            timer.start()
+            out = grep.stdout.read(limit)
+            timer.cancel()
+            grep.kill()
+        return out.decode(errors="replace")
 
     def _visible_files(self, folder: Path) -> list[str]:
         """Regular files under ``folder`` that agents may see."""
@@ -407,9 +419,11 @@ class Workspace:
             f":(top,exclude,literal){p}" for p in withheld)), len(withheld)
 
     def _names_hidden(self, path: str, ends: tuple) -> bool:
-        words = self._git("grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
-                          f":(top,literal){path}", check=False)
-        return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
+        grep = subprocess.run(["git", "grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
+                               f":(top,literal){path}"], cwd=self.root, capture_output=True,
+                              text=True, errors="replace", timeout=600)
+        return grep.returncode not in (0, 1) or bool(            # a failed scan clears nothing
+            self.hidden_text and self.hidden_text(f"{path}\n{grep.stdout}"))
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without the files withheld from agents."""

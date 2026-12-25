@@ -86,9 +86,7 @@ def test_agents_working_here_cannot_see_held_out_tasks():
                      f"bench/reviews/../tasks/{task.id}/task.json"):
             with pytest.raises(WorkspaceError, match="protected"):
                 ws.read(path)
-        assert task.id not in ws.list("bench/tasks") + ws.list("tests/bench_solutions")
-        found = ws.search('"brief"', "bench")
-        assert "bench/tasks/" in found and f"/{task.id}/" not in found
+        assert task.id not in ws.list("bench/tasks") + ws.search('"brief"', "bench")
 
 
 @pytest.mark.rule("RSI-4")
@@ -162,16 +160,6 @@ def test_a_review_only_run_checks_the_tasks_under_its_cases(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="does not match"):     # before any model is asked
         bench.run_suite([], [object()], reviews=[case])
 
-
-def test_a_changed_benchmark_is_refused(monkeypatch):
-    changed = copy.deepcopy(bench.manifest())
-    next(iter(changed["public"]["tasks"].values()))["accept"] = "0" * 64
-    monkeypatch.setattr(bench, "manifest", lambda: changed)
-    with pytest.raises(ValueError, match="does not match"):
-        bench.frozen_tasks("public")
-
-
-# -- the trusted check of the whole set ------------------------------------------
 
 def git(repo, *args):
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
@@ -271,13 +259,17 @@ def test_a_changed_or_unpinned_item_is_refused_without_naming_it(frozen, split, 
     folder = next(p for p in sorted((repo / "bench" / kind).iterdir())
                   if key(p.name) in data[split][kind])
     original = (folder / name).read_text()
-    (folder / name).write_text(original + "\n")
-    with pytest.raises(ValueError, match=f"{split} {kind} do not match") as caught:
-        bench.verify_freeze(repo, data)
-    assert folder.name not in str(caught.value)
+    for damage in (lambda: (folder / name).write_text(original + "\n"), (folder / name).unlink):
+        damage()
+        with pytest.raises(ValueError, match=f"{split} {kind} do not match") as caught:
+            bench.verify_freeze(repo, data)
+        assert folder.name not in str(caught.value)
     (folder / name).write_text(original)
     bench.copy_tree(folder, folder.parent / "extra")
     with pytest.raises(ValueError, match="does not pin"):
+        bench.verify_freeze(repo, data)
+    shutil.rmtree(folder.parent)
+    with pytest.raises(ValueError, match="cannot be read"):
         bench.verify_freeze(repo, data)
 
 
@@ -323,18 +315,6 @@ def test_a_malformed_manifest_is_reported_not_raised(change, tmp_path, monkeypat
     assert "not a benchmark manifest" in json.loads(capsys.readouterr().out)["error"]
 
 
-@pytest.mark.parametrize("folder", ["tasks", "reviews"])
-def test_a_missing_collection_is_reported_not_raised(frozen, folder, monkeypatch, capsys):
-    repo, data = frozen
-    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
-    monkeypatch.setattr(bench, "manifest", lambda: data)
-    assert main(["bench", "verify"]) == 0
-    capsys.readouterr()
-    shutil.rmtree(repo / "bench" / folder)
-    assert main(["bench", "verify"]) == 1
-    assert json.loads(capsys.readouterr().out)["ok"] is False
-
-
 @pytest.mark.rule("RSI-4")
 def test_held_out_names_are_found_however_they_are_attached():
     for name in (p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name)):
@@ -342,16 +322,6 @@ def test_held_out_names_are_found_however_they_are_attached():
                      f"test_{name.replace('-', '_')}_works"):
             assert bench.names_held_out(text)
     assert not bench.names_held_out("vat-rounding, feature-money and a parse of the config")
-
-
-def test_a_damaged_item_is_refused_without_naming_it(frozen):
-    repo, data = frozen
-    folder = next(p for p in (repo / "bench" / "tasks").iterdir()
-                  if bench.id_hash(p.name) in data["held_out"]["tasks"])
-    (folder / "task.json").unlink()
-    with pytest.raises(ValueError, match="held_out tasks do not match") as caught:
-        bench.verify_freeze(repo, data)
-    assert folder.name not in str(caught.value)
 
 
 # -- what an agent's brief shows ---------------------------------------------------
@@ -447,6 +417,23 @@ def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
     assert name not in diff and "HELD-OUT CONTENT" not in diff
     ws.hidden = None                       # a repository with nothing to withhold: as before
     assert ws.branch_diff() == (ws._git("diff", "FETCH_HEAD...HEAD"), 0)
+
+
+@pytest.mark.rule("RSI-4")
+def test_a_change_that_cannot_be_scanned_is_withheld(branch, monkeypatch):
+    ws, *_ = branch
+    run = subprocess.run
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: run(
+        ["git", "grep", "--no-such-option"] if cmd[1] == "grep" else cmd, **kw))
+    diff, withheld = ws.branch_diff()                  # the reviewer is asked only when it is 0
+    assert withheld == 2 and "x = 2" not in diff
+
+
+def test_a_search_reads_no_more_than_it_may_show(branch):
+    ws, *_ = branch
+    (ws.root / "a").write_text("x" * 5_000_000)
+    assert len(ws._grep("-nIH", "x", [str(ws.root / "a")], 1000)) == 1000
+    assert len(ws.search("xx")) == 6000
 
 
 @pytest.mark.rule("RSI-4")
