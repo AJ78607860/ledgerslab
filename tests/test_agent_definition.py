@@ -6,6 +6,7 @@ import json
 import pytest
 
 from runtime import agent as agent_mod
+from runtime import agent_definition as definition_mod
 from runtime import peers, router
 from runtime.agent import Agent
 from runtime.bench import copy_tree
@@ -137,6 +138,18 @@ def test_an_executable_file_loads_alike_from_disk_and_from_git(folder, tmp_path)
     commit_all(tmp_path)
     assert b"100755" in git(tmp_path, "ls-tree", "-r", "HEAD")
     assert load(folder) == at_commit(tmp_path, "HEAD") == current()
+
+
+def test_a_committed_file_too_large_or_unknown_is_never_read(folder, tmp_path, monkeypatch):
+    for name, error in (("extra.json", "extra.json"), ("harness.json", "too large")):
+        (folder / name).write_text(" " * 50_000)
+        commit_all(tmp_path)
+        big = git(tmp_path, "rev-parse", f"HEAD:agents/{name}").decode().strip()
+        read = []
+        monkeypatch.setattr(definition_mod, "git", lambda *a: read.append(a) or git(*a))
+        with pytest.raises(DefinitionError, match=error):
+            at_commit(tmp_path, "HEAD")
+        assert read and not [a for a in read if big in a]
 
 
 def test_the_prompt_states_the_note_limit_in_force(folder):

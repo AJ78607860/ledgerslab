@@ -185,7 +185,8 @@ def current() -> Definition:
 
 
 def git(repo: Path, *args: str) -> bytes:
-    run = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo, capture_output=True, timeout=120)
+    run = subprocess.run(["git", "--no-replace-objects", *args], cwd=repo,
+                         capture_output=True, timeout=120)
     if run.returncode:
         raise DefinitionError(f"git {args[0]} failed")
     return run.stdout
@@ -194,15 +195,17 @@ def git(repo: Path, *args: str) -> bytes:
 def at_commit(repo: Path, commit: str) -> Definition:
     """The definition as committed, read as data: nothing from it is run."""
     raw = {}
-    for entry in git(repo, "ls-tree", "-r", "-z", commit, "--", "agents/").split(b"\0"):
+    for entry in git(repo, "ls-tree", "-r", "-l", "-z", commit, "--", "agents/").split(b"\0"):
         if not entry:
             continue
         meta, _, path = entry.partition(b"\t")
-        mode, _, blob = meta.decode().split()
+        mode, _, blob, size = meta.decode().split()
         name = path.decode("utf-8", "replace").removeprefix("agents/")
         if name.startswith(NOT_PART):
             continue
         if mode not in ("100644", "100755"):      # read as data, so either will do
             raise DefinitionError("agents/ may hold only plain files")
-        raw[name] = git(repo, "cat-file", "blob", blob)
+        if name in FILES and int(size) > MAX_FILE:
+            raise DefinitionError("a definition file is too large")
+        raw[name] = git(repo, "cat-file", "blob", blob) if name in FILES else b""
     return parse(raw)
