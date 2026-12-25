@@ -130,6 +130,10 @@ class QAError(Exception):
     """A step that could not be taken. Messages never contain secrets."""
 
 
+class AuthorshipUnproven(QAError):
+    """Nobody signed who wrote this head, so no vendor can be called independent."""
+
+
 class CommitListCapped(QAError):
     """GitHub cannot list enough commits to establish authorship on this head."""
 
@@ -383,6 +387,9 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     # GitHub caps this listing at 250 even when its last page is short.
     current = same_head(gh, pr, pr["head"]["sha"])
     expected = current.get("commits")
+    elastic = ELASTIC_BRANCH.fullmatch(branch)
+    if elastic and complete and expected == len(commits):      # else refused just below
+        vendors |= elastic_authors(gh, int(elastic.group(1)), pr, login, secret)
     if complete and len(commits) == 250 and type(expected) is int and expected > 250:
         raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
                                "QA cannot prove authorship, so a person must review this head.")
@@ -401,6 +408,46 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     # A co-author nobody can place may be any vendor's model: the review still
     # runs, but its pass is advisory and a person confirms it.
     return vendors, bool(vendors) and not unrecognised
+
+
+# The integration branch carries a digest of its task key (#250 R2-F10); the
+# old form is still read so an older combined branch keeps its authors.
+ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)(?:-[0-9a-f]{12})?/combined$")
+
+
+def elastic_authors(gh, issue: int, pr: dict, login: str, secret: bytes) -> set[str]:
+    """Who wrote a combined elastic branch: every vendor that built or improved
+    a part, from the runtime's signed record of the combined commit. That record
+    must be for the head under review, or be joined to it by QA's own signed
+    fixes, whose vendors are authors too. After any other later commit nobody
+    can say who wrote the head, and a person reviews it before any vendor is
+    paid to."""
+    from .economics import read_records
+    branch, head = pr["head"]["ref"], pr["head"]["sha"]
+    fixes = {r["pushed"]: r for r in records(gh, pr["number"], login, secret)
+             if r.get("kind") == "fix" and r.get("ok") and r.get("pushed") and r.get("fixer_vendor")}
+    fixers: dict = {}          # each head back to the combined commit -> who wrote what came after it
+    after: set[str] = set()
+    while head and head not in fixers:
+        fixers[head] = set(after)
+        fix = fixes.get(head)
+        if fix:
+            after.add(str(fix["fixer_vendor"]))
+        head = fix.get("from_head") if fix else None
+    vendors, bound = set(), False
+    for record in read_records(gh, issue, login, secret):
+        if record.get("stage") != "elastic":
+            continue
+        if record.get("action") == "combined":
+            if record.get("branch") == branch and record.get("head") in fixers and record.get("authors"):
+                vendors |= {str(v) for v in record["authors"]} | fixers[record["head"]]
+                bound = True
+        elif record.get("role") in ("build", "review") and record.get("vendor"):
+            vendors.add(str(record["vendor"]))
+    if not bound:
+        raise AuthorshipUnproven("This combined branch has no signed record of who built it, so QA "
+                                 "cannot choose an independent reviewer. A person must review this head.")
+    return vendors
 
 
 def ranked(providers: list, ranking: list | None) -> list:
@@ -1351,6 +1398,8 @@ def step(ctx: Context, pr: dict) -> dict:
         authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
     except CommitListCapped as exc:
         return _stop(ctx, n, head, "a person decides", str(exc), "too many commits to prove authorship")
+    except AuthorshipUnproven as exc:
+        return _stop(ctx, n, head, "a person decides", str(exc), "authorship not proven")
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
     sticky = next((r.get("qa_vendor") for r in reversed(reviews) if r.get("qa_vendor")), None)

@@ -1446,3 +1446,71 @@ def test_signed_cost_rounds_only_at_serialisation(calls, expected):
     assert saved["cost_usd"] == expected
     assert saved["counted_usd"] == spend.counted
     assert record["cost_usd"] == spend.measured == qa._measured([], *calls) == calls[0] + calls[1]
+
+
+# ---- combined elastic branches (independent review of e5af401 on #251) ----
+
+def _elastic(commit, over=None):
+    return [{"stage": "elastic", "role": "build", "vendor": "openai"},
+            {"stage": "elastic", "role": "review", "vendor": "deepseek"},
+            {"stage": "elastic", "role": "redteam", "vendor": "x-ai"},
+            {"stage": "elastic", "action": "combined", "branch": "elastic/issue-77/combined", "head": commit,
+             "authors": ["deepseek", "openai"], **(over or {})}]
+
+
+def test_builders_and_improvers_of_a_combined_elastic_branch_never_review_it(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    head = p["head"]["sha"]
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic(head) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": head, "commit": {"message": "elastic: merge s1"}}])
+    openai, deepseek, xai = Model("openai", [PASS]), Model("deepseek", [PASS]), Model("x-ai", [PASS])
+    out = qa.run(ctx(gh, [openai, deepseek, xai]))
+    assert out[0]["vendor"] == "x-ai" and openai.calls == [] and deepseek.calls == []
+
+
+def test_250_r2f10_a_digest_named_combined_branch_still_binds_its_authors():
+    from runtime import elastic
+    branch = elastic.integration_branch("issue#77")
+    m = qa.ELASTIC_BRANCH.fullmatch(branch)
+    assert m and m.group(1) == "77"
+
+
+@pytest.mark.parametrize("over", [{"head": "f" * 40}, {"authors": []}, {"branch": "elastic/issue-78/combined"}])
+def test_a_combined_branch_nobody_signed_for_goes_to_a_person_before_any_paid_call(monkeypatch, over):
+    p = pr(branch="elastic/issue-77/combined")
+    head = p["head"]["sha"]
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic(head, over))
+    gh = GH([p], commits=[{"sha": head, "commit": {"message": "elastic: merge s1"}}])
+    xai = Model("x-ai", [PASS])
+    out = qa.run(ctx(gh, [xai]))
+    assert out[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
+
+
+def _fix(head, pushed, vendor="x-ai", **over):
+    return {"kind": "fix", "ok": True, "from_head": head, "pushed": pushed, "fixer_vendor": vendor, **over}
+
+
+@pytest.mark.parametrize("fixes,want", [
+    ([], None),                                                        # an unsigned commit was added on top
+    ([_fix("c" * 40, HEAD1)], {"deepseek", "openai", "x-ai"}),         # QA's own signed fix: its vendor is an author
+    ([_fix("c" * 40, "d" * 40), _fix("d" * 40, HEAD1, "google")], {"deepseek", "openai", "x-ai", "google"}),
+    ([_fix("d" * 40, HEAD1)], None),                                   # a fix of something else
+    ([_fix("c" * 40, HEAD1, ok=False)], None)])
+def test_251_r1f3_a_signed_ancestor_does_not_prove_who_wrote_a_later_head(monkeypatch, fixes, want):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic("c" * 40))
+    monkeypatch.setattr(qa, "records", lambda *a: fixes)
+    if want is None:
+        with pytest.raises(qa.AuthorshipUnproven):
+            qa.elastic_authors(None, 77, p, LOGIN, SECRET)
+    else:
+        assert qa.elastic_authors(None, 77, p, LOGIN, SECRET) == want
+
+
+def test_251_r1f3_an_unsigned_commit_on_a_combined_branch_goes_to_a_person_unpaid(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic("c" * 40) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": "c" * 40, "commit": {"message": "elastic: merge s1"}},
+                          {"sha": p["head"]["sha"], "commit": {"message": "one more thing"}}])
+    xai = Model("x-ai", [PASS])
+    assert qa.run(ctx(gh, [xai]))[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []

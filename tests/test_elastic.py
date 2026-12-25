@@ -687,7 +687,8 @@ def test_r1f12_width_is_the_largest_independent_set_on_a_mixed_level_graph():
 def test_r1f13_the_doc_says_matrix_dispatch_is_not_deployed():
     from pathlib import Path
     doc = (Path(__file__).resolve().parents[1] / "docs/eamaol-elastic.md").read_text()
-    assert "offline allocation helper" in doc and "not deployed" in doc
+    # #251 wires the matrix behind a switch: the doc must say it is off until AJ switches it on.
+    assert "offline allocation helper" in doc and "Not deployed until AJ sets `LEDGERSLAB_ELASTIC=on`" in doc
 
 
 # ---- QA round 2 on #250 (independent review of 29fedba) -------------------

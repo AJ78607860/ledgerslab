@@ -95,6 +95,9 @@ CREATE TABLE IF NOT EXISTS elastic_tasks (
   task TEXT PRIMARY KEY, max_agents INTEGER NOT NULL, budget_cents INTEGER NOT NULL,
   plan_digest TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS elastic_issues (
+  task TEXT PRIMARY KEY, digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS elastic_touches (
   task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL, vendor TEXT NOT NULL,
   model TEXT NOT NULL, agent TEXT NOT NULL, ts REAL NOT NULL, fence INTEGER
@@ -256,16 +259,22 @@ def split_cents(budget_usd: float, n: int) -> tuple[int, list[int]]:
 
 def size_team(issue: dict, *, task_key: str, slots: int, weekly_remaining_usd: float | None,
               reserve_per_agent_usd: float = MIN_AGENT_RESERVE_USD,
-              subtasks: list[SubTask] | None = None) -> TeamPlan:
+              subtasks: list[SubTask] | None = None, ceiling_usd: float | None = None) -> TeamPlan:
     """How many agents work at once. Complexity sets the demand; the runner's
     slots, the task's own budget and the weekly remainder bound it. The task
     budget is the one ``workforce.task_budget`` already gives: it is split
     across sub-tasks in whole cents, never raised and never rounded up. Only
     sub-tasks whose own share can fund one agent's allowance count towards the
-    budget bound: pooled money does not make an unaffordable sub-task runnable."""
+    budget bound: pooled money does not make an unaffordable sub-task runnable.
+
+    ``ceiling_usd`` is the administrator's per-task limit. It covers the whole
+    task, all sub-tasks and agents together, so a lower ceiling lowers the
+    budget that is split."""
     subtasks = subtasks if subtasks is not None else decompose(issue)
     comp = complexity(issue, subtasks)
     budget = task_budget(issue)
+    if ceiling_usd is not None:
+        budget = min(budget, allowance(ceiling_usd))
     integration_c, shares = split_cents(budget, len(subtasks))
     reserve_c = int(math.ceil(round(max(reserve_per_agent_usd, 0.0) * 100, 6)))
     affordable = sum(1 for c in shares if c >= max(1, reserve_c))
@@ -371,6 +380,10 @@ class Cancelled(Exception):
     """The task or the whole runtime was stopped."""
 
 
+class ShutDown(Cancelled):
+    """Only this worker's process was told to end: nothing else is stopped."""
+
+
 class IdentityMismatch(ValueError):
     """The vendor an agent claims to be is not the vendor of its model."""
 
@@ -444,20 +457,25 @@ class ElasticQueue:
             store.db.executescript(SCHEMA)
 
     # planning into the queue
-    def enqueue(self, plan: TeamPlan) -> int:
+    def enqueue(self, plan: TeamPlan, issue_digest: str | None = None) -> int:
         """Idempotent only for the identical plan: the same plan again adds
         nothing; a changed plan for a task already queued is refused
         (ValueError), so allocations, spend and dependencies from two plans
-        never mix. The plan's agent limit is stored and enforced at claim."""
+        never mix. The plan's agent limit is stored and enforced at claim.
+        ``issue_digest`` names the exact issue text the plan was made from;
+        queueing the same plan again records the text it was checked against."""
         digest = plan_digest(plan)
         shares = plan.shares_usd or tuple([plan.per_subtask_usd] * len(plan.subtasks))
 
         def fn(db):
             now = self.store.clock()
             have = db.execute("SELECT plan_digest FROM elastic_tasks WHERE task=?", (plan.task,)).fetchone()
+            if have is not None and have[0] != digest:
+                raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
+            if issue_digest is not None:
+                db.execute("DELETE FROM elastic_issues WHERE task=?", (plan.task,))
+                db.execute("INSERT INTO elastic_issues(task,digest) VALUES (?,?)", (plan.task, issue_digest))
             if have is not None:
-                if have[0] != digest:
-                    raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
                 return 0
             db.execute("INSERT INTO elastic_tasks(task,max_agents,budget_cents,plan_digest,created_at)"
                        " VALUES (?,?,?,?,?)", (plan.task, int(plan.agents), round(plan.budget_usd * 100),
@@ -925,6 +943,18 @@ class ElasticQueue:
         return r[0] if r else None
 
     # reading
+    def issue_digest(self, task: str) -> str | None:
+        """The issue text this task was planned from, if it was recorded."""
+        with self.store._lock:
+            r = self.store.db.execute("SELECT digest FROM elastic_issues WHERE task=?", (task,)).fetchone()
+        return r[0] if r else None
+
+    def budget_usd(self, task: str) -> float:
+        """The whole task's budget, as planned."""
+        with self.store._lock:
+            r = self.store.db.execute("SELECT budget_cents FROM elastic_tasks WHERE task=?", (task,)).fetchone()
+        return r[0] / 100 if r else 0.0
+
     def subtasks(self, task: str) -> list[dict]:
         with self.store._lock:
             return [dict(r) for r in self.store.db.execute(
@@ -1097,12 +1127,15 @@ class LeaseMeter:
     """What ``agent_fn`` gets as ``beat``: calling it keeps the lease;
     ``beat.budget`` is the only budget its paid calls may use (R2-F1)."""
 
-    def __init__(self, queue: "ElasticQueue", claim: SubClaim, budget: Budget | None):
-        self.queue, self.claim = queue, claim
+    def __init__(self, queue: "ElasticQueue", claim: SubClaim, budget: Budget | None,
+                 halted: Callable[[], bool] = lambda: False):
+        self.queue, self.claim, self.halted = queue, claim, halted
         self.budget = _Offline() if budget is None else LeaseBudget(budget, claim, self)
 
     def __call__(self) -> SubClaim:
         self.claim = self.queue.heartbeat(self.claim)
+        if self.halted():
+            raise ShutDown(f"{self.claim.task}#{self.claim.sid}")
         return self.claim
 
 
@@ -1111,7 +1144,8 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 reserve_usd: float = MIN_AGENT_RESERVE_USD, max_claims: int | None = None,
                 idle_exit: bool = True, sleep: Callable[[float], None] = time.sleep,
                 poll_seconds: float = 5.0, reserve: Callable[[SubClaim], bool] | None = None,
-                budget: Budget | None = None, offline: bool = False) -> dict:
+                budget: Budget | None = None, offline: bool = False,
+                halted: Callable[[], bool] = lambda: False) -> dict:
     """One worker: claim, work (calling ``beat`` to keep the lease), record,
     repeat. ``agent_fn`` returns ``{"outcome", "spent_usd", "branch",
     "head_sha", "summary"}``; an exception counts as an error with an unknown
@@ -1129,7 +1163,12 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
 
     Only an explicitly ``offline`` worker (simulations, tests) runs without a
     budget, and its paid calls are refused. A stop or cancel during the work
-    finalises the lease exactly once: what was measured, else the worst case."""
+    finalises the lease exactly once: what was measured, else the worst case.
+
+    ``halted`` says this one process was told to end (SIGTERM). It is kept in
+    memory, never as a stop switch, so the same worker started again carries on.
+    The work ends before its next paid call or push; a lease that made no paid
+    call is given back whole."""
     if offline and budget is not None:
         raise ValueError("offline work takes no budget")
     if not offline:
@@ -1138,7 +1177,7 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                              "for work that makes no paid call")
         weekly_limit(budget)                      # refused before anything is leased
     stats = {"claims": 0, "passed": 0, "rejected": 0, "errors": 0, "stale": 0, "cancelled": 0, "refused": 0}
-    while max_claims is None or stats["claims"] < max_claims:
+    while not halted() and (max_claims is None or stats["claims"] < max_claims):
         claim = queue.claim(agent, vendor, model, task=task, reserve_usd=reserve_usd, runner=runner)
         if claim is None:
             if idle_exit or queue.store.stopped("elastic"):
@@ -1146,7 +1185,7 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
             sleep(poll_seconds)
             continue
         stats["claims"] += 1
-        beat = LeaseMeter(queue, claim, budget)
+        beat = LeaseMeter(queue, claim, budget, halted)
         if (reserve is not None and not reserve(claim)) or (not offline and not beat.budget.affordable()):
             # Nothing ran: no charge, no attempt, and the vendor stays eligible (R2-F5).
             queue.release_unstarted(claim, "budget refused")
@@ -1162,6 +1201,10 @@ def worker_loop(queue: ElasticQueue, agent_fn: AgentFn, *, agent: str, vendor: s
                 measured = beat.budget.spent_usd
                 spent = None if measured is None else max(spent, measured)
         except Cancelled as exc:
+            if isinstance(exc, ShutDown) and not offline and beat.budget.calls == 0:
+                queue.release_unstarted(beat.claim, "worker shut down")
+                stats["refused"] += 1
+                break
             reported = getattr(exc, "spent_usd", None) if offline else beat.budget.spent_usd
             queue.abandon(beat.claim, spent_usd=reported, outcome="cancelled")
             stats["cancelled"] += 1
