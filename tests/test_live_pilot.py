@@ -229,6 +229,7 @@ class Gates:
         return self.rules
 
 
+@pytest.mark.rule("QH-3")
 def test_gates_require_verifiable_reviews_checks_and_no_bypass():
     gh = Gates()
     verify_github_gates(gh, PROJECT)

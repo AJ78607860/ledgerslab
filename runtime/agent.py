@@ -12,14 +12,13 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 
-from .agent_definition import TOOLS, current, fill
+from .agent_definition import TOOLS, Definition, current, fill
 from .providers import Provider
 from .workspace import Workspace, WorkspaceError, is_safeguard
 
 # Prompts, tool lists and harness settings are data, with a version tag, in
 # agents/ (runtime/agent_definition.py). These are the running version's values.
-_DEFINITION = current()
-_HARNESS, _REPLIES = _DEFINITION.harness, _DEFINITION.replies
+_HARNESS = current().harness
 MAX_RESULT = _HARNESS["max_result"]
 KEEP_FULL_RESULTS = _HARNESS["keep_full_results"]  # the newest results are always shown in full
 CONTEXT_BUDGET = _HARNESS["context_budget"]  # characters of full results kept, newest first
@@ -69,15 +68,15 @@ def usage_add(total: dict, c) -> None:
             models.append(model[:120])
 
 
-def add_note(notes: list, note) -> None:
-    """Keep a model's working note: trimmed, de-duplicated, newest MAX_NOTES."""
+def add_note(notes: list, note, keep: int = MAX_NOTES, size: int = MAX_NOTE) -> None:
+    """Keep a model's working note: trimmed, de-duplicated, newest ``keep``."""
     if not isinstance(note, str) or not note.strip():
         return
-    note = " ".join(note.split())[:MAX_NOTE]
+    note = " ".join(note.split())[:size]
     if note in notes:
         notes.remove(note)
     notes.append(note)
-    del notes[:max(0, len(notes) - MAX_NOTES)]
+    del notes[:max(0, len(notes) - keep)]
 
 
 def notes_block(notes: list) -> str:
@@ -224,14 +223,18 @@ def tests_ok(code: int) -> bool:
 
 class Agent:
     def __init__(self, provider: Provider, ws: Workspace, test_command: str,
-                 max_steps: int = _HARNESS["max_steps"],
-                 max_tokens: int = _HARNESS["max_tokens"], task_key: str | None = None):
+                 max_steps: int | None = None, max_tokens: int | None = None,
+                 task_key: str | None = None, definition: Definition | None = None):
         self.provider, self.ws, self.test_command = provider, ws, test_command
-        self.max_steps, self.max_tokens, self.task_key = max_steps, max_tokens, task_key
+        self.definition = definition or current()
+        self.harness = self.definition.harness
+        self.max_steps = self.harness["max_steps"] if max_steps is None else max_steps
+        self.max_tokens = self.harness["max_tokens"] if max_tokens is None else max_tokens
+        self.task_key = task_key
 
     def system(self, mode: str) -> str:
         docs_only = mode in ("build", "improve") and getattr(self.ws, "pilot_docs_only", False)
-        return _DEFINITION.system(mode, self.max_steps, docs_only)
+        return self.definition.system(mode, self.max_steps, docs_only)
 
     def _run_tests(self, mode: str = "") -> tuple[bool, str]:
         from .redteam import agent_command
@@ -245,7 +248,9 @@ class Agent:
         within a character budget; older ones are shortened, and a read of a
         file that was written afterwards is marked stale. Working notes are
         always shown in full after the newest result."""
-        keep = self._full_results(turns)
+        elided = self.harness["elided"]
+        keep = self._full_results(turns, self.harness["keep_full_results"],
+                                  self.harness["context_budget"])
         stale = self._stale_reads(turns)
         msgs = [{"role": "user", "content": opening}]
         for i, (assistant, result) in enumerate(turns):
@@ -253,23 +258,24 @@ class Agent:
             if result is None:
                 continue
             if i in stale:
-                body = result[:ELIDED] + "\n[stale: this file was changed later; read it again if needed]"
+                body = result[:elided] + "\n[stale: this file was changed later; read it again if needed]"
             elif i in keep:
                 body = result
             else:
-                body = result[:ELIDED] + "\n[older result elided]"
+                body = result[:elided] + "\n[older result elided]"
             msgs.append({"role": "user", "content": "RESULT:\n" + body})
         if notes and msgs[-1]["role"] == "user" and len(msgs) > 1:
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n\n" + notes_block(notes)}
         return msgs
 
     @staticmethod
-    def _full_results(turns: list[tuple[str, str]]) -> set[int]:
+    def _full_results(turns: list[tuple[str, str]], newest: int = KEEP_FULL_RESULTS,
+                      budget: int = CONTEXT_BUDGET) -> set[int]:
         keep, used = set(), 0
         indexed = [i for i, (_, r) in enumerate(turns) if r is not None]
         for rank, i in enumerate(reversed(indexed)):
             size = len(turns[i][1])
-            if rank >= KEEP_FULL_RESULTS and used + size > CONTEXT_BUDGET:
+            if rank >= newest and used + size > budget:
                 break
             keep.add(i)
             used += size
@@ -298,15 +304,17 @@ class Agent:
         turns: list[tuple[str, str]] = []
         tested_since_edit = False
         system = self.system(mode)
+        replies, harness = self.definition.replies, self.harness
+        offered = self.definition.offered(mode)
+        max_free_retries = harness["max_free_retries"]
         shown = getattr(self.ws, "shown", str)
-        offered = _DEFINITION.offered(mode)
         step = 0
         silent = 0
         prose = 0
         blocked_finishes = 0
         # Unreadable replies are retried without using a step, a bounded
         # number of times; every model call is still charged to the task budget.
-        for _ in range(self.max_steps + MAX_FREE_RETRIES):
+        for _ in range(self.max_steps + max_free_retries):
             if step >= self.max_steps:
                 break
             # Every word a model is sent passes here, so nothing withheld does.
@@ -337,36 +345,36 @@ class Agent:
                     out.failure = (SILENT_FAILURE if silent >= MAX_SILENT_REPLIES
                                    or empty >= MAX_EMPTY_REPLIES else UNREADABLE_FAILURE)
                     return out
-            if action is None and out.free_retries < MAX_FREE_RETRIES:
+            if action is None and out.free_retries < max_free_retries:
                 # Empty, cut-off or malformed: retried without using a step, a
                 # bounded number of times. Its cost is already counted above.
                 out.free_retries += 1
                 out.invalid[code] = out.invalid.get(code, 0) + 1
                 out.log.append("invalid")
                 if code in ("truncated", "unclosed"):
-                    ask = _REPLIES["cut_off"]
+                    ask = replies["cut_off"]
                 elif code == "empty":
-                    ask = _REPLIES["empty"]
+                    ask = replies["empty"]
                 elif code == "no_json":
-                    ask = _REPLIES["no_json"]
+                    ask = replies["no_json"]
                 else:
-                    ask = fill(_REPLIES["invalid"], problem=problem)
-                turns.append((reply, ask + _REPLIES["free_retry"]
+                    ask = fill(replies["invalid"], problem=problem)
+                turns.append((reply, ask + replies["free_retry"]
                               + self._budget_note(mode, self.max_steps - step, out)))
                 continue
             step += 1
             out.steps = step
             remaining = self.max_steps - step
             if action is None:
-                result = (_REPLIES["truncated"] if c.truncated else
-                          fill(_REPLIES["invalid"], problem=problem))
+                result = (replies["truncated"] if c.truncated else
+                          fill(replies["invalid"], problem=problem))
                 turns.append((reply, result + self._budget_note(mode, remaining, out)))
                 out.log.append("invalid")
                 out.invalid[code] = out.invalid.get(code, 0) + 1
                 continue
             kind = str(action.get("action", ""))
             out.log.append(kind)
-            add_note(out.notes, action.get("note"))
+            add_note(out.notes, action.get("note"), harness["max_notes"], harness["max_note"])
             try:
                 if kind in TOOLS and kind not in offered:
                     result = f"Unknown or disallowed action {kind!r} in {mode} mode."
@@ -414,7 +422,7 @@ class Agent:
                         blocked = protected_failures(out.test_output) if mode == "build" else []
                         if blocked:
                             blocked_finishes += 1
-                            if blocked_finishes >= MAX_BLOCKED_FINISHES:
+                            if blocked_finishes >= harness["max_blocked_finishes"]:
                                 out.blocked_by, out.failure = blocked, BLOCKED_FAILURE
                                 out.refused["tests_failing"] = out.refused.get("tests_failing", 0) + 1
                                 return out
@@ -441,20 +449,20 @@ class Agent:
                 result = f"Error: {exc}"
                 refused = refusal_code(exc)
                 out.refused[refused] = out.refused.get(refused, 0) + 1
-            turns.append((reply, result[:MAX_RESULT] + self._budget_note(mode, remaining, out)))
+            turns.append((reply, result[:harness["max_result"]] + self._budget_note(mode, remaining, out)))
         out.failure = "step limit reached"
         return out
 
-    @staticmethod
-    def _budget_note(mode: str, remaining: int, out: "AgentOutcome") -> str:
+    def _budget_note(self, mode: str, remaining: int, out: "AgentOutcome") -> str:
         """Tell the model how many turns are left, and insist on a decision
         before the budget runs out."""
-        note = fill(_REPLIES["steps_remaining"], remaining=remaining)
+        replies = self.definition.replies
+        note = fill(replies["steps_remaining"], remaining=remaining)
         if remaining <= 3:
             if mode == "build" and out.edits == 0:
-                note += _REPLIES["act_now"]
+                note += replies["act_now"]
             else:
-                note += _REPLIES["finish_now" if mode == "build" else "verdict_now"]
+                note += replies["finish_now" if mode == "build" else "verdict_now"]
         return note
 
     def action_counts(self, out: "AgentOutcome") -> dict:
