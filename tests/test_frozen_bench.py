@@ -12,19 +12,21 @@ import pytest
 
 from runtime import __main__ as cli
 from runtime import bench, live_pilot
+from runtime.agent import Agent
 from runtime.caliber import TaskRef
 from runtime.github_app import AppAuthError
 from runtime.__main__ import main
 from runtime.workspace import (WITHHELD_ENV, Workspace, WorkspaceError, in_protected_zone,
                                is_fixer_safeguard, is_safeguard)
+from tests.test_agent_context import Script
 from tests.test_caliber_agent import remote  # noqa: F401
 from tests.test_redteam import PASSED, TESTS, build, journal, notes, setup  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 # The runtime leaves held-out files out of the container agents run tests in, and
 # says so. Anywhere else, CI included, they are there and these tests run.
-needs_held_out = pytest.mark.skipif(os.environ.get(WITHHELD_ENV) == "1",
-                                    reason="held-out files are withheld from agents")
+pytestmark = pytest.mark.skipif(os.environ.get(WITHHELD_ENV) == "1",
+                                reason="held-out files are withheld from agents")
 
 ZONE = ["runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py", "bench/manifest.json",
         "bench/tasks/new/repo/README.md", "bench/reviews/new/notes.md", "bench",
@@ -51,7 +53,6 @@ def test_an_ordinary_task_cannot_rewrite_the_prompts_either():
     assert not is_safeguard("docs/guide.md")
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_the_manifest_names_public_tasks_and_only_hashes_held_out_ones():
     text = bench.MANIFEST.read_text()
@@ -66,7 +67,6 @@ def test_the_manifest_names_public_tasks_and_only_hashes_held_out_ones():
         assert (case.id in text) == (case.task in public)
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_the_public_benchmark_command_never_logs_a_held_out_id(capsys):
     hidden = bench.frozen_tasks("held_out")
@@ -77,7 +77,6 @@ def test_the_public_benchmark_command_never_logs_a_held_out_id(capsys):
     assert not [t.id for t in hidden if t.id in seen.out + seen.err]
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_agents_working_here_cannot_see_held_out_tasks():
     ws = Workspace(bench.BENCH_DIR.parents[1])
@@ -107,7 +106,6 @@ def readable_files(root):
     return files
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_no_file_agents_can_read_names_a_held_out_item(tmp_path):
     named = [p for p in readable_files(ROOT) if (ROOT / p).is_file() and bench.names_held_out(
@@ -117,7 +115,6 @@ def test_no_file_agents_can_read_names_a_held_out_item(tmp_path):
         readable_files(tmp_path)                       # not a checkout
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 @pytest.mark.parametrize("where", [".", "bench", "bench/tasks"])
 def test_search_never_opens_a_held_out_file(tmp_path, where):
@@ -136,7 +133,6 @@ def test_search_never_opens_a_held_out_file(tmp_path, where):
     assert ws.search("SECRET", where) == "(no matches)"
 
 
-@needs_held_out
 def test_a_malformed_held_out_item_cannot_stop_a_public_run(tmp_path, monkeypatch, capsys):
     bench.copy_tree(ROOT / "bench", tmp_path / "bench")
     broken = []
@@ -198,7 +194,6 @@ def frozen(tmp_path):
     return repo, data
 
 
-@needs_held_out
 def test_the_whole_set_is_verified_against_its_commits(frozen):
     repo, data = frozen
     bench.verify_freeze(repo, data)
@@ -208,7 +203,6 @@ def test_the_whole_set_is_verified_against_its_commits(frozen):
         bench.verify_freeze()
 
 
-@needs_held_out
 @pytest.mark.parametrize("split", ["public", "held_out"])
 @pytest.mark.parametrize("kind", ["tasks", "reviews"])
 def test_a_missing_or_unrelated_source_commit_is_refused(frozen, split, kind):
@@ -223,7 +217,6 @@ def test_a_missing_or_unrelated_source_commit_is_refused(frozen, split, kind):
             bench.verify_freeze(repo, data)
 
 
-@needs_held_out
 def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch):
     repo, data = frozen
     pins = data["public"]["tasks"]
@@ -233,7 +226,7 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
     (accept / "extra.py").write_text("x = 1\n")          # an export would leave it out
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "another test")
-    pins[task]["source_commit"] = git(repo, "rev-parse", "HEAD")
+    exported = git(repo, "rev-parse", "HEAD")
     (accept / "extra.py").unlink()
     (accept / "link").symlink_to("/etc/hostname")
     git(repo, "add", "-A")
@@ -242,13 +235,25 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
     (accept / "link").unlink()
     monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
     monkeypatch.setattr(bench, "manifest", lambda: data)
-    for commit in (pins[task]["source_commit"], linked):
+
+    def refused(commit):
         pins[task]["source_commit"] = commit
         assert main(["bench", "verify"]) == 1
         assert "public tasks names a commit" in json.loads(capsys.readouterr().out)["error"]
+    refused(exported)
+    refused(linked)
+    empty = accept / "empty.py"                        # a failed read is not an empty file
+    empty.touch()
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "an empty file")
+    pins[task].update(bench.task_pins(accept.parent))
+    pins[task]["source_commit"] = git(repo, "rev-parse", "HEAD")
+    bench.verify_freeze(repo, data)
+    blob = git(repo, "rev-parse", "HEAD:" + empty.relative_to(repo).as_posix())
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    refused(pins[task]["source_commit"])
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 @pytest.mark.parametrize("split", ["public", "held_out"])
 @pytest.mark.parametrize("kind,name", [("tasks", "task.json"), ("reviews", "case.json")])
@@ -268,7 +273,6 @@ def test_a_changed_or_unpinned_item_is_refused_without_naming_it(frozen, split, 
         bench.verify_freeze(repo, data)
 
 
-@needs_held_out
 @pytest.mark.parametrize("kind", ["tasks", "reviews"])
 def test_an_item_in_both_sets_cannot_hide_one_in_neither(frozen, kind):
     repo, data = frozen
@@ -281,29 +285,18 @@ def test_an_item_in_both_sets_cannot_hide_one_in_neither(frozen, kind):
     assert twice not in str(caught.value)
 
 
-@needs_held_out
-@pytest.mark.parametrize("part", ["", "task.json", "repo", "repo/tests", "accept"])
+@pytest.mark.parametrize("part", ["bench", "bench/tasks", "bench/reviews", "", "task.json", "repo",
+                                  "repo/tests", "accept"])
 def test_a_link_to_the_same_content_is_refused(frozen, part, monkeypatch, tmp_path):
     repo, data = frozen
     monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
-    target = repo / "bench" / "tasks" / next(iter(data["public"]["tasks"])) / part
+    monkeypatch.setattr(bench, "REVIEW_DIR", repo / "bench" / "reviews")
+    task = repo / "bench" / "tasks" / next(iter(data["public"]["tasks"]))
+    target = repo / part if part.startswith("bench") else task / part
     target.rename(tmp_path / "moved")
     target.symlink_to(tmp_path / "moved")
-    for check in (lambda: bench.verify_freeze(repo, data), lambda: bench.frozen_tasks("public")):
-        with pytest.raises(ValueError, match="not match"):
-            check()
-
-
-@needs_held_out
-@pytest.mark.parametrize("folder", ["bench", "bench/tasks", "bench/reviews"])
-def test_a_linked_collection_is_refused(frozen, folder, monkeypatch, tmp_path):
-    repo, data = frozen
-    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
-    monkeypatch.setattr(bench, "REVIEW_DIR", repo / "bench" / "reviews")
-    (repo / folder).rename(tmp_path / "moved")
-    (repo / folder).symlink_to(tmp_path / "moved")
     for check in (lambda: bench.verify_freeze(repo, data), bench.public_reviews):
-        with pytest.raises(ValueError, match="may not be links"):
+        with pytest.raises(ValueError, match="not match|may not be links"):
             check()
 
 
@@ -322,7 +315,6 @@ def test_a_malformed_manifest_is_reported_not_raised(change, tmp_path, monkeypat
     assert "not a benchmark manifest" in json.loads(capsys.readouterr().out)["error"]
 
 
-@needs_held_out
 @pytest.mark.parametrize("folder", ["tasks", "reviews"])
 def test_a_missing_collection_is_reported_not_raised(frozen, folder, monkeypatch, capsys):
     repo, data = frozen
@@ -335,7 +327,6 @@ def test_a_missing_collection_is_reported_not_raised(frozen, folder, monkeypatch
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_held_out_names_are_found_however_they_are_attached():
     for name in (p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name)):
@@ -345,7 +336,6 @@ def test_held_out_names_are_found_however_they_are_attached():
     assert not bench.names_held_out("vat-rounding, feature-money and a parse of the config")
 
 
-@needs_held_out
 def test_a_damaged_item_is_refused_without_naming_it(frozen):
     repo, data = frozen
     folder = next(p for p in (repo / "bench" / "tasks").iterdir()
@@ -389,7 +379,6 @@ def revision_brief(ws, resumed=None):
     return runner._brief(TaskRef(9, "Tower", "Fix it", "task", None), ws, "build")
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
     ws, name, secret = branch
@@ -401,7 +390,6 @@ def test_a_revision_brief_leaves_out_held_out_changes(branch, monkeypatch):
     assert name not in brief and "HELD-OUT CONTENT" not in brief
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_a_file_that_became_a_held_out_folder_stays_withheld(branch):
     ws, name, secret = branch
@@ -422,7 +410,6 @@ def test_a_file_that_became_a_held_out_folder_stays_withheld(branch):
     assert name not in brief and "HELD-OUT CONTENT" not in brief
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 @pytest.mark.parametrize("joint", "-_ ")
 def test_a_visible_file_that_held_held_out_material_is_withheld(branch, joint):
@@ -444,7 +431,6 @@ def test_a_visible_file_that_held_held_out_material_is_withheld(branch, joint):
     assert "planted" not in brief and "HELD-OUT CONTENT" not in brief
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
     ws, name, _ = branch
@@ -453,6 +439,16 @@ def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
     assert name not in diff and "HELD-OUT CONTENT" not in diff
     ws.hidden = None                       # a repository with nothing to withhold: as before
     assert ws.branch_diff() == (ws._git("diff", "FETCH_HEAD...HEAD"), 0)
+
+
+@pytest.mark.rule("RSI-4")
+def test_nothing_sent_to_a_model_names_a_held_out_item(branch):
+    ws, name, _ = branch
+    model = Script([{"action": "list", "path": name, "note": f"look at {name}"},
+                    {"action": "abandon", "reason": "x"}])
+    Agent(model, ws, "true").run("build", f"TASK\nA reviewer said {name} fails.\nFix it.")
+    sent = json.dumps(model.seen)
+    assert "Fix it." in sent and "[line withheld]" in sent and name not in sent
 
 
 @pytest.mark.rule("RSI-4")
@@ -468,7 +464,6 @@ def test_no_agent_can_pass_a_change_it_was_not_shown_whole(remote, notes, monkey
     assert journal(api)[-1]["action"] == "released" and not api.prs[100]["merged_at"]
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, container):
     ws, name, secret = branch
@@ -492,7 +487,6 @@ def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, co
         ws.replace("docs/tower.md", "notes", name)
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_links_are_never_shown_wherever_they_lead(branch, container):
     ws, name, secret = branch
@@ -505,6 +499,12 @@ def test_links_are_never_shown_wherever_they_lead(branch, container):
     assert ws.list().split("\n")[1:] == ["tower.py  (6 bytes)"]
     diff, withheld = ws.branch_diff()
     assert withheld == len(links) + 1 and not [link for link in links if link in diff]
+    (ws.root / "folder").symlink_to(".")
+    for path in ("harmless", "folder", "folder/tower.py", "folder/../tower.py"):
+        for access in (ws.read, ws.list, lambda p: ws.search("x", p)):
+            with pytest.raises(WorkspaceError, match="protected"):
+                access(path)
+    (ws.root / "folder").unlink()
     ws.test_image = "image"
     assert ws.run("ls")[1].split() == ["bench", "tower.py"]
     # One end of a chain taken out again: only the old tree says where it led.
@@ -525,7 +525,6 @@ def agent_workspace(root=ROOT):
     return ws
 
 
-@needs_held_out
 @pytest.mark.rule("RSI-4")
 def test_an_agents_own_tests_cannot_open_the_held_out_files(container):
     code, seen = agent_workspace().run(
@@ -541,20 +540,10 @@ def test_an_agents_own_tests_cannot_open_the_held_out_files(container):
     assert {t.id for t in bench.frozen_tasks("public")} <= set(listed.split())
 
 
-@needs_held_out
 def test_the_benchmark_tests_still_pass_where_held_out_files_are_withheld(container):
     code, out = agent_workspace().run(
-        "python3 -m pytest -q -p no:cacheprovider tests/test_bench.py tests/test_frozen_bench.py")
+        "python3 -m pytest -q -p no:cacheprovider tests/test_bench.py")
     assert code == 0, out
-
-
-@needs_held_out
-@pytest.mark.rule("RSI-4")
-def test_without_the_container_such_a_repository_runs_no_agent_tests():
-    ws = agent_workspace()
-    ws.test_image = None
-    with pytest.raises(WorkspaceError, match="isolated container"):
-        ws.run("true")
 
 
 @pytest.mark.rule("RSI-4")

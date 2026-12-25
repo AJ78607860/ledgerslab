@@ -209,23 +209,27 @@ def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
         return False
 
     def git(*args) -> bytes:
-        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=60).stdout
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=60,
+                              check=True).stdout
 
-    # A tree or a tag would not say when it was frozen.
-    if git("cat-file", "-t", commit).strip() != b"commit":
+    try:
+        # A tree or a tag would not say when it was frozen.
+        if git("cat-file", "-t", commit).strip() != b"commit":
+            return False
+        # Not git archive: a repository's attributes can change what that exports.
+        entries = git("ls-tree", "-rz", commit, "--", path).split(b"\0")
+        with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
+            for entry in filter(None, entries):
+                meta, name = entry.split(b"\t", 1)
+                mode, _, blob = meta.decode().split()
+                if mode not in ("100644", "100755"):       # a link or a submodule
+                    return False
+                file = Path(tmp, os.fsdecode(name))
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(git("cat-file", "blob", blob))
+            return _holds(Path(tmp) / path, pinned, expected)
+    except subprocess.SubprocessError:         # its text would name the item
         return False
-    # Not git archive: a repository's attributes can change what that exports.
-    entries = git("ls-tree", "-rz", commit, "--", path).split(b"\0")
-    with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
-        for entry in filter(None, entries):
-            meta, name = entry.split(b"\t", 1)
-            mode, _, blob = meta.decode().split()
-            if mode not in ("100644", "100755"):       # a link or a submodule
-                return False
-            file = Path(tmp, os.fsdecode(name))
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(git("cat-file", "blob", blob))
-        return _holds(Path(tmp) / path, pinned, expected)
 
 
 def is_held_out(item: str, kind: str = "tasks") -> bool:
@@ -235,13 +239,9 @@ def is_held_out(item: str, kind: str = "tasks") -> bool:
 def is_held_out_path(path: str) -> bool:
     """A repository path holding a held-out task, its answer or its cases."""
     parts = path.strip("/").split("/")
-    if len(parts) < 3:
-        return False
-    return {"bench/tasks": lambda x: is_held_out(x),
-            "tests/bench_solutions": lambda x: is_held_out(x),
-            "tests/bench_wrong": lambda x: is_held_out(x),
-            "bench/reviews": lambda x: is_held_out(x, "reviews"),
-            }.get("/".join(parts[:2]), lambda x: False)(parts[2])
+    kind = {"bench/tasks": "tasks", "tests/bench_solutions": "tasks",
+            "tests/bench_wrong": "tasks", "bench/reviews": "reviews"}.get("/".join(parts[:2]))
+    return bool(kind and parts[2:]) and is_held_out(parts[2], kind)
 
 
 def names_held_out(text: str) -> bool:

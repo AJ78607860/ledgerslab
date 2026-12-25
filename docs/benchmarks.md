@@ -32,13 +32,12 @@ The tests prove that each task is meaningful:
 - the untouched repository fails its hidden tests;
 - a reference solution (in `tests/bench_solutions/`, never in `bench/`)
   passes both the hidden and the visible tests;
-- where a typical mistake exists, a plausible but wrong solution (such as VAT
-  rounded once on the total) passes the visible tests and is caught by the
-  hidden ones.
+- a plausible but wrong solution (such as VAT rounded once on the total)
+  passes the visible tests and is caught by the hidden ones.
 
 Add a task the same way: a folder in `bench/tasks/`, its reference solution
 in `tests/bench_solutions/<id>/`, and, where a typical mistake exists, a
-plausible wrong answer in `tests/bench_wrong/<id>/`.
+plausible wrong answer in `tests/test_bench.py`.
 
 ## Frozen: pins, the public set and the held-out set
 
