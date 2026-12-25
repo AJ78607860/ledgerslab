@@ -276,6 +276,23 @@ def test_no_prompt_names_a_held_out_task_and_a_candidate_may_not(repo):
     assert ids[0] not in refused("RSI-4", prepare, repo, sha)
 
 
+@pytest.mark.rule("RSI-4")
+@pytest.mark.parametrize("spell", [
+    lambda i: i.replace("-", "_"), lambda i: i.replace("-", " "), str.upper, lambda i: i.replace("-", "\n"),
+    lambda i: i.replace("-", " - "), lambda i: "`" + i.title() + "`"])
+def test_a_candidate_may_not_name_a_held_out_task_in_another_spelling(repo, spell):
+    rules = (AGENTS_DIR / "prompts" / "rules.md").read_text()
+    for name in [t.id for t in bench.frozen_tasks("held_out")]:
+        sha = propose(repo, {"agents/prompts/rules.md": f"{rules}\n{spell(name)}\nis a hint.\n"})
+        assert name not in refused("RSI-4", prepare, repo, sha).lower()
+
+
+@pytest.mark.rule("RSI-4")
+def test_a_refused_path_never_repeats_a_held_out_name(repo):
+    name = bench.frozen_tasks("held_out")[0].id
+    assert name not in refused("RSI-1", prepare, repo, propose(repo, {f"docs/{name}.md": "x\n"}))
+
+
 # -- RSI-2: the acceptance rule -----------------------------------------------------------------
 
 @pytest.mark.rule("RSI-2")

@@ -125,6 +125,25 @@ def _proposer(repo: Path, commit: str, named: str | None) -> str:
     return vendors.pop()
 
 
+def _strings(value):
+    """Every piece of text in a definition, names included."""
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield str(k)
+            yield from _strings(v)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for v in value:
+            yield from _strings(v)
+    elif isinstance(value, str):
+        yield value
+
+
+def _names_held_out(text: str) -> bool:
+    """The repository's own screen, also for a name split over lines or by
+    several separators (RSI-4)."""
+    return bench.names_held_out(text) or bench.names_held_out(re.sub(r"[\s_-]+", " ", text))
+
+
 def prepare(baseline: str, candidate: str, runs: int, proposer: str | None = None,
             target: str = DEFAULT_TARGET, repo: Path = ROOT, env=os.environ) -> Plan:
     """Every check that needs no provider and no money."""
@@ -154,8 +173,9 @@ def prepare(baseline: str, candidate: str, runs: int, proposer: str | None = Non
                                "own checkout: run the evaluator from the version before it")
     outside = refused_paths(changed)
     if outside:
+        shown = next((f", such as {p[:120]}" for p in outside if not _names_held_out(p)), "")
         raise Refused("RSI-1", f"an improvement may change only agents/, never agents/policy/: "
-                               f"{len(outside)} other changed path(s), such as {outside[0][:120]}")
+                               f"{len(outside)} other changed path(s){shown}")
     try:
         baseline_commit, old = _baseline(repo, baseline)
         new = at_commit(repo, commit)
@@ -164,8 +184,7 @@ def prepare(baseline: str, candidate: str, runs: int, proposer: str | None = Non
     if new.version == old.version:
         raise Refused("RSI-6", "the candidate must carry a new version tag in agents/manifest.json")
     tasks = bench.frozen_tasks("held_out")
-    text = json.dumps(dataclasses.asdict(new), ensure_ascii=False)
-    if any(t.id in text for t in tasks):
+    if _names_held_out("\n".join(_strings(dataclasses.asdict(new)))):
         raise Refused("RSI-4", "the candidate names a held-out benchmark task")
     return Plan(baseline, baseline_commit, old, commit, new,
                 _proposer(repo, commit, proposer), runs, target, tasks)

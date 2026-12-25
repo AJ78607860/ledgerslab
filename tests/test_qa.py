@@ -252,6 +252,20 @@ def test_no_progress_still_reviews_a_head_that_touches_a_named_file():
     assert len(openai.calls) == 3                       # progress is plausible: reviewed and paid
 
 
+@pytest.mark.parametrize("between", [
+    {"kind": "review", "verdict": "pass", "items": []},
+    {"kind": "signoff", "verdict": "pass", "items": []},
+    {"kind": "signoff", "verdict": "changes", "items": [{"severity": "major", "file": "a.py", "problem": "other"}]},
+    {"kind": "review", "verdict": "changes", "items": [{"severity": "major", "file": "a.py", "problem": "other"}]}])
+def test_no_progress_needs_the_same_problems_in_the_last_two_reviews_in_a_row(between):
+    """#282 (Grok): a pass, a sign-off or other problems in between is progress."""
+    same = {"kind": "review", "verdict": "changes", "head": HEAD2,
+            "items": [{"severity": "major", "file": "runtime/x.py", "problem": "P"}]}
+    c = qa.Context(GHCompare([pr()], touched=("docs/readme.md",)), LOGIN, SECRET, [], {AJ})
+    assert not qa._no_progress(c, [same, between, same], HEAD3)
+    assert qa._no_progress(c, [between, same, {"kind": "fix"}, same], HEAD3)
+
+
 def test_no_progress_parks_when_the_comparison_cannot_be_read():
     """Unknown progress is not progress: the plain GH fake has no compare route."""
     gh = GH([pr()], files=[CODE, TEST])
