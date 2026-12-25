@@ -35,7 +35,7 @@ class Installed:
     """A review App whose installation matches the configuration exactly."""
 
     def __init__(self, perms=None, selection="selected"):
-        self.perms = perms or {"metadata": "read", "contents": "read", "pull_requests": "read",
+        self.perms = perms or {"metadata": "read", "contents": "read", "pull_requests": "write",
                                "issues": "write", "checks": "read"}
         self.selection = selection
 
@@ -123,7 +123,7 @@ def test_a_limit_above_the_share_is_named(monkeypatch):
 def test_wrong_app_permissions_are_named(monkeypatch):
     from runtime import pilot_spend
     monkeypatch.setattr(pilot_spend, "urllib_transport", transport_for(dict(KEY_META)))
-    app = Installed(perms={"metadata": "read", "contents": "write", "pull_requests": "read",
+    app = Installed(perms={"metadata": "read", "contents": "write", "pull_requests": "write",
                            "issues": "write", "checks": "read"})
     monkeypatch.setattr(qa_repos, "review_app", lambda e: (app, app.installation()))
     found = preflight.problems(dict(GOOD))

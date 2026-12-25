@@ -327,7 +327,7 @@ class App:
     def __init__(self, perms=None, selection="selected", repos=("AJ78607860/Caliber",), token_perms=None,
                  token_repos=None, transport=None):
         self.perms = perms if perms is not None else {"metadata": "read", "contents": "read",
-                                                       "pull_requests": "read", "issues": "write",
+                                                       "pull_requests": "write", "issues": "write",
                                                        "checks": "read"}
         self.selection, self.repos = selection, list(repos)
         self.token_perms, self.token_repos = token_perms, token_repos
@@ -361,6 +361,8 @@ def test_the_review_app_may_only_read_and_comment_on_exactly_the_listed_reposito
                 App(perms={**App().perms, "administration": "read"}),
                 App(perms={"metadata": "read", "contents": "read", "pull_requests": "read", "issues": "read",
                            "checks": "read"}),
+                App(perms={"metadata": "read", "contents": "read", "pull_requests": "read", "issues": "write",
+                           "checks": "read"}),
                 App(repos=("AJ78607860/Caliber", "AJ78607860/ledgerslab")), App(repos=())):
         with pytest.raises(AppAuthError):
             qa_repos.verify_qa_installation(bad, bad.installation(), ts)
@@ -384,11 +386,12 @@ def test_each_token_is_one_repository_read_and_comment():
                                App().installation(), "AJ78607860/Caliber")
 
 
-def test_comments_are_sent_with_a_separate_issues_only_token():
+def test_comments_are_sent_with_a_separate_comments_only_token():
     app = App()
     gh = qa_repos.review_client(app, app.installation(), "AJ78607860/Caliber")
     # The second mint asks for issues:write alone, on the one repository.
-    assert app.asked[1] == {"permissions": {"issues": "write"}, "repositories": ["Caliber"]}
+    assert app.asked[1] == {"permissions": {"issues": "write", "pull_requests": "write"},
+                            "repositories": ["Caliber"]}
     seen = []
     gh.transport = lambda method, url, headers, body, timeout: (
         seen.append((method, headers["Authorization"])) or (201, b"{}"))
@@ -401,8 +404,8 @@ def test_comments_are_sent_with_a_separate_issues_only_token():
     class Broad(App):
         def _call(self, method, path, token, scheme="Bearer", body=None):
             resp = super()._call(method, path, token, scheme, body)
-            if body["permissions"] == {"issues": "write"}:
-                resp["permissions"] = {"issues": "write", "pull_requests": "read"}
+            if "contents" not in body["permissions"]:
+                resp["permissions"] = {**body["permissions"], "contents": "read"}
             return resp
     with pytest.raises(AppAuthError):
         qa_repos.review_client(Broad(), Broad().installation(), "AJ78607860/Caliber")
