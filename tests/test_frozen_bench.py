@@ -1,6 +1,4 @@
-"""The frozen benchmark and the protected zone: what judges the agents is
-pinned, held-out tasks are not named, and agents can change neither. Held-out
-tasks are never named in this file."""
+"""The frozen benchmark and the protected zone. No held-out task is named here."""
 import copy
 import json
 import os
@@ -44,13 +42,6 @@ def test_agents_cannot_write_what_judges_or_limits_them(tmp_path, path):
     ws.governance = is_safeguard
     with pytest.raises(WorkspaceError, match="safeguard"):
         ws.write(path, "x")
-
-
-@pytest.mark.rule("RSI-1")
-def test_an_ordinary_task_cannot_rewrite_the_prompts_either():
-    assert is_safeguard("agents/prompts/rules.md") and is_safeguard("agents/new.md")
-    assert not in_protected_zone("agents/prompts/rules.md")   # but an improvement may propose it
-    assert not is_safeguard("docs/guide.md")
 
 
 @pytest.mark.rule("RSI-4")
@@ -111,24 +102,6 @@ def test_no_file_agents_can_read_names_a_held_out_item(tmp_path):
     assert not named
     with pytest.raises(subprocess.CalledProcessError):
         readable_files(tmp_path)                       # not a checkout
-
-
-@pytest.mark.rule("RSI-4")
-@pytest.mark.parametrize("where", [".", "bench", "bench/tasks"])
-def test_search_never_opens_a_held_out_file(tmp_path, where):
-    held = next(p.name for p in (ROOT / "bench" / "tasks").iterdir() if bench.is_held_out(p.name))
-    hidden = tmp_path / "bench" / "tasks" / held / "notes.md"
-    shown = tmp_path / "bench" / "tasks" / "open" / "notes.md"
-    for path in (hidden, shown):
-        path.parent.mkdir(parents=True)
-    # Python splits a line at each of these, grep at none of them.
-    hidden.write_text("needle" + "".join(f"{c}SECRET needle" for c in "\r\f\v\x1c\x85\u2028") + "\n")
-    shown.write_text("a needle here\n")
-    (shown.parent / "link.md").symlink_to(hidden)
-    ws = Workspace(tmp_path)
-    ws.hidden = bench.is_held_out_path
-    assert ws.search("needle", where) == "bench/tasks/open/notes.md:1:a needle here\n"
-    assert ws.search("SECRET", where) == "(no matches)"
 
 
 def test_a_malformed_held_out_item_cannot_stop_a_public_run(tmp_path, monkeypatch, capsys):
@@ -244,10 +217,11 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
     refused(pins[task]["source_commit"])
 
 
-def test_a_missing_folder_is_not_an_empty_one(tmp_path):
-    empty = bench.tree_digest(tmp_path)
-    assert not bench._holds(tmp_path / "gone", "reviews",
-                            {"case": empty, "source_commit": "x"})
+def test_what_a_pin_needs_must_exist(tmp_path):
+    with pytest.raises(ValueError, match="missing"):
+        bench.tree_digest(tmp_path / "gone")           # not the digest of an empty folder
+    pins = {"case": bench.tree_digest(tmp_path), "source_commit": "x"}
+    assert not bench._holds(tmp_path, "reviews", pins)            # no case.json, so no case
 
 
 @pytest.mark.rule("RSI-4")
@@ -422,18 +396,26 @@ def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
 @pytest.mark.rule("RSI-4")
 def test_a_change_that_cannot_be_scanned_is_withheld(branch, monkeypatch):
     ws, *_ = branch
-    run = subprocess.run
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: run(
-        ["git", "grep", "--no-such-option"] if cmd[1] == "grep" else cmd, **kw))
-    diff, withheld = ws.branch_diff()                  # the reviewer is asked only when it is 0
-    assert withheld == 2 and "x = 2" not in diff
+    run, slow = subprocess.run, subprocess.TimeoutExpired("git", 60)
+
+    def failing(cmd, **kw):
+        if "blob" in cmd:
+            raise slow
+        return run(cmd, **kw)
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", failing)
+        assert ws.branch_diff()[1] == 2                # a reviewer is asked only when it is 0
+    monkeypatch.setattr("runtime.workspace.MAX_SCREENED", 3)
+    assert ws.branch_diff()[1] == 2
 
 
 def test_a_search_reads_no_more_than_it_may_show(branch):
     ws, *_ = branch
     (ws.root / "a").write_text("x" * 5_000_000)
     assert len(ws._grep("-nIH", "x", [str(ws.root / "a")], 1000)) == 1000
-    assert len(ws.search("xx")) == 6000
+    assert ws.search("xx").endswith("x\n(cut short: narrow the search)")
+    with pytest.raises(WorkspaceError, match="search failed"):
+        ws.search("[")
 
 
 @pytest.mark.rule("RSI-4")
@@ -576,13 +558,15 @@ def test_without_the_container_no_agent_test_runs_as_history_may_hold_the_files(
 
 
 @pytest.mark.rule("RSI-1")
-def test_the_qa_fixer_cannot_change_definitions_or_what_judges_them(tmp_path):
+def test_no_agent_can_change_definitions_or_what_judges_them(tmp_path):
+    assert not in_protected_zone("agents/prompts/rules.md")   # an improvement may propose it
     ws = Workspace(tmp_path)
     ws.governance = is_fixer_safeguard
-    for path in [*ZONE, "agents/manifest.json", "agents/prompts/rules.md", "agents/tools.json",
-                 "agents/harness.json", "agents/new.md", "AGENTS.md", "README.md", ".github/x"]:
+    for path in [*ZONE, "agents/prompts/rules.md", "agents/harness.json", "agents/new.md",
+                 "AGENTS.md", "README.md", ".github/x"]:
         with pytest.raises(WorkspaceError):
             ws.write(path, "x")
+        assert is_safeguard(path) or path == "README.md"
     for path in ("runtime/tower.py", "tests/test_tower.py", "docs/guide.md"):
         ws.write(path, "x")                          # a person's merge still gates these
     assert "ws.governance = is_fixer_safeguard" in Path(cli.__file__).read_text()

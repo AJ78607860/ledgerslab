@@ -290,7 +290,8 @@ class Workspace:
         else:
             out = self._grep("-rnI", pattern, [str(p)], MAX_GREP)
         found = out.replace(str(self.root) + "/", "")
-        return found[:MAX_OUTPUT] or "(no matches)"
+        more = "\n(cut short: narrow the search)" if len(found) > MAX_OUTPUT else ""
+        return found[:MAX_OUTPUT] + more or "(no matches)"
 
     @staticmethod
     def _grep(flags: str, pattern: str, files: list[str], limit: int) -> str:
@@ -300,8 +301,11 @@ class Workspace:
             timer = threading.Timer(60, grep.kill)
             timer.start()
             out = grep.stdout.read(limit)
+            if len(out) == limit:
+                grep.kill()
+            elif grep.wait() not in (0, 1):
+                raise WorkspaceError("the search failed or took too long")
             timer.cancel()
-            grep.kill()
         return out.decode(errors="replace")
 
     def _visible_files(self, folder: Path) -> list[str]:
@@ -402,28 +406,34 @@ class Workspace:
         span = f"{base}...HEAD"
         if not self.hidden:
             return self._git("diff", span), 0
-        ends = (self._git("merge-base", base, "HEAD").strip(), "HEAD")
         raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
         # path: old mode, new mode, old id, new id
         changed = {path: meta[1:].split()[:4] for meta, path in zip(raw[::2], raw[1::2])}
         blobs = self._hidden_blobs()
         found = {p for p, meta in changed.items()
                  if self._withheld(p) or "120000" in meta[:2] or blobs & set(meta[2:])
-                 or self._names_hidden(p, ends)}
+                 or self._names_hidden(p, meta[2:])}
         withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
             return self._git("diff", span), 0
-        note = f"({len(withheld)} changed file(s) are withheld from agents and not shown here.)\n"
+        note = f"({len(withheld)} changed file(s) are withheld from agents.)\n"
         # Excluded by name: a list of what to show would also match what lies beneath it.
         return note + self._git("diff", "--no-renames", span, "--", ":(top)", *(
             f":(top,exclude,literal){p}" for p in withheld)), len(withheld)
 
-    def _names_hidden(self, path: str, ends: tuple) -> bool:
-        grep = subprocess.run(["git", "grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
-                               f":(top,literal){path}"], cwd=self.root, capture_output=True,
-                              text=True, errors="replace", timeout=600)
-        return grep.returncode not in (0, 1) or bool(            # a failed scan clears nothing
-            self.hidden_text and self.hidden_text(f"{path}\n{grep.stdout}"))
+    def _names_hidden(self, path: str, blobs: list[str]) -> bool:
+        """Whether a changed file names a hidden item, or cannot be checked for it."""
+        try:
+            for blob in {*blobs} - {"0" * 40}:
+                if int(self._git("cat-file", "-s", blob)) > MAX_SCREENED:
+                    return True
+                text = subprocess.run(["git", "cat-file", "blob", blob], cwd=self.root, timeout=60,
+                                      capture_output=True, check=True).stdout.decode(errors="replace")
+                if self.hidden_text and self.hidden_text(f"{path}\n{text}"):
+                    return True
+        except (WorkspaceError, subprocess.SubprocessError):
+            return True
+        return False
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without the files withheld from agents."""
