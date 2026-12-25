@@ -102,6 +102,11 @@ def is_fixer_safeguard(path: str) -> bool:
 # Set in the test container when held-out files are left out of it.
 WITHHELD_ENV = "LEDGERSLAB_HELD_OUT_WITHHELD"
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's id for an empty file
+CODE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 MAX_FILE_BYTES = 400_000
@@ -175,12 +180,20 @@ class Workspace:
         return bool(self.hidden and self.hidden(path)
                     or self.hidden_text and self.hidden_text(path))
 
-    @functools.cached_property
-    def _copies(self) -> set[bytes]:
-        """Digests of the hidden files, so a copy elsewhere is recognised."""
-        return {hashlib.sha256(p.read_bytes()).digest() for p in self.root.rglob("*")
-                if self.hidden(p.relative_to(self.root).as_posix()) and p.is_file()
-                and p.stat().st_size}
+    def _hidden_blobs(self) -> set[str]:
+        """Git ids of every hidden file here, in the running checkout and in this
+        history, so a copy is recognised even where the original has gone."""
+        found = {blob_id(p.read_bytes()) for root in (self.root, CODE_ROOT)
+                 for p in root.rglob("*") if self.hidden(p.relative_to(root).as_posix())
+                 and not p.is_symlink() and p.is_file()}
+        log = self._git("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m", "--root",
+                        "--no-renames", "-z", check=False).split("\0")
+        for meta, path in zip(log, log[1:]):
+            if meta.lstrip().startswith(":") and self.hidden(path):
+                found |= set(meta.split()[2:4])
+        return found - {EMPTY_BLOB, "0" * 40}          # the latter stands for "no file"
+
+    _copies = functools.cached_property(_hidden_blobs)
 
     @functools.cached_property
     def _checked(self) -> dict:
@@ -197,7 +210,7 @@ class Workspace:
         key = (path, stat.st_mtime_ns, stat.st_size)
         if key not in self._checked:
             data = path.read_bytes()
-            self._checked[key] = (hashlib.sha256(data).digest() in self._copies or bool(
+            self._checked[key] = (blob_id(data) in self._copies or bool(
                 self.hidden_text and self.hidden_text(data.decode(errors="replace"))))
         return self._checked[key]
 
@@ -378,9 +391,7 @@ class Workspace:
         raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
         # path: old mode, new mode, old id, new id
         changed = {path: meta[1:].split()[:4] for meta, path in zip(raw[::2], raw[1::2])}
-        blobs = {entry.split("\t")[0].split()[2] for end in ends
-                 for entry in self._git("ls-tree", "-rz", end).split("\0")
-                 if entry and self.hidden(entry.split("\t", 1)[1])} - {EMPTY_BLOB}
+        blobs = self._hidden_blobs()
         found = {p for p, meta in changed.items()
                  if self._withheld(p) or "120000" in meta[:2] or blobs & set(meta[2:])
                  or self._names_hidden(p, ends)}

@@ -20,14 +20,15 @@ PY = sys.executable
 SOLUTIONS_DIR = Path(__file__).parent / "bench_solutions"
 
 
-def _files(root):
-    """An answer to a task: its files, by path in the task's repo."""
+def _solution(task_id, folder=SOLUTIONS_DIR):
+    """A task's reference solution: its files, by path in the task's repo."""
+    root = folder / task_id
     # Source files only: CI's earlier tests may leave __pycache__ beside them.
     return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
             if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
 
 
-SOLUTIONS = {d.name: _files(d) for d in sorted(SOLUTIONS_DIR.iterdir()) if d.is_dir()}
+SOLUTIONS = {d.name: _solution(d.name) for d in sorted(SOLUTIONS_DIR.iterdir()) if d.is_dir()}
 
 
 def _accept(task, files, hidden=True):
@@ -173,7 +174,7 @@ def invoice_vat(lines, rate):
     return int((Decimal(sum(lines)) * r).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
 '''},
     # A held-out task's is a file, withheld from agents with the task.
-    **{d.name: _files(d) for d in (Path(__file__).parent / "bench_wrong").iterdir() if d.is_dir()},
+    **{d.name: _solution(d.name, d.parent) for d in SOLUTIONS_DIR.with_name("bench_wrong").iterdir()},
 }
 
 
