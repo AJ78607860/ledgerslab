@@ -7,12 +7,15 @@ or the remote URL, and command output is masked before it is returned.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
 PROTECTED_PREFIXES = (".git/", ".github/")
@@ -38,7 +41,20 @@ AGENT_WRITABLE = (
 )
 # Rules and instruction files that agents or tools read as guidance.
 GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md",
-                              "docs/AGENTIC_PLATFORM_VISION.md"})
+                              "docs/AGENTIC_PLATFORM_VISION.md",
+                              "docs/quadrahelm-rsi-bible.md"})
+# What judges and limits the agents (RSI-1). A proposed improvement that touches
+# any of it is refused before it is scored (runtime/rsi.py).
+PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/", "tests/bench_wrong/")
+PROTECTED_ZONE_FILES = frozenset({
+    "runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py",
+    "tests/test_rsi.py", "tests/test_bench.py", "tests/test_agent_definition.py",
+    "tests/test_frozen_bench.py", "tests/test_bible_rules.py", "docs/quadrahelm-rsi-bible.md"})
+
+
+def in_protected_zone(path: str) -> bool:
+    path = path.strip("/")
+    return path in PROTECTED_ZONE_FILES or (path + "/").startswith(PROTECTED_ZONE)
 
 
 # Agent-writable files that run in the Tower server process or the signed-in
@@ -65,18 +81,51 @@ def is_safeguard(path: str) -> bool:
     path = path.strip("/")
     if path in GOVERNANCE_FILES or path.startswith(".") or "/." in path:
         return True
+    # Before the allow-list, which lets agents write any Markdown. Only a scored,
+    # human-merged improvement may change the prompts, not an ordinary task.
+    if in_protected_zone(path) or (path + "/").startswith("agents/"):
+        return True
     return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
+
+
+def is_fixer_safeguard(path: str) -> bool:
+    """True for a path the QA fixer may not change. It may change runtime code,
+    because a person merges its pull requests, but not what governs, defines or
+    judges the agents (RSI-1)."""
+    path = path.strip("/")
+    return (path in GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
+            or path.startswith(".") or "/." in path
+            or in_protected_zone(path) or (path + "/").startswith("agents/"))
+
+
+# Set in the test container when held-out files are left out of it.
+WITHHELD_ENV = "LEDGERSLAB_HELD_OUT_WITHHELD"
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's id for an empty file
+CODE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def blob_id(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
+MAX_GREP = 200_000     # read from one search, paths included
+MAX_SCREENED = 20_000_000  # a larger file is withheld, not read to see what it holds
 
 
 class WorkspaceError(Exception):
     pass
 
 
+class NeedsPerson(Exception):
+    """Only a person can judge this change: no agent may be shown all of it."""
+
+
 class Workspace:
+    hidden = None  # predicate: paths agents may neither read nor see listed
+    hidden_text = None  # predicate: text that names what is hidden
+
     def __init__(self, root: Path, secrets: list[str] | None = None,
                  auth_header: str | None = None):
         self.root = Path(root).resolve()
@@ -84,6 +133,7 @@ class Workspace:
         self.auth_header = auth_header
         self.test_image: str | None = None
         self.pilot_docs_only = False
+        self._checked = {}
         self.governance = None  # predicate: paths agents may read but never change
 
     # -- process helpers --------------------------------------------------
@@ -127,9 +177,60 @@ class Workspace:
         shutil.rmtree(self.root, ignore_errors=True)
 
     # -- sandboxed file access ---------------------------------------------
+    def _withheld(self, path: str) -> bool:
+        """Whether ``path`` is hidden from agents, or its name gives a hidden item away."""
+        return bool(self.hidden and self.hidden(path)
+                    or self.hidden_text and self.hidden_text(path))
+
+    def _hidden_blobs(self) -> set[str]:
+        """Git ids of every hidden file here, in the running checkout and in
+        this history: a copy is known even where the original has gone."""
+        found = {blob_id(p.read_bytes()) for root in (self.root, CODE_ROOT)
+                 for p in root.rglob("*") if self.hidden(p.relative_to(root).as_posix())
+                 and not p.is_symlink() and p.is_file() and p.stat().st_size <= MAX_SCREENED}
+        log = self._git_all("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m",
+                            "--root", "--no-renames", "-z").split("\0") if (
+            self.root / ".git").exists() else []
+        for meta, path in zip(log, log[1:]):
+            if meta.lstrip().startswith(":") and self.hidden(path):
+                found |= set(meta.split()[2:4])
+        return found - {EMPTY_BLOB, "0" * 40}          # the latter stands for "no file"
+
+    _copies = functools.cached_property(_hidden_blobs)
+
+    def _withheld_file(self, path: Path) -> bool:
+        """Whether agents may not open ``path``: it is hidden, a copy, names a hidden
+        item, or is a link, which could lead to one through any number of others."""
+        if self._withheld(path.relative_to(self.root).as_posix()):
+            return True
+        if not self.hidden or path.is_symlink() or not path.is_file():
+            return bool(self.hidden) and path.is_symlink()
+        stat = path.stat()
+        if stat.st_size > MAX_SCREENED:
+            return True
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if key not in self._checked:
+            data = path.read_bytes()
+            self._checked[key] = (blob_id(data) in self._copies or bool(
+                self.hidden_text and self.hidden_text(data.decode(errors="replace"))))
+        return self._checked[key]
+
+    def _screen(self, text: str) -> None:
+        if self.hidden_text and self.hidden_text(text):
+            raise WorkspaceError("that text uses a reserved name; choose another wording")
+
+    def shown(self, text: str) -> str:
+        """``text`` as a model may see it: no line names a hidden item."""
+        if not self.hidden_text or not self.hidden_text(text):
+            return text
+        return "\n".join("[line withheld]" if self.hidden_text(line) else line
+                         for line in text.split("\n"))
+
     def _path(self, rel: str, write: bool = False) -> Path:
         rel = (rel or ".").strip().lstrip("/")
-        if rel.split("/", 1)[0] == ".git":
+        asked = self.root / rel
+        if rel.split("/", 1)[0] == ".git" or self.hidden and any(
+                p.is_symlink() for p in (asked, *asked.parents) if self.root in p.parents):
             raise WorkspaceError("path is protected")
         p = (self.root / rel).resolve()
         if p != self.root and self.root not in p.parents:
@@ -138,6 +239,8 @@ class Workspace:
         if relp == ".git" or relp.startswith(".git/"):
             raise WorkspaceError("path is protected")
         if write and (relp.startswith(PROTECTED_PREFIXES) or relp in (".git", ".github")):
+            raise WorkspaceError("path is protected")
+        if self._withheld_file(p):
             raise WorkspaceError("path is protected")
         if write and self.governance and self.governance(relp.rstrip("/")):
             raise WorkspaceError("path is a Ledger's Lab safeguard; only humans change it. "
@@ -156,7 +259,7 @@ class Workspace:
             raise WorkspaceError("not a directory")
         entries = []
         for child in sorted(p.iterdir()):
-            if child.name == ".git":
+            if child.name == ".git" or self._withheld_file(child):
                 continue
             entries.append(child.name + ("/" if child.is_dir() else
                                          f"  ({child.stat().st_size} bytes)"))
@@ -174,13 +277,55 @@ class Workspace:
 
     def search(self, pattern: str, rel: str = ".") -> str:
         p = self._path(rel)
-        r = subprocess.run(["grep", "-rnI", "--exclude-dir=.git", "-m", "20", "-e", pattern,
-                            str(p)], capture_output=True, text=True, timeout=60)
-        return r.stdout.replace(str(self.root) + "/", "")[:MAX_OUTPUT] or "(no matches)"
+        grep = ["grep", "-nIH", "--exclude-dir=.git", "-m", "20", "-e", pattern]
+        if self.hidden and p.is_dir():
+            # grep never opens a hidden file: filtering its output could be fooled.
+            files = self._visible_files(p)
+            out = ""
+            for i in range(0, len(files), 500):
+                out += self._read([*grep, *files[i:i + 500]], MAX_GREP - len(out))[0]
+        else:
+            out = self._read([*grep, "-r", str(p)], MAX_GREP)[0]
+        found = out.replace(str(self.root) + "/", "")
+        more = "\n(cut short: narrow the search)" if len(found) > MAX_OUTPUT else ""
+        return found[:MAX_OUTPUT] + more or "(no matches)"
+
+    def _read(self, cmd: list[str], limit: int) -> tuple[str, bool]:
+        """At most ``limit`` bytes of a command's output, and whether that is all."""
+        with subprocess.Popen(cmd, cwd=self.root, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as run:
+            timer = threading.Timer(60, run.kill)
+            timer.start()
+            out = run.stdout.read(limit + 1)
+            whole = len(out) <= limit
+            if not whole:
+                run.kill()
+            elif run.wait() not in ((0, 1) if cmd[0] == "grep" else (0,)):
+                raise WorkspaceError(f"{cmd[0]} failed or took too long")
+            timer.cancel()
+        return self.mask(out[:limit].decode(errors="replace")), whole
+
+    def _git_all(self, *args) -> str:
+        out, whole = self._read(["git", *args], MAX_SCREENED)
+        if not whole:
+            raise NeedsPerson(f"git {args[0]} gave more than can be checked: a person must review")
+        return out
+
+    def _visible_files(self, folder: Path) -> list[str]:
+        """Regular files under ``folder`` that agents may see."""
+        found = []
+        for base, dirs, names in os.walk(folder):
+            rel = Path(base).relative_to(self.root)
+            dirs[:] = sorted(d for d in dirs if d != ".git"
+                             and not self._withheld((rel / d).as_posix()))
+            found += [os.path.join(base, n) for n in sorted(names)
+                      if not self._withheld_file(Path(base, n)) and Path(base, n).is_file()]
+        return found
 
     def write(self, rel: str, content: str) -> str:
         if len(content.encode()) > MAX_FILE_BYTES:
             raise WorkspaceError("file too large")
+        self._screen(content)
         p = self._path(rel, write=True)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content)
@@ -192,7 +337,8 @@ class Workspace:
         count = text.count(old)
         if count != 1:
             raise WorkspaceError(f"old text found {count} times; it must occur exactly once")
-        p.write_text(text.replace(old, new))
+        self._screen(text := text.replace(old, new))
+        p.write_text(text)
         return "replaced 1 occurrence"
 
     # -- tests and commits -------------------------------------------------
@@ -200,6 +346,9 @@ class Workspace:
         env = {k: v for k, v in os.environ.items()
                if not any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
         env["CI"] = "true"
+        if not self.test_image and self.hidden:    # git history may hold what the tree does not
+            raise WorkspaceError("this repository withholds files from agents: its tests run "
+                                 "only in the isolated container")
         if self.test_image:
             return self._run_isolated(command, env, timeout)
         try:
@@ -210,11 +359,17 @@ class Workspace:
         except subprocess.TimeoutExpired:
             return 124, "test command timed out"
 
+    def _left_out(self, folder: str, names: list[str]) -> set[str]:
+        """What the test container never gets: git's own data and hidden files."""
+        return {name for name in names
+                if name == ".git" or self._withheld_file(Path(folder, name))}
+
     def _run_isolated(self, command: str, env: dict, timeout: int) -> tuple[int, str]:
         with tempfile.TemporaryDirectory(prefix="ll-test-") as tmp:
             cidfile = Path(tmp) / "container"
             source = Path(tmp) / "source"
-            shutil.copytree(self.root, source, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            shutil.copytree(self.root, source, symlinks=True, ignore=self._left_out)
+            withheld = ["-e", f"{WITHHELD_ENV}=1"] if self.hidden else []
             source.chmod(0o755)
             for path in source.rglob("*"):
                 if not path.is_symlink():
@@ -228,6 +383,7 @@ class Workspace:
                     "--user", "65534:65534", "--memory", "2g", "--cpus", "2",
                     "--pids-limit", "256", "--read-only", "--tmpfs", "/tmp:rw,size=512m",
                     "-e", "CI=true", "-e", "HOME=/tmp", "-e", "PYTHONDONTWRITEBYTECODE=1",
+                    *withheld,
                     "--mount", f"type=bind,source={source},target=/src,readonly",
                     "--workdir", "/src", "--entrypoint", "/bin/sh", self.test_image,
                     "-c", command]
@@ -245,6 +401,45 @@ class Workspace:
     def diff(self, base: str = "HEAD") -> str:
         self._git("add", "-A")
         return self._git("diff", "--cached", base)
+
+    def branch_diff(self, base: str = "FETCH_HEAD") -> tuple[str, int]:
+        """This branch's committed change since ``base``, as a model may see it,
+        and how many files are left out of it: files hidden from agents, copies
+        of them, files that name them and all links, before or after the change."""
+        span = f"{base}...HEAD"
+        if not self.hidden:
+            return self._git("diff", span), 0
+        raw = self._git_all("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
+        # path: old mode, new mode, old id, new id
+        changed = {path: meta[1:].split()[:4] for meta, path in zip(raw[::2], raw[1::2])}
+        blobs = self._hidden_blobs()
+        found = {p for p, meta in changed.items()
+                 if self._withheld(p) or "120000" in meta[:2] or blobs & set(meta[2:])
+                 or self._names_hidden(p, meta[2:])}
+        withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
+        if not withheld:
+            return self._git_all("diff", span), 0
+        note = f"({len(withheld)} changed file(s) are withheld from agents.)\n"
+        # Excluded by name: a list of what to show would also match what lies beneath it.
+        return note + self._git_all("diff", "--no-renames", span, "--", ":(top)", *(
+            f":(top,exclude,literal){p}" for p in withheld)), len(withheld)
+
+    def _names_hidden(self, path: str, blobs: list[str]) -> bool:
+        """Whether a changed file names a hidden item, or cannot be checked for it."""
+        try:
+            for blob in {*blobs} - {"0" * 40}:
+                text = self._git_all("cat-file", "blob", blob)
+                if self.hidden_text and self.hidden_text(f"{path}\n{text}"):
+                    return True
+        except (WorkspaceError, NeedsPerson):
+            return True
+        return False
+
+    def changed_files(self) -> list[str]:
+        """Uncommitted changes by path, without the files withheld from agents."""
+        entries = self._git("status", "--porcelain", "-z", "--no-renames",
+                            "--untracked-files=all").split("\0")
+        return [e[3:] for e in entries if e and not self._withheld_file(self.root / e[3:])]
 
     def changed(self) -> bool:
         return bool(self._git("status", "--porcelain").strip())

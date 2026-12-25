@@ -183,7 +183,9 @@ class Memory:
         return True
 
 
-def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None):
+def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None, reviewer_fixes=False):
+    # The tests above pin the earlier flow (a different vendor fixes, a third signs
+    # off); tests/test_qa_reviewer_fixes.py pins AJ's 25 Dec flow, the default.
     made = {"ws": []}
 
     def make_ws(branch):
@@ -195,9 +197,67 @@ def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None):
         made["fixer_vendor"] = provider.vendor
         return made["agent"]
     c = qa.Context(gh, LOGIN, SECRET, providers, {AJ}, make_ws=make_ws, make_agent=make_agent,
-                   memory=memory, clock=lambda: 1000.0)
+                   memory=memory, clock=lambda: 1000.0, reviewer_fixes=reviewer_fixes)
     c.made = made
     return c
+
+
+HEAD3 = "c" * 40
+
+
+class GHCompare(GH):
+    """GH that can also answer a two-head comparison."""
+
+    def __init__(self, *a, touched=(), **kw):
+        super().__init__(*a, **kw)
+        self.touched, self.compared = list(touched), []
+
+    def get(self, url):
+        if "/compare/" in url:
+            self.compared.append(url)
+            return {"files": [{"filename": f} for f in self.touched]}
+        return super().get(url)
+
+
+def _two_identical_changes_reviews(gh):
+    """Round 1 on HEAD1 and round 2 on HEAD2, both `changes` with the same problems."""
+    openai = Model("openai", [CHANGES, CHANGES, CHANGES])
+    c = qa.Context(gh, LOGIN, SECRET, [Model("anthropic"), openai], {AJ}, clock=lambda: 1000.0)
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    gh.prs[7]["head"]["sha"] = HEAD2
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    gh.prs[7]["head"]["sha"] = HEAD3
+    return c, openai
+
+
+def test_no_progress_no_spend_parks_the_third_identical_round():
+    """AJ's rule (25 Dec 2026): two reviews with the same problems and a third
+    head that touches none of the named files - nothing more is spent."""
+    gh = GHCompare([pr()], files=[CODE, TEST], touched=("docs/readme.md",))
+    c, openai = _two_identical_changes_reviews(gh)
+    out = qa.run(c)
+    assert out[0]["status"] == "a person decides (no progress)"
+    assert len(openai.calls) == 2                       # the third review was never paid for
+    assert gh.compared and f"{HEAD2}...{HEAD3}" in gh.compared[0]
+    stops = [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "stop"]
+    assert stops and stops[-1]["reason"] == "no progress" and stops[-1]["head"] == HEAD3
+    assert qa.run(c)[0]["status"] == "waiting for a person"
+    assert len(openai.calls) == 2
+
+
+def test_no_progress_still_reviews_a_head_that_touches_a_named_file():
+    gh = GHCompare([pr()], files=[CODE, TEST], touched=("runtime/x.py",))
+    c, openai = _two_identical_changes_reviews(gh)
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    assert len(openai.calls) == 3                       # progress is plausible: reviewed and paid
+
+
+def test_no_progress_parks_when_the_comparison_cannot_be_read():
+    """Unknown progress is not progress: the plain GH fake has no compare route."""
+    gh = GH([pr()], files=[CODE, TEST])
+    c, openai = _two_identical_changes_reviews(gh)
+    assert qa.run(c)[0]["status"] == "a person decides (no progress)"
+    assert len(openai.calls) == 2
 
 
 def test_full_loop_checklist_signoff_and_learning():

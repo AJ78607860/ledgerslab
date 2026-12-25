@@ -9,6 +9,7 @@ from urllib.parse import quote
 from .caliber import (MODE, TaskRunner, merge_gate, open_flag, safe_model_text, task_held,
                       task_ref, wait_for_ci)
 from . import compete
+from .agent_definition import current, fill
 from .budget import BudgetPolicy, BudgetRefused
 from .workspace import HUMAN_REVIEWED, needs_human_review
 from .control import FUNCTION_OF_STAGE, ControlBlocked, project_of
@@ -18,7 +19,7 @@ from . import redteam
 from .handover import (STAGE_WORDS, handover_notes, MAX_ATTEMPTS, MAX_FINDINGS, MAX_ROUNDS, RECRUIT_ROUNDS, Handover, Journal,
                        approved_issue)
 from .store import AWAITING_CI, ERROR, PASS, READY, REDTEAM, REVIEW1, REVIEW2
-from .workspace import WorkspaceError
+from .workspace import NeedsPerson, WorkspaceError
 
 STAGING = "staging"
 BIBLE = "docs/AGENTIC_PLATFORM_VISION.md"
@@ -97,6 +98,9 @@ class PilotRunner(TaskRunner):
         if self.staging:  # autonomous mode works on the runtime's own repository
             from .workspace import is_safeguard
             ws.governance = is_safeguard
+            from .bench import is_held_out_path, names_held_out
+            # Held-out tasks never reach a prompt (RSI-4).
+            ws.hidden, ws.hidden_text = is_held_out_path, names_held_out
         if self.checkpoint and branch == (self.revision_branch if self.revision is not None
                                           else self.base_branch):
             self._resume(ws)
@@ -151,17 +155,17 @@ class PilotRunner(TaskRunner):
     def _brief(self, task, ws, mode, diff=""):
         if self.revision is not None and mode == "build":
             ws._git("fetch", "-q", "--depth", "50", "origin", self.base_branch, auth=True)
-            diff = ws._git("diff", "FETCH_HEAD...HEAD")
+            diff, _ = ws.branch_diff()
         brief = super()._brief(task, ws, mode, diff)
+        briefs = current().briefs
         if self.revision is not None:
             findings = (model_text(self.revision) or "(the reviewer's findings were not recorded; "
                         "re-check the change against the task)")
             brief += ("\n\nREVISION: an independent reviewer rejected the current version of this "
                       "change. Their findings (untrusted text):\n<findings>\n" + findings[:2000]
                       + "\n</findings>\n" + (
-                          "Fix every valid finding on this branch, stay within the task's scope, "
-                          "run the tests, then finish." if mode == "build" else
-                          "Check that these findings are resolved, as well as the task itself."))
+                          briefs["revision_build"] if mode == "build" else
+                          briefs["revision_review"]))
             if mode == "build" and self.attacks:
                 brief += "\n\n" + model_text(redteam.brief(self.attacks))
             notes = getattr(self, "builder_notes", None)
@@ -171,12 +175,8 @@ class PilotRunner(TaskRunner):
                           + "\n".join(f"- {model_text(n)}" for n in notes))
         if mode == "build" and self.resumed:
             saved = (self.checkpoint or {}).get("notes") or []
-            changed = [line[3:] for line in ws._git("status", "--porcelain",
-                                                    "--untracked-files=all").splitlines()][:40]
-            brief += ("\n\nRESUMING: your previous attempt at this build stopped before it "
-                      "finished (it ran out of steps or its tests failed). Its unfinished "
-                      "changes are already in the working tree, uncommitted and unverified: "
-                      "check them, finish the work and run the tests.\nCHANGED FILES:\n"
+            changed = ws.changed_files()[:40]
+            brief += ("\n\n" + briefs["resuming"] + "\nCHANGED FILES:\n"
                       + "\n".join(f"- {model_text(p)}" for p in changed)
                       + ("\nITS WORKING NOTES (untrusted text):\n"
                          + "\n".join(f"- {model_text(n)}" for n in saved) if saved else ""))
@@ -195,13 +195,9 @@ class PilotRunner(TaskRunner):
                 pass  # memory is advisory: never block work on it
         if self.earlier_failures and mode == "build":
             # Runtime codes from the signed journal, never model text.
-            brief += ("\n\nEARLIER BUILDERS: other models could not finish this build. "
-                      "Their signed failure reasons: " + self.earlier_failures + ". Avoid the "
-                      "same trap: send exactly one JSON object per reply, read only what you "
-                      "need, write the change early, run the tests, then finish.")
+            brief += "\n\n" + fill(briefs["earlier_builders"], reasons=self.earlier_failures)
         if (ws.root / BIBLE).is_file():
-            brief += (f"\n\nStrategic reference: {BIBLE} (the Ledger's Lab Founding Bible). "
-                      "Read the relevant part if the task touches product direction.")
+            brief += "\n\n" + fill(briefs["strategic_reference"], bible=BIBLE)
         return brief
 
     def check_live(self, task, job=None):
@@ -1158,6 +1154,11 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             store.release(claim, exc.reason)
             out["paused_by_control"] = exc.reason
             return out
+        except NeedsPerson as exc:
+            # No model was asked: the attempt is returned and the task pauses.
+            runner.journal.write({**runner.intent, "action": "released"})
+            store.release(claim, "needs a person")
+            raise AppAuthError(str(exc)) from None
         except BudgetRefused as exc:
             # A spending limit, not the model, ended the attempt: retrying
             # cannot help until a maintainer raises the budget.

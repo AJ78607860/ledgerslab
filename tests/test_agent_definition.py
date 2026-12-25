@@ -1,0 +1,115 @@
+"""The versioned agent definition (agents/): same behaviour, strict loading."""
+import hashlib
+import json
+
+import pytest
+
+from runtime import agent as agent_mod
+from runtime import peers, router
+from runtime.agent import Agent
+from runtime.bench import copy_tree
+from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, load
+
+# One SHA-256 over the digests of all 17 prompts as the code built them before agents/
+# existed (staging at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
+GOLDEN = {"agents-v1": "359cd0ab7704afc19c41ed1ff615a83b2f8b8a0b96419f798decf8ab8784515b"}
+SETTINGS = {"agents-v1": "2784e1e25d8ba456540383ec05132aaba20dbff1d2297be2df0ff14905f8ad72"}
+
+
+class Code:
+    pilot_docs_only = False
+
+
+class Docs:
+    pilot_docs_only = True
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_moving_prompts_into_files_changed_no_prompt():
+    prompts = [Agent(None, ws(), "t", max_steps=steps).system(mode)
+               for mode in ("build", "improve", "verify", "redteam")
+               for ws in (Code, Docs) for steps in (20, 40)] + [peers.REVIEW_SYSTEM]
+    assert sha("".join(sha(p)[:16] for p in prompts)) == GOLDEN[current().version]
+
+
+def test_the_running_version_has_its_recorded_settings():
+    harness, routing = current().harness, current().routing
+    assert sha(json.dumps([harness, routing], sort_keys=True)) == SETTINGS[current().version]
+    agent = Agent(None, Code(), "t")
+    assert agent.max_steps == harness["max_steps"] and agent.max_tokens == harness["max_tokens"]
+    assert agent_mod.MAX_FREE_RETRIES == harness["max_free_retries"]
+    assert router.EXPLORE_EVERY == routing["explore_every"] and router.WINDOW == routing["window"]
+
+
+@pytest.mark.parametrize("command,setting", [
+    ("agent", "max_steps"), ("dispatch --issue 1 --approved-digest x", "max_steps_pilot"),
+    ("run --discover", "max_steps_autonomous"), ("worker --once", "max_steps_autonomous"),
+    ("missions --discover", "max_steps_autonomous"), ("bench run --list", "max_steps"),
+    ("run --discover --max-steps 7", None)])
+def test_each_command_keeps_its_step_limit(command, setting, monkeypatch):
+    from runtime import __main__ as cli
+    seen, command = [], command.split()
+    monkeypatch.setattr(cli, f"cmd_{command[0]}", lambda args: seen.append(args.max_steps) or 0)
+    assert cli.main(["--state", ":memory:", *command]) == 0
+    assert seen == [current().harness[setting] if setting else 7]
+
+
+@pytest.fixture
+def folder(tmp_path):
+    copy_tree(AGENTS_DIR, tmp_path / "agents")
+    return tmp_path / "agents"
+
+
+def edit(folder, name, change):
+    data = json.loads((folder / name).read_text())
+    change(data)
+    (folder / name).write_text(json.dumps(data))
+
+
+@pytest.mark.rule("RSI-1")
+@pytest.mark.parametrize("name,change", [
+    ("harness.json", lambda d: d.update(max_steps_autonomous=41)),
+    ("harness.json", lambda d: d.update(max_tokens=16_001)),
+    ("harness.json", lambda d: d.update(max_steps=True)),
+    ("harness.json", lambda d: d.update(weekly_usd=1000)),
+    ("routing.json", lambda d: d.update(bench_share=float("nan"))),
+    ("harness.json", lambda d: d.update(max_steps=10 ** 400)),
+    ("routing.json", lambda d: d.update(bench_share=10 ** 400)),
+    ("tools.json", lambda d: d["modes"]["verify"].append("write")),
+    ("tools.json", lambda d: d["modes"]["build"].append("shell")),
+    ("manifest.json", lambda d: d.update(version="latest"))])
+def test_a_definition_cannot_loosen_its_own_limits(folder, name, change):
+    edit(folder, name, change)
+    # Raised caps in the proposed version itself make no difference.
+    edit(folder, "policy/caps.json", lambda d: d["harness"].update(max_steps_autonomous=[1, 9999]))
+    with pytest.raises(DefinitionError):
+        load(folder)
+
+
+def test_an_unknown_missing_or_unfillable_file_is_an_error(folder):
+    for name, error in (("harness.json", "too large"), ("extra.json", "extra.json")):
+        with open(folder / name, "ab") as file:
+            file.truncate(10 ** 12)                    # sparse: reading it all would fail
+        with pytest.raises(DefinitionError, match=error):
+            load(folder)
+    (folder / "harness.json").write_bytes((AGENTS_DIR / "harness.json").read_bytes())
+    (folder / "extra.json").unlink()
+    (folder / "prompts" / "protocol.md").write_text("Reply with JSON.\n")
+    with pytest.raises(DefinitionError, match="protocol"):
+        load(folder)
+    (folder / "prompts" / "protocol.md").unlink()
+    with pytest.raises(DefinitionError, match="protocol.md"):
+        load(folder)
+
+
+def test_a_link_is_refused(folder, tmp_path):
+    (tmp_path / "link").symlink_to(AGENTS_DIR)
+    with pytest.raises(DefinitionError, match="link"):
+        load(tmp_path / "link")
+    (folder / "prompts" / "rules.md").rename(tmp_path / "elsewhere.md")
+    (folder / "prompts" / "rules.md").symlink_to(tmp_path / "elsewhere.md")
+    with pytest.raises(DefinitionError, match="plain files"):
+        load(folder)

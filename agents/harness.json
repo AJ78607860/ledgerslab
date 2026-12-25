@@ -1,0 +1,14 @@
+{
+  "max_steps": 30,
+  "max_steps_pilot": 20,
+  "max_steps_autonomous": 40,
+  "max_tokens": 16000,
+  "max_result": 6000,
+  "keep_full_results": 2,
+  "context_budget": 48000,
+  "elided": 300,
+  "max_notes": 12,
+  "max_note": 400,
+  "max_free_retries": 6,
+  "max_blocked_finishes": 2
+}

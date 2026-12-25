@@ -78,3 +78,58 @@ def test_check_incident_requires_matching_evidence_and_preserves_unknown_cost():
     assert lesson.status == "unverified" and not OUT_OF_SCOPE.search(lesson.text)
     assert lesson.evidence["usd"] is None and lesson.evidence["priced_attempts"] == 1
     assert "no verdict" in lesson.text
+
+
+def _empty_review(**change):
+    from runtime.policy import SILENT_FAILURE
+    return {"issue": 190, "action": "failed", "stage": "review:1", "vendor": "google", "head": "a" * 40,
+            "reason": SILENT_FAILURE + "; 6 unreadable replies", "usd": 0.2,
+            "unreadable": {"empty": 6}, "summary": "SOURCE TEXT", **change}
+
+
+def _incident(items):
+    return lesson_from_failures(items, issue=190, title="Repeated empty reviews",
+                                outcome="checks-exhausted")
+
+
+def test_three_empty_reviews_are_one_incident_with_cost_coverage_and_references():
+    lesson = _incident([_empty_review(attempt=1), _empty_review(attempt=2, usd=None),
+                        _empty_review(attempt=3, usd=0.1)])
+    e = lesson.evidence
+    assert (e["stage"], e["vendor"], e["attempts"]) == ("review:1", "google", 3)
+    assert e["cost_coverage"] == "partial" and e["priced_attempts"] == 2 and e["usd"] is None
+    assert e["references"] == [{"attempt": 1, "usd": 0.2, "empty_replies": 6},
+                               {"attempt": 2, "usd": None, "empty_replies": 6},
+                               {"attempt": 3, "usd": 0.1, "empty_replies": 6}]
+    assert lesson.status == "unverified" and "no verdict on the code" in lesson.text
+    assert "SOURCE TEXT" not in repr(lesson)
+    assert _incident([_empty_review(), _empty_review()]).evidence["cost_coverage"] == "full"
+    none = _incident([_empty_review(usd=None)]).evidence
+    assert none["cost_coverage"] == "none" and none["usd"] is None
+
+
+def test_malformed_or_mixed_check_records_give_no_candidate_and_no_error():
+    good = _empty_review()
+    for bad in ({**good, "stage": ["review:1"]}, {**good, "vendor": {"a": 1}}, {**good, "head": 7},
+                {**good, "head": None}, {**good, "issue": 191}, {**good, "reason": 5}, "text", None):
+        assert _incident([bad]) is None
+    for other in ({**good, "issue": 191}, {**good, "stage": "redteam"}, None):
+        assert _incident([good, other]) is None
+    for counts in (None, 6, {"empty": "6"}, {"empty": True}, {"empty": -1}, {}):
+        assert _incident([{**good, "unreadable": counts}]).evidence["references"][0]["empty_replies"] is None
+    for usd in ("0.2", True, -1, float("nan"), float("inf")):
+        assert _incident([{**good, "usd": usd}]).evidence["cost_coverage"] == "none"
+
+
+def test_the_live_pilot_passes_its_signed_records_to_the_incident(monkeypatch):
+    """The path the runtime takes: PilotRunner.learn_failure -> memory."""
+    import types
+    from runtime import live_pilot
+    kept = []
+    runner = types.SimpleNamespace(memory=types.SimpleNamespace(record=lambda x: kept.append(x) or True),
+                                   events=[])
+    owner = next(c for c in vars(live_pilot).values() if isinstance(c, type) and "learn_failure" in vars(c))
+    owner.learn_failure(runner, types.SimpleNamespace(issue=190, title="t"),
+                        [_empty_review()] * 3, "checks-exhausted")
+    assert len(kept) == 1 and len(kept[0].evidence["references"]) == 3
+    assert runner.events == [{"stage": "learn", "status": "failure lesson recorded"}]

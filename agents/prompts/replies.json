@@ -1,0 +1,12 @@
+{
+  "cut_off": "Your reply was cut off before it ended. Send one shorter JSON object: for a large file, write a small part now and use replace for the rest.",
+  "empty": "Your reply was empty. Send exactly one short JSON object.",
+  "no_json": "Your reply was prose with no JSON object. Reply with only the JSON object for your next action, starting with { and ending with }, with no text before or after it.",
+  "invalid": "Invalid reply: {problem}. Send exactly one JSON object and nothing else; escape line breaks inside strings as \\n.",
+  "free_retry": " (This retry did not use a step.)",
+  "truncated": "Output truncated; use smaller writes.",
+  "steps_remaining": "\n\n[Steps remaining: {remaining}]",
+  "act_now": " Write the change now, then finish, or abandon with a reason.",
+  "finish_now": " Finish now.",
+  "verdict_now": " Give your verdict now."
+}

@@ -1178,12 +1178,10 @@ def cmd_qa(args) -> int:
             if not ws.test_image:
                 ws.remove()
                 raise ValueError("the fixer runs tests only in the isolated test container")
-            from .workspace import GOVERNANCE_FILES
-            # On a pull request a person merges, the fixer may change runtime code (the
-            # person's review and merge gate it), never the governance files or dotfiles.
-            instructions = GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
-            ws.governance = lambda path: (path.strip("/") in instructions
-                                          or path.startswith(".") or "/." in path)
+            from .bench import is_held_out_path, names_held_out
+            from .workspace import is_fixer_safeguard
+            ws.governance = is_fixer_safeguard
+            ws.hidden, ws.hidden_text = is_held_out_path, names_held_out
             return ws
 
         def make_agent(provider, ws):
@@ -1440,8 +1438,21 @@ def cmd_economics(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """The benchmark set (docs/benchmarks.md): run it, or compare two runs."""
+    """The benchmark set (docs/benchmarks.md): run it, compare two runs or verify it."""
     from . import bench
+    if args.bench_cmd == "verify":
+        from subprocess import SubprocessError
+        try:
+            data = bench.manifest()
+            bench.verify_freeze(data=data)
+        except ValueError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        except (OSError, SubprocessError) as exc:   # its text may name an item
+            _emit({"ok": False, "error": f"the benchmark cannot be checked: {type(exc).__name__}"})
+            return 1
+        _emit({"ok": True, "version": data["version"]})
+        return 0
     if args.bench_cmd == "compare":
         try:
             base = json.loads(Path(args.base).read_text())
@@ -1453,9 +1464,9 @@ def cmd_bench(args) -> int:
         _emit({"ok": ok, "problems": problems})
         return 0 if ok else 1
     try:
-        tasks = (bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+        tasks = (bench.frozen_tasks("public", only=[t for t in args.tasks.split(",") if t] or None)
                  if args.suite in ("build", "all") else [])
-        reviews = (bench.load_reviews(only=[c for c in args.reviews.split(",") if c] or None)
+        reviews = (bench.public_reviews(only=[c for c in args.reviews.split(",") if c] or None)
                    if args.suite in ("review", "all") else [])
     except (ValueError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
@@ -1647,6 +1658,8 @@ def main(argv=None) -> int:
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
     b.add_argument("--list", action="store_true", help="list the tasks and stop")
     b.add_argument("--out", default="", help="write the full results here (JSON)")
+    bsub.add_parser("verify", help="check every task and review case, held-out ones too, against "
+                                   "bench/manifest.json and the commits it names (free; full clone)")
     b = bsub.add_parser("compare", help="fail (exit 1) if a candidate run is worse than a base run")
     b.add_argument("base")
     b.add_argument("candidate")
@@ -1771,7 +1784,16 @@ def main(argv=None) -> int:
         s.add_argument("--scope", default="global")
         s.add_argument("--reason", default="")
         s.set_defaults(fn=fn)
+    # agents/harness.json sets every step limit; it replaces the numbers above.
+    for command, limit in {"agent": "max_steps", "dispatch": "max_steps_pilot",
+                           "run": "max_steps_autonomous", "worker": "max_steps_autonomous",
+                           "missions": "max_steps_autonomous"}.items():
+        sub.choices[command].set_defaults(max_steps=None, limit=limit)
+    bsub.choices["run"].set_defaults(max_steps=None, limit="max_steps")
     args = ap.parse_args(argv)
+    if getattr(args, "max_steps", 0) is None:
+        from .agent_definition import current
+        args.max_steps = current().harness[args.limit]
     return args.fn(args)
 
 
