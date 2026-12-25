@@ -43,33 +43,27 @@ plausible wrong answer in `tests/bench_wrong/<id>/`.
 ## Frozen: pins, the public set and the held-out set
 
 `bench/manifest.json` (version `quadrahelm-bench-v1`) freezes the set for
-[self-improvement](quadrahelm-rsi-bible.md). It pins every task to the commit it was frozen at
-and to digests of its brief, starting repository, visible tests and acceptance
-tests, and pins every review case. `bench run` refuses to start if
-the content of the public tasks or review cases differs from their pins. Only
-`bench verify`, below, also checks the held-out items and the pinned commits.
+[self-improvement](quadrahelm-rsi-bible.md). It pins every task and review case to the
+commit it was frozen at and to digests of its content. `bench run` refuses to
+start if a public item differs from its pins.
 
 - **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
-- **Held-out set** (3 tasks and their 2 review cases): kept for the
-  evaluator, which comes in a separate change. The manifest, logs, ledgers and scorecards hold a hash of
-  each id, never the id (RSI-4). `bench run` refuses a held-out task without
-  naming it. Autonomous agents and the QA fixer can neither read, list nor
-  search those folders, and the container their tests run in does not hold
-  them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there tells the suite so). A change to
-  one, or to a file that copies or names one, is left out of the diffs the
-  autonomous team is shown. No agent may then review it: a person does.
+- **Held-out set** (3 tasks and their 2 review cases): kept for the evaluator,
+  which comes in a separate change. The manifest and every log hold a hash of
+  each id, never the id (RSI-4). Autonomous agents and the QA fixer can neither
+  read, list nor search those files. Their tests run only in the isolated
+  container, which does not hold them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there
+  tells the suite so). A change to one, or to a file or link that copies, names
+  or points to one, is left out of the diffs they are shown. No agent may then
+  review it: a person does.
 
 `python -m runtime bench verify` checks the whole set, held-out items included,
-against the pins **and** against the content of each commit they name, and that
-every item is in exactly one set. It is
-free and needs a full clone. CI's checkout has no history, so run it whenever a
-version is frozen.
+against the pins **and** the commits they name. It is free and needs a full
+clone, which CI does not have, so run it whenever a version is frozen.
 
-**This is not secrecy.** The repository is public and the held-out tasks' files
-are in it, so anyone can hash the folder names and see which they are, and a
-model may have been trained on them. The hashes keep the ids out of text the
-loop reads; they do not stop overfitting by themselves. A held-out set that is
-really unseen needs new tasks written and kept in private storage.
+**This is not secrecy.** The repository is public and holds the held-out files,
+so anyone can see which they are, and a model may have been trained on them. A
+set that is really unseen needs new tasks kept in private storage.
 
 Freezing a new version (adding or retiring tasks) is AJ's decision, in a pull
 request that changes the version name. Never name or describe a held-out task

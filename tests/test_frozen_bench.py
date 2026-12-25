@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -215,9 +214,7 @@ def test_the_whole_set_is_verified_against_its_commits(frozen):
 def test_a_missing_or_unrelated_source_commit_is_refused(frozen, split, kind):
     repo, data = frozen
     target = next(iter(data[split][kind].values()))
-    (repo / "README.md").write_text("later\n")
     git(repo, "rm", "-rq", "--cached", "bench")
-    git(repo, "add", "README.md")
     git(repo, "commit", "-qm", "a real commit without the benchmark")
     frozen_tree = git(repo, "rev-parse", "HEAD~1^{tree}")      # the right content, but no commit
     for commit in ("f" * 40, git(repo, "rev-parse", "HEAD"), frozen_tree, "HEAD", ""):
@@ -283,6 +280,21 @@ def test_a_linked_collection_is_refused(frozen, folder, monkeypatch, tmp_path):
     for check in (lambda: bench.verify_freeze(repo, data), bench.public_reviews):
         with pytest.raises(ValueError, match="may not be links"):
             check()
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.pop("version"), lambda d: d.update(version=1), lambda d: d.pop("held_out"),
+    lambda d: d.update(public=[]), lambda d: d["public"].update(tasks=["x"]),
+    lambda d: d["public"]["tasks"].update(x="y"), None])
+def test_a_malformed_manifest_is_reported_not_raised(change, tmp_path, monkeypatch, capsys):
+    data = json.loads(bench.MANIFEST.read_text())
+    if change:
+        change(data)
+    (tmp_path / "manifest.json").write_text(json.dumps(data if change else [data]))
+    monkeypatch.setattr(bench, "MANIFEST", tmp_path / "manifest.json")
+    monkeypatch.setattr(bench, "manifest", bench.manifest.__wrapped__)
+    assert main(["bench", "verify"]) == 1
+    assert "not a benchmark manifest" in json.loads(capsys.readouterr().out)["error"]
 
 
 @needs_held_out
@@ -455,27 +467,34 @@ def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, co
         ws.replace("docs/tower.md", "notes", name)
 
 
+@needs_held_out
+@pytest.mark.rule("RSI-4")
+def test_a_link_to_held_out_material_is_never_shown(branch, container):
+    ws, name, secret = branch
+    inside = secret.relative_to(ws.root).as_posix()
+    (ws.root / "copy.md").write_bytes(secret.read_bytes())
+    links = {"by-path": inside, "by-name": f"gone/{name}", "to-copy": "copy.md",
+             "via-link": "by-path", "loop": "loop", "outside": "/etc/hostname"}
+    for link, target in links.items():
+        (ws.root / link).symlink_to(target)
+    (ws.root / "fine").symlink_to("tower.py")
+    git(ws.root, "add", "-A")
+    git(ws.root, "commit", "-qm", "links")
+    assert ws.list().split("\n")[1:] == ["fine  (6 bytes)", "tower.py  (6 bytes)"]
+    diff, withheld = ws.branch_diff()
+    assert withheld == len(links) + 2 and name not in diff and "b/fine" in diff
+    ws.test_image = "image"
+    assert ws.run("ls")[1].split() == ["bench", "fine", "tower.py"]
+    # Taken out again, the old targets are still in the change.
+    git(ws.root, "branch", "-f", "staging")
+    git(ws.root, "fetch", "-q", "origin", "staging")
+    for link in links:
+        (ws.root / link).unlink()
+    git(ws.root, "commit", "-qam", "links gone")
+    assert name not in ws.branch_diff()[0]
+
+
 # -- what an agent's own test code can reach ---------------------------------------
-
-@pytest.fixture
-def container(tmp_path, monkeypatch):
-    """``docker run`` stood in for by a shell in the folder that would be mounted,
-    with only the variables the real container is given."""
-    shim = tmp_path / "bin" / "docker"
-    shim.parent.mkdir()
-    shim.write_text(f"""#!{sys.executable}
-import os, re, subprocess, sys
-args = sys.argv[1:]
-if args[0] != "run":
-    sys.exit(0)
-source = re.search(r"source=([^,]+)", args[args.index("--mount") + 1]).group(1)
-given = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-e")
-env = {{"PATH": {str(Path(sys.executable).parent)!r} + ":/usr/bin:/bin", **given}}
-sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], cwd=source, env=env).returncode)
-""")
-    shim.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{shim.parent}:{os.environ['PATH']}")
-
 
 def agent_workspace(root=ROOT):
     ws = Workspace(root)
@@ -514,6 +533,14 @@ def test_without_the_container_such_a_repository_runs_no_agent_tests():
     ws.test_image = None
     with pytest.raises(WorkspaceError, match="isolated container"):
         ws.run("true")
+
+
+@pytest.mark.rule("RSI-4")
+def test_held_out_files_left_only_in_git_history_still_need_the_container(tmp_path):
+    ws = agent_workspace(tmp_path)                    # nothing in the tree is withheld
+    ws.test_image = None
+    with pytest.raises(WorkspaceError, match="isolated container"):
+        ws.run("git log -p")
 
 
 @pytest.mark.rule("RSI-1")

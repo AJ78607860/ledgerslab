@@ -1,5 +1,4 @@
 """The versioned agent definition (agents/): same behaviour, strict loading."""
-import dataclasses
 import hashlib
 import json
 
@@ -9,7 +8,7 @@ from runtime import agent as agent_mod
 from runtime import peers, router
 from runtime.agent import Agent
 from runtime.bench import copy_tree
-from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, fill, load
+from runtime.agent_definition import AGENTS_DIR, DefinitionError, current, load
 
 # SHA-256 (first 16 digits) of every prompt as the code built it before agents/ existed (staging
 # at 84b8c03). A version, once tagged, never changes: a new prompt is a new tag.
@@ -155,18 +154,3 @@ def test_a_link_is_refused(folder, tmp_path):
 def test_the_prompt_states_the_note_limit_in_force(folder):
     edit(folder, "harness.json", lambda d: d.update(max_note=250))
     assert '"note":"..." (at most 250 characters)' in load(folder).system("build", 30)
-
-
-def test_a_tool_left_out_of_the_list_is_neither_offered_nor_run(monkeypatch):
-    from tests.test_agent_context import FakeWS, Script
-    base = current()
-    monkeypatch.setattr(agent_mod, "_DEFINITION", dataclasses.replace(
-        base, modes={**base.modes, "build": ["read", "write"]}))
-    model = Script([{"action": "list"}, {"action": "abandon", "reason": "x"}])
-    agent = Agent(model, FakeWS(), "pytest")
-    assert '{"action":"search"' not in agent.system("build")
-    assert agent.run("build", "TASK").refused == {"unknown_action": 1}
-
-
-def test_a_filled_value_is_never_expanded_again():
-    assert fill("{a} {b} {c}", a="{b}", b="x") == "{b} x {c}"

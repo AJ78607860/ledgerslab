@@ -1438,20 +1438,20 @@ def cmd_economics(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """The benchmark set (docs/benchmarks.md): run it, compare two runs, or
-    verify that it is what was frozen."""
+    """The benchmark set (docs/benchmarks.md): run it, compare two runs or verify it."""
     from . import bench
     if args.bench_cmd == "verify":
         from subprocess import SubprocessError
         try:
-            bench.verify_freeze()
+            data = bench.manifest()
+            bench.verify_freeze(data=data)
         except ValueError as exc:
             _emit({"ok": False, "error": str(exc)})
             return 1
-        except (OSError, KeyError, SubprocessError) as exc:   # its text may name an item
+        except (OSError, SubprocessError) as exc:   # its text may name an item
             _emit({"ok": False, "error": f"the benchmark cannot be checked: {type(exc).__name__}"})
             return 1
-        _emit({"ok": True, "version": bench.manifest()["version"]})
+        _emit({"ok": True, "version": data["version"]})
         return 0
     if args.bench_cmd == "compare":
         try:
