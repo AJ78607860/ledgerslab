@@ -95,6 +95,9 @@ CREATE TABLE IF NOT EXISTS elastic_tasks (
   task TEXT PRIMARY KEY, max_agents INTEGER NOT NULL, budget_cents INTEGER NOT NULL,
   plan_digest TEXT NOT NULL, created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS elastic_issues (
+  task TEXT PRIMARY KEY, digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS elastic_touches (
   task TEXT NOT NULL, sid TEXT NOT NULL, role TEXT NOT NULL, vendor TEXT NOT NULL,
   model TEXT NOT NULL, agent TEXT NOT NULL, ts REAL NOT NULL, fence INTEGER
@@ -450,20 +453,25 @@ class ElasticQueue:
             store.db.executescript(SCHEMA)
 
     # planning into the queue
-    def enqueue(self, plan: TeamPlan) -> int:
+    def enqueue(self, plan: TeamPlan, issue_digest: str | None = None) -> int:
         """Idempotent only for the identical plan: the same plan again adds
         nothing; a changed plan for a task already queued is refused
         (ValueError), so allocations, spend and dependencies from two plans
-        never mix. The plan's agent limit is stored and enforced at claim."""
+        never mix. The plan's agent limit is stored and enforced at claim.
+        ``issue_digest`` names the exact issue text the plan was made from;
+        queueing the same plan again records the text it was checked against."""
         digest = plan_digest(plan)
         shares = plan.shares_usd or tuple([plan.per_subtask_usd] * len(plan.subtasks))
 
         def fn(db):
             now = self.store.clock()
             have = db.execute("SELECT plan_digest FROM elastic_tasks WHERE task=?", (plan.task,)).fetchone()
+            if have is not None and have[0] != digest:
+                raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
+            if issue_digest is not None:
+                db.execute("DELETE FROM elastic_issues WHERE task=?", (plan.task,))
+                db.execute("INSERT INTO elastic_issues(task,digest) VALUES (?,?)", (plan.task, issue_digest))
             if have is not None:
-                if have[0] != digest:
-                    raise ValueError(f"{plan.task}: a different plan is already queued; replan is not supported")
                 return 0
             db.execute("INSERT INTO elastic_tasks(task,max_agents,budget_cents,plan_digest,created_at)"
                        " VALUES (?,?,?,?,?)", (plan.task, int(plan.agents), round(plan.budget_usd * 100),
@@ -931,6 +939,12 @@ class ElasticQueue:
         return r[0] if r else None
 
     # reading
+    def issue_digest(self, task: str) -> str | None:
+        """The issue text this task was planned from, if it was recorded."""
+        with self.store._lock:
+            r = self.store.db.execute("SELECT digest FROM elastic_issues WHERE task=?", (task,)).fetchone()
+        return r[0] if r else None
+
     def budget_usd(self, task: str) -> float:
         """The whole task's budget, as planned."""
         with self.store._lock:

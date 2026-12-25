@@ -50,6 +50,10 @@ class ElasticRefused(Exception):
     """A gate said no: nothing is spent."""
 
 
+class RepositoryStopped(ElasticRefused):
+    """A person stopped the whole repository, not one task."""
+
+
 def enabled(env) -> bool:
     return (env.get(ELASTIC_ENV) or "").strip().lower() == "on"
 
@@ -195,7 +199,8 @@ def remaining(row: dict) -> float:
 
 
 def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run_agent,
-                  push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack):
+                  push=None, journal=None, head_of=lambda ws: ws.head(), replay=replay_attack,
+                  live=None):
     """The work behind one claim.
 
     ``providers(vendor, model, task_key, cap_usd)`` returns a provider of this
@@ -207,7 +212,9 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
     second, unchanged checkout; ``run_agent(provider, ws, mode, brief,
     task_key)`` runs ``runtime.agent.Agent`` and returns its outcome;
     ``push(ws, branch, message)`` commits and returns the new head;
-    ``journal(record)`` writes a signed journal record."""
+    ``journal(record)`` writes a signed journal record; ``live(pushing)`` reads
+    the stops people set on GitHub, before every model call and right before a
+    push, and raises ``Cancelled`` when one applies."""
 
     def fn(claim: SubClaim, beat) -> dict:
         row = next((r for r in queue.subtasks(claim.task) if r["sid"] == claim.sid), None)
@@ -222,7 +229,12 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
         inner = providers(claim.vendor, claim.model, task_key, cap)
         if isinstance(beat, LeaseMeter):
             inner.budget = beat.budget      # every call it makes is reserved there first
-        provider = BeatingProvider(inner, beat)
+
+        def go_on():
+            if live:
+                live(False)
+            return beat()
+        provider = BeatingProvider(inner, go_on)
         ws = workspace(claim, row)
         checking, candidate = claim.role in CHECK_ROLES, row.get("head_sha")
 
@@ -269,6 +281,8 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                 outcome = REJECT
         if outcome == PASS and claim.role == BUILD:
             beat()  # a stop between the work and the push means nothing is pushed
+            if live:
+                live(True)
             branch = subtask_branch(claim.task, claim.sid)
             head = push(ws, branch, f"elastic {claim.task} {claim.sid}: {claim.role} "
                         f"({claim.vendor})") if push else head
@@ -317,6 +331,16 @@ def pack(groups: list[list[str]], max_jobs: int) -> list[list[str]]:
 
 def matrix(plan: TeamPlan, max_jobs: int) -> list[dict]:
     return [{"job": i + 1, "sids": ",".join(j)} for i, j in enumerate(pack(lanes(plan), max_jobs))]
+
+
+def assignments(plan: TeamPlan, max_jobs: int) -> list[dict]:
+    """Which sub-tasks each job runs and the most it may spend. The job limits
+    are the sub-tasks' own shares, so together they never pass the task budget,
+    which was checked against the week before any job starts."""
+    share = dict(zip((s.sid for s in plan.subtasks),
+                     plan.shares_usd or [plan.per_subtask_usd] * len(plan.subtasks)))
+    return [{**j, "usd": round(sum(share[s] for s in j["sids"].split(",")), 4)}
+            for j in matrix(plan, max_jobs)]
 
 
 def plan_record(plan: TeamPlan) -> dict:
@@ -400,16 +424,18 @@ def export(queue: ElasticQueue, task: str, sids: list[str] | None = None) -> lis
     return out
 
 
-def sign_results(secret: bytes, task: str, job: int, results: list[dict]) -> dict:
+def sign_results(secret: bytes, task: str, job: int, results: list[dict], plan: str = "") -> dict:
+    """``plan`` is the signature of the plan these results were made under. A
+    plan names its own dispatch, so results never pass for another run's."""
     if len(secret) < 32:
         raise ElasticRefused("a signing secret of at least 32 bytes is required")
-    body = json.dumps({"task": task, "job": job, "results": results}, sort_keys=True,
+    body = json.dumps({"task": task, "job": job, "results": results, "plan": plan}, sort_keys=True,
                       separators=(",", ":")).encode()
     return {"body": body.decode(), "mac": hmac.new(secret, RESULT_DOMAIN + body,
                                                    hashlib.sha256).hexdigest()}
 
 
-def verify_results(secret: bytes, record: dict, task: str) -> dict:
+def verify_results(secret: bytes, record: dict, task: str, plan: str = "") -> dict:
     body = (record.get("body") or "").encode()
     want = hmac.new(secret, RESULT_DOMAIN + body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(want, record.get("mac") or ""):
@@ -417,7 +443,18 @@ def verify_results(secret: bytes, record: dict, task: str) -> dict:
     data = json.loads(body)
     if data.get("task") != task:
         raise ElasticRefused("a job's results belong to another task")
+    if data.get("plan", "") != plan:
+        raise ElasticRefused("a job's results belong to another plan or run")
     return data
+
+
+def check_assignment(assigned: list[dict], job: dict) -> None:
+    """A job reports only the sub-tasks the signed plan gave it."""
+    mine = [set(a["sids"].split(",")) for a in assigned if a["job"] == job.get("job")]
+    if len(mine) != 1:
+        raise ElasticRefused(f"job {job.get('job')!r} is not in the plan")
+    if not {r.get("sid") for r in job["results"]} <= mine[0]:
+        raise ElasticRefused(f"job {job['job']} reports a sub-task it was not given")
 
 
 def import_results(queue: ElasticQueue, plan: TeamPlan, jobs: list[dict]) -> None:

@@ -604,7 +604,7 @@ def test_250_r2f1_the_paid_lane_and_pool_pass_the_shared_budget_gate():
     import inspect
     from runtime import elastic_cli
     src = inspect.getsource(elastic_cli)
-    assert src.count("reserve=_weekly_gate(ctx, store, env)") == 2
+    assert src.count("reserve=_weekly_gate(ctx, store, env, live=live)") == 2
     assert src.count("budget=budget") >= 2
     assert "offline=True" not in src
 
@@ -650,9 +650,9 @@ def test_the_pool_skips_a_task_that_waits_for_a_person():
     q.enqueue(size_team({"title": "t", "body": body}, task_key="issue#1", slots=5, weekly_remaining_usd=None))
     q.store.clock.advance(1)
     q.enqueue(plan_for(issue(1)))
-    assert cli._next_task(q) == "issue#1"
+    assert cli._open_tasks(q) == ["issue#1", "issue#77"]
     q.complete(q.claim("a", "openai", "openai/m", task="issue#1"), ERROR, spent_usd=0.0)
-    assert cli._next_task(q) == "issue#77"          # s2 of the first can never start
+    assert cli._open_tasks(q) == ["issue#77"]          # s2 of the first can never start
 
 
 def test_qa_recognises_the_branch_a_task_is_combined_on():
@@ -669,3 +669,331 @@ def test_real_runs_accept_ledgers_lab_under_both_its_names_only(monkeypatch):
         # An accepted repository goes on to the next check, the weekly budget.
         with pytest.raises(er.ElasticRefused, match="weekly budget" if ok else "restricted to"):
             cli.setup({"LEDGERSLAB_ELASTIC": "on", "LEDGERSLAB_PAID_CALLS": "enabled"})
+
+
+# ---- automatic QA of f26f847 on #251 (round 1) -----------------------------
+
+class Hub:
+    """GitHub as the elastic commands read it: issues and the team:stop flag."""
+    repo, base = "LedgersLabAI/ledgerslab", "/repos/x"
+
+    def __init__(self, *issues):
+        self.issues, self.stop, self.down, self.reads = {i["number"]: i for i in issues}, False, False, 0
+
+    def get(self, path):
+        self.reads += 1
+        if self.down:
+            raise OSError("unreachable")
+        if "labels=team:stop" in path:
+            return [{"number": 1}] if self.stop else []
+        return self.issues[int(path.rsplit("/", 1)[1])]
+
+
+def _ctx(hub, **policy):
+    from runtime.budget import BudgetPolicy
+    return types.SimpleNamespace(gh=hub, authors={1}, secret=SECRET, login="app[bot]",
+                                 policy=BudgetPolicy(**{"weekly_usd": 300, **policy}))
+
+
+def _gh_issue(n=2, number=77, **kw):
+    return {**issue(n, number=number, **kw), "id": number}
+
+
+ENV = {"LEDGERSLAB_PAID_CALLS": "enabled", "GITHUB_RUN_ID": "500", "GITHUB_RUN_ATTEMPT": "1"}
+
+
+def _commands(monkeypatch, hub, *, work=None, week=100.0, on_call=None, **policy):
+    """The real elastic commands with fake models and GitHub. ``work(claim,
+    beat)`` replaces the agent when given."""
+    from runtime import elastic_cli as cli
+    _cli(monkeypatch)
+    from runtime import pilot_spend
+    inner = pilot_spend.pilot_providers
+
+    def pilot(env, budget, workforce=False):
+        loaded = inner(env, budget, workforce=workforce)
+        for p in loaded:
+            p.verify_cap = lambda: week
+        return loaded
+    monkeypatch.setattr(pilot_spend, "pilot_providers", pilot)
+    ctx = _ctx(hub, **policy)
+    monkeypatch.setattr(cli, "setup", lambda env: ctx)
+    if work:
+        monkeypatch.setattr(cli, "_agent_fn", lambda *a, **k: work)
+    return cli, ctx
+
+
+def _fanout(cli, tmp_path, env=ENV, name="plan.json"):
+    out = tmp_path / name
+    assert cli.fanout(types.SimpleNamespace(issue=77, out=str(out)), env) == 0
+    return out, json.loads(out.read_text())
+
+
+def _lane(cli, tmp_path, plan, job, env=ENV):
+    out = tmp_path / f"result-{job['job']}.json"
+    cli.lane(types.SimpleNamespace(plan=str(plan), state=":memory:", job=job["job"], sids=job["sids"],
+                                   out=str(out)), env)
+    return json.loads(out.read_text())
+
+
+def test_251_r1f1_each_job_may_spend_only_the_part_of_the_week_set_aside_for_it(monkeypatch, tmp_path):
+    from runtime.budget import BudgetRefused
+    spent = {}
+
+    def greedy(claim, beat):               # spends until the runtime refuses
+        while True:
+            try:
+                res = beat.budget.reserve("openrouter", claim.model, "x", 1000)
+            except BudgetRefused:
+                return {"outcome": ERROR, "spent_usd": beat.budget.spent_usd}
+            beat.budget.settle(res, 0, 1000)
+            spent[claim.sid] = spent.get(claim.sid, 0) + 0.1
+    cli, _ = _commands(monkeypatch, Hub(_gh_issue(2, budget=40)), work=greedy, week=40.0)
+    plan, shown = _fanout(cli, tmp_path)
+    jobs = json.loads(json.loads(plan.read_text())["plan"]["body"])["results"][0]["jobs"]
+    # Either job's whole budget would fit in the $40 left on its own; together
+    # they are given no more than the task's budget.
+    assert len(jobs) == 2 and sum(j["usd"] for j in jobs) <= shown["budget_usd"] <= 40.0
+    for job in shown["matrix"]:
+        _lane(cli, tmp_path, plan, job)
+    assert spent and all(spent[j["sids"]] <= j["usd"] + 1e-6 for j in jobs)
+
+
+def test_251_r1f1_a_jobs_part_is_enforced_by_its_own_budget(monkeypatch):
+    from runtime.budget import BudgetRefused
+    cli, ctx = _commands(monkeypatch, Hub(), agents_weekly_usd=200)
+    store = Store(":memory:", clock=Clock())
+    *_, budget = cli._providers(ctx, store, 0.25, ENV, job_usd=0.25)
+    assert budget.policy.weekly_cap == 0.25
+    for _ in range(2):
+        budget.reserve("openrouter", "openai/m", "x", 1000)
+    with pytest.raises(BudgetRefused, match="weekly"):
+        budget.reserve("openrouter", "openai/m", "x", 1000)
+    for bad in (0, -1, 301):
+        with pytest.raises(er.ElasticRefused, match="part of the week"):
+            cli._providers(ctx, store, 0.25, ENV, job_usd=bad)
+
+
+def test_251_r1f1_a_job_started_again_cannot_spend_its_part_twice(monkeypatch, tmp_path):
+    cli, _ = _commands(monkeypatch, Hub(_gh_issue()), work=lambda c, b: pytest.fail("no work"))
+    plan, shown = _fanout(cli, tmp_path)
+    with pytest.raises(er.ElasticRefused, match="run all jobs again"):
+        _lane(cli, tmp_path, plan, shown["matrix"][0], {**ENV, "GITHUB_RUN_ATTEMPT": "2"})
+    with pytest.raises(er.ElasticRefused, match="another workflow run"):
+        _lane(cli, tmp_path, plan, shown["matrix"][0], {**ENV, "GITHUB_RUN_ID": "501"})
+    with pytest.raises(er.ElasticRefused, match="only as a GitHub workflow run"):
+        _fanout(cli, tmp_path, {"LEDGERSLAB_PAID_CALLS": "enabled"})
+
+
+def test_251_r1f1_only_one_elastic_run_is_planned_at_a_time():
+    text = (ROOT / ".github/workflows/elastic.yml").read_text()
+    top = text.split("\njobs:\n", 1)[0]          # the whole run, not one job of it
+    assert "\nconcurrency:\n  group: ledgerslab-elastic\n  cancel-in-progress: false\n" in top
+
+
+def test_251_r1f1_the_towers_overall_budget_lowers_what_a_run_may_plan(monkeypatch):
+    cli, ctx = _commands(monkeypatch, Hub())
+    tower = {"budgets": {"overall": {"week": 60.0}}, "alerts": {"hard_stop": True}}
+    budget = types.SimpleNamespace(control=types.SimpleNamespace(state=lambda: (1, tower)))
+    assert cli._tower_room(ctx, budget, 280.0) == 40.0        # $20 of the $60 is used
+    assert cli._tower_room(ctx, budget, 100.0) == 0.0
+    tower["alerts"]["hard_stop"] = False
+    assert cli._tower_room(ctx, budget, 280.0) == 280.0
+    assert cli._tower_room(ctx, types.SimpleNamespace(control=None), 280.0) == 280.0
+
+
+def test_251_r1f2_a_team_stop_opened_mid_run_ends_it_before_the_next_paid_call(monkeypatch, tmp_path):
+    hub = Hub(_gh_issue(1))
+    cli, ctx = _commands(monkeypatch, hub)
+    from runtime import handover, workspace
+    calls, pushes = [], []
+
+    class Ws:
+        root = tmp_path
+
+        @classmethod
+        def clone(cls, *a, **k):
+            return cls()
+
+        def commit_and_push(self, *a, **k):
+            pushes.append(a)
+            return "a" * 40
+
+    class Agent:
+        def __init__(self, provider, *a, **k):
+            self.provider = provider
+
+        def run(self, mode, text):
+            self.provider.chat("s", [], 1000, "k")
+            calls.append(mode)
+            hub.stop = stop_after_first                 # a person opens the issue now
+            if again:
+                self.provider.chat("s", [], 1000, "k")
+                calls.append(mode)
+            return types.SimpleNamespace(status="finished", tests_passed=True, summary="", edits=1)
+    monkeypatch.setattr("runtime.agent.Agent", Agent)
+    monkeypatch.setattr(workspace, "Workspace", Ws)
+    monkeypatch.setattr(handover, "Journal", lambda *a, **k: types.SimpleNamespace(write=lambda r: None))
+    ctx.project = types.SimpleNamespace(repository="x/y", base_branch="staging", test_image=None, test_command="true")
+    hub.git_auth_header = lambda: None
+    hub.secret_values = lambda: []
+    plan, shown = _fanout(cli, tmp_path)
+
+    stop_after_first, again = True, True
+    out = _lane(cli, tmp_path, plan, shown["matrix"][0])
+    assert calls == ["build"] and pushes == []          # no second call, nothing pushed
+    row = json.loads(out["signed"]["body"])["results"][0]
+    assert row["stage"] == BUILD and row["spent_usd"] == pytest.approx(0.1) and row["unknown_calls"] == 0
+    # A stop between the last call and the push: nothing is pushed either.
+    hub.stop, again = False, False
+    calls.clear()
+    _lane(cli, tmp_path, plan, shown["matrix"][0])
+    assert calls == ["build"] and pushes == []
+    # Without a stop the same lane does push.
+    hub.stop, stop_after_first = False, False
+    _lane(cli, tmp_path, plan, shown["matrix"][0])
+    assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("change", ["stop", "down", "held", "edited"])
+def test_251_r1f2_the_live_check_fails_closed(monkeypatch, change):
+    from runtime.elastic import Cancelled
+    from runtime.handover import task_digest
+    iss = _gh_issue()
+    hub = Hub(iss)
+    cli, ctx = _commands(monkeypatch, hub)
+    live = cli._live(ctx, 77, task_digest(hub.repo, iss))
+    live(False), live(True)
+    if change in ("stop", "down"):
+        setattr(hub, change, True)
+        with pytest.raises(Cancelled):
+            live(False)
+    else:
+        hub.issues[77] = {**iss, **({"labels": [{"name": "hold"}]} if change == "held" else {"body": "- other"})}
+    with pytest.raises(Cancelled):
+        live(True)
+    claim = types.SimpleNamespace(reserve_usd=0.25)
+    assert cli._weekly_gate(ctx, Store(":memory:"), ENV, live=live)(claim) is False
+
+
+def _remote(repo):
+    git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    return repo
+
+
+def _commit(repo, branch, base, path, text):
+    git(repo, "checkout", "-q", "-B", branch, base)
+    (repo / path).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", path)
+    sha = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "staging")
+    return sha
+
+
+def test_251_r1f4_a_build_contains_the_verified_work_it_depends_on(repo, tmp_path):
+    from runtime import elastic_cli as cli
+    from runtime.workspace import Workspace
+    one = _commit(_remote(repo), "one", "staging", "one.py", "X = 1\n")
+    two = _commit(repo, "two", "staging", "two.py", "Y = 2\n")
+    tip = _commit(repo, "tip", "staging", "tip.py", "Z = 3\n")
+    _commit(repo, "one", "one", "later.py", "unverified\n")        # the branch moved on afterwards
+
+    def fresh():
+        return Workspace.clone(str(repo), "staging", None, [], parent=tmp_path, allow_local=True)
+    ws = fresh()
+    cli.start_build(ws, [one, two])
+    assert (ws.root / "one.py").exists() and (ws.root / "two.py").exists()
+    assert not (ws.root / "later.py").exists()
+    ws = fresh()
+    cli.start_build(ws, [one], rebuild_base=tip)              # a conflict is rebuilt where it happened
+    assert (ws.root / "tip.py").exists() and (ws.root / "one.py").exists()
+    with pytest.raises(er.ElasticRefused, match="no verified commit"):
+        cli.start_build(fresh(), [None])
+
+
+def test_251_r1f4_the_second_item_builds_on_the_first_items_recorded_commit():
+    from runtime import elastic_cli as cli
+    q = ElasticQueue(Store(":memory:", clock=Clock()))
+    q.enqueue(plan_for({"number": 77, "title": "t", "body": "- a in `x.py`\n- b in `x.py`"}))
+    first, second = q.subtasks("issue#77")
+    assert cli._prerequisites(q, first) == []
+    with pytest.raises(er.ElasticRefused, match="not done"):
+        cli._prerequisites(q, second)
+    q.store.db.execute("UPDATE elastic_subtasks SET stage=?, head_sha=? WHERE sid='s1'", (DONE, "c" * 40))
+    assert cli._prerequisites(q, second) == ["c" * 40]
+
+
+def _pool(monkeypatch, tmp_path, hub, work, *numbers):
+    cli, ctx = _commands(monkeypatch, hub, work=work)
+    env = {**ENV, "LEDGERSLAB_WORKER_POOL": "render", "LEDGERSLAB_WORKER_POOL_MAX": "4"}
+    state = str(tmp_path / "pool.db")
+    for n in numbers:
+        assert cli.enqueue(types.SimpleNamespace(issue=n, state=state), env) == 0
+
+    def run(task=None):
+        return cli.worker(types.SimpleNamespace(state=state, agent="w", vendor="openai", task=task, once=True,
+                                                poll=0), env)
+    return cli, run, state, env
+
+
+def test_251_r1f5_a_pool_worker_never_runs_an_old_plan_against_a_changed_issue(monkeypatch, tmp_path, capsys):
+    hub, worked = Hub(_gh_issue(1)), []
+    cli, run, state, env = _pool(monkeypatch, tmp_path, hub,
+                                 lambda c, b: worked.append(c.task) or {"outcome": ERROR, "spent_usd": 0.0}, 77)
+    old = hub.issues[77]
+    hub.issues[77] = {**old, "body": old["body"] + "\nDo it another way."}
+    capsys.readouterr()
+    assert run() == 0 and worked == []
+    assert "changed after it was planned" in json.loads(capsys.readouterr().out)["skipped"]["issue#77"]
+    # The items are the same, so planning it again accepts the new text.
+    cli.enqueue(types.SimpleNamespace(issue=77, state=state), env)
+    assert run() == 0 and worked
+    hub.issues[77] = {**old, "body": "- something else in `z.py`"}
+    with pytest.raises(er.ElasticRefused, match="different plan"):
+        cli.enqueue(types.SimpleNamespace(issue=77, state=state), env)
+
+
+def test_251_r1f6_a_held_oldest_task_does_not_keep_workers_from_the_next(monkeypatch, tmp_path):
+    hub, worked = Hub(_gh_issue(1, number=70), _gh_issue(1, number=77)), []
+    _, run, *_ = _pool(monkeypatch, tmp_path, hub,
+                       lambda c, b: worked.append(c.task) or {"outcome": PASS, "spent_usd": 0.0, "branch": "b",
+                                                              "head_sha": "a" * 40}, 70, 77)
+    hub.issues[70]["labels"] = [{"name": "hold"}]
+    assert run() == 0 and set(worked) == {"issue#77"}
+    with pytest.raises(er.ElasticRefused, match="labelled hold"):     # asked for by name: said plainly
+        run("issue#70")
+    worked.clear()
+    hub.issues[70]["labels"] = []
+    assert run() == 0 and set(worked) == {"issue#70"}                 # the hold is lifted
+    worked.clear()
+    hub.stop = True
+    with pytest.raises(er.RepositoryStopped):                         # a repository stop is still fatal
+        run()
+    assert worked == []
+
+
+def test_251_r1f7_a_result_counts_only_for_its_own_plan_and_job(monkeypatch, tmp_path):
+    cli, ctx = _commands(monkeypatch, Hub(_gh_issue(2)), work=lambda c, b: {"outcome": ERROR, "spent_usd": 0.0})
+    old, shown = _fanout(cli, tmp_path, name="old.json")
+    results = tmp_path / "results"
+    results.mkdir()
+    _lane(cli, results, old, shown["matrix"][0])
+    new, _ = _fanout(cli, tmp_path, {**ENV, "GITHUB_RUN_ID": "501"})
+
+    def merge(plan, run):
+        return cli.merge(types.SimpleNamespace(plan=str(plan), results=str(results), out=None),
+                         {**ENV, "GITHUB_RUN_ID": run})
+    monkeypatch.setattr("runtime.handover.Journal", lambda *a, **k: types.SimpleNamespace(write=None))
+    with pytest.raises(er.ElasticRefused, match="another plan or run"):
+        merge(new, "501")                              # same issue, same items, an older run's result
+    # The same run's result, but for a sub-task given to the other job.
+    mac = json.loads(old.read_text())["plan"]["mac"]
+    row = json.loads(json.loads((results / "result-1.json").read_text())["signed"]["body"])["results"]
+    (results / "result-1.json").write_text(json.dumps({"signed": er.sign_results(SECRET, "issue#77", 2, row, mac)}))
+    with pytest.raises(er.ElasticRefused, match="not given"):
+        merge(old, "500")
+    with pytest.raises(er.ElasticRefused, match="other sub-tasks"):
+        _lane(cli, tmp_path, old, {"job": 1, "sids": shown["matrix"][1]["sids"]})
+    with pytest.raises(er.ElasticRefused, match="not in the plan"):
+        er.check_assignment([{"job": 1, "sids": "s1"}], {"job": 9, "results": []})

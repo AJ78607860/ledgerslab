@@ -1424,3 +1424,33 @@ def test_a_combined_branch_nobody_signed_for_goes_to_a_person_before_any_paid_ca
     xai = Model("x-ai", [PASS])
     out = qa.run(ctx(gh, [xai]))
     assert out[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
+
+
+def _fix(head, pushed, vendor="x-ai", **over):
+    return {"kind": "fix", "ok": True, "from_head": head, "pushed": pushed, "fixer_vendor": vendor, **over}
+
+
+@pytest.mark.parametrize("fixes,want", [
+    ([], None),                                                        # an unsigned commit was added on top
+    ([_fix("c" * 40, HEAD1)], {"deepseek", "openai", "x-ai"}),         # QA's own signed fix: its vendor is an author
+    ([_fix("c" * 40, "d" * 40), _fix("d" * 40, HEAD1, "google")], {"deepseek", "openai", "x-ai", "google"}),
+    ([_fix("d" * 40, HEAD1)], None),                                   # a fix of something else
+    ([_fix("c" * 40, HEAD1, ok=False)], None)])
+def test_251_r1f3_a_signed_ancestor_does_not_prove_who_wrote_a_later_head(monkeypatch, fixes, want):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic("c" * 40))
+    monkeypatch.setattr(qa, "records", lambda *a: fixes)
+    if want is None:
+        with pytest.raises(qa.AuthorshipUnproven):
+            qa.elastic_authors(None, 77, p, LOGIN, SECRET)
+    else:
+        assert qa.elastic_authors(None, 77, p, LOGIN, SECRET) == want
+
+
+def test_251_r1f3_an_unsigned_commit_on_a_combined_branch_goes_to_a_person_unpaid(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic("c" * 40) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": "c" * 40, "commit": {"message": "elastic: merge s1"}},
+                          {"sha": p["head"]["sha"], "commit": {"message": "one more thing"}}])
+    xai = Model("x-ai", [PASS])
+    assert qa.run(ctx(gh, [xai]))[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
