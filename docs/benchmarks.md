@@ -57,8 +57,8 @@ start if a public item differs from its pins.
   then review it: a person does.
 
 `python -m runtime bench verify` checks the whole set, held-out items included,
-against the pins **and** the commits they name. It is free and needs a full
-clone, which CI does not have, so run it whenever a version is frozen.
+against the pins **and** the commits they name. It needs a full clone, which
+CI does not have, so run it whenever a version is frozen.
 
 **This is not secrecy.** The repository is public and holds the held-out files,
 so anyone can see which they are, and a model may have been trained on them. A

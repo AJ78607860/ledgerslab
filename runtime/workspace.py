@@ -111,6 +111,7 @@ def blob_id(data: bytes) -> str:
 
 MAX_FILE_BYTES = 400_000
 MAX_OUTPUT = 6_000
+MAX_SCREENED = 20_000_000  # a larger file is withheld, not read to see what it holds
 
 
 class WorkspaceError(Exception):
@@ -185,7 +186,7 @@ class Workspace:
         history, so a copy is recognised even where the original has gone."""
         found = {blob_id(p.read_bytes()) for root in (self.root, CODE_ROOT)
                  for p in root.rglob("*") if self.hidden(p.relative_to(root).as_posix())
-                 and not p.is_symlink() and p.is_file()}
+                 and not p.is_symlink() and p.is_file() and p.stat().st_size <= MAX_SCREENED}
         log = self._git("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m", "--root",
                         "--no-renames", "-z", check=False).split("\0")
         for meta, path in zip(log, log[1:]):
@@ -207,6 +208,8 @@ class Workspace:
         if not self.hidden or path.is_symlink() or not path.is_file():
             return bool(self.hidden) and path.is_symlink()
         stat = path.stat()
+        if stat.st_size > MAX_SCREENED:
+            return True
         key = (path, stat.st_mtime_ns, stat.st_size)
         if key not in self._checked:
             data = path.read_bytes()

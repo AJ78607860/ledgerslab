@@ -207,8 +207,8 @@ def _was_at(repo: Path, path: str, pins: dict) -> bool:
         return False
 
     def git(*args) -> bytes:
-        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=60,
-                              check=True).stdout
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=repo,
+                              capture_output=True, timeout=60, check=True).stdout
 
     try:
         # A tree or a tag would not say when it was frozen.
