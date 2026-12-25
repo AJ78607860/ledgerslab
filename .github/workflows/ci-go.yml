@@ -1,0 +1,83 @@
+name: ci-go
+
+# The `ci:go` label on a pull request (docs/ci-slots.md). Adding it starts the pull request's own `ci` run again when a
+# slot is free; removing it stops that run. It is a workflow of its own because GitHub reads a required check from the
+# newest run of a workflow on a commit: a label event inside ci.yml would hide a passed `tests` check. Any other label,
+# and every label on the staging-to-main promotion, skips every job here.
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  slot:
+    if: github.event.action == 'labeled' && github.event.label.name == 'ci:go'
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-slot.yml
+
+  start:
+    # Not when the head already passed against this base, or when no slot is free: the last result then stands.
+    name: start ci
+    needs: slot
+    if: needs.slot.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write  # only to start the pull request's own ci run again
+    steps:
+      - name: Start this pull request's ci run again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          for try in $(seq 1 12); do
+            read -r id status < <(gh api "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=100" \
+              --jq "[.workflow_runs[] | select(any(.pull_requests[]; .number == $PR))][0] | \"\(.id // 0) \(.status // \"none\")\"")
+            if [ "$id" != 0 ] && [ "$status" = completed ]; then
+              gh api -X POST "repos/$R/actions/runs/$id/rerun" > /dev/null
+              echo "Started ci run $id again for #$PR." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            if [ "$id" != 0 ]; then
+              suite=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" --jq '[.jobs[] | select(.name == "tests")] | length')
+              if [ "$suite" != 0 ]; then echo "The suite for #$PR is already running." >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+            fi
+            sleep "${WAIT:-5}"
+          done
+          echo "::error::No finished ci run to start again for this commit: push a commit, or re-run ci from the Actions tab"
+          exit 1
+
+  stop:
+    name: stop ci
+    if: >-
+      github.event.action == 'unlabeled' && github.event.label.name == 'ci:go' &&
+      !(github.base_ref == 'main' && github.head_ref == 'staging' &&
+        github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write  # only to stop the pull request's own ci run
+    steps:
+      - name: Stop this pull request's ci run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          R="$GITHUB_REPOSITORY"
+          ids=$(gh api "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=100" \
+            --jq ".workflow_runs[] | select(.status != \"completed\" and any(.pull_requests[]; .number == $PR)) | .id")
+          for id in $ids; do
+            gh api -X POST "repos/$R/actions/runs/$id/cancel" > /dev/null || echo "::warning::Run $id had already ended"
+          done

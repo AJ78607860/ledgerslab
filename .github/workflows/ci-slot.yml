@@ -14,15 +14,19 @@ on:
       tested:
         description: "'true' when the exact head already has a passing tests check (it is not run again)"
         value: ${{ jobs.check.outputs.tested }}
+      merge:
+        description: "the merge commit to test, or the one that already passed; empty: the run's own"
+        value: ${{ jobs.check.outputs.merge }}
 
 jobs:
   check:
     name: slot check
     # A label event counts only for ci:go itself, so adding or removing other labels never starts a run.
+    # A run started again carries the labels of its first start, so the script reads them afresh.
     # The staging-to-main promotion never takes a slot (it is always tested, and never by a label: R2-F3).
     if: >-
       github.event_name == 'pull_request' &&
-      contains(github.event.pull_request.labels.*.name, 'ci:go') &&
+      (contains(github.event.pull_request.labels.*.name, 'ci:go') || github.run_attempt > 1) &&
       (!github.event.label || github.event.label.name == 'ci:go') &&
       !(github.base_ref == 'main' && github.head_ref == 'staging' &&
         github.event.pull_request.head.repo.full_name == github.repository)
@@ -44,6 +48,7 @@ jobs:
     outputs:
       go: ${{ steps.slot.outputs.go }}
       tested: ${{ steps.slot.outputs.tested }}
+      merge: ${{ steps.slot.outputs.merge }}
     steps:
       - name: Is this one of the pull requests allowed to run?
         id: slot
@@ -79,6 +84,7 @@ jobs:
             if [ "$against" = "$base" ]; then
               echo "go=false" >> "$GITHUB_OUTPUT"
               echo "tested=true" >> "$GITHUB_OUTPUT"
+              echo "merge=$merge" >> "$GITHUB_OUTPUT"
               echo "#$PR: ${SHA:0:12} already passed tests against this base; not run again." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
@@ -118,6 +124,16 @@ jobs:
             echo "::warning::All $SLOTS CI slots are running suites; add ci:go again when one finishes."
           elif grep -qx "$PR" <<< "$held"; then
             echo "go=true" >> "$GITHUB_OUTPUT"
+            # A run started again keeps its first merge commit, so the merge with the base as it is now is looked
+            # up. GitHub makes it in the background; without it the run tests its own.
+            for try in 1 2 3 4 5; do
+              merge=$(gh api "repos/$R/pulls/$PR" --jq '.merge_commit_sha // ""')
+              if [[ "$merge" =~ ^[0-9a-f]{40}$ ]]; then
+                parents=$(gh api "repos/$R/commits/$merge" --jq '[.parents[].sha] | join(" ")') || parents=""
+                if [ "$parents" = "$base $SHA" ]; then echo "merge=$merge" >> "$GITHUB_OUTPUT"; break; fi
+              fi
+              [ "$try" = 5 ] || sleep "${WAIT:-3}"
+            done
             echo "#$PR holds one of $SLOTS CI slots." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "go=false" >> "$GITHUB_OUTPUT"
