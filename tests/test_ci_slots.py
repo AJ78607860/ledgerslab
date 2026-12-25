@@ -12,13 +12,16 @@ CI = (FLOWS / "ci.yml").read_text(encoding="utf-8")
 SLOT = (FLOWS / "ci-slot.yml").read_text(encoding="utf-8")
 
 
+BASE, MERGE = "b" + "0" * 39, "c" * 40
+
+
 def script():
     body = SLOT.split("        run: |\n", 1)[1]
     return "\n".join(line[10:] for line in body.splitlines())
 
 
 def decide(tmp_path, pr, labelled, slots="2", api_ok=True, timed=True, running=(), passed=0, raw=False,
-           reserved=(), promotion=None, passed_runs=None):
+           reserved=(), promotion=None, passed_runs=None, tested_against=None, lost=False):
     """A fake `gh` answers each call with what its --jq would print.
 
     ``labelled``: the open pull requests in the order they were given ci:go.
@@ -26,14 +29,18 @@ def decide(tmp_path, pr, labelled, slots="2", api_ok=True, timed=True, running=(
     ``reserved``: runs whose slot check said go but whose suite GitHub hasn't listed yet.
     ``passed``: passing `tests` jobs from this workflow, for this pull request, head and base.
     ``passed_runs``: the run ids the completed-runs query returns (default: one per pass).
+    ``tested_against``: the base those passes were merged with (default: the base as it is now).
+    ``lost``: GitHub no longer has the merge commit they tested.
     ``promotion``: a pull request number that is the staging-to-main promotion."""
     gh = tmp_path / "gh"
     lines = ["#!/bin/bash", 'case "$*" in']
     if api_ok:
-        lines.append(f'  *"/pulls/{pr} "*) echo b{"0" * 39} ;;')
+        lines.append(f'  *"/pulls/{pr} --jq .base.ref"*) echo staging ;;')
+        lines.append(f'  *"/git/ref/heads/staging "*) echo {BASE} ;;')
+        lines.append(f'  *"/commits/{MERGE} "*) ' + ("exit 1 ;;" if lost else f"echo {tested_against or BASE} ;;"))
         ids = passed_runs if passed_runs is not None else [700 + i for i in range(passed)]
         lines.append(f'  *"status=completed"*) printf "{"".join(f"{i}\\n" for i in ids)}" ;;')
-        lines += [f'  *"/runs/{i}/jobs"*) echo {1 if i < 700 + passed else 0} ;;' for i in ids]
+        lines += [f'  *"/runs/{i}/jobs"*) echo {MERGE if i < 700 + passed else chr(34) * 2} ;;' for i in ids]
         promo = [promotion] if promotion else []
         others = [(900 + i, n) for i, n in enumerate(running)] + [(950 + i, n) for i, n in enumerate(reserved)]
         rows = "".join(f"{i} {n} {'staging main' if n in promo else 'x staging'}\\n" for i, n in others)
@@ -130,8 +137,7 @@ def test_a_working_branch_push_wakes_qa_but_runs_no_suite():
 # ---- QA round 1 on 5773b06 (R1-F1..F3)
 
 def test_r1f1_one_slot_check_at_a_time_and_a_granted_slot_counts_before_its_suite_starts(tmp_path):
-    flow = yaml_flow()
-    assert flow["jobs"]["check"]["concurrency"] == {"group": "ci-slot-admission", "cancel-in-progress": False}
+    assert "    concurrency:\n      group: ci-slot-admission\n      cancel-in-progress: false\n" in SLOT
     # #20 was just given go; its suite isn't listed yet, so the only slot is taken.
     assert decide(tmp_path, 10, [10], "1", reserved=[20]) == (0, "go=false")   # #20 unlabelled since
     assert decide(tmp_path, 10, [10], "2", reserved=[20]) == (0, "go=true")
@@ -144,7 +150,7 @@ def test_r1f2_only_this_workflows_own_pass_for_this_head_and_base_is_reused(tmp_
     code, out = decide(tmp_path, 10, [10], passed=1, raw=True)
     assert "tested=true" in out and "go=false" in out
     s = script()
-    assert ".number == $PR and .base.sha == \\\"$base\\\"" in s and "event=pull_request&head_sha=$SHA" in s
+    assert ".number == $PR" in s and "event=pull_request&head_sha=$SHA" in s
     assert "check-runs" not in s                                   # a branch push's `tests` check never counts
 
 
@@ -159,6 +165,18 @@ def test_three_slots_are_allowed():
     assert "1|2|3)" in script()
 
 
-def yaml_flow():
-    import yaml
-    return yaml.safe_load(SLOT)
+def test_a_pass_from_before_the_base_branch_moved_is_not_reused(tmp_path):
+    # GitHub's `base.sha` for a pull request does not move with the branch, so the tested merge decides.
+    code, out = decide(tmp_path, 10, [10], passed=1, tested_against="d" * 40, raw=True)
+    assert code == 0 and "tested=false" in out and "go=true" in out
+    assert ".base.sha" not in script()
+
+
+def test_a_pass_whose_merge_commit_is_gone_is_not_reused(tmp_path):
+    code, out = decide(tmp_path, 10, [10], passed=1, lost=True, raw=True)
+    assert code == 0 and "tested=false" in out and "go=true" in out
+
+
+def test_the_suite_names_the_merge_it_tested():
+    assert "- name: Tested merge ${{ github.sha }}\n" in CI
+    assert 'startswith("Tested merge ")' in script()

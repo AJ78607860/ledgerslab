@@ -38,6 +38,7 @@ jobs:
     permissions:
       actions: read
       checks: read
+      contents: read
       issues: read
       pull-requests: read
     outputs:
@@ -58,16 +59,24 @@ jobs:
           R="$GITHUB_REPOSITORY"
           promo() { [ "$1" = staging ] && [ "$2" = main ] && [ "$3" = "$R" ]; }
           # Once per merge result (R2-F2, R1-F2): a pass is reused only when it is this workflow's own `tests`
-          # job, run for this pull request on this head against the base it has now. A pass from a branch
-          # push, or from before the base moved, does not count. To retest on purpose, re-run from Actions.
-          base=$(gh api "repos/$R/pulls/$PR" --jq '.base.sha')
+          # job, run for this pull request on this head against the base branch as it is now. A pass from a
+          # branch push, or from before the base moved, does not count. GitHub's own `base.sha` for a pull
+          # request stays put when the base branch moves, so it can't tell: the suite names the merge commit
+          # it tested in a step, and that commit's first parent is the base it was tested against. To
+          # retest on purpose, re-run from Actions.
+          into=$(gh api "repos/$R/pulls/$PR" --jq '.base.ref')
+          base=$(gh api "repos/$R/git/ref/heads/$into" --jq '.object.sha')
           [ -n "$base" ] || { echo "::error::No base for #$PR"; exit 1; }
           ids=$(gh api --paginate "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&status=completed&per_page=100" \
-            --jq ".workflow_runs[] | select(any(.pull_requests[]; .number == $PR and .base.sha == \"$base\")) | .id")
+            --jq ".workflow_runs[] | select(any(.pull_requests[]; .number == $PR)) | .id")
           for id in $ids; do
-            ok=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" \
-              --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success")] | length')
-            if [ "$ok" != "0" ]; then
+            merge=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success") | .steps[].name
+                | select(startswith("Tested merge ")) | ltrimstr("Tested merge ")][0] // ""')
+            [[ "$merge" =~ ^[0-9a-f]{40}$ ]] || continue
+            # A merge commit GitHub no longer has proves nothing: the head is tested again.
+            against=$(gh api "repos/$R/commits/$merge" --jq '.parents[0].sha') || continue
+            if [ "$against" = "$base" ]; then
               echo "go=false" >> "$GITHUB_OUTPUT"
               echo "tested=true" >> "$GITHUB_OUTPUT"
               echo "#$PR: ${SHA:0:12} already passed tests against this base; not run again." >> "$GITHUB_STEP_SUMMARY"

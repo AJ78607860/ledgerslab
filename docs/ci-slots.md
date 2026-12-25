@@ -8,15 +8,15 @@ AJ, 24 December 2026: too many pull requests were being tested and reviewed at o
 - **A waiting run never looks tested.** GitHub counts a skipped required check as passed, so a waiting run reports as `waiting for a CI slot`, never as `tests`. The required `tests` check stays missing.
 - **QA follows CI.** Quadrahelm QA doesn't review a head until `tests` has passed on it, so a new commit without a slot costs no review.
 - **Always tested:** pushes to `main` and `staging`, and the promotion pull request from `staging` into `main`.
-- **Once per merge result.** A pass is reused only when it is this workflow's own `tests` job for the same pull request, the same head and the base as it is now. A pass from a branch push, or from before the base moved, doesn't count.
-- **Once per commit.** A push to a working branch still starts the `ci` workflow, so Quadrahelm QA shows the new head as pending at once, but it runs no tests: only the pull request's slot does, and reopening or relabelling a head that already passed does not run them again. To retest it on purpose, re-run its workflow run from the Actions tab.
+- **Once per merge result.** A pass is reused only when it is this workflow's own `tests` job for the same pull request, the same head and the base branch as it is now. A pass from a branch push, or from before the base branch moved, doesn't count: adding `ci:go` again then tests the head once more. The suite records the merge commit it tested in the name of a step, because GitHub's own record of a pull request's base doesn't move with the branch.
+- **Once per commit.** A push to a working branch still starts the `ci` workflow, so Quadrahelm QA shows the new head as pending at once, but it runs no tests: only the pull request's slot does, and reopening or relabelling a head that already passed against the current base does not run them again. To retest it on purpose, re-run its workflow run from the Actions tab.
 - **The promotion ignores labels.** Adding or removing `ci:go` on the `staging` to `main` pull request neither starts nor stops its tests. It never takes a slot, never holds a place in the queue, and its running suite isn't counted.
 
 ## Using it
 
 1. Add `ci:go` to the pull request that is next in line. Adding it starts the tests.
 2. When it merges or closes, its slot is free. Removing the label also frees it, and stops a run in progress. Add `ci:go` to the next one.
-3. If a third pull request was already labelled and waiting, remove the label and add it again to start it once a running suite has finished. A head that already passed is not tested again by this.
+3. If a third pull request was already labelled and waiting, remove the label and add it again to start it once a running suite has finished. A head that already passed against the current base is not tested again by this.
 
 Agent-built pull requests need a slot too, before their verified work can merge into `staging`.
 

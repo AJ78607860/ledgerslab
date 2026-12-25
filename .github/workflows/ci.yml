@@ -24,6 +24,7 @@ jobs:
     permissions:
       actions: read
       checks: read
+      contents: read
       issues: read
       pull-requests: read
     uses: ./.github/workflows/ci-slot.yml
@@ -39,6 +40,9 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+      # The slot check reads this name to learn which base this suite was tested against.
+      - name: Tested merge ${{ github.sha }}
+        run: git log -1 --format='%H %P'
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
