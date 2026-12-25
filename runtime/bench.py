@@ -151,6 +151,7 @@ def task_pins(root: Path) -> dict:
 
 
 def review_pins(root: Path) -> dict:
+    json.loads((root / "case.json").read_bytes())      # without it no run would use the case
     return {"case": tree_digest(root)}
 
 
