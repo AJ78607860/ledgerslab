@@ -183,7 +183,9 @@ class Memory:
         return True
 
 
-def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None):
+def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None, reviewer_fixes=False):
+    # The tests above pin the earlier flow (a different vendor fixes, a third signs
+    # off); tests/test_qa_reviewer_fixes.py pins AJ's 25 Dec flow, the default.
     made = {"ws": []}
 
     def make_ws(branch):
@@ -195,9 +197,67 @@ def ctx(gh, providers, memory=None, fixer_kw=None, ws_kw=None):
         made["fixer_vendor"] = provider.vendor
         return made["agent"]
     c = qa.Context(gh, LOGIN, SECRET, providers, {AJ}, make_ws=make_ws, make_agent=make_agent,
-                   memory=memory, clock=lambda: 1000.0)
+                   memory=memory, clock=lambda: 1000.0, reviewer_fixes=reviewer_fixes)
     c.made = made
     return c
+
+
+HEAD3 = "c" * 40
+
+
+class GHCompare(GH):
+    """GH that can also answer a two-head comparison."""
+
+    def __init__(self, *a, touched=(), **kw):
+        super().__init__(*a, **kw)
+        self.touched, self.compared = list(touched), []
+
+    def get(self, url):
+        if "/compare/" in url:
+            self.compared.append(url)
+            return {"files": [{"filename": f} for f in self.touched]}
+        return super().get(url)
+
+
+def _two_identical_changes_reviews(gh):
+    """Round 1 on HEAD1 and round 2 on HEAD2, both `changes` with the same problems."""
+    openai = Model("openai", [CHANGES, CHANGES, CHANGES])
+    c = qa.Context(gh, LOGIN, SECRET, [Model("anthropic"), openai], {AJ}, clock=lambda: 1000.0)
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    gh.prs[7]["head"]["sha"] = HEAD2
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    gh.prs[7]["head"]["sha"] = HEAD3
+    return c, openai
+
+
+def test_no_progress_no_spend_parks_the_third_identical_round():
+    """AJ's rule (25 Dec 2026): two reviews with the same problems and a third
+    head that touches none of the named files - nothing more is spent."""
+    gh = GHCompare([pr()], files=[CODE, TEST], touched=("docs/readme.md",))
+    c, openai = _two_identical_changes_reviews(gh)
+    out = qa.run(c)
+    assert out[0]["status"] == "a person decides (no progress)"
+    assert len(openai.calls) == 2                       # the third review was never paid for
+    assert gh.compared and f"{HEAD2}...{HEAD3}" in gh.compared[0]
+    stops = [r for r in qa.records(gh, 7, LOGIN, SECRET) if r["kind"] == "stop"]
+    assert stops and stops[-1]["reason"] == "no progress" and stops[-1]["head"] == HEAD3
+    assert qa.run(c)[0]["status"] == "waiting for a person"
+    assert len(openai.calls) == 2
+
+
+def test_no_progress_still_reviews_a_head_that_touches_a_named_file():
+    gh = GHCompare([pr()], files=[CODE, TEST], touched=("runtime/x.py",))
+    c, openai = _two_identical_changes_reviews(gh)
+    assert qa.run(c)[0]["status"] == "reviewed: qa:changes"
+    assert len(openai.calls) == 3                       # progress is plausible: reviewed and paid
+
+
+def test_no_progress_parks_when_the_comparison_cannot_be_read():
+    """Unknown progress is not progress: the plain GH fake has no compare route."""
+    gh = GH([pr()], files=[CODE, TEST])
+    c, openai = _two_identical_changes_reviews(gh)
+    assert qa.run(c)[0]["status"] == "a person decides (no progress)"
+    assert len(openai.calls) == 2
 
 
 def test_full_loop_checklist_signoff_and_learning():
@@ -1386,3 +1446,71 @@ def test_signed_cost_rounds_only_at_serialisation(calls, expected):
     assert saved["cost_usd"] == expected
     assert saved["counted_usd"] == spend.counted
     assert record["cost_usd"] == spend.measured == qa._measured([], *calls) == calls[0] + calls[1]
+
+
+# ---- combined elastic branches (independent review of e5af401 on #251) ----
+
+def _elastic(commit, over=None):
+    return [{"stage": "elastic", "role": "build", "vendor": "openai"},
+            {"stage": "elastic", "role": "review", "vendor": "deepseek"},
+            {"stage": "elastic", "role": "redteam", "vendor": "x-ai"},
+            {"stage": "elastic", "action": "combined", "branch": "elastic/issue-77/combined", "head": commit,
+             "authors": ["deepseek", "openai"], **(over or {})}]
+
+
+def test_builders_and_improvers_of_a_combined_elastic_branch_never_review_it(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    head = p["head"]["sha"]
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic(head) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": head, "commit": {"message": "elastic: merge s1"}}])
+    openai, deepseek, xai = Model("openai", [PASS]), Model("deepseek", [PASS]), Model("x-ai", [PASS])
+    out = qa.run(ctx(gh, [openai, deepseek, xai]))
+    assert out[0]["vendor"] == "x-ai" and openai.calls == [] and deepseek.calls == []
+
+
+def test_250_r2f10_a_digest_named_combined_branch_still_binds_its_authors():
+    from runtime import elastic
+    branch = elastic.integration_branch("issue#77")
+    m = qa.ELASTIC_BRANCH.fullmatch(branch)
+    assert m and m.group(1) == "77"
+
+
+@pytest.mark.parametrize("over", [{"head": "f" * 40}, {"authors": []}, {"branch": "elastic/issue-78/combined"}])
+def test_a_combined_branch_nobody_signed_for_goes_to_a_person_before_any_paid_call(monkeypatch, over):
+    p = pr(branch="elastic/issue-77/combined")
+    head = p["head"]["sha"]
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic(head, over))
+    gh = GH([p], commits=[{"sha": head, "commit": {"message": "elastic: merge s1"}}])
+    xai = Model("x-ai", [PASS])
+    out = qa.run(ctx(gh, [xai]))
+    assert out[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []
+
+
+def _fix(head, pushed, vendor="x-ai", **over):
+    return {"kind": "fix", "ok": True, "from_head": head, "pushed": pushed, "fixer_vendor": vendor, **over}
+
+
+@pytest.mark.parametrize("fixes,want", [
+    ([], None),                                                        # an unsigned commit was added on top
+    ([_fix("c" * 40, HEAD1)], {"deepseek", "openai", "x-ai"}),         # QA's own signed fix: its vendor is an author
+    ([_fix("c" * 40, "d" * 40), _fix("d" * 40, HEAD1, "google")], {"deepseek", "openai", "x-ai", "google"}),
+    ([_fix("d" * 40, HEAD1)], None),                                   # a fix of something else
+    ([_fix("c" * 40, HEAD1, ok=False)], None)])
+def test_251_r1f3_a_signed_ancestor_does_not_prove_who_wrote_a_later_head(monkeypatch, fixes, want):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda *a: _elastic("c" * 40))
+    monkeypatch.setattr(qa, "records", lambda *a: fixes)
+    if want is None:
+        with pytest.raises(qa.AuthorshipUnproven):
+            qa.elastic_authors(None, 77, p, LOGIN, SECRET)
+    else:
+        assert qa.elastic_authors(None, 77, p, LOGIN, SECRET) == want
+
+
+def test_251_r1f3_an_unsigned_commit_on_a_combined_branch_goes_to_a_person_unpaid(monkeypatch):
+    p = pr(branch="elastic/issue-77/combined")
+    monkeypatch.setattr("runtime.economics.read_records", lambda gh, n, *a: _elastic("c" * 40) if n == 77 else [])
+    gh = GH([p], commits=[{"sha": "c" * 40, "commit": {"message": "elastic: merge s1"}},
+                          {"sha": p["head"]["sha"], "commit": {"message": "one more thing"}}])
+    xai = Model("x-ai", [PASS])
+    assert qa.run(ctx(gh, [xai]))[0]["status"] == "a person decides (authorship not proven)" and xai.calls == []

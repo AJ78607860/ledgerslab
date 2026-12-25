@@ -1,0 +1,141 @@
+name: ci-slot
+
+# Called by CI workflows before they test a pull request. It answers `go: true` only when the pull request
+# carries the `ci:go` label and is among the first CI_SLOTS labelled ones (first labelled, first served; 2
+# unless the repository variable CI_SLOTS says 1 or 3). A pull request without the label starts no machine at all.
+# How to use it: docs/ci-slots.md.
+
+on:
+  workflow_call:
+    outputs:
+      go:
+        description: "'true' when this pull request holds a CI slot"
+        value: ${{ jobs.check.outputs.go }}
+      tested:
+        description: "'true' when the exact head already has a passing tests check (it is not run again)"
+        value: ${{ jobs.check.outputs.tested }}
+      merge:
+        description: "the merge commit to test, or the one that already passed; empty: the run's own"
+        value: ${{ jobs.check.outputs.merge }}
+
+jobs:
+  check:
+    name: slot check
+    # A label event counts only for ci:go itself, so adding or removing other labels never starts a run.
+    # A run started again carries the labels of its first start, so the script reads them afresh.
+    # The staging-to-main promotion never takes a slot (it is always tested, and never by a label: R2-F3).
+    if: >-
+      github.event_name == 'pull_request' &&
+      (contains(github.event.pull_request.labels.*.name, 'ci:go') || github.run_attempt > 1) &&
+      (!github.event.label || github.event.label.name == 'ci:go') &&
+      !(github.base_ref == 'main' && github.head_ref == 'staging' &&
+        github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One slot check at a time across the repository (R1-F1): checking capacity and taking a slot happen
+    # in one critical section. A slot is taken once this check says go and is held while that run's suite
+    # is pending or running; a later check counts it. GitHub keeps one waiting check: if a third arrives
+    # while one waits, the older waiting one is cancelled and its pull request needs `ci:go` again.
+    concurrency:
+      group: ci-slot-admission
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.slot.outputs.go }}
+      tested: ${{ steps.slot.outputs.tested }}
+      merge: ${{ steps.slot.outputs.merge }}
+    steps:
+      - name: Is this one of the pull requests allowed to run?
+        id: slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN: ${{ github.run_id }}
+          SLOTS: ${{ vars.CI_SLOTS || '2' }}
+        run: |
+          set -euo pipefail
+          case "$SLOTS" in 1|2|3) ;; *) echo "::error::CI_SLOTS must be 1, 2 or 3"; exit 1 ;; esac
+          R="$GITHUB_REPOSITORY"
+          promo() { [ "$1" = staging ] && [ "$2" = main ] && [ "$3" = "$R" ]; }
+          # Once per merge result (R2-F2, R1-F2): a pass is reused only when it is this workflow's own `tests`
+          # job, run for this pull request on this head against the base branch as it is now. A pass from a
+          # branch push, or from before the base moved, does not count. GitHub's own `base.sha` for a pull
+          # request stays put when the base branch moves, so it can't tell: the suite names the merge commit
+          # it tested in a step, and that commit's first parent is the base it was tested against. To
+          # retest on purpose, re-run from Actions.
+          into=$(gh api "repos/$R/pulls/$PR" --jq '.base.ref')
+          base=$(gh api "repos/$R/git/ref/heads/$into" --jq '.object.sha')
+          [ -n "$base" ] || { echo "::error::No base for #$PR"; exit 1; }
+          ids=$(gh api --paginate "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&status=completed&per_page=100" \
+            --jq ".workflow_runs[] | select(any(.pull_requests[]; .number == $PR)) | .id")
+          for id in $ids; do
+            merge=$(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" \
+              --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success") | .steps[].name
+                | select(startswith("Tested merge ")) | ltrimstr("Tested merge ")][0] // ""')
+            [[ "$merge" =~ ^[0-9a-f]{40}$ ]] || continue
+            # A merge commit GitHub no longer has proves nothing: the head is tested again.
+            against=$(gh api "repos/$R/commits/$merge" --jq '.parents[0].sha') || continue
+            if [ "$against" = "$base" ]; then
+              echo "go=false" >> "$GITHUB_OUTPUT"
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              echo "merge=$merge" >> "$GITHUB_OUTPUT"
+              echo "#$PR: ${SHA:0:12} already passed tests against this base; not run again." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "tested=false" >> "$GITHUB_OUTPUT"
+          # Slots taken (R2-F1, R1-F1): a suite pending or running, also one whose pull request was closed or
+          # unlabelled, and a run whose slot check already said go but whose suite GitHub hasn't listed yet.
+          # The promotion is never slot-managed, so it never counts (R1-F3).
+          busy=0
+          for state in in_progress queued; do
+            runs=$(gh api --paginate "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&status=$state&per_page=100" \
+              --jq '.workflow_runs[] | "\(.id) \((.pull_requests[0].number) // 0) \((.pull_requests[0].head.ref) // "-") \((.pull_requests[0].base.ref) // "-")"')
+            while read -r id n href bref; do
+              [ -n "$id" ] && [ "$id" != "$RUN" ] && [ "$n" != "$PR" ] || continue
+              promo "$href" "$bref" "$R" && continue
+              read -r active checked listed < <(gh api "repos/$R/actions/runs/$id/jobs?per_page=100" \
+                --jq '"\([.jobs[] | select(.name == "tests" and .status != "completed")] | length) \([.jobs[] | select((.name | endswith("slot check")) and .conclusion == "success")] | length) \([.jobs[] | select(.name == "tests" or .name == "waiting for a CI slot")] | length)"')
+              if [ "$active" != "0" ] || { [ "$checked" != "0" ] && [ "$listed" = "0" ]; }; then busy=$((busy + 1)); fi
+            done <<< "$runs"
+          done
+          # First labelled, first served, the promotion left out (R1-F3): a slot is kept until its label goes or
+          # the pull request closes, so a later label can never start a run beside the ones already going.
+          queue=""
+          labelled=$(gh api --paginate "repos/$R/issues?state=open&labels=ci:go&per_page=100" \
+            --jq '.[] | select(.pull_request) | .number')
+          for n in $labelled; do
+            read -r href bref hrepo < <(gh api "repos/$R/pulls/$n" --jq '"\(.head.ref) \(.base.ref) \(.head.repo.full_name)"')
+            promo "$href" "$bref" "$hrepo" && continue
+            since=$(gh api --paginate "repos/$R/issues/$n/events?per_page=100" \
+              --jq '.[] | select(.event == "labeled" and .label.name == "ci:go") | .created_at')
+            [ -n "$since" ] || { echo "::error::No label time for #$n"; exit 1; }
+            queue+="${since##*$'\n'} $n"$'\n'
+          done
+          held=$(sort -k1,1 -k2,2n <<< "$queue" | sed '/^$/d' | sed -n "1,${SLOTS}p" | cut -d' ' -f2)
+          if [ "$busy" -ge "$SLOTS" ]; then
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::All $SLOTS CI slots are running suites; add ci:go again when one finishes."
+          elif grep -qx "$PR" <<< "$held"; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            # A run started again keeps its first merge commit, so the merge with the base as it is now is looked
+            # up. GitHub makes it in the background; without it the run tests its own.
+            for try in 1 2 3 4 5; do
+              merge=$(gh api "repos/$R/pulls/$PR" --jq '.merge_commit_sha // ""')
+              if [[ "$merge" =~ ^[0-9a-f]{40}$ ]]; then
+                parents=$(gh api "repos/$R/commits/$merge" --jq '[.parents[].sha] | join(" ")') || parents=""
+                if [ "$parents" = "$base $SHA" ]; then echo "merge=$merge" >> "$GITHUB_OUTPUT"; break; fi
+              fi
+              [ "$try" = 5 ] || sleep "${WAIT:-3}"
+            done
+            echo "#$PR holds one of $SLOTS CI slots." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::All $SLOTS CI slots are taken by:" $held
+          fi

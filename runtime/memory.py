@@ -237,25 +237,45 @@ def lessons_from_corrections(history: list[dict], *, issue: int, pr: int, title:
     return lessons
 
 
+def _signed_usd(value) -> float | None:
+    """A cost as signed on a stage record, or None: unknown is never zero."""
+    return float(value) if type(value) in (int, float) and 0 <= value < 1e6 else None
+
+
+def _empty_replies(record: dict) -> int | None:
+    """How many replies came back empty, or None when the record doesn't say."""
+    counts = record.get("unreadable")
+    n = counts.get("empty") if isinstance(counts, dict) else None
+    return n if type(n) is int and 0 <= n <= 1000 else None
+
+
 def _check_incident(failures: list[dict], issue: int, title: str) -> Lesson | None:
-    """One check on one head. No model text or issue instructions in the brief."""
+    """One check on one head. No model text or issue instructions in the brief.
+
+    ``failures`` are the signed stage records of one incident. Its evidence
+    says how many attempts failed, how much of their cost is known, how many
+    replies were empty, and which attempts these were. A record that is
+    malformed or belongs to another incident means no candidate, never an
+    error and never a guess."""
     from .policy import broken_model
     from .pilot_spend import VENDORS
 
     stages = {"review:1": "review", "redteam": "red team", "review:2": "verification"}
-    if not failures:
+    if not failures or not all(isinstance(f, dict) for f in failures):
         return None
     first = failures[0]
     stage, vendor, head = first.get("stage"), first.get("vendor"), first.get("head")
-    if (stage not in stages or vendor not in VENDORS or not re.fullmatch("[0-9a-f]{40}", head or "")
+    if (not all(isinstance(v, str) for v in (stage, vendor, head))
+            or stage not in stages or vendor not in VENDORS or not re.fullmatch("[0-9a-f]{40}", head)
             or any((f.get("stage"), f.get("vendor"), f.get("head")) != (stage, vendor, head)
-                   for f in failures)):
+                   or f.get("issue", issue) != issue for f in failures)):
         return None
-    broken = [f for f in failures if broken_model(f.get("reason"))]
+    broken = [f for f in failures if isinstance(f.get("reason"), str) and broken_model(f["reason"])]
     if not broken:
         return None
-    costs = [f.get("usd") for f in broken]
-    priced = [c for c in costs if type(c) in (int, float) and 0 <= c < 1e6]
+    costs = [_signed_usd(f.get("usd")) for f in broken]
+    priced = [c for c in costs if c is not None]
+    coverage = "full" if len(priced) == len(costs) else "partial" if priced else "none"
     attempts = "attempt" if len(broken) == 1 else "attempts"
     return Lesson(
         text=(f"Task #{issue} at {head[:12]} had {len(broken)} failed {stages[stage]} "
@@ -264,8 +284,13 @@ def _check_incident(failures: list[dict], issue: int, title: str) -> Lesson | No
         task=title[:200], kind="failure", status="unverified", confidence=0.5,
         evidence={"issue": issue, "head": head, "outcome": "checks-exhausted",
                   "stage": stage, "vendor": vendor, "attempts": len(broken),
-                  "priced_attempts": len(priced),
-                  "usd": round(sum(priced), 6) if len(priced) == len(costs) else None})
+                  "priced_attempts": len(priced), "cost_coverage": coverage,
+                  "usd": round(sum(priced), 6) if coverage == "full" else None,
+                  # Which signed records these are: the attempt numbers of this
+                  # stage at this head, each with its own figures.
+                  "references": [{"attempt": f["attempt"] if type(f.get("attempt")) is int else None,
+                                  "usd": usd, "empty_replies": _empty_replies(f)}
+                                 for f, usd in zip(broken, costs)]})
 
 
 def lesson_from_failures(failures: list[dict], *, issue: int, title: str,

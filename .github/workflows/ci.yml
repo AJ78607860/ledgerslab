@@ -1,10 +1,17 @@
 name: ci
 
+# Only pull requests holding a CI slot are tested (label `ci:go`, at most two at a time: docs/ci-slots.md), and
+# each commit once, not for the push as well. A push to a working branch still starts this workflow, so the free
+# qa-pending job wakes for every push (#248 R10-F1), but only pushes to main and staging run the suite. Checkpoints
+# start nothing.
+#
+# No label event may start this workflow: GitHub reads a required check from the newest run of a workflow on a
+# commit, so a later run without `tests` would hide a pass and block the pull request. ci-go.yml handles the label.
 on:
   push:
-    # Checkpoints are unverified, failing work saved for a retry: not tested here.
     branches: ["**", "!checkpoint/**"]
   pull_request:
+    types: [opened, synchronize, reopened]
 
 permissions:
   contents: read
@@ -14,26 +21,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
+  slot:
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-slot.yml
+
+  suite:
+    # GitHub counts a skipped required check as passed. So a run without a slot never uses the required name
+    # `tests`: the check stays missing, and the pull request can't merge untested. The promotion from
+    # staging into main is always tested. The job id isn't `tests` either, because GitHub can fall back to the id as the name.
+    name: ${{ ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')) || (github.event_name == 'pull_request' && (needs.slot.outputs.go == 'true' || needs.slot.outputs.tested == 'true')) || (github.base_ref == 'main' && github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository)) && 'tests' || 'waiting for a CI slot' }}
+    needs: slot
+    if: ${{ !cancelled() && ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging')) || (github.event_name == 'pull_request' && (needs.slot.outputs.go == 'true' || needs.slot.outputs.tested == 'true')) || (github.base_ref == 'main' && github.head_ref == 'staging' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # The slot check reads this name to learn which base this suite was tested against. When this head already
+      # passed against the current base, it names that merge and nothing is run again: `tests` only repeats the pass,
+      # because this newest run is the one GitHub reads.
+      - name: Tested merge ${{ needs.slot.outputs.merge || github.sha }}
+        run: echo "Already passed on this merge = ${{ needs.slot.outputs.tested == 'true' }}"
       - uses: actions/checkout@v5
+        if: needs.slot.outputs.tested != 'true'
+        with:
+          ref: ${{ needs.slot.outputs.merge || github.sha }}
       - uses: actions/setup-python@v6
+        if: needs.slot.outputs.tested != 'true'
         with:
           python-version: "3.12"
       - uses: actions/setup-node@v6
+        if: needs.slot.outputs.tested != 'true'
         with:
           node-version: "24"
       - name: Install
+        if: needs.slot.outputs.tested != 'true'
         run: python -m pip install -r requirements.txt
       - name: Compile
+        if: needs.slot.outputs.tested != 'true'
         run: python -m compileall -q runtime tests
       - name: Tests with mocks only, no secrets or provider calls
+        if: needs.slot.outputs.tested != 'true'
         run: python -m pytest -q -rA tests
       # After the Python steps, so a JavaScript failure never hides their results.
       - name: Watch Live
+        if: needs.slot.outputs.tested != 'true'
         run: node tests/watch_live.test.js
       - name: Simulation evidence
+        if: needs.slot.outputs.tested != 'true'
         run: |
           python -m runtime --state :memory: simulate --tasks 500 --peers 5

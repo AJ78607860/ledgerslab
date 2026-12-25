@@ -650,6 +650,7 @@ def _failed_stage(stage, vendor, head, reason="the model kept sending empty repl
     return out
 
 
+@pytest.mark.rule("QH-2")
 def test_a_stalled_first_review_goes_once_to_a_vendor_still_independent():
     head = "1" * 40
     records = _passed_stage("ready", "a", None)
@@ -945,3 +946,31 @@ def test_mission_uses_three_pilot_models_with_six_workforce_models(remote, monke
     assert out["dispatched"] == 4, out
     assert roles == [("anthropic", "build"), ("google", "review"),
                      ("openai", "redteam"), ("openai", "review")]
+
+
+@pytest.mark.parametrize("status,body,retried", [
+    (502, b'{"message":"Bad Gateway"}', True), (503, b"", True), (429, b'{"message": "slow\n down"}', True),
+    (403, b'{"message":"Resource not accessible by integration"}', False),
+    (422, b'{"message":"GitHub POST returned HTTP 502"}', False)])
+def test_a_failed_write_that_quotes_githubs_answer_is_still_judged_by_its_status(status, body, retried):
+    """#285: the quoted body must not turn an outage into a pause for a person."""
+    from runtime.__main__ import _advance_autonomously, transient
+    from runtime.github_app import WriteClient
+
+    down = WriteClient("ghs_X", {}, lambda *_: (status, body), REPO)
+    with pytest.raises(AppAuthError) as caught:
+        down.write("POST", "/issues/7/comments", {"body": "x"})
+    assert transient(caught.value) is retried
+
+    class Recorder:
+        def __init__(self):
+            self.writes = []
+
+        def write(self, *args):
+            self.writes.append(args)
+
+    def advance():
+        raise caught.value
+    gh = Recorder()
+    report = _advance_autonomously(gh, advance, 7)
+    assert bool(report.get("needs_human")) is not retried and bool(gh.writes) is not retried

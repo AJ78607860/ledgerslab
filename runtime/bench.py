@@ -24,7 +24,11 @@ credential-looking environment variables.
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -41,6 +45,8 @@ from .workspace import Workspace
 BENCH_DIR = Path(__file__).resolve().parents[1] / "bench" / "tasks"
 REVIEW_DIR = BENCH_DIR.parent / "reviews"
 FORMAT = "ledgerslab-bench-v1"
+MANIFEST = BENCH_DIR.parent / "manifest.json"
+MANIFEST_FORMAT = "quadrahelm-bench-manifest-v1"
 
 
 @dataclass(frozen=True)
@@ -54,10 +60,19 @@ class BenchTask:
     root: Path
 
 
+def _spec(path: Path, *needed: str) -> dict:
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in needed):
+        raise ValueError(f"{path.parent.name}/{path.name} is malformed")
+    return data
+
+
 def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None) -> list[BenchTask]:
     tasks = []
     for spec in sorted(root.glob("*/task.json")):
-        data = json.loads(spec.read_text())
+        if only is not None and spec.parent.name not in only:
+            continue
+        data = _spec(spec, "id", "brief", "test", "accept")
         task = BenchTask(data["id"], data.get("size", "small"), data.get("kind", ""),
                          data["brief"], data["test"], data["accept"], spec.parent)
         if task.id != spec.parent.name or not (task.root / "repo").is_dir() \
@@ -82,6 +97,202 @@ def copy_tree(src: Path, dst: Path) -> None:
     for path in (dst, *dst.rglob("*")):
         if not path.is_symlink():
             path.chmod(0o755 if path.is_dir() else 0o644)
+
+
+# -- the frozen benchmark ("Quadrahelm Bench") -----------------------------------
+# bench/manifest.json pins every task and review case, and names a held-out one
+# only by a hash of its id (RSI-4). That is not secrecy: see docs/benchmarks.md.
+
+@functools.cache
+def manifest() -> dict:
+    return _shaped(json.loads(MANIFEST.read_text()))
+
+
+def _shaped(data) -> dict:
+    """``data`` if it has the shape of a manifest, so that using it cannot fail."""
+    def pins(split, kind):
+        found = data[split][kind]
+        return isinstance(found, dict) and all(
+            isinstance(p, dict) and isinstance(p.get("source_commit"), str)
+            for p in found.values())
+    try:
+        ok = (data["format"] == MANIFEST_FORMAT and isinstance(data["version"], str)
+              and data["version"] and all(pins(split, kind) for split in ("public", "held_out")
+                                          for kind in ("tasks", "reviews")))
+    except (KeyError, TypeError, IndexError):
+        ok = False
+    if not ok:
+        raise ValueError("bench/manifest.json is not a benchmark manifest")
+    return data
+
+
+def id_hash(item: str) -> str:
+    return hashlib.sha256(b"quadrahelm-bench\0" + item.encode()).hexdigest()
+
+
+def tree_digest(root: Path) -> str:
+    """One digest for a folder: every file's path and content, without the
+    caches a run leaves. Shortened to 160 bits, like the commit it goes with."""
+    if not root.is_dir():
+        raise ValueError("a benchmark folder is missing")
+    digest = hashlib.sha256()
+    for path in (root, *sorted(root.rglob("*"))):
+        rel = path.relative_to(root)
+        if path.is_symlink():
+            raise ValueError("a benchmark task may not hold links")
+        if path.is_file() and not {"__pycache__", ".pytest_cache"} & set(rel.parts):
+            content = path.read_bytes()
+            digest.update(f"{rel.as_posix()}\0{len(content)}\0".encode() + content)
+    return digest.hexdigest()[:40]
+
+
+def task_pins(root: Path) -> dict:
+    """What is frozen: the brief and commands, the starting repository, its
+    visible tests and the acceptance criteria."""
+    if root.is_symlink() or (root / "task.json").is_symlink():
+        raise ValueError("a benchmark task may not hold links")
+    load_tasks(root.parent, [root.name])               # as a run would load it
+    return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest()[:40],
+            "repo": tree_digest(root / "repo"),
+            "tests": tree_digest(root / "repo" / "tests"),
+            "accept": tree_digest(root / "accept")}
+
+
+def review_pins(root: Path) -> dict:
+    load_reviews(root.parent, [root.name])
+    return {"case": tree_digest(root)}
+
+
+PINNED = {"tasks": task_pins, "reviews": review_pins}
+
+
+def verify_freeze(repo: Path | None = None, data: dict | None = None) -> None:
+    """The trusted check of the whole frozen set, held-out items included: what
+    is on disk matches the pins, and so does the commit each pin names. It needs
+    the full history. Errors never name an item."""
+    repo = repo or BENCH_DIR.parents[1]
+    data = manifest() if data is None else _shaped(data)
+    for kind in PINNED:
+        root = repo / "bench" / kind
+        matched: list[str] = []
+        for split in ("public", "held_out"):
+            found = _pinned(root, split, data)
+            if found is None:
+                raise ValueError(f"the {split} {kind} do not match bench/manifest.json")
+            matched += [folder.name for folder, _ in found]
+            if not all(_was_at(repo, f"bench/{kind}/{folder.name}", pins) for folder, pins in found):
+                raise ValueError(f"a pin of the {split} {kind} names a commit that is missing "
+                                 "here or holds something else")
+        if len(matched) != len(set(matched)):
+            raise ValueError(f"bench/manifest.json pins one of the {kind} in both sets")
+        if set(matched) != set(_items(root)):
+            raise ValueError(f"bench/{kind} holds an item that bench/manifest.json does not pin")
+
+
+def _items(root: Path) -> dict[str, Path]:
+    if root.is_symlink() or root.parent.is_symlink():
+        raise ValueError("bench/ and the folders in it may not be links")
+    try:
+        return {p.name: p for p in root.iterdir() if p.is_dir()}
+    except OSError:
+        raise ValueError(f"bench/{root.name} cannot be read") from None
+
+
+def _holds(folder: Path, kind: str, pins: dict) -> bool:
+    try:
+        return {**PINNED[kind](folder), "source_commit": pins["source_commit"]} == pins
+    except (OSError, ValueError):      # an OSError would name the item
+        return False
+
+
+def _was_at(repo: Path, path: str, pins: dict) -> bool:
+    """Whether ``path`` has the pinned content at the commit its pins name."""
+    commit = pins["source_commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return False
+
+    def git(*args) -> bytes:
+        return subprocess.run(["git", "--no-replace-objects", *args], cwd=repo,
+                              capture_output=True, timeout=60, check=True).stdout
+
+    try:
+        # A tree or a tag would not say when it was frozen.
+        if git("cat-file", "-t", commit).strip() != b"commit":
+            return False
+        # Not git archive: a repository's attributes can change what that exports.
+        entries = git("ls-tree", "-rz", commit, "--", path).split(b"\0")
+        with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
+            for entry in filter(None, entries):
+                meta, name = entry.split(b"\t", 1)
+                mode, _, blob = meta.decode().split()
+                if mode not in ("100644", "100755"):       # a link or a submodule
+                    return False
+                file = Path(tmp, os.fsdecode(name))
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(git("cat-file", "blob", blob))
+            return _holds(Path(tmp) / path, path.split("/")[1], pins)
+    except subprocess.SubprocessError:         # its text would name the item
+        return False
+
+
+def is_held_out(item: str, kind: str = "tasks") -> bool:
+    return id_hash(item) in manifest()["held_out"][kind]
+
+
+def is_held_out_path(path: str) -> bool:
+    """A repository path holding a held-out task, its answer or its cases."""
+    parts = path.strip("/").split("/")
+    kind = {"bench/tasks": "tasks", "tests/bench_solutions": "tasks",
+            "tests/bench_wrong": "tasks", "bench/reviews": "reviews"}.get("/".join(parts[:2]))
+    return bool(kind and parts[2:]) and is_held_out(parts[2], kind)
+
+
+def names_held_out(text: str) -> bool:
+    """Whether ``text`` holds a held-out id, also as words joined by spaces or underscores."""
+    text = text.lower()
+    if any(p.name in text for root in (BENCH_DIR, REVIEW_DIR) for p in root.iterdir()
+           if is_held_out(p.name, root.name)):
+        return True
+    held = {h for pins in manifest()["held_out"].values() for h in pins}
+    for name in set(re.findall(r"(?<![a-z0-9])[a-z0-9]++(?:[-_ ][a-z0-9]++)+", text)):
+        words = re.split("[-_ ]", name)
+        if any(id_hash("-".join(words[i:j])) in held for i in range(len(words))
+               for j in range(i + 2, min(i + 6, len(words)) + 1)):
+            return True
+    return False
+
+
+def _pinned(root: Path, split: str, data: dict | None = None) -> list | None:
+    """One split's folders with their pins, chosen by name and checked before
+    anything in them is parsed; None when they do not match."""
+    pins = (data or manifest())[split][root.name]
+    key = id_hash if split == "held_out" else str
+    found = [(p, pins[key(name)]) for name, p in _items(root).items() if key(name) in pins]
+    return found if len(found) == len(pins) and all(
+        _holds(p, root.name, want) for p, want in found) else None
+
+
+def frozen_tasks(split: str, only: list[str] | None = None) -> list[BenchTask]:
+    """The ``public`` or ``held_out`` tasks, each checked against its pins.
+    Errors never name a task: the name could be a held-out one."""
+    found = _pinned(BENCH_DIR, split)
+    if found is None:
+        raise ValueError(f"the {split} benchmark set does not match bench/manifest.json")
+    names = [p.name for p, _ in found]
+    if only and not set(only) <= set(names):
+        raise ValueError("a requested task is not in the public benchmark set")
+    return load_tasks(BENCH_DIR, only or names)
+
+
+def public_reviews(only: list[str] | None = None) -> list[ReviewCase]:
+    frozen_tasks("public")               # what the cases are applied to
+    found = _pinned(REVIEW_DIR, "public")
+    if found is None:
+        raise ValueError("the public review cases do not match bench/manifest.json")
+    names = [p.name for p, _ in found]
+    if only and not set(only) <= set(names):
+        raise ValueError("a requested review case is not in the public benchmark set")
+    return load_reviews(REVIEW_DIR, only or names)
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -148,7 +359,9 @@ class ReviewCase:
 def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None) -> list[ReviewCase]:
     cases = []
     for spec in sorted(root.glob("*/case.json")):
-        data = json.loads(spec.read_text())
+        if only is not None and spec.parent.name not in only:
+            continue
+        data = _spec(spec, "id", "task", "expect")
         case = ReviewCase(data["id"], data["task"], data["expect"], data.get("note", ""), spec.parent)
         if case.id != spec.parent.name or case.expect not in ("pass", "reject") \
                 or not (case.root / "files").is_dir():
@@ -279,6 +492,7 @@ def run_suite(tasks: list[BenchTask], providers: list, max_steps: int = 30,
     results = []
     stopped = None
     review_results: list[dict] = []
+    bases = {t.id: t for t in frozen_tasks("public")} if reviews else {}
     for task in tasks:
         for provider in providers:
             result = run_one(task, provider, max_steps, test_image)
@@ -289,8 +503,8 @@ def run_suite(tasks: list[BenchTask], providers: list, max_steps: int = 30,
         if stopped:
             break
     if reviews and not stopped:
-        review_results = run_review_suite(reviews, {t.id: t for t in load_tasks()}, providers,
-                                          min(max_steps, 20), test_image)
+        review_results = run_review_suite(reviews, bases, providers, min(max_steps, 20),
+                                          test_image)
         if review_results and review_results[-1]["failure"] == "BudgetRefused":
             stopped = "the benchmark's spending cap was reached"
     return {"format": FORMAT, "tasks": [t.id for t in tasks], "max_steps": max_steps,

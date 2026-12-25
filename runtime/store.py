@@ -130,6 +130,23 @@ class Store:
 
     # -- transactions -----------------------------------------------------
     def _tx(self, fn):
+        """One transaction. Re-entrant on the same thread: a _tx inside another
+        joins it, so a caller can make several steps one atomic unit (#252 F2/F3)."""
+        with self._lock:
+            local = self.__dict__.setdefault("_tx_local", threading.local())
+            if getattr(local, "depth", 0):
+                local.depth += 1
+                try:
+                    return fn(self.db)
+                finally:
+                    local.depth -= 1
+            local.depth = 1
+            try:
+                return self._tx_outer(fn)
+            finally:
+                local.depth = 0
+
+    def _tx_outer(self, fn):
         with self._lock:
             self.db.execute("BEGIN IMMEDIATE")
             try:

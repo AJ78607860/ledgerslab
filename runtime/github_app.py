@@ -450,7 +450,9 @@ class WriteClient(InstallationClient):
         status, raw = self.transport(method, API + self.base + rel, headers,
                                      json.dumps(body).encode(), 30.0)
         if status >= 400:
-            raise AppAuthError(f"GitHub {method} returned HTTP {status}", status)
+            said = " ".join((raw or b"").decode("utf-8", "replace").split())[:160]
+            raise AppAuthError(f"GitHub {method} returned HTTP {status}" + (f": {said}" if said else ""),
+                               status)
         return json.loads(raw) if raw else {}
 
     def _write_token(self) -> str:

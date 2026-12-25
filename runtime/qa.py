@@ -22,7 +22,11 @@ at most. Nothing is ever merged here: a person merges every pull request.
 Independence. The reviewer never wrote the change: the PR's author
 (``claude/`` → anthropic, ``codex/`` → openai, ``Co-Authored-By`` trailers,
 an agent task's builders and improvers in its signed journal) nor any fixer.
-It stays the same across rounds; the fixer is never the reviewer; the final
+QA fixes what it found (AJ, 25 Dec 2026, ``Context.reviewer_fixes``): the
+round's reviewer fixes its own blocking items, never an author; the next
+round is judged by a vendor that neither wrote nor fixed the change, and that
+judgement is final. With reviewer_fixes off (the earlier flow) the reviewer
+stays the same across rounds, the fixer is never the reviewer, and the final
 sign-off is a third vendor that neither wrote, reviewed nor fixed it.
 Unknown authorship is said plainly, never assumed independent.
 
@@ -124,6 +128,10 @@ LINKED = re.compile(r"(?:\bfor|\bfix(?:es|ed)?|\bclose[sd]?|\bresolve[sd]?|\bref
 
 class QAError(Exception):
     """A step that could not be taken. Messages never contain secrets."""
+
+
+class AuthorshipUnproven(QAError):
+    """Nobody signed who wrote this head, so no vendor can be called independent."""
 
 
 class CommitListCapped(QAError):
@@ -379,6 +387,9 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     # GitHub caps this listing at 250 even when its last page is short.
     current = same_head(gh, pr, pr["head"]["sha"])
     expected = current.get("commits")
+    elastic = ELASTIC_BRANCH.fullmatch(branch)
+    if elastic and complete and expected == len(commits):      # else refused just below
+        vendors |= elastic_authors(gh, int(elastic.group(1)), pr, login, secret)
     if complete and len(commits) == 250 and type(expected) is int and expected > 250:
         raise CommitListCapped(f"GitHub lists only 250 of the {expected} commits on this pull request. "
                                "QA cannot prove authorship, so a person must review this head.")
@@ -397,6 +408,46 @@ def author_vendors(gh, pr: dict, login: str, secret: bytes) -> tuple[set[str], b
     # A co-author nobody can place may be any vendor's model: the review still
     # runs, but its pass is advisory and a person confirms it.
     return vendors, bool(vendors) and not unrecognised
+
+
+# The integration branch carries a digest of its task key (#250 R2-F10); the
+# old form is still read so an older combined branch keeps its authors.
+ELASTIC_BRANCH = re.compile(r"elastic/issue-(\d+)(?:-[0-9a-f]{12})?/combined$")
+
+
+def elastic_authors(gh, issue: int, pr: dict, login: str, secret: bytes) -> set[str]:
+    """Who wrote a combined elastic branch: every vendor that built or improved
+    a part, from the runtime's signed record of the combined commit. That record
+    must be for the head under review, or be joined to it by QA's own signed
+    fixes, whose vendors are authors too. After any other later commit nobody
+    can say who wrote the head, and a person reviews it before any vendor is
+    paid to."""
+    from .economics import read_records
+    branch, head = pr["head"]["ref"], pr["head"]["sha"]
+    fixes = {r["pushed"]: r for r in records(gh, pr["number"], login, secret)
+             if r.get("kind") == "fix" and r.get("ok") and r.get("pushed") and r.get("fixer_vendor")}
+    fixers: dict = {}          # each head back to the combined commit -> who wrote what came after it
+    after: set[str] = set()
+    while head and head not in fixers:
+        fixers[head] = set(after)
+        fix = fixes.get(head)
+        if fix:
+            after.add(str(fix["fixer_vendor"]))
+        head = fix.get("from_head") if fix else None
+    vendors, bound = set(), False
+    for record in read_records(gh, issue, login, secret):
+        if record.get("stage") != "elastic":
+            continue
+        if record.get("action") == "combined":
+            if record.get("branch") == branch and record.get("head") in fixers and record.get("authors"):
+                vendors |= {str(v) for v in record["authors"]} | fixers[record["head"]]
+                bound = True
+        elif record.get("role") in ("build", "review") and record.get("vendor"):
+            vendors.add(str(record["vendor"]))
+    if not bound:
+        raise AuthorshipUnproven("This combined branch has no signed record of who built it, so QA "
+                                 "cannot choose an independent reviewer. A person must review this head.")
+    return vendors
 
 
 def ranked(providers: list, ranking: list | None) -> list:
@@ -893,7 +944,10 @@ def review_comment(r: Review, head: str, rnd: int, ci: str, author: str, measure
             lines += ["", ("**Mutation check: failed.** With the code put back as on the base branch, the "
                            "pull request's tests still pass, so they do not detect this change.")]
     if r.verdict == "changes" and record.get("fixable") and not signoff:
-        nxt = ("A fixer from a different vendor will address the blocking items, then QA "
+        nxt = (f"QA (`{record.get('qa_vendor')}`) fixes the blocking items now, never the change's author; "
+               "then a vendor that neither wrote nor fixed it re-checks the new head against this checklist."
+               if record.get("qa_fixes") else
+               "A fixer from a different vendor will address the blocking items, then QA "
                "re-checks the new head against this checklist.")
     elif r.verdict == "changes":
         nxt = "This is not fixed automatically; the author or a person addresses it."
@@ -990,6 +1044,12 @@ class Context:
     ranking: list = field(default_factory=list)
     per_pr_usd: float = PER_PR_USD
     max_rounds: int = MAX_ROUNDS
+    # QA fixes what it found (AJ, 25 Dec 2026): the vendor that reviewed a
+    # round fixes that round's blocking items, never an author of the change;
+    # the next round is judged by a vendor that neither wrote nor fixed it, so
+    # nobody marks their own work and that judgement is final. False keeps the
+    # earlier flow: a different vendor fixes, a third vendor signs off.
+    reviewer_fixes: bool = True
     clock: object = time.time
     events: list = field(default_factory=list)
     # Another of AJ's repositories (#220 follow-up, AJ 23 Dec 2026): its own
@@ -1168,6 +1228,39 @@ def _lessons(ctx: Context, pr: dict, names: list) -> str:
         return ""
 
 
+NO_PROGRESS_AFTER = 2       # identical changes-verdicts in a row before QA parks the pull request
+
+
+def _problem_key(item) -> tuple:
+    return (item.get("severity"), item.get("file") or "",
+            " ".join(str(item.get("problem") or "").split()).lower())
+
+
+def _no_progress(ctx: Context, reviews: list, head: str) -> bool:
+    """No progress, no spend (AJ, 25 Dec 2026): when the last NO_PROGRESS_AFTER
+    paid reviews both came back `changes` with the same problems, a third is
+    paid for only if the new head touches a file those problems name. Otherwise
+    the pull request parks for a person: the same stuck item is never paid for
+    again and again. When the comparison itself cannot be read, nothing is
+    spent either: unknown progress is not progress."""
+    changes = [r for r in reviews if r.get("verdict") == "changes"]
+    if len(changes) < NO_PROGRESS_AFTER:
+        return False
+    before, last = changes[-NO_PROGRESS_AFTER], changes[-1]
+    problems = {_problem_key(i) for i in last.get("items") or []}
+    if not problems or {_problem_key(i) for i in before.get("items") or []} != problems:
+        return False
+    named = {k[1] for k in problems if k[1]}
+    if named and last.get("head"):
+        try:
+            diff = ctx.gh.get(f"{ctx.gh.base}/compare/{last['head']}...{head}")
+            if {f.get("filename") for f in diff.get("files") or []} & named:
+                return False           # the new head touches a named problem: progress is plausible
+        except Exception:  # noqa: BLE001  cannot tell: park rather than pay
+            pass
+    return True
+
+
 def _stop(ctx: Context, n: int, head: str, title: str, text: str, reason: str,
           extra: dict | None = None) -> dict:
     """``extra`` carries a step's reservation and what it counted, so stopping
@@ -1288,6 +1381,11 @@ def step(ctx: Context, pr: dict) -> dict:
     ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
+    if _no_progress(ctx, reviews, head):
+        return _stop(ctx, n, head, "a person decides",
+                     f"{NO_PROGRESS_AFTER} reviews in a row found the same problems, and this head "
+                     "touches none of the files they name, so no further review is paid for. "
+                     "The checklist above stands; a person decides.", "no progress")
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
         m["check"] = ctx.required_check
@@ -1300,6 +1398,8 @@ def step(ctx: Context, pr: dict) -> dict:
         authors, known = author_vendors(ctx.gh, pr, ctx.login, ctx.secret)
     except CommitListCapped as exc:
         return _stop(ctx, n, head, "a person decides", str(exc), "too many commits to prove authorship")
+    except AuthorshipUnproven as exc:
+        return _stop(ctx, n, head, "a person decides", str(exc), "authorship not proven")
     fixers = {f.get("fixer_vendor") for f in fixes if f.get("fixer_vendor")}
     silent = {r.get("vendor") for r in here if r.get("kind") == "attempt"}
     sticky = next((r.get("qa_vendor") for r in reversed(reviews) if r.get("qa_vendor")), None)
@@ -1345,9 +1445,14 @@ def step(ctx: Context, pr: dict) -> dict:
               "qa_model": result.model, "cost_usd": result.cost_usd, "ci": ci, "authors": sorted(authors),
               "fixable": can_fix, "items": numbered(result, rnd) if result.verdict == "changes" else [],
               "resolved": [i["id"] for i in result.previous if i["status"] == "resolved"],
-              "needs_signoff": result.verdict == "pass" and any(f.get("ok") for f in fixes),
+              # A third-vendor sign-off is skipped only when every fix was made
+              # under "QA fixes what it found": a fix from the earlier flow (the
+              # author may have fixed) still gets one.
+              "needs_signoff": (result.verdict == "pass" and any(f.get("ok") for f in fixes)
+                                and not (ctx.reviewer_fixes
+                                         and all(f.get("qa_fixes") for f in fixes if f.get("ok")))),
               "mutation": None if mut is None else mut["caught"], "at": ctx.clock(),
-              "authors_known": known}
+              "authors_known": known, "qa_fixes": ctx.reviewer_fixes}
     if result.verdict == "pass" and not known:
         record.update(verdict="advisory", needs_signoff=False, fixable=False)
     author = ", ".join(sorted(authors)) if known else "unknown (independence not proven)"
@@ -1424,10 +1529,15 @@ def _signoff(ctx: Context, pr: dict, last: dict, history: list) -> dict:
     return {"pr": n, "status": "signed off: qa:changes", "vendor": result.vendor}
 
 
-def _fixer_excluded(last: dict, history: list, failed: set) -> set:
-    """Vendors that may not fix this head: this round's reviewer, every vendor
-    that judged this pull request in any round or sign-off, and every vendor
-    that already failed on this head."""
+def _fixer_excluded(last: dict, history: list, failed: set, reviewer_fixes: bool = False) -> set:
+    """Vendors that may not fix this head.
+
+    reviewer_fixes (AJ, 25 Dec 2026): every author of the change and every
+    vendor that already failed on this head; this round's reviewer fixes what
+    it found. Otherwise: this round's reviewer, every vendor that judged this
+    pull request in any round or sign-off, and every vendor that already failed."""
+    if reviewer_fixes:
+        return {*(last.get("authors") or []), *failed}
     judges = {r.get("qa_vendor") for r in history if r.get("kind") in ("review", "signoff") and r.get("qa_vendor")}
     return {last.get("qa_vendor"), *judges, *failed}
 
@@ -1441,7 +1551,9 @@ def fixer_left(ctx: Context, pr: dict) -> bool:
         return True
     tried = [f for f in history if f.get("kind") == "fix" and f.get("from_head") == head]
     failed = {f.get("fixer_vendor") for f in tried if not f.get("ok") and not f.get("stopped")}
-    return pick(ctx.providers, _fixer_excluded(done[-1], history, failed)) is not None
+    if ctx.reviewer_fixes and done[-1].get("authors_known") is False:
+        return False                    # the reviewer might be the author: a person decides
+    return pick(ctx.providers, _fixer_excluded(done[-1], history, failed, ctx.reviewer_fixes)) is not None
 
 
 def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: list = ()) -> dict:
@@ -1449,16 +1561,25 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
     history = list(history)
     qa_vendor = last.get("qa_vendor")
     authors = sorted(last.get("authors") or [])
-    # The fixer is never a reviewer: not this round's, and not any earlier
-    # round's or sign-off's on this pull request, so the vendors that judge it
-    # never also change it. Prefer the change's own author: it knows the change.
-    provider = pick(ctx.providers, _fixer_excluded(last, history, failed), prefer=authors[0] if authors else None)
+    # reviewer_fixes: this round's reviewer fixes what it found (never an
+    # author); the next round goes to a vendor that neither wrote nor fixed it.
+    # Otherwise the fixer is never a reviewer, and the author is preferred.
+    if ctx.reviewer_fixes and last.get("authors_known") is False:
+        # Who wrote the change is not known, so the reviewer could be its
+        # author: never fixed automatically.
+        return _stop(ctx, n, head, "a person decides", "who wrote this change is not known, so QA cannot "
+                     "be sure its reviewer is not the author and does not fix it automatically. "
+                     "The checklist above stands.", "authorship unknown")
+    excluded = _fixer_excluded(last, history, failed, ctx.reviewer_fixes)
+    prefer = qa_vendor if ctx.reviewer_fixes else (authors[0] if authors else None)
+    provider = pick(ctx.providers, excluded, prefer=prefer)
     if provider is None:
         return _stop(ctx, n, head, "a person decides", "no fixer from a vendor other than the reviewer "
                      "could fix this head. The checklist above stands.", "no fixer")
     ctx.check(provider, "build")
     base_record = {"repo": ctx.gh.repo.lower(), "pr": n, "head": head, "kind": "fix", "from_head": head,
-                   "fixer_vendor": provider.vendor, "round": rounds + 1, "at": ctx.clock()}
+                   "fixer_vendor": provider.vendor, "round": rounds + 1, "at": ctx.clock(),
+                   "qa_fixes": ctx.reviewer_fixes}
     items = last.get("items") or []
     try:
         names = [f["filename"] for f in _pages(ctx.gh, f"/pulls/{n}/files", 4)]
@@ -1571,7 +1692,9 @@ def _fix(ctx: Context, pr: dict, last: dict, rounds: int, failed: set, history: 
             pass
     ctx.say(n, note_comment(f"fix pushed {sha[:7]}", f"`{provider.vendor}` fixed the blocking checklist "
                             f"items of the review at {head[:7]}, with the tests passing in the isolated "
-                            f"container (cost {money(cost)}). QA (`{qa_vendor}`) re-checks the new head "
+                            f"container (cost {money(cost)}). " + (
+                                "A vendor that neither wrote nor fixed this change re-checks the new head "
+                                if ctx.reviewer_fixes else f"QA (`{qa_vendor}`) re-checks the new head ") +
                             "against the checklist once CI has run.", ctx.secret,
                             {**base_record, "pushed": sha, **charged(), "ok": True}))
     return {"pr": n, "status": "fix pushed", "vendor": provider.vendor, "sha": sha}

@@ -591,8 +591,6 @@ def pause_advice(report: dict) -> str:
 def _advance_autonomously(gh, advance, issue: int) -> dict:
     """Retry a failed stage within the journal's attempt bound, then hand the
     task to a human with a visible label instead of retrying forever."""
-    import re
-
     from .github_app import AppAuthError
     from .handover import (MAX_ATTEMPTS, MAX_FAILOVERS, MAX_REASSIGNS, MAX_RECRUITS,
                            MAX_ROUNDS, RECRUIT_ROUNDS)
@@ -608,7 +606,7 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     except AppAuthError as exc:
         # Runtime-generated reasons only; never model or issue text.
         report = {**report, "error": str(exc)}
-        if re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)):
+        if transient(exc):
             return report  # a transient API failure: the next wake retries
         report["needs_human"] = True
         try:
@@ -622,11 +620,13 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
 
 
 def transient(exc: BaseException) -> bool:
-    """A GitHub outage or rate limit, or a network failure: worth retrying."""
+    """A GitHub outage or rate limit, or a network failure: worth retrying.
+    A failed write also quotes GitHub's answer after the status; only the status
+    decides, never the quoted text."""
     import re
 
     return isinstance(exc, OSError) or bool(
-        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)))
+        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)(: .*)?", str(exc)))
 
 
 def discover_with_retry(find, sleep=None, waits=(5, 20)):
@@ -1178,12 +1178,10 @@ def cmd_qa(args) -> int:
             if not ws.test_image:
                 ws.remove()
                 raise ValueError("the fixer runs tests only in the isolated test container")
-            from .workspace import GOVERNANCE_FILES
-            # On a pull request a person merges, the fixer may change runtime code (the
-            # person's review and merge gate it), never the governance files or dotfiles.
-            instructions = GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
-            ws.governance = lambda path: (path.strip("/") in instructions
-                                          or path.startswith(".") or "/." in path)
+            from .bench import is_held_out_path, names_held_out
+            from .workspace import is_fixer_safeguard
+            ws.governance = is_fixer_safeguard
+            ws.hidden, ws.hidden_text = is_held_out_path, names_held_out
             return ws
 
         def make_agent(provider, ws):
@@ -1450,8 +1448,21 @@ def cmd_economics(args) -> int:
 
 
 def cmd_bench(args) -> int:
-    """The benchmark set (docs/benchmarks.md): run it, or compare two runs."""
+    """The benchmark set (docs/benchmarks.md): run it, compare two runs or verify it."""
     from . import bench
+    if args.bench_cmd == "verify":
+        from subprocess import SubprocessError
+        try:
+            data = bench.manifest()
+            bench.verify_freeze(data=data)
+        except ValueError as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        except (OSError, SubprocessError) as exc:   # its text may name an item
+            _emit({"ok": False, "error": f"the benchmark cannot be checked: {type(exc).__name__}"})
+            return 1
+        _emit({"ok": True, "version": data["version"]})
+        return 0
     if args.bench_cmd == "compare":
         try:
             base = json.loads(Path(args.base).read_text())
@@ -1463,9 +1474,9 @@ def cmd_bench(args) -> int:
         _emit({"ok": ok, "problems": problems})
         return 0 if ok else 1
     try:
-        tasks = (bench.load_tasks(only=[t for t in args.tasks.split(",") if t] or None)
+        tasks = (bench.frozen_tasks("public", only=[t for t in args.tasks.split(",") if t] or None)
                  if args.suite in ("build", "all") else [])
-        reviews = (bench.load_reviews(only=[c for c in args.reviews.split(",") if c] or None)
+        reviews = (bench.public_reviews(only=[c for c in args.reviews.split(",") if c] or None)
                    if args.suite in ("review", "all") else [])
     except (ValueError, OSError) as exc:
         _emit({"error": str(exc)[:200]})
@@ -1504,6 +1515,51 @@ def cmd_bench(args) -> int:
     _emit({"models": report["models"], "review_models": report["review_models"],
            "stopped": report["stopped"], "out": args.out})
     return 0
+
+
+def cmd_rsi(args) -> int:
+    """Self-improvement (docs/rsi.md). Exit 0: accepted; 1: rejected; 2: refused."""
+    import subprocess
+
+    from . import bench, rsi
+    from .autonomous import SettingsError, apply, settings
+    from .pilot_spend import pilot_providers
+    try:
+        rsi.require_enabled()          # before anything else is read or called
+        bench.verify_freeze()          # held-out tasks, and the commits their pins name
+        plan = rsi.prepare(args.baseline, args.candidate, args.runs, args.proposer, args.target)
+        secret = os.environ.get("LEDGERSLAB_PILOT_HANDOVER_KEY", "").encode()
+        if len(secret) < rsi.MIN_SECRET:
+            raise ValueError("configure LEDGERSLAB_PILOT_HANDOVER_KEY: a scorecard must be signed")
+        image = os.environ.get("LEDGERSLAB_TEST_IMAGE")
+        if not image:
+            raise ValueError("model-written code runs only in the isolated test container: "
+                             "set LEDGERSLAB_TEST_IMAGE")
+        if args.state == ":memory:":
+            raise ValueError("a paid evaluation requires a filesystem ledger")
+        apply(settings())   # the single LEDGERSLAB control, as the agent pipeline reads it
+        budget = rsi.EvaluationBudget(Store(args.state), BudgetPolicy.from_env(), prices={})
+        if not budget.enabled:
+            raise ValueError("paid calls disabled")
+        card = rsi.evaluate(plan, pilot_providers(os.environ, budget), budget, secret,
+                            evaluator=args.evaluator, test_image=image)
+    except rsi.Refused as exc:
+        _emit({"refused": exc.reason, "rule": exc.rule})
+        return 2
+    except BudgetRefused as exc:
+        _emit({"refused": str(exc)[:200], "rule": "QH-6"})
+        return 2
+    except (SettingsError, ProviderError, ValueError) as exc:
+        _emit({"error": str(exc)[:200]})
+        return 2
+    except (OSError, subprocess.SubprocessError) as exc:
+        # Their text can hold a path, and a path can name a held-out task.
+        _emit({"error": f"the evaluation failed: {type(exc).__name__}"})
+        return 2
+    if args.out:
+        Path(args.out).write_text(json.dumps(card, indent=2, sort_keys=True) + "\n")
+    _emit(card)
+    return 0 if card["verdict"] == "accept" else 1
 
 
 def cmd_stop(args) -> int:
@@ -1619,7 +1675,7 @@ def main(argv=None) -> int:
     sub.add_parser("recon", help="read-only toolchain scan (safe output)").set_defaults(
         fn=cmd_recon)
     s = sub.add_parser("agent", help="advance the agent-task issue (paid, writes)")
-    s.add_argument("--max-steps", type=int, default=30)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.add_argument("--issue", type=int, help="advance this agent-task issue only (a person picked it, so discovery's trusted-author and claim checks are skipped)")
     s.add_argument("--slots", type=int, help="queue mode: must be 1 (serial; the spend ledger is per job)")
@@ -1631,7 +1687,7 @@ def main(argv=None) -> int:
     s.add_argument("--issue", type=int, required=True, metavar="NUMBER")
     s.add_argument("--approved-digest", required=True, metavar="SHA256")
     s.add_argument("--preflight", action="store_true", help="verify permissions and billing without model calls")
-    s.add_argument("--max-steps", type=int, default=20)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=1200)
     s.set_defaults(fn=cmd_dispatch)
     s = sub.add_parser("run", help="autonomous execution: discover work or advance one issue")
@@ -1640,7 +1696,7 @@ def main(argv=None) -> int:
     g.add_argument("--issue", type=int, metavar="NUMBER", help="advance one issue (paid)")
     # Autonomous code tasks get 40 steps per agent run. Spend stays capped by
     # the task's own budget and the weekly ceiling, whatever the step count.
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_run)
     s = sub.add_parser("bench", help="the benchmark set: run models on fixed tasks, or compare "
@@ -1652,17 +1708,33 @@ def main(argv=None) -> int:
     b.add_argument("--tasks", default="", help="comma-separated task ids (default: all)")
     b.add_argument("--reviews", default="", help="comma-separated review case ids (default: all)")
     b.add_argument("--models", default="", help="2 to 8 model ids from distinct vendors, comma-separated (default: LEDGERSLAB_PILOT_MODELS)")
-    b.add_argument("--max-steps", type=int, default=30)
+    b.add_argument("--max-steps", type=int)
     b.add_argument("--max-usd", type=float, default=0.0, help="spending cap for this run")
     b.add_argument("--paid", action="store_true", help="allow paid model calls")
     b.add_argument("--list", action="store_true", help="list the tasks and stop")
     b.add_argument("--out", default="", help="write the full results here (JSON)")
+    bsub.add_parser("verify", help="check every task and review case, held-out ones too, against "
+                                   "bench/manifest.json and the commits it names (free; full clone)")
     b = bsub.add_parser("compare", help="fail (exit 1) if a candidate run is worse than a base run")
     b.add_argument("base")
     b.add_argument("candidate")
     b.add_argument("--max-cost-rise", type=float, default=0.2)
     b.add_argument("--max-pass-drop", type=float, default=0.0)
     s.set_defaults(fn=cmd_bench)
+    s = sub.add_parser("rsi", help="self-improvement: score a proposed agent version "
+                                   "(docs/rsi.md; off unless LEDGERSLAB_SELF_IMPROVE=on)")
+    rsub = s.add_subparsers(dest="rsi_cmd", required=True)
+    r = rsub.add_parser("evaluate", help="baseline against candidate on the held-out set (paid)")
+    r.add_argument("--baseline", required=True, metavar="TAG", help="agent version, such as agents-v1")
+    r.add_argument("--candidate", required=True, metavar="SHA", help="commit with the proposed agents/")
+    r.add_argument("--runs", type=int, default=3, help="runs of each version (at least 3)")
+    r.add_argument("--proposer", metavar="VENDOR",
+                   help="who proposed it (default: the commit's Proposer-Vendor line)")
+    r.add_argument("--evaluator", metavar="VENDOR",
+                   help="who judges it (default: the first configured vendor but the proposer)")
+    r.add_argument("--target", default="cost_per_success_usd", help="the metric that must improve")
+    r.add_argument("--out", default="", help="also write the signed scorecard here (JSON)")
+    s.set_defaults(fn=cmd_rsi)
     s = sub.add_parser("worker", help="durable worker: run autonomous tasks continuously "
                                       "(LEDGERSLAB_EXECUTOR=worker; docs/worker.md)")
     s.add_argument("--state-dir", default=os.environ.get("LEDGERSLAB_WORKER_STATE",
@@ -1670,7 +1742,7 @@ def main(argv=None) -> int:
     s.add_argument("--poll", type=float, default=300, help="seconds between passes (30-3600)")
     s.add_argument("--task-timeout", type=float, default=240,
                    help="minutes one task may run (10-1440)")
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.add_argument("--no-update", action="store_true",
                    help="exit when main moves (for hosts that redeploy) instead of updating")
@@ -1686,7 +1758,7 @@ def main(argv=None) -> int:
     g.add_argument("--discover", action="store_true", help="list approved mission tasks (free)")
     g.add_argument("--mission", metavar="ID", help="advance one task of this mission (paid)")
     s.add_argument("--issue", type=int, default=0)
-    s.add_argument("--max-steps", type=int, default=40)
+    s.add_argument("--max-steps", type=int)
     s.add_argument("--ci-timeout", type=int, default=900)
     s.set_defaults(fn=cmd_missions)
     s = sub.add_parser("tower", help="read-only engineering dashboard")
@@ -1751,13 +1823,54 @@ def main(argv=None) -> int:
     e = esub.add_parser("simulate", help="fake workers drain one task; zero paid calls")
     e.add_argument("--workers", type=int, default=30)
     e.add_argument("--subtasks", type=int, default=30)
-    s.set_defaults(fn=lambda a: __import__("runtime.elastic", fromlist=["cli"]).cli(a))
+    # Real runs (paid): off until LEDGERSLAB_ELASTIC=on. See docs/eamaol-elastic.md.
+    e = esub.add_parser("fanout", help="plan an issue into signed lanes for the GitHub matrix")
+    e.add_argument("--issue", type=int, required=True)
+    e.add_argument("--out", default=None)
+    e = esub.add_parser("lane", help="one matrix job: run its sub-tasks with real agents")
+    e.add_argument("--plan", required=True)
+    e.add_argument("--sids", required=True)
+    e.add_argument("--job", type=int, required=True)
+    e.add_argument("--out", default=None)
+    e = esub.add_parser("merge", help="combine every lane's signed results into one pull request")
+    e.add_argument("--plan", required=True)
+    e.add_argument("--results", required=True)
+    e.add_argument("--out", default=None)
+    e = esub.add_parser("enqueue", help="worker pool: plan an issue into the shared state")
+    e.add_argument("--issue", type=int, required=True)
+    e = esub.add_parser("worker", help="worker pool: one long-lived worker for one vendor")
+    e.add_argument("--vendor", required=True)
+    e.add_argument("--agent", required=True)
+    e.add_argument("--task", default=None)
+    e.add_argument("--poll", type=float, default=15.0)
+    e.add_argument("--once", action="store_true")
+    for name, what in (("stop", "stop elastic workers, wherever their queue is"),
+                       ("resume", "lift a stop set with elastic stop")):
+        e = esub.add_parser(name, help=what)
+        e.add_argument("--scope", default="elastic",
+                       help="elastic (all), peer:<agent> or vendor:<vendor>")
+        e.add_argument("--reason", default="")
+
+    def _elastic(a):
+        if a.elastic_cmd in ("plan", "status", "simulate"):
+            return __import__("runtime.elastic", fromlist=["cli"]).cli(a)
+        return __import__("runtime.elastic_cli", fromlist=["cli"]).cli(a)
+    s.set_defaults(fn=_elastic)
     for name, fn in (("stop", cmd_stop), ("resume", cmd_resume)):
         s = sub.add_parser(name)
         s.add_argument("--scope", default="global")
         s.add_argument("--reason", default="")
         s.set_defaults(fn=fn)
+    # agents/harness.json sets every step limit.
+    for command, limit in {"agent": "max_steps", "dispatch": "max_steps_pilot",
+                           "run": "max_steps_autonomous", "worker": "max_steps_autonomous",
+                           "missions": "max_steps_autonomous"}.items():
+        sub.choices[command].set_defaults(max_steps=None, limit=limit)
+    bsub.choices["run"].set_defaults(max_steps=None, limit="max_steps")
     args = ap.parse_args(argv)
+    if getattr(args, "max_steps", 0) is None:
+        from .agent_definition import current
+        args.max_steps = current().harness[args.limit]
     return args.fn(args)
 
 
