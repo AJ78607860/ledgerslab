@@ -1155,8 +1155,7 @@ def advance_pilot(gh, load_providers, store, login, project, number, digest, aut
             out["paused_by_control"] = exc.reason
             return out
         except NeedsPerson as exc:
-            # Refused before any model was asked: the attempt is returned, and the
-            # task pauses for a person each time until the change can be shown whole.
+            # No model was asked: the attempt is returned and the task pauses.
             runner.journal.write({**runner.intent, "action": "released"})
             store.release(claim, "needs a person")
             raise AppAuthError(str(exc)) from None

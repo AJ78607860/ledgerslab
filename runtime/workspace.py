@@ -81,9 +81,8 @@ def is_safeguard(path: str) -> bool:
     path = path.strip("/")
     if path in GOVERNANCE_FILES or path.startswith(".") or "/." in path:
         return True
-    # Named before the allow-list, which would let agents write any Markdown.
-    # The rest of agents/ is prompts: only a scored, human-merged improvement
-    # may change it, so an ordinary task may not either.
+    # Before the allow-list, which lets agents write any Markdown. Only a scored,
+    # human-merged improvement may change the prompts, not an ordinary task.
     if in_protected_zone(path) or (path + "/").startswith("agents/"):
         return True
     return not any(pattern.fullmatch(path) for pattern in AGENT_WRITABLE)
@@ -100,8 +99,7 @@ def is_fixer_safeguard(path: str) -> bool:
             or in_protected_zone(path) or (path + "/").startswith("agents/"))
 
 
-# Set in the test container when held-out files were left out of it, so the
-# suite can tell "withheld from an agent" from "missing".
+# Set in the test container when held-out files are left out of it.
 WITHHELD_ENV = "LEDGERSLAB_HELD_OUT_WITHHELD"
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"      # git's id for an empty file
 
@@ -192,7 +190,9 @@ class Workspace:
         """Whether agents may not open ``path``: it is hidden, a copy, or names a hidden item."""
         if self._withheld(path.relative_to(self.root).as_posix()):
             return True
-        if not self.hidden or path.is_symlink() or not path.is_file():
+        if self.hidden and path.is_symlink():
+            return self._link_withheld(path)
+        if not self.hidden or not path.is_file():
             return False
         stat = path.stat()
         key = (path, stat.st_mtime_ns, stat.st_size)
@@ -201,6 +201,17 @@ class Workspace:
             self._checked[key] = (hashlib.sha256(data).digest() in self._copies or bool(
                 self.hidden_text and self.hidden_text(data.decode(errors="replace"))))
         return self._checked[key]
+
+    def _link_withheld(self, link: Path) -> bool:
+        """A link is withheld if its target is, names a hidden item or is not ours to show."""
+        try:
+            target = link.resolve()
+        except (OSError, RuntimeError):            # a loop
+            return True
+        if target.is_symlink() or self.root not in (target, *target.parents):
+            return True
+        return (self._withheld(os.readlink(link)) or ".git" in target.relative_to(self.root).parts
+                or self._withheld_file(target))
 
     def _screen(self, text: str) -> None:
         if self.hidden_text and self.hidden_text(text):
@@ -305,9 +316,9 @@ class Workspace:
         env = {k: v for k, v in os.environ.items()
                if not any(t in k for t in ("KEY", "TOKEN", "SECRET", "PASSWORD"))}
         env["CI"] = "true"
-        if not self.test_image and self._holds_hidden():
-            raise WorkspaceError("this repository holds withheld files: its tests run only in "
-                                 "the isolated container")
+        if not self.test_image and self.hidden:    # git history may hold what the tree does not
+            raise WorkspaceError("this repository withholds files from agents: its tests run "
+                                 "only in the isolated container")
         if self.test_image:
             return self._run_isolated(command, env, timeout)
         try:
@@ -318,13 +329,8 @@ class Workspace:
         except subprocess.TimeoutExpired:
             return 124, "test command timed out"
 
-    def _holds_hidden(self) -> bool:
-        return bool(self.hidden) and any(self._withheld_file(p) for p in self.root.rglob("*")
-                                         if ".git" not in p.relative_to(self.root).parts)
-
     def _left_out(self, folder: str, names: list[str]) -> set[str]:
-        """What the test container never gets: git's own data, and files hidden
-        from agents, which their test code could otherwise open and print."""
+        """What the test container never gets: git's own data and hidden files."""
         return {name for name in names
                 if name == ".git" or self._withheld_file(Path(folder, name))}
 
@@ -333,7 +339,7 @@ class Workspace:
             cidfile = Path(tmp) / "container"
             source = Path(tmp) / "source"
             shutil.copytree(self.root, source, symlinks=True, ignore=self._left_out)
-            withheld = ["-e", f"{WITHHELD_ENV}=1"] if self._holds_hidden() else []
+            withheld = ["-e", f"{WITHHELD_ENV}=1"] if self.hidden else []
             source.chmod(0o755)
             for path in source.rglob("*"):
                 if not path.is_symlink():
@@ -375,12 +381,14 @@ class Workspace:
             return self._git("diff", span), 0
         ends = (self._git("merge-base", base, "HEAD").strip(), "HEAD")
         raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
-        changed = {path: set(meta.split()[2:4]) for meta, path in zip(raw[::2], raw[1::2])}
+        # path: old mode, new mode, old id, new id
+        changed = {path: meta[1:].split()[:4] for meta, path in zip(raw[::2], raw[1::2])}
         blobs = {entry.split("\t")[0].split()[2] for end in ends
                  for entry in self._git("ls-tree", "-rz", end).split("\0")
                  if entry and self.hidden(entry.split("\t", 1)[1])} - {EMPTY_BLOB}
-        found = {p for p, ids in changed.items()
-                 if self._withheld(p) or ids & blobs or self._names_hidden(p, ends)}
+        found = {p for p, meta in changed.items()
+                 if self._withheld_file(self.root / p) or blobs & set(meta[2:])
+                 or self._names_hidden(p, ends) or self._linked_hidden(p, meta)}
         withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
             return self._git("diff", span), 0
@@ -393,6 +401,13 @@ class Workspace:
         words = self._git("grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
                           f":(top,literal){path}", check=False)
         return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
+
+    def _linked_hidden(self, path: str, meta: list[str]) -> bool:
+        """git grep skips links, so their targets are read at both ends."""
+        targets = [self._git("cat-file", "blob", blob)
+                   for mode, blob in zip(meta[:2], meta[2:]) if mode == "120000"]
+        return any(self._withheld(t) or self._withheld(
+            os.path.normpath(os.path.join(os.path.dirname(path), t))) for t in targets)
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without the files withheld from agents."""

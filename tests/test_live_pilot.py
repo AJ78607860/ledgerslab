@@ -25,7 +25,7 @@ from tests.fake_github import red_team_turn, reply
 
 AUTHOR = 503
 SECRET = bytes(range(32))
-PROJECT = Project(REPO, "ledger/core", frozenset({"tests"}))
+PROJECT = Project(REPO, "ledger/core", frozenset({"tests"}), test_image="image")
 
 
 def issue(api):

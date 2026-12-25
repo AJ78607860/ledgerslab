@@ -96,17 +96,30 @@ def copy_tree(src: Path, dst: Path) -> None:
 
 
 # -- the frozen benchmark ("Quadrahelm Bench") -----------------------------------
-# bench/manifest.json pins every task and review case to the commit it was
-# frozen at and to digests of its brief, starting repository, visible tests and
-# acceptance tests, and splits them into a public and a held-out set. A held-out
-# item appears there, and in every log and scorecard, only as a hash of its id
-# (RSI-4). The hash keeps ids out of text; it is not secrecy, because the ids
-# are the folder names of a public repository (docs/benchmarks.md).
+# bench/manifest.json pins every task and review case, and splits them into a
+# public and a held-out set. A held-out item appears there, and in every log and
+# scorecard, only as a hash of its id (RSI-4). That is not secrecy: the ids are
+# folder names in a public repository (docs/benchmarks.md).
 
 @functools.cache
 def manifest() -> dict:
-    data = json.loads(MANIFEST.read_text())
-    if data.get("format") != MANIFEST_FORMAT:
+    return _shaped(json.loads(MANIFEST.read_text()))
+
+
+def _shaped(data) -> dict:
+    """``data`` if it has the shape of a manifest, so that using it cannot fail."""
+    def pins(split, kind):
+        found = data[split][kind]
+        return isinstance(found, dict) and all(
+            isinstance(p, dict) and isinstance(p.get("source_commit"), str)
+            for p in found.values())
+    try:
+        ok = (data["format"] == MANIFEST_FORMAT and isinstance(data["version"], str)
+              and data["version"] and all(pins(split, kind) for split in ("public", "held_out")
+                                          for kind in ("tasks", "reviews")))
+    except (KeyError, TypeError, IndexError):
+        ok = False
+    if not ok:
         raise ValueError("bench/manifest.json is not a benchmark manifest")
     return data
 
@@ -149,13 +162,11 @@ def _expected(pins: dict) -> dict:
 
 
 def verify_freeze(repo: Path | None = None, data: dict | None = None) -> None:
-    """The trusted check of the whole frozen set, held-out tasks and review
-    cases included: what is on disk matches the pins, and so does the content of
-    the commit each pin names. It needs the full history, so it runs when a
-    version is frozen and before an evaluation, not where agents run tests.
-    Errors never name an item."""
+    """The trusted check of the whole frozen set, held-out items included: what
+    is on disk matches the pins, and so does the commit each pin names. It needs
+    the full history. Errors never name an item."""
     repo = repo or BENCH_DIR.parents[1]
-    data = manifest() if data is None else data
+    data = manifest() if data is None else _shaped(data)
     for kind, pinned in (("tasks", task_pins), ("reviews", review_pins)):
         folders = _items(repo / "bench" / kind)
         matched: list[str] = []
@@ -229,8 +240,7 @@ def is_held_out_path(path: str) -> bool:
 
 
 def names_held_out(text: str) -> bool:
-    """Whether ``text`` holds the id of a held-out item: anywhere as it is
-    written, or as whole words joined by spaces or underscores."""
+    """Whether ``text`` holds a held-out id, also as words joined by spaces or underscores."""
     text = text.lower()
     if any(p.name in text for root in (BENCH_DIR, REVIEW_DIR) for p in root.iterdir()
            if is_held_out(p.name, root.name)):
