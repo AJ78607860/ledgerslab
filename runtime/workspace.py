@@ -187,13 +187,12 @@ class Workspace:
         return {}
 
     def _withheld_file(self, path: Path) -> bool:
-        """Whether agents may not open ``path``: it is hidden, a copy, or names a hidden item."""
+        """Whether agents may not open ``path``: it is hidden, a copy, names a hidden
+        item, or is a link, which could lead to one through any number of others."""
         if self._withheld(path.relative_to(self.root).as_posix()):
             return True
-        if self.hidden and path.is_symlink():
-            return self._link_withheld(path)
-        if not self.hidden or not path.is_file():
-            return False
+        if not self.hidden or path.is_symlink() or not path.is_file():
+            return bool(self.hidden) and path.is_symlink()
         stat = path.stat()
         key = (path, stat.st_mtime_ns, stat.st_size)
         if key not in self._checked:
@@ -201,17 +200,6 @@ class Workspace:
             self._checked[key] = (hashlib.sha256(data).digest() in self._copies or bool(
                 self.hidden_text and self.hidden_text(data.decode(errors="replace"))))
         return self._checked[key]
-
-    def _link_withheld(self, link: Path) -> bool:
-        """A link is withheld if its target is, names a hidden item or is not ours to show."""
-        try:
-            target = link.resolve()
-        except (OSError, RuntimeError):            # a loop
-            return True
-        if target.is_symlink() or self.root not in (target, *target.parents):
-            return True
-        return (self._withheld(os.readlink(link)) or ".git" in target.relative_to(self.root).parts
-                or self._withheld_file(target))
 
     def _screen(self, text: str) -> None:
         if self.hidden_text and self.hidden_text(text):
@@ -280,16 +268,14 @@ class Workspace:
         return found[:MAX_OUTPUT] or "(no matches)"
 
     def _visible_files(self, folder: Path) -> list[str]:
-        """Regular files under ``folder`` that agents may see. Links are left
-        out, as ``grep -r`` does: one could point at a hidden file."""
+        """Regular files under ``folder`` that agents may see."""
         found = []
         for base, dirs, names in os.walk(folder):
             rel = Path(base).relative_to(self.root)
             dirs[:] = sorted(d for d in dirs if d != ".git"
                              and not self._withheld((rel / d).as_posix()))
             found += [os.path.join(base, n) for n in sorted(names)
-                      if not self._withheld_file(Path(base, n))
-                      and Path(base, n).is_file() and not Path(base, n).is_symlink()]
+                      if not self._withheld_file(Path(base, n)) and Path(base, n).is_file()]
         return found
 
     def write(self, rel: str, content: str) -> str:
@@ -375,7 +361,7 @@ class Workspace:
     def branch_diff(self, base: str = "FETCH_HEAD") -> tuple[str, int]:
         """This branch's committed change since ``base``, as a model may see it,
         and how many files are left out of it: files hidden from agents, copies
-        of them and files that name them, before or after the change."""
+        of them, files that name them and all links, before or after the change."""
         span = f"{base}...HEAD"
         if not self.hidden:
             return self._git("diff", span), 0
@@ -387,8 +373,8 @@ class Workspace:
                  for entry in self._git("ls-tree", "-rz", end).split("\0")
                  if entry and self.hidden(entry.split("\t", 1)[1])} - {EMPTY_BLOB}
         found = {p for p, meta in changed.items()
-                 if self._withheld_file(self.root / p) or blobs & set(meta[2:])
-                 or self._names_hidden(p, ends) or self._linked_hidden(p, meta)}
+                 if self._withheld(p) or "120000" in meta[:2] or blobs & set(meta[2:])
+                 or self._names_hidden(p, ends)}
         withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
             return self._git("diff", span), 0
@@ -401,13 +387,6 @@ class Workspace:
         words = self._git("grep", "-hoaiE", "[a-z0-9]+([-_ ][a-z0-9]+)+", *ends, "--",
                           f":(top,literal){path}", check=False)
         return bool(self.hidden_text and self.hidden_text(f"{path}\n{words}"))
-
-    def _linked_hidden(self, path: str, meta: list[str]) -> bool:
-        """git grep skips links, so their targets are read at both ends."""
-        targets = [self._git("cat-file", "blob", blob)
-                   for mode, blob in zip(meta[:2], meta[2:]) if mode == "120000"]
-        return any(self._withheld(t) or self._withheld(
-            os.path.normpath(os.path.join(os.path.dirname(path), t))) for t in targets)
 
     def changed_files(self) -> list[str]:
         """Uncommitted changes by path, without the files withheld from agents."""

@@ -224,6 +224,31 @@ def test_a_missing_or_unrelated_source_commit_is_refused(frozen, split, kind):
 
 
 @needs_held_out
+def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch):
+    repo, data = frozen
+    pins = data["public"]["tasks"]
+    task = next(iter(pins))
+    accept = repo / "bench" / "tasks" / task / "accept"
+    (repo / ".gitattributes").write_text("extra.py export-ignore\n")
+    (accept / "extra.py").write_text("x = 1\n")          # an export would leave it out
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "another test")
+    pins[task]["source_commit"] = git(repo, "rev-parse", "HEAD")
+    (accept / "extra.py").unlink()
+    (accept / "link").symlink_to("/etc/hostname")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "a link out of the repository")
+    linked = git(repo, "rev-parse", "HEAD")
+    (accept / "link").unlink()
+    monkeypatch.setattr(bench, "BENCH_DIR", repo / "bench" / "tasks")
+    monkeypatch.setattr(bench, "manifest", lambda: data)
+    for commit in (pins[task]["source_commit"], linked):
+        pins[task]["source_commit"] = commit
+        assert main(["bench", "verify"]) == 1
+        assert "public tasks names a commit" in json.loads(capsys.readouterr().out)["error"]
+
+
+@needs_held_out
 @pytest.mark.rule("RSI-4")
 @pytest.mark.parametrize("split", ["public", "held_out"])
 @pytest.mark.parametrize("kind,name", [("tasks", "task.json"), ("reviews", "case.json")])
@@ -469,29 +494,26 @@ def test_a_file_that_copies_or_names_a_held_out_item_cannot_be_opened(branch, co
 
 @needs_held_out
 @pytest.mark.rule("RSI-4")
-def test_a_link_to_held_out_material_is_never_shown(branch, container):
+def test_links_are_never_shown_wherever_they_lead(branch, container):
     ws, name, secret = branch
-    inside = secret.relative_to(ws.root).as_posix()
-    (ws.root / "copy.md").write_bytes(secret.read_bytes())
-    links = {"by-path": inside, "by-name": f"gone/{name}", "to-copy": "copy.md",
-             "via-link": "by-path", "loop": "loop", "outside": "/etc/hostname"}
+    links = {"by-path": secret.relative_to(ws.root), "by-name": f"gone/{name}", "loop": "loop",
+             "via-link": "by-path", "outside": "/etc/hostname", "harmless": "tower.py"}
     for link, target in links.items():
         (ws.root / link).symlink_to(target)
-    (ws.root / "fine").symlink_to("tower.py")
     git(ws.root, "add", "-A")
     git(ws.root, "commit", "-qm", "links")
-    assert ws.list().split("\n")[1:] == ["fine  (6 bytes)", "tower.py  (6 bytes)"]
+    assert ws.list().split("\n")[1:] == ["tower.py  (6 bytes)"]
     diff, withheld = ws.branch_diff()
-    assert withheld == len(links) + 2 and name not in diff and "b/fine" in diff
+    assert withheld == len(links) + 1 and not [link for link in links if link in diff]
     ws.test_image = "image"
-    assert ws.run("ls")[1].split() == ["bench", "fine", "tower.py"]
-    # Taken out again, the old targets are still in the change.
+    assert ws.run("ls")[1].split() == ["bench", "tower.py"]
+    # One end of a chain taken out again: only the old tree says where it led.
     git(ws.root, "branch", "-f", "staging")
     git(ws.root, "fetch", "-q", "origin", "staging")
-    for link in links:
-        (ws.root / link).unlink()
-    git(ws.root, "commit", "-qam", "links gone")
-    assert name not in ws.branch_diff()[0]
+    (ws.root / "via-link").unlink()
+    git(ws.root, "commit", "-qam", "link gone")
+    diff, withheld = ws.branch_diff()
+    assert withheld == 1 and "by-path" not in diff
 
 
 # -- what an agent's own test code can reach ---------------------------------------

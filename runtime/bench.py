@@ -26,12 +26,11 @@ from __future__ import annotations
 
 import functools
 import hashlib
-import io
 import json
+import os
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
@@ -208,18 +207,24 @@ def _was_at(repo: Path, commit: str, path: str, pinned, expected: dict) -> bool:
     """Whether ``path`` at ``commit`` has the pinned content."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         return False
-    # git archive also takes a tree or a tag, which would not say when it was frozen.
-    kind = subprocess.run(["git", "cat-file", "-t", commit], cwd=repo, capture_output=True,
-                          text=True, timeout=30)
-    if kind.returncode or kind.stdout.strip() != "commit":
+
+    def git(*args) -> bytes:
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, timeout=60).stdout
+
+    # A tree or a tag would not say when it was frozen.
+    if git("cat-file", "-t", commit).strip() != b"commit":
         return False
-    archive = subprocess.run(["git", "archive", "--format=tar", commit, "--", path], cwd=repo,
-                             capture_output=True, timeout=120)
-    if archive.returncode:
-        return False
+    # Not git archive: a repository's attributes can change what that exports.
+    entries = git("ls-tree", "-rz", commit, "--", path).split(b"\0")
     with tempfile.TemporaryDirectory(prefix="freeze-") as tmp:
-        with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
-            tar.extractall(tmp, filter="data")
+        for entry in filter(None, entries):
+            meta, name = entry.split(b"\t", 1)
+            mode, _, blob = meta.decode().split()
+            if mode not in ("100644", "100755"):       # a link or a submodule
+                return False
+            file = Path(tmp, os.fsdecode(name))
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(git("cat-file", "blob", blob))
         return _holds(Path(tmp) / path, pinned, expected)
 
 

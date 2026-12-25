@@ -53,9 +53,9 @@ start if a public item differs from its pins.
   each id, never the id (RSI-4). Autonomous agents and the QA fixer can neither
   read, list nor search those files. Their tests run only in the isolated
   container, which does not hold them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there
-  tells the suite so). A change to one, or to a file or link that copies, names
-  or points to one, is left out of the diffs they are shown. No agent may then
-  review it: a person does.
+  tells the suite so). A change to one, to a file that copies or names one, or
+  to any symbolic link, is left out of the diffs they are shown. No agent may
+  then review it: a person does.
 
 `python -m runtime bench verify` checks the whole set, held-out items included,
 against the pins **and** the commits they name. It is free and needs a full
