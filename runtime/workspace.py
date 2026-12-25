@@ -43,9 +43,8 @@ AGENT_WRITABLE = (
 GOVERNANCE_FILES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md", "CONTRIBUTING.md",
                               "docs/AGENTIC_PLATFORM_VISION.md",
                               "docs/quadrahelm-rsi-bible.md"})
-# The protected zone of self-improvement (RSI-1): what judges the agents and
-# what limits them. A proposed improvement that touches any of it is refused
-# before it is scored (runtime/rsi.py).
+# What judges and limits the agents (RSI-1). A proposed improvement that touches
+# any of it is refused before it is scored (runtime/rsi.py).
 PROTECTED_ZONE = ("bench/", "agents/policy/", "tests/bench_solutions/", "tests/bench_wrong/")
 PROTECTED_ZONE_FILES = frozenset({
     "runtime/rsi.py", "runtime/bench.py", "runtime/agent_definition.py",
@@ -90,10 +89,9 @@ def is_safeguard(path: str) -> bool:
 
 
 def is_fixer_safeguard(path: str) -> bool:
-    """True for a path the QA fixer may not change. It works on pull requests a
-    person merges, so it may change runtime code (that review gates it), but
-    never the governance files, dotfiles, the agent definition or what judges
-    the agents (RSI-1)."""
+    """True for a path the QA fixer may not change. It may change runtime code,
+    because a person merges its pull requests, but not what governs, defines or
+    judges the agents (RSI-1)."""
     path = path.strip("/")
     return (path in GOVERNANCE_FILES | {"docs/collaborators.md", "README.md"}
             or path.startswith(".") or "/." in path
@@ -135,6 +133,7 @@ class Workspace:
         self.auth_header = auth_header
         self.test_image: str | None = None
         self.pilot_docs_only = False
+        self._checked = {}
         self.governance = None  # predicate: paths agents may read but never change
 
     # -- process helpers --------------------------------------------------
@@ -189,18 +188,15 @@ class Workspace:
         found = {blob_id(p.read_bytes()) for root in (self.root, CODE_ROOT)
                  for p in root.rglob("*") if self.hidden(p.relative_to(root).as_posix())
                  and not p.is_symlink() and p.is_file() and p.stat().st_size <= MAX_SCREENED}
-        log = self._git("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m", "--root",
-                        "--no-renames", "-z", check=(self.root / ".git").exists()).split("\0")
+        log = self._git_all("log", "--all", "HEAD", "--format=", "--raw", "--no-abbrev", "-m",
+                            "--root", "--no-renames", "-z").split("\0") if (
+            self.root / ".git").exists() else []
         for meta, path in zip(log, log[1:]):
             if meta.lstrip().startswith(":") and self.hidden(path):
                 found |= set(meta.split()[2:4])
         return found - {EMPTY_BLOB, "0" * 40}          # the latter stands for "no file"
 
     _copies = functools.cached_property(_hidden_blobs)
-
-    @functools.cached_property
-    def _checked(self) -> dict:
-        return {}
 
     def _withheld_file(self, path: Path) -> bool:
         """Whether agents may not open ``path``: it is hidden, a copy, names a hidden
@@ -281,32 +277,39 @@ class Workspace:
 
     def search(self, pattern: str, rel: str = ".") -> str:
         p = self._path(rel)
+        grep = ["grep", "-nIH", "--exclude-dir=.git", "-m", "20", "-e", pattern]
         if self.hidden and p.is_dir():
             # grep never opens a hidden file: filtering its output could be fooled.
             files = self._visible_files(p)
             out = ""
             for i in range(0, len(files), 500):
-                out += self._grep("-nIH", pattern, files[i:i + 500], MAX_GREP - len(out))
+                out += self._read([*grep, *files[i:i + 500]], MAX_GREP - len(out))[0]
         else:
-            out = self._grep("-rnI", pattern, [str(p)], MAX_GREP)
+            out = self._read([*grep, "-r", str(p)], MAX_GREP)[0]
         found = out.replace(str(self.root) + "/", "")
         more = "\n(cut short: narrow the search)" if len(found) > MAX_OUTPUT else ""
         return found[:MAX_OUTPUT] + more or "(no matches)"
 
-    @staticmethod
-    def _grep(flags: str, pattern: str, files: list[str], limit: int) -> str:
-        """grep's output, read only up to ``limit`` bytes."""
-        with subprocess.Popen(["grep", flags, "--exclude-dir=.git", "-m", "20", "-e", pattern, "--",
-                               *files], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as grep:
-            timer = threading.Timer(60, grep.kill)
+    def _read(self, cmd: list[str], limit: int) -> tuple[str, bool]:
+        """At most ``limit`` bytes of a command's output, and whether that is all."""
+        with subprocess.Popen(cmd, cwd=self.root, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as run:
+            timer = threading.Timer(60, run.kill)
             timer.start()
-            out = grep.stdout.read(limit)
-            if len(out) == limit:
-                grep.kill()
-            elif grep.wait() not in (0, 1):
-                raise WorkspaceError("the search failed or took too long")
+            out = run.stdout.read(limit + 1)
+            whole = len(out) <= limit
+            if not whole:
+                run.kill()
+            elif run.wait() not in ((0, 1) if cmd[0] == "grep" else (0,)):
+                raise WorkspaceError(f"{cmd[0]} failed or took too long")
             timer.cancel()
-        return out.decode(errors="replace")
+        return self.mask(out[:limit].decode(errors="replace")), whole
+
+    def _git_all(self, *args) -> str:
+        out, whole = self._read(["git", *args], MAX_SCREENED)
+        if not whole:
+            raise NeedsPerson(f"git {args[0]} gave more than can be checked: a person must review")
+        return out
 
     def _visible_files(self, folder: Path) -> list[str]:
         """Regular files under ``folder`` that agents may see."""
@@ -406,7 +409,7 @@ class Workspace:
         span = f"{base}...HEAD"
         if not self.hidden:
             return self._git("diff", span), 0
-        raw = self._git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
+        raw = self._git_all("diff", "--raw", "--no-abbrev", "--no-renames", "-z", span).split("\0")
         # path: old mode, new mode, old id, new id
         changed = {path: meta[1:].split()[:4] for meta, path in zip(raw[::2], raw[1::2])}
         blobs = self._hidden_blobs()
@@ -415,23 +418,20 @@ class Workspace:
                  or self._names_hidden(p, meta[2:])}
         withheld = [p for p in changed if any(p == f or p.startswith(f + "/") for f in found)]
         if not withheld:
-            return self._git("diff", span), 0
+            return self._git_all("diff", span), 0
         note = f"({len(withheld)} changed file(s) are withheld from agents.)\n"
         # Excluded by name: a list of what to show would also match what lies beneath it.
-        return note + self._git("diff", "--no-renames", span, "--", ":(top)", *(
+        return note + self._git_all("diff", "--no-renames", span, "--", ":(top)", *(
             f":(top,exclude,literal){p}" for p in withheld)), len(withheld)
 
     def _names_hidden(self, path: str, blobs: list[str]) -> bool:
         """Whether a changed file names a hidden item, or cannot be checked for it."""
         try:
             for blob in {*blobs} - {"0" * 40}:
-                if int(self._git("cat-file", "-s", blob)) > MAX_SCREENED:
-                    return True
-                text = subprocess.run(["git", "cat-file", "blob", blob], cwd=self.root, timeout=60,
-                                      capture_output=True, check=True).stdout.decode(errors="replace")
+                text = self._git_all("cat-file", "blob", blob)
                 if self.hidden_text and self.hidden_text(f"{path}\n{text}"):
                     return True
-        except (WorkspaceError, subprocess.SubprocessError):
+        except (WorkspaceError, NeedsPerson):
             return True
         return False
 

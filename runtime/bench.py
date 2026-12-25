@@ -60,12 +60,19 @@ class BenchTask:
     root: Path
 
 
+def _spec(path: Path, *needed: str) -> dict:
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in needed):
+        raise ValueError(f"{path.parent.name}/{path.name} is malformed")
+    return data
+
+
 def load_tasks(root: Path = BENCH_DIR, only: list[str] | None = None) -> list[BenchTask]:
     tasks = []
     for spec in sorted(root.glob("*/task.json")):
         if only is not None and spec.parent.name not in only:
             continue
-        data = json.loads(spec.read_text())
+        data = _spec(spec, "id", "brief", "test", "accept")
         task = BenchTask(data["id"], data.get("size", "small"), data.get("kind", ""),
                          data["brief"], data["test"], data["accept"], spec.parent)
         if task.id != spec.parent.name or not (task.root / "repo").is_dir() \
@@ -144,6 +151,7 @@ def task_pins(root: Path) -> dict:
     visible tests and the acceptance criteria."""
     if root.is_symlink() or (root / "task.json").is_symlink():
         raise ValueError("a benchmark task may not hold links")
+    load_tasks(root.parent, [root.name])               # as a run would load it
     return {"brief": hashlib.sha256((root / "task.json").read_bytes()).hexdigest()[:40],
             "repo": tree_digest(root / "repo"),
             "tests": tree_digest(root / "repo" / "tests"),
@@ -151,7 +159,7 @@ def task_pins(root: Path) -> dict:
 
 
 def review_pins(root: Path) -> dict:
-    json.loads((root / "case.json").read_bytes())      # without it no run would use the case
+    load_reviews(root.parent, [root.name])
     return {"case": tree_digest(root)}
 
 
@@ -353,7 +361,7 @@ def load_reviews(root: Path = REVIEW_DIR, only: list[str] | None = None) -> list
     for spec in sorted(root.glob("*/case.json")):
         if only is not None and spec.parent.name not in only:
             continue
-        data = json.loads(spec.read_text())
+        data = _spec(spec, "id", "task", "expect")
         case = ReviewCase(data["id"], data["task"], data["expect"], data.get("note", ""), spec.parent)
         if case.id != spec.parent.name or case.expect not in ("pass", "reject") \
                 or not (case.root / "files").is_dir():

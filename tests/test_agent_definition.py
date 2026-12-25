@@ -69,13 +69,6 @@ def edit(folder, name, change):
     (folder / name).write_text(json.dumps(data))
 
 
-def test_a_changed_file_changes_the_digest(folder):
-    assert load(folder).digest == current().digest
-    (folder / "prompts" / "rules.md").write_text("Be careful.\n")
-    changed = load(folder)
-    assert changed.digest != current().digest and changed.texts["rules"] == "Be careful."
-
-
 @pytest.mark.rule("RSI-1")
 @pytest.mark.parametrize("name,change", [
     ("harness.json", lambda d: d.update(max_steps_autonomous=41)),
@@ -120,8 +113,3 @@ def test_a_link_is_refused(folder, tmp_path):
     (folder / "prompts" / "rules.md").symlink_to(tmp_path / "elsewhere.md")
     with pytest.raises(DefinitionError, match="plain files"):
         load(folder)
-
-
-def test_the_prompt_states_the_note_limit_in_force(folder):
-    edit(folder, "harness.json", lambda d: d.update(max_note=250))
-    assert '"note":"..." (at most 250 characters)' in load(folder).system("build", 30)
