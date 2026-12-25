@@ -17,13 +17,15 @@ import os, re, subprocess, sys
 args = sys.argv[1:]
 if args[0] != "run":
     sys.exit(0)
-kept = {{"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only",
-        "65534:65534"}}
-if not kept <= set(args) or "target=/src,readonly" not in " ".join(args):
+options = args[:args.index("--entrypoint")]
+given = lambda name: [b for a, b in zip(options, options[1:]) if a == name]
+kept = {{"--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--read-only"}}
+bind = re.fullmatch(r"type=bind,source=([^,]+),target=/src,readonly", *given("--mount"))
+if not kept <= set(options) or not bind or given("--user") != ["65534:65534"]:
     sys.exit("the real container would not be isolated")
-source = re.search(r"source=([^,]+)", args[args.index("--mount") + 1]).group(1)
-given = dict(args[i + 1].split("=", 1) for i, a in enumerate(args) if a == "-e")
-env = {{"PATH": {str(Path(sys.executable).parent)!r} + ":/usr/bin:/bin", **given}}
+source = bind.group(1)
+env = {{"PATH": {str(Path(sys.executable).parent)!r} + ":/usr/bin:/bin",
+        **dict(e.split("=", 1) for e in given("-e"))}}
 sys.exit(subprocess.run(["/bin/sh", "-c", args[-1]], cwd=source, env=env).returncode)
 """)
     shim.chmod(0o755)

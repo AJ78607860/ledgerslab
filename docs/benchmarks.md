@@ -48,19 +48,18 @@ start if a public item differs from its pins.
 - **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
 - **Held-out set** (3 tasks and their 2 review cases): used only by
   `rsi evaluate`. The manifest, logs and scorecards hold a hash of each id,
-  never the id (RSI-4). Autonomous agents and the QA fixer can neither read,
-  list nor search those files. Their tests run only in the isolated container, which does not hold them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there
-  tells the suite so). A change to one, to a file that copies or names one, or
-  to any symbolic link, is left out of the diffs they are shown. No agent may
-  then review it: a person does.
+  never the id (RSI-4). Autonomous agents and the QA fixer cannot open
+  those files, a file that copies or names one, or any link. Their tests run only
+  in the isolated container, without those files
+  (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there). No agent may review a change to them:
+  a person does.
 
-`python -m runtime bench verify` checks the whole set, held-out items included,
-against the pins **and** the commits they name. It needs a full clone, which
-CI does not have, so run it whenever a version is frozen.
+`python -m runtime bench verify` checks the whole set against the pins **and**
+the commits they name. It needs a full clone, which CI does not have, so run it
+whenever a version is frozen.
 
-**This is not secrecy.** The repository is public and holds the held-out files,
-so anyone can see which they are, and a model may have been trained on them. A
-set that is really unseen needs new tasks kept in private storage.
+**This is not secrecy.** The repository is public and holds the held-out files.
+A set that is really unseen needs new tasks kept in private storage.
 
 Freezing a new version (adding or retiring tasks) is AJ's decision, in a pull
 request that changes the version name. Never name or describe a held-out task

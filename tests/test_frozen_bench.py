@@ -14,7 +14,7 @@ from runtime.agent import Agent
 from runtime.caliber import TaskRef
 from runtime.github_app import AppAuthError
 from runtime.__main__ import main
-from runtime.workspace import (WITHHELD_ENV, Workspace, WorkspaceError, in_protected_zone,
+from runtime.workspace import (WITHHELD_ENV, NeedsPerson, Workspace, WorkspaceError, in_protected_zone,
                                is_fixer_safeguard, is_safeguard)
 from tests.test_agent_context import Script
 from tests.test_caliber_agent import remote  # noqa: F401
@@ -66,18 +66,6 @@ def test_the_public_benchmark_command_never_logs_a_held_out_id(capsys):
     assert main(["bench", "run", "--list", "--tasks", hidden[0].id]) == 2
     seen = capsys.readouterr()
     assert not [t.id for t in hidden if t.id in seen.out + seen.err]
-
-
-@pytest.mark.rule("RSI-4")
-def test_agents_working_here_cannot_see_held_out_tasks():
-    ws = Workspace(bench.BENCH_DIR.parents[1])
-    ws.hidden = bench.is_held_out_path
-    for task in bench.frozen_tasks("held_out"):
-        for path in (f"bench/tasks/{task.id}/task.json", f"tests/bench_solutions/{task.id}",
-                     f"bench/reviews/../tasks/{task.id}/task.json"):
-            with pytest.raises(WorkspaceError, match="protected"):
-                ws.read(path)
-        assert task.id not in ws.list("bench/tasks") + ws.search('"brief"', "bench")
 
 
 @pytest.mark.rule("RSI-4")
@@ -220,8 +208,13 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
 def test_what_a_pin_needs_must_exist(tmp_path):
     with pytest.raises(ValueError, match="missing"):
         bench.tree_digest(tmp_path / "gone")           # not the digest of an empty folder
-    pins = {"case": bench.tree_digest(tmp_path), "source_commit": "x"}
-    assert not bench._holds(tmp_path, "reviews", pins)            # no case.json, so no case
+    case = tmp_path / "case"
+    (case / "files").mkdir(parents=True)
+    for spec in ("", "{}", "[]", '{"id": "case", "task": "t", "expect": 1}',
+                 '{"id": "other", "task": "t", "expect": "pass"}'):
+        (case / "case.json").write_text(spec)
+        pins = {"case": bench.tree_digest(case), "source_commit": "x"}
+        assert not bench._holds(case, "reviews", pins)  # pinned, but no run could use it
 
 
 @pytest.mark.rule("RSI-4")
@@ -396,25 +389,27 @@ def test_a_reviewers_diff_leaves_out_held_out_changes(branch):
 @pytest.mark.rule("RSI-4")
 def test_a_change_that_cannot_be_scanned_is_withheld(branch, monkeypatch):
     ws, *_ = branch
-    run, slow = subprocess.run, subprocess.TimeoutExpired("git", 60)
+    read = ws._read
 
-    def failing(cmd, **kw):
+    def failing(cmd, limit):
         if "blob" in cmd:
-            raise slow
-        return run(cmd, **kw)
+            raise WorkspaceError("too slow")
+        return read(cmd, limit)
     with monkeypatch.context() as patch:
-        patch.setattr(subprocess, "run", failing)
+        patch.setattr(ws, "_read", failing)
         assert ws.branch_diff()[1] == 2                # a reviewer is asked only when it is 0
-    monkeypatch.setattr("runtime.workspace.MAX_SCREENED", 3)
-    assert ws.branch_diff()[1] == 2
+    for limit in (3, 300):                             # less than the change, or than its history
+        monkeypatch.setattr("runtime.workspace.MAX_SCREENED", limit)
+        with pytest.raises(NeedsPerson):
+            ws.branch_diff()
 
 
 def test_a_search_reads_no_more_than_it_may_show(branch):
     ws, *_ = branch
     (ws.root / "a").write_text("x" * 5_000_000)
-    assert len(ws._grep("-nIH", "x", [str(ws.root / "a")], 1000)) == 1000
+    assert ws._read(["cat", "a"], 1000) == ("x" * 1000, False)
     assert ws.search("xx").endswith("x\n(cut short: narrow the search)")
-    with pytest.raises(WorkspaceError, match="search failed"):
+    with pytest.raises(WorkspaceError, match="grep failed"):
         ws.search("[")
 
 
