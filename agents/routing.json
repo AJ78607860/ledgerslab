@@ -1,0 +1,8 @@
+{
+  "window": 30,
+  "min_attempts": 6,
+  "bench_min": 3,
+  "bench_share": 0.5,
+  "explore_every": 5,
+  "prior_weight": 1.0
+}

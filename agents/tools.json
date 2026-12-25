@@ -1,0 +1,17 @@
+{
+ "actions": {
+  "list": "{\"action\":\"list\",\"path\":\"dir\"}",
+  "read": "{\"action\":\"read\",\"path\":\"file\",\"start\":1,\"lines\":400}",
+  "search": "{\"action\":\"search\",\"pattern\":\"regex\",\"path\":\"dir\"}",
+  "run_tests": "{\"action\":\"run_tests\"}",
+  "write": "{\"action\":\"write\",\"path\":\"file\",\"content\":\"full new content\"}",
+  "replace": "{\"action\":\"replace\",\"path\":\"file\",\"old\":\"exact unique text\",\"new\":\"replacement\"}"
+ },
+ "modes": {
+  "build": ["list", "read", "search", "run_tests", "write", "replace"],
+  "improve": ["list", "read", "search", "run_tests", "write", "replace"],
+  "verify": ["list", "read", "search", "run_tests"],
+  "redteam": ["list", "read", "search", "run_tests", "write", "replace"]
+ },
+ "endings": {"build": "{\"action\":\"finish\",\"summary\":\"what changed and why\",\"uncertainty\":\"...\"}\n{\"action\":\"abandon\",\"reason\":\"why this cannot be done safely\"}", "improve": "{\"action\":\"verdict\",\"verdict\":\"pass\"|\"reject\",\"summary\":\"...\",\"uncertainty\":\"...\"}  (you may edit first; pass means the change, including your edits, is correct and complete)", "verify": "{\"action\":\"verdict\",\"verdict\":\"pass\"|\"reject\",\"summary\":\"...\",\"uncertainty\":\"...\"}  (read-only: you cannot edit)", "redteam": "{\"action\":\"verdict\",\"verdict\":\"broken\"|\"held\",\"summary\":\"the defect each failing test exposes, or what you tried\",\"uncertainty\":\"...\"}  (the runtime reruns your tests itself and decides; your verdict is advisory)"}
+}

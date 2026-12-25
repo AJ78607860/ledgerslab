@@ -25,14 +25,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .agent_definition import current
 from .policy import READY, broken_model
 
-WINDOW = 30          # recent agent tasks read
-MIN_ATTEMPTS = 6     # build attempts needed before routing at all
-BENCH_MIN = 3        # a vendor's build attempts needed before it can be benched
-BENCH_SHARE = 0.5    # share of broken build attempts that benches a vendor
-EXPLORE_EVERY = 5    # every Nth task keeps the rotation, to keep measuring
-PRIOR_WEIGHT = 1.0   # pseudo-builds of the overall average added to each vendor
+# The routing table's settings are part of the versioned agent definition
+# (agents/routing.json).
+_ROUTING = current().routing
+WINDOW = _ROUTING["window"]                # recent agent tasks read
+MIN_ATTEMPTS = _ROUTING["min_attempts"]    # build attempts needed before routing at all
+BENCH_MIN = _ROUTING["bench_min"]          # a vendor's build attempts needed before it can be benched
+BENCH_SHARE = _ROUTING["bench_share"]      # share of broken build attempts that benches a vendor
+EXPLORE_EVERY = _ROUTING["explore_every"]  # every Nth task keeps the rotation, to keep measuring
+PRIOR_WEIGHT = _ROUTING["prior_weight"]    # pseudo-builds of the overall average added to each vendor
 
 
 @dataclass

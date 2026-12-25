@@ -28,7 +28,7 @@ from .providers import Provider
 from .store import (AWAITING_CI, DONE, ERROR, MERGE_READY, PASS, READY, REDTEAM, REJECT,
                     REVIEW1, REVIEW2, Store)
 from .telemetry import WORKER_RUN_ID
-from .workspace import Workspace, WorkspaceError, default_test_command
+from .workspace import NeedsPerson, Workspace, WorkspaceError, default_test_command
 
 SAFE_FAILURES = frozenset({"step limit reached", "the model kept sending empty replies",
                            "blocked by a protected test"})
@@ -369,7 +369,10 @@ class TaskRunner:
                         self.base_branch, auth=True)
                 if ws.head() != job.head_sha:
                     return Result(ERROR, summary="head moved")
-                diff = ws._git("diff", "FETCH_HEAD...HEAD")
+                diff, withheld = ws.branch_diff()
+                if withheld:      # an agent's pass would cover files it never saw
+                    raise NeedsPerson(f"{withheld} changed file(s) are withheld from agents; "
+                                      "a person must review and merge this change")
             else:
                 diff = ""
             agent = Agent(provider, ws, self._test_command(ws), self.max_steps,

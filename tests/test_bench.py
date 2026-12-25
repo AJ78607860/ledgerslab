@@ -1,5 +1,6 @@
 """The benchmark set: tasks are meaningful, the harness measures, the gate gates."""
 import json
+import os
 import shutil
 from pathlib import Path
 import subprocess
@@ -11,6 +12,7 @@ from runtime import bench
 from runtime.bench import copy_tree
 from runtime.budget import BudgetRefused
 from runtime.providers import Completion
+from runtime.workspace import WITHHELD_ENV
 
 PY = sys.executable
 
@@ -18,9 +20,9 @@ PY = sys.executable
 SOLUTIONS_DIR = Path(__file__).parent / "bench_solutions"
 
 
-def _solution(task_id):
+def _solution(task_id, folder=SOLUTIONS_DIR):
     """A task's reference solution: its files, by path in the task's repo."""
-    root = SOLUTIONS_DIR / task_id
+    root = folder / task_id
     # Source files only: CI's earlier tests may leave __pycache__ beside them.
     return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*"))
             if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
@@ -124,7 +126,7 @@ def test_hidden_tests_catch_a_wrong_solution(python_tests):
 
 
 def test_a_broken_model_is_measured_not_fatal(python_tests):
-    task = next(t for t in python_tests() if t.id == "fix-paging")
+    task = next(t for t in python_tests() if t.id == "feature-money")
     r = bench.run_one(task, Scripted("google", [""]), max_steps=10)
     assert r["accepted"] is False and r["failure"].startswith("the model kept sending empty")
     assert r["unreadable"] >= 4
@@ -171,32 +173,8 @@ def invoice_vat(lines, rate):
         raise ValueError("bad input")
     return int((Decimal(sum(lines)) * r).quantize(Decimal(1), rounding=ROUND_HALF_EVEN))
 '''},
-    # Validates each line as it posts it, so a bad later line leaves earlier ones posted.
-    "ledger-post": {"books/ledger.py": '''from .errors import BadLine, EmptyJournal, Unbalanced, UnknownAccount
-
-
-class Ledger:
-    def __init__(self, chart):
-        self.chart, self.b = dict(chart), {c: 0 for c in chart}
-
-    def post(self, lines):
-        if len(lines) < 2:
-            raise EmptyJournal()
-        if sum(d for _, d, _ in lines) != sum(c for _, _, c in lines):
-            raise Unbalanced()
-        for code, d, c in lines:
-            if code not in self.chart:
-                raise UnknownAccount(code)
-            if type(d) is not int or type(c) is not int or d < 0 or c < 0 or (d > 0) == (c > 0):
-                raise BadLine(code)
-            self.b[code] += d - c
-
-    def balance(self, code):
-        return self.b.get(code, 0)
-
-    def trial_balance(self):
-        return dict(self.b)
-'''},
+    # A held-out task's is a file, withheld from agents with the task.
+    **{d.name: _solution(d.name, d.parent) for d in SOLUTIONS_DIR.with_name("bench_wrong").iterdir()},
 }
 
 
@@ -216,7 +194,9 @@ def _case_files(case):
 
 def test_every_review_case_is_what_it_claims(tasks):
     cases = bench.load_reviews()
-    assert len(cases) == 8 and {c.expect for c in cases} == {"pass", "reject"}
+    # Agents run this suite without the held-out cases (runtime/workspace.py).
+    expected = 6 if os.environ.get(WITHHELD_ENV) else 8
+    assert len(cases) == expected and {c.expect for c in cases} == {"pass", "reject"}
     for case in cases:
         files = _case_files(case)
         assert _accept(tasks[case.task], files, hidden=False) == 0, \
