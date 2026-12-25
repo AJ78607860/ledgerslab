@@ -166,6 +166,7 @@ Actions → Variables), holds JSON:
 | `on` | The switch | `false` |
 | `trusted_ids` | GitHub user ids whose issues may be worked on | `LEDGERSLAB_PILOT_TRUSTED_AUTHOR_IDS` |
 | `weekly_usd` | Outer weekly safety ceiling; set once (spending is per task, see below) | `weekly_usd` in `LEDGERSLAB_PILOT_BUDGET` |
+| `agents_weekly_usd` | The fixed part of `weekly_usd` the OpenRouter key may use; a key with a higher limit is refused. Only needed for QA on the AJ LLM Layer, which gets the rest ([Quadrahelm QA](quadrahelm-qa.md)) | No split; Layer QA stays off |
 | `parallel` | Live task slots, 1–100 or `"auto"` | `"auto"` |
 | `models` | Three OpenRouter model ids from different vendors | `LEDGERSLAB_PILOT_MODELS` |
 | `key_label` | Label that identifies the OpenRouter key | `LEDGERSLAB_PILOT_KEY_LABEL` |
