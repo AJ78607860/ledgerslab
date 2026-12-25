@@ -1236,19 +1236,20 @@ def _problem_key(item) -> tuple:
             " ".join(str(item.get("problem") or "").split()).lower())
 
 
-def _no_progress(ctx: Context, reviews: list, head: str) -> bool:
+def _no_progress(ctx: Context, history: list, head: str) -> bool:
     """No progress, no spend (AJ, 25 Dec 2026): when the last NO_PROGRESS_AFTER
     paid reviews both came back `changes` with the same problems, a third is
     paid for only if the new head touches a file those problems name. Otherwise
     the pull request parks for a person: the same stuck item is never paid for
     again and again. When the comparison itself cannot be read, nothing is
     spent either: unknown progress is not progress."""
-    changes = [r for r in reviews if r.get("verdict") == "changes"]
-    if len(changes) < NO_PROGRESS_AFTER:
+    # In a row: a pass or a sign-off in between breaks the run (#282, Grok).
+    verdicts = [r for r in history if r.get("kind") in ("review", "signoff")][-NO_PROGRESS_AFTER:]
+    if len(verdicts) < NO_PROGRESS_AFTER or any(r.get("verdict") != "changes" for r in verdicts):
         return False
-    before, last = changes[-NO_PROGRESS_AFTER], changes[-1]
+    last = verdicts[-1]
     problems = {_problem_key(i) for i in last.get("items") or []}
-    if not problems or {_problem_key(i) for i in before.get("items") or []} != problems:
+    if not problems or any({_problem_key(i) for i in r.get("items") or []} != problems for r in verdicts):
         return False
     named = {k[1] for k in problems if k[1]}
     if named and last.get("head"):
@@ -1381,7 +1382,7 @@ def step(ctx: Context, pr: dict) -> dict:
     ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
-    if _no_progress(ctx, reviews, head):
+    if _no_progress(ctx, history, head):
         return _stop(ctx, n, head, "a person decides",
                      f"{NO_PROGRESS_AFTER} reviews in a row found the same problems, and this head "
                      "touches none of the files they name, so no further review is paid for. "

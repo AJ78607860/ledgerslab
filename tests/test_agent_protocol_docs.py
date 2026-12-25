@@ -294,7 +294,7 @@ def test_only_aj_clears_a_hold_and_being_asked_to_work_does_not():
 def test_only_the_shared_account_can_claim_or_change_a_claim():
     eligible = _section(_text(), "5. **Read the comments again", "6. **Handing over.**")
     assert "Count only comments from the account the sessions share, AJ's (`AJ78607860`)" in eligible
-    assert "claims, renewals, withdrawals, handovers and takeovers" in eligible
+    assert "claims, renewals, withdrawals, handovers, takeovers and resets" in eligible
     assert "ignore all of these from any other account" in eligible
     assert "It never approves anything" in eligible
 
@@ -312,9 +312,11 @@ def test_edited_claim_history_never_decides_who_has_the_work():
     edits = _section(_text(), "**Comments are never edited.**", "6. **Handing over.**")
     assert "An edited comment counts for nothing from the start" in edits
     assert "start the claims again on the same issue" in edits and "`Claims reset: <random id>`" in edits
-    assert "Every claim before the newest reset has ended" in edits
+    # Anyone can comment on a public issue: a stranger's reset must not end a live claim (#284, Grok).
+    assert "A reset counts only from the shared account" in edits
+    assert "Every claim before the newest one has ended" in edits
     assert "use that one instead of posting another" in edits
-    assert "Start from the newest `Claims reset`" in _text()
+    assert "Start from the newest `Claims reset` from that account" in _text()
 
 
 def test_the_first_issue_claim_also_wins_an_older_pull_request():
