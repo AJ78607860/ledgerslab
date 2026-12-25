@@ -161,25 +161,57 @@ def verify_qa_installation(app, installation: dict, targets: list[Target]) -> No
 
 
 class ReviewClient(WriteClient):
-    """One repository; may read, and may only add comments. No merges, no pushes."""
+    """One repository; may read, and may only add comments. No merges, no pushes.
+
+    Comments are sent with a separate token holding issues:write alone. GitHub
+    judges a comment on a pull request by the pull_requests permission whenever
+    the token carries one, so the read token (pull_requests:read) is refused
+    with HTTP 403 even though issues:write would have been accepted on its own
+    (found activating the Caliber pilot, 25 Dec 2026)."""
     ALLOWED = (("POST", re.compile(r"^/issues/\d+/comments$")),)
     merge_base = None
+
+    def __init__(self, token, permissions, transport, repo_full, comment_token: str = ""):
+        super().__init__(token, permissions, transport, repo_full)
+        self._comment_token = comment_token or token
+
+    def _write_token(self) -> str:
+        return self._comment_token
+
+    def secret_values(self) -> list:
+        import base64 as _b64
+        return super().secret_values() + [
+            self._comment_token,
+            _b64.b64encode(f"x-access-token:{self._comment_token}".encode()).decode()]
 
     def __repr__(self):
         return "ReviewClient(<redacted>)"
 
 
+# The comments-only token: issues:write and the metadata GitHub always adds.
+COMMENT_SCOPES = {"issues": "write", "metadata": "read"}
+
+
 def review_client(app, installation: dict, repo: str) -> ReviewClient:
     granted = installation.get("permissions") or {}
     wanted = {k: QA_SCOPES[k] for k in granted if k in QA_SCOPES}
+    name = [repo.split("/", 1)[1]]
     resp = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
-                     app._jwt(), body={"permissions": wanted, "repositories": [repo.split("/", 1)[1]]})
+                     app._jwt(), body={"permissions": wanted, "repositories": name})
     if not _within(resp.get("permissions") or {}, QA_SCOPES):
         raise AppAuthError("the QA token carries more than read and comment permissions")
     repos = resp.get("repositories")
     if repos is None or [r.get("full_name", "").lower() for r in repos] != [repo.lower()]:
         raise AppAuthError("the QA token is not restricted to the target repository")
-    return ReviewClient(resp["token"], resp.get("permissions") or {}, app.transport, repo)
+    say = app._call("POST", f"/app/installations/{int(installation['id'])}/access_tokens",
+                    app._jwt(), body={"permissions": {"issues": "write"}, "repositories": name})
+    if not _within(say.get("permissions") or {}, COMMENT_SCOPES):
+        raise AppAuthError("the QA comment token carries more than commenting permissions")
+    say_repos = say.get("repositories")
+    if say_repos is None or [r.get("full_name", "").lower() for r in say_repos] != [repo.lower()]:
+        raise AppAuthError("the QA comment token is not restricted to the target repository")
+    return ReviewClient(resp["token"], resp.get("permissions") or {}, app.transport, repo,
+                        comment_token=say["token"])
 
 
 def review_app(env) -> tuple[GitHubApp, dict]:

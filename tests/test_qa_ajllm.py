@@ -384,6 +384,30 @@ def test_each_token_is_one_repository_read_and_comment():
                                App().installation(), "AJ78607860/Caliber")
 
 
+def test_comments_are_sent_with_a_separate_issues_only_token():
+    app = App()
+    gh = qa_repos.review_client(app, app.installation(), "AJ78607860/Caliber")
+    # The second mint asks for issues:write alone, on the one repository.
+    assert app.asked[1] == {"permissions": {"issues": "write"}, "repositories": ["Caliber"]}
+    seen = []
+    gh.transport = lambda method, url, headers, body, timeout: (
+        seen.append((method, headers["Authorization"])) or (201, b"{}"))
+    gh._token, gh._comment_token = "ghs_READ", "ghs_SAY"
+    gh.write("POST", "/issues/7/comments", {"body": "x"})
+    gh.get("/pulls/7")
+    assert seen == [("POST", "token ghs_SAY"), ("GET", "token ghs_READ")]
+    assert "ghs_SAY" in gh.secret_values() and "ghs_READ" in gh.secret_values()
+
+    class Broad(App):
+        def _call(self, method, path, token, scheme="Bearer", body=None):
+            resp = super()._call(method, path, token, scheme, body)
+            if body["permissions"] == {"issues": "write"}:
+                resp["permissions"] = {"issues": "write", "pull_requests": "read"}
+            return resp
+    with pytest.raises(AppAuthError):
+        qa_repos.review_client(Broad(), Broad().installation(), "AJ78607860/Caliber")
+
+
 class API:
     """api.github.com for the review client: the repository and no open pull requests."""
 
