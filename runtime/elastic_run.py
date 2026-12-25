@@ -123,8 +123,11 @@ class BeatingProvider:
             c = self.inner.chat(*args, **kwargs)
         except Exception as exc:
             # A failed call may still have been billed: its charge is unknown,
-            # unless the budget refused it or it certainly never left.
-            if not isinstance(exc, BudgetRefused) and getattr(exc, "possibly_billed", True) is not False:
+            # unless the budget refused it or it certainly never left. Then it
+            # was no call at all, so a lease with only that has not started.
+            if isinstance(exc, BudgetRefused) or getattr(exc, "possibly_billed", True) is False:
+                self.calls -= 1
+            else:
                 self.unknown_calls += 1
             raise
         cost = getattr(c, "cost_usd", None)
@@ -217,6 +220,16 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
     push, and raises ``Cancelled`` when one applies."""
 
     def fn(claim: SubClaim, beat) -> dict:
+        opened: list = []
+        try:
+            return work(claim, beat, opened)
+        finally:
+            for ws in opened:           # a long-lived worker would fill its disk
+                remove = getattr(ws, "remove", None)
+                if remove:
+                    remove()
+
+    def work(claim: SubClaim, beat, opened: list) -> dict:
         row = next((r for r in queue.subtasks(claim.task) if r["sid"] == claim.sid), None)
         if row is None:
             raise ElasticRefused(f"{claim.task}#{claim.sid} is not queued")
@@ -236,6 +249,7 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
             return beat()
         provider = BeatingProvider(inner, go_on)
         ws = workspace(claim, row)
+        opened.append(ws)
         checking, candidate = claim.role in CHECK_ROLES, row.get("head_sha")
 
         def at_candidate(checkout) -> bool:
@@ -267,6 +281,7 @@ def make_agent_fn(queue: ElasticQueue, issue: dict, *, providers, workspace, run
                 # The red team must write tests, so its edits are expected. The
                 # runtime decides, by running them on the unchanged candidate.
                 clean = workspace(claim, row)
+                opened.append(clean)
                 if not at_candidate(clean):
                     outcome, summary = ERROR, "the replay checkout is not at the candidate"
                 else:
@@ -483,6 +498,9 @@ def import_results(queue: ElasticQueue, plan: TeamPlan, jobs: list[dict]) -> Non
             checkers = [v for role, v, _ in touches if role in CHECK_ROLES]
             if r["stage"] == DONE and not _COMMIT.fullmatch(str(r.get("head_sha") or "")):
                 raise ElasticRefused(f"sub-task {sid} names no verified commit")
+            roles = {role for role, _, _ in touches}
+            if r["stage"] == DONE and (not builders or not set(CHECK_ROLES) <= roles):
+                raise ElasticRefused(f"sub-task {sid} was not built and checked in every role")
             if r["stage"] == DONE and (builders & set(checkers) or len(set(checkers)) < len(CHECK_ROLES)):
                 raise ElasticRefused(f"sub-task {sid} was not checked by three other vendors")
             rows.append((r, touches))

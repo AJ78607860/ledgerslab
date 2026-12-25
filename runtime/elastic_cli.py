@@ -28,6 +28,7 @@ from .elastic import (BUILD, DONE, MIN_AGENT_RESERVE_USD, ROLES, Cancelled, Elas
 from .elastic_run import (ElasticRefused, RepositoryStopped, assignments, check_assignment, check_budget,
                           check_issue, finish, import_results, make_agent_fn, plan_from_record, plan_record, require_enabled,
                           run_lane, sign_results, verify_results)
+from .providers import ProviderError
 from .store import Store
 
 PLAN_DOMAIN_JOB = 0  # the planning record is signed as "job 0"
@@ -155,8 +156,13 @@ def _weekly_gate(ctx: Context, store: Store, env=os.environ, *, live):
             live(True)
         except Cancelled:
             return False
-        loaded = pilot_providers(env, budget, workforce=True)
-        return bool(loaded) and claim.reserve_usd <= loaded[0].verify_cap() + 1e-9
+        try:
+            loaded = pilot_providers(env, budget, workforce=True)
+            return bool(loaded) and claim.reserve_usd <= loaded[0].verify_cap() + 1e-9
+        except Exception:
+            # What is left of the week can't be read, so nothing is spent. The
+            # lease is already issued: a "no" gives it back unused.
+            return False
     return gate
 
 
@@ -262,10 +268,14 @@ def _agent_fn(ctx: Context, queue: ElasticQueue, issue: dict, providers, env=os.
     def workspace(claim, row):
         branch = ctx.project.base_branch if claim.role == BUILD else row["branch"]
         ws = Workspace.clone(url, branch, ctx.gh.git_auth_header(), ctx.gh.secret_values())
-        if claim.role == BUILD:
-            start_build(ws, _prerequisites(queue, row), queue.rebuild_base(claim))
-        else:
-            detach(ws, row["head_sha"])
+        try:
+            if claim.role == BUILD:
+                start_build(ws, _prerequisites(queue, row), queue.rebuild_base(claim))
+            else:
+                detach(ws, row["head_sha"])
+        except BaseException:
+            ws.remove()
+            raise
         ws.test_image = env.get("LEDGERSLAB_TEST_IMAGE") or ctx.project.test_image
         ws.governance = is_safeguard       # agents never change the runtime's safeguards
         return ws
@@ -389,10 +399,6 @@ def merge(args, env=os.environ) -> int:
     url = f"https://github.com/{ctx.project.repository}.git"
     ws = Workspace.clone(url, ctx.project.base_branch, ctx.gh.git_auth_header(),
                          ctx.gh.secret_values(), parent=tempfile.gettempdir())
-    for row in queue.subtasks(plan.task):
-        if row["branch"]:
-            ws._git("fetch", "-q", "origin", f"+refs/heads/{row['branch']}:refs/heads/{row['branch']}",
-                    auth=True)
 
     def push_branch(branch):
         _issue(ctx, number, digest)         # a stop since the job began
@@ -411,8 +417,15 @@ def merge(args, env=os.environ) -> int:
                      f"{report['unknown_charges']}. Production (`main`) only changes when a "
                      "maintainer merges the promotion PR.")})
         return pr.get("number")
-    report = finish(queue, plan, str(ws.root), ctx.project.base_branch, push_branch=push_branch,
-                    open_pr=open_pr, journal=journal.write)
+    try:
+        for row in queue.subtasks(plan.task):
+            if row["branch"]:
+                ws._git("fetch", "-q", "origin", f"+refs/heads/{row['branch']}:refs/heads/{row['branch']}",
+                        auth=True)
+        report = finish(queue, plan, str(ws.root), ctx.project.base_branch, push_branch=push_branch,
+                        open_pr=open_pr, journal=journal.write)
+    finally:
+        ws.remove()
     _out(report, args.out)
     return 0 if report.get("pr") else 1
 
@@ -467,7 +480,11 @@ def worker(args, env=os.environ) -> int:
             plan_rows = queue.subtasks(task)
             reserve = max(MIN_AGENT_RESERVE_USD,
                           round(min(r["budget_usd"] for r in plan_rows) / len(ROLES), 4))
-            providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
+            try:
+                providers, team, _, ceiling, budget = _providers(ctx, store, reserve, env)
+            except ProviderError as exc:         # the key or its week can't be used now: wait, lease nothing
+                _skip(queue, args.agent, task, str(exc), refused)
+                continue
             try:
                 _check_ceiling(queue.budget_usd(task), ceiling)
             except ElasticRefused as exc:

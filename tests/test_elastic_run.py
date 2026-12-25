@@ -997,3 +997,142 @@ def test_251_r1f7_a_result_counts_only_for_its_own_plan_and_job(monkeypatch, tmp
         _lane(cli, tmp_path, old, {"job": 1, "sids": shown["matrix"][1]["sids"]})
     with pytest.raises(er.ElasticRefused, match="not in the plan"):
         er.check_assignment([{"job": 1, "sids": "s1"}], {"job": 9, "results": []})
+
+
+# ---- independent review of c1734d1 on #251 (round 2) -----------------------
+
+def _untouched(store):
+    """Nothing is left of a lease that was given back."""
+    db = store.db
+    row = db.execute("SELECT owner, attempts, spent_usd, unknown_usd FROM elastic_subtasks").fetchone()
+    assert tuple(row) == (None, 0, 0.0, 0.0)
+    assert db.execute("SELECT COUNT(*) FROM elastic_touches").fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM elastic_agents WHERE finished_at IS NULL").fetchone()[0] == 0
+
+
+def _first_call_fails(monkeypatch, exc):
+    """One paid worker whose model call raises ``exc``; the real agent wrapper."""
+    _, (providers, *_, budget) = _cli(monkeypatch)
+    iss = issue(1)
+    q = ElasticQueue(budget.store)
+    q.enqueue(plan_for(iss))
+
+    def refusing(*a):
+        p = providers(*a)
+        p.chat = lambda *a, **k: (_ for _ in ()).throw(exc)
+        return p
+    fn = er.make_agent_fn(q, iss, providers=refusing, run_agent=_says("finished"), **FAKE)
+    return q, worker_loop(q, fn, budget=budget, agent="w", vendor="openai", model="openai/m", task="issue#77",
+                          reserve_usd=0.25, max_claims=1)
+
+
+def test_251_r2f1_a_first_call_the_budget_refuses_leaves_the_lease_unstarted(monkeypatch):
+    from runtime.budget import BudgetRefused
+    q, stats = _first_call_fails(monkeypatch, BudgetRefused("a Tower limit"))
+    assert stats["refused"] == 1 and stats["errors"] == 0
+    _untouched(q.store)
+
+
+@pytest.mark.parametrize("billed", [True, False])
+def test_251_r2f1_a_first_call_that_fails_otherwise_still_counts_as_an_attempt(monkeypatch, billed):
+    from runtime.providers import ProviderError
+    exc = ProviderError("down")
+    exc.possibly_billed = billed
+    q, stats = _first_call_fails(monkeypatch, exc)
+    row = q.subtasks("issue#77")[0]
+    assert stats["errors"] == 1 and row["attempts"] == 1 and row["unknown_calls"] == int(billed)
+
+
+@pytest.mark.parametrize("where", ["load", "cap", "network"])
+def test_251_r2f2_a_week_that_cannot_be_read_gives_the_lease_straight_back(monkeypatch, tmp_path, where):
+    from runtime import pilot_spend
+    from runtime.providers import ProviderError
+    hub = Hub(_gh_issue(1))
+    cli, run, state, _ = _pool(monkeypatch, tmp_path, hub, lambda c, b: pytest.fail("no work"), 77)
+    good, loads = pilot_spend.pilot_providers, []
+
+    def fail(*a, **k):
+        raise OSError("reset") if where == "network" else ProviderError("the week is used up")
+
+    def pilot(env, budget, workforce=False):
+        loads.append(1)
+        loaded = good(env, budget, workforce=workforce)
+        if len(loads) > 1:                         # fine before the claim, not after it
+            if where != "cap":
+                fail()
+            loaded[0].verify_cap = fail
+        return loaded
+    monkeypatch.setattr(pilot_spend, "pilot_providers", pilot)
+    assert run() == 0 and len(loads) == 2
+    _untouched(Store(state))
+
+
+def test_251_r2f2_a_pool_worker_outlives_a_week_that_is_used_up(monkeypatch, tmp_path, capsys):
+    from runtime import pilot_spend
+    from runtime.providers import ProviderError
+    _, run, state, _ = _pool(monkeypatch, tmp_path, Hub(_gh_issue(1)), lambda c, b: pytest.fail("no work"), 77)
+    capsys.readouterr()
+
+    def fail(*a, **k):
+        raise ProviderError("the week is used up")
+    monkeypatch.setattr(pilot_spend, "pilot_providers", fail)
+    assert run() == 0
+    assert json.loads(capsys.readouterr().out)["skipped"] == {"issue#77": "the week is used up"}
+    _untouched(Store(state))
+
+
+@pytest.mark.parametrize("touches", [
+    [["review", "b", "b/m"], ["redteam", "c", "c/m"], ["verify", "d", "d/m"]],                        # nobody built it
+    [["build", "a", "a/m"], ["review", "b", "b/m"], ["review", "c", "c/m"], ["verify", "d", "d/m"]]])  # no red team
+def test_251_r2n1_a_finished_part_needs_a_builder_and_every_check(touches):
+    with pytest.raises(er.ElasticRefused, match="every role"):
+        er.import_results(ElasticQueue(Store(":memory:", clock=Clock())), plan_for(issue(2)),
+                          [{"results": [_done("s1", touches)]}])
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_251_r2n2_every_checkout_is_removed_afterwards(breaks):
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), issue(1)
+    plan = plan_for(iss)
+    _built(q, plan)
+    r = _check(q, plan, "anthropic")
+    q.complete(r, PASS, spent_usd=0.01, head_sha="a" * 40)
+    made, removed = [], []
+
+    def workspace(claim, row):
+        made.append(types.SimpleNamespace(head=lambda: row["head_sha"], remove=lambda: removed.append(1)))
+        return made[-1]
+
+    def replay(ws, clean):
+        if breaks:
+            raise OSError("disk")
+        return "held", "held"
+    fn = er.make_agent_fn(q, iss, providers=lambda *a: Chat(), workspace=workspace, run_agent=_says("held"),
+                          replay=replay)
+    c = _check(q, plan, "x-ai")
+    if breaks:
+        with pytest.raises(OSError):
+            fn(c, lambda: c)
+    else:
+        assert fn(c, lambda: c)["outcome"] == PASS
+    assert len(made) == len(removed) == 2           # the red team's and the clean one
+
+
+def test_251_r2n2_a_checkout_that_cannot_be_prepared_is_removed_too(monkeypatch):
+    from runtime import elastic_cli as cli, handover, workspace
+    removed = []
+    ws = types.SimpleNamespace(remove=lambda: removed.append(1))
+    monkeypatch.setattr(workspace.Workspace, "clone", classmethod(lambda *a, **k: ws))
+    monkeypatch.setattr(handover, "Journal", lambda *a, **k: types.SimpleNamespace(write=None))
+    hub = Hub()
+    hub.git_auth_header = hub.secret_values = lambda: None
+    ctx = _ctx(hub)
+    ctx.project = types.SimpleNamespace(repository="x/y", base_branch="staging", test_image=None, test_command="true")
+    q, iss = ElasticQueue(Store(":memory:", clock=Clock())), _gh_issue(1)
+    q.enqueue(plan_for(iss))
+    c = q.claim("w", "openai", "openai/m", task="issue#77", reserve_usd=0.25)
+    q.store.db.execute("UPDATE elastic_subtasks SET rebuild_base='not a commit'")
+    fn = cli._agent_fn(ctx, q, iss, lambda *a: Chat(), {}, live=lambda pushing: None)
+    with pytest.raises(er.ElasticRefused, match="no recorded commit"):
+        fn(c, lambda: c)
+    assert removed == [1]
