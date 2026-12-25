@@ -320,7 +320,7 @@ class Agent:
             # Every word a model is sent passes here, so nothing withheld does.
             msgs = [{**m, "content": shown(m["content"])}
                     for m in self._render(brief, turns, out.notes)]
-            c = self.provider.chat(system, msgs, self.max_tokens, self.task_key)
+            c = self.provider.chat(shown(system), msgs, self.max_tokens, self.task_key)
             out.cost_usd += c.cost_usd or 0.0
             usage_add(out.usage, c)
             action, problem, kind_code = _parse(c.text)

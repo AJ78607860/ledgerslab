@@ -241,6 +241,8 @@ def test_a_pin_is_checked_against_the_commit_itself(frozen, capsys, monkeypatch)
         assert main(["bench", "verify"]) == 1
         assert "public tasks names a commit" in json.loads(capsys.readouterr().out)["error"]
     refused(exported)
+    git(repo, "replace", exported, "HEAD~2")           # a stand-in with the right content
+    refused(exported)
     refused(linked)
     empty = accept / "empty.py"                        # a failed read is not an empty file
     empty.touch()
@@ -452,8 +454,12 @@ def test_nothing_sent_to_a_model_names_a_held_out_item(branch):
     ws, name, _ = branch
     model = Script([{"action": "list", "path": name, "note": f"look at {name}"},
                     {"action": "abandon", "reason": "x"}])
-    Agent(model, ws, "true").run("build", f"TASK\nA reviewer said {name} fails.\nFix it.")
-    sent = json.dumps(model.seen)
+    agent = Agent(model, ws, "true")
+    agent.system = lambda mode: f"RULES\nmind {name}"
+    chat, systems = model.chat, []
+    model.chat = lambda system, *rest: systems.append(system) or chat(system, *rest)
+    agent.run("build", f"TASK\nA reviewer said {name} fails.\nFix it.")
+    sent = json.dumps([systems, model.seen])
     assert "Fix it." in sent and "[line withheld]" in sent and name not in sent
 
 
@@ -504,8 +510,10 @@ def test_a_held_out_file_moved_elsewhere_is_still_withheld(branch, container, tm
     (tmp_path / "private").write_text("not opened")
     secret.symlink_to(tmp_path / "private")            # looking for copies follows no link
     (ws.root / "same.md").write_text("not opened")
+    with open(ws.root / "huge.md", "wb") as huge:      # sparse: reading it all would fail
+        huge.truncate(10 ** 12)
     ws.test_image = "image"
-    for path in ("moved.md", "known.md"):
+    for path in ("moved.md", "known.md", "huge.md"):
         with pytest.raises(WorkspaceError, match="protected"):
             ws.read(path)
     assert "not opened" in ws.read("same.md")
@@ -573,8 +581,8 @@ def test_the_benchmark_tests_still_pass_where_held_out_files_are_withheld(contai
 
 
 @pytest.mark.rule("RSI-4")
-def test_held_out_files_left_only_in_git_history_still_need_the_container(tmp_path):
-    ws = agent_workspace(tmp_path)                    # nothing in the tree is withheld
+def test_without_the_container_no_agent_test_runs_as_history_may_hold_the_files(tmp_path):
+    ws = agent_workspace(tmp_path)
     ws.test_image = None
     with pytest.raises(WorkspaceError, match="isolated container"):
         ws.run("git log -p")
