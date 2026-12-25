@@ -313,7 +313,11 @@ jobs:
           LEDGERSLAB_PAID_CALLS: enabled
         run: |
           [[ -z "$QA_PR" || "$QA_PR" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "qa_pr must be a pull request number"; exit 2; }
+          # Free, read-only: every missing or wrong setting in one list, before any paid call (#276).
           rc=0
+          python -m runtime preflight > preflight.json || rc=$?
+          { echo "## Preflight"; echo; echo '```json'; cat preflight.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          [[ $rc -eq 0 ]] || exit $rc
           python -m runtime --state "$RUNNER_TEMP/qa.db" qa ${QA_PR:+--pr "$QA_PR"} ${QA_OTHERS:+--others} > qa.json || rc=$?
           { echo "## Quadrahelm QA"; echo; echo '```json'; cat qa.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
