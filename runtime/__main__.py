@@ -1387,6 +1387,16 @@ def sweeps_other_repositories(args, env) -> bool:
                 and (env.get("LEDGERSLAB_QA_REPOS") or "").strip())
 
 
+def cmd_preflight(args) -> int:
+    """Free, read-only: every setting the paid paths need, all problems in one go."""
+    import os
+
+    from .preflight import problems
+    found = problems(os.environ)
+    _emit({"ok": not found, "problems": found})
+    return 1 if found else 0
+
+
 def cmd_watchdog(args) -> int:
     from . import watchdog
     return watchdog.run(args.repo, dry_run=args.dry_run)
@@ -1735,6 +1745,8 @@ def main(argv=None) -> int:
     s.add_argument("--pending-only", action="store_true",
                    help="free: show new heads as qa:pending (no model call)")
     s.set_defaults(fn=cmd_qa)
+    sub.add_parser("preflight", help="free, read-only: checks every setting the paid paths "
+                   "need and lists everything missing in one go").set_defaults(fn=cmd_preflight)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
                                                     "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
