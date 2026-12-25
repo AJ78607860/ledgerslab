@@ -186,8 +186,7 @@ class PgStore:
                 raise RuntimeError("the shared elastic database needs psycopg: "
                                    "pip install -r requirements-pool.txt") from exc
             connect = psycopg.connect
-        self.url = url
-        self.clock = clock
+        self.clock = clock               # the URL (with its password) is never kept (#252 N1)
         self.lease_ttl = lease_ttl
         self._lock = threading.RLock()
         self._pg = connect(url, autocommit=True)
@@ -195,10 +194,24 @@ class PgStore:
         self.db.executescript(PG_BASE_SCHEMA)
 
     def _tx(self, fn):
+        """One transaction under the queue's advisory lock. Re-entrant on the
+        same thread: a _tx inside another joins it, so several steps commit or
+        roll back together (#252 F2/F3)."""
         with self._lock:
-            with self._pg.transaction():
-                self._pg.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
-                return fn(self.db)
+            local = self.__dict__.setdefault("_tx_local", threading.local())
+            if getattr(local, "depth", 0):
+                local.depth += 1
+                try:
+                    return fn(self.db)
+                finally:
+                    local.depth -= 1
+            local.depth = 1
+            try:
+                with self._pg.transaction():
+                    self._pg.execute("SELECT pg_advisory_xact_lock(%s)", (LOCK_KEY,))
+                    return fn(self.db)
+            finally:
+                local.depth = 0
 
     def _audit(self, db, key, actor, action, **detail):
         db.execute("INSERT INTO audit(ts,key,actor,action,detail) VALUES (?,?,?,?,?)",
@@ -373,19 +386,21 @@ class LedgeredQueue(ElasticQueue):
         from .elastic import MIN_AGENT_RESERVE_USD
         reserve_usd = MIN_AGENT_RESERVE_USD if reserve_usd is None else reserve_usd
         rid = self._rid(agent)
-        if not self.ledger.reserve(rid, reserve_usd):
-            return None
-        try:
-            claim = super().claim(agent, vendor, model, task=task, reserve_usd=reserve_usd,
-                                  runner=runner)
-        except BaseException:
-            self.ledger.release(rid)
-            raise
-        if claim is None:
-            self.ledger.release(rid)
-            return None
-        self.ledger.attach(rid, claim)
-        return claim
+
+        # One transaction (#252 F2): the weekly reservation, the claim and the
+        # reservation's binding to the lease commit together under the queue's
+        # lock, so a cancel or a crash can never fall between them.
+        def fn(db):
+            if not self.ledger.reserve(rid, reserve_usd):
+                return None
+            claim = super(LedgeredQueue, self).claim(agent, vendor, model, task=task,
+                                                     reserve_usd=reserve_usd, runner=runner)
+            if claim is None:
+                self.ledger.release(rid)
+                return None
+            self.ledger.attach(rid, claim)
+            return claim
+        return self.store._tx(fn)
 
     def heartbeat(self, claim):
         """Every worker beats before each paid call, so this is also where a
@@ -397,32 +412,42 @@ class LedgeredQueue(ElasticQueue):
         return renewed
 
     def complete(self, claim, outcome, *, spent_usd, **kw):
-        stage = super().complete(claim, outcome, spent_usd=spent_usd, **kw)
-        self.ledger.settle(claim, spent_usd)
-        return stage
+        def fn(db):                                       # one transaction (#252 N3)
+            stage = super(LedgeredQueue, self).complete(claim, outcome, spent_usd=spent_usd, **kw)
+            self.ledger.settle(claim, spent_usd)
+            return stage
+        return self.store._tx(fn)
 
     def release_unstarted(self, claim, reason="budget refused"):
         """Nothing ran (#250 R2-F5): the weekly reservation is given back whole."""
-        super().release_unstarted(claim, reason)
-        self.ledger.settle(claim, 0.0)
+        def fn(db):                                       # one transaction (#252 N3)
+            super(LedgeredQueue, self).release_unstarted(claim, reason)
+            self.ledger.settle(claim, 0.0)
+        self.store._tx(fn)
 
     def cancel(self, task, reason="", actor="human"):
         """Cancel settles every open lease at its worst case (#250 R2-F3); so
         does the weekly ledger, so a worker that never reports leaves no
         reservation open."""
-        with self.store._lock:
-            open_ = [tuple(r) for r in self.store.db.execute(
+        # One transaction (#252 F3): the open leases are read, cancelled and
+        # settled under the queue's lock, so a claim made meanwhile can't slip
+        # between the read and the cancel and keep its reservation open.
+        def fn(db):
+            open_ = [tuple(r) for r in db.execute(
                 "SELECT sid, fence FROM elastic_agents WHERE task=? AND finished_at IS NULL", (task,))]
-        super().cancel(task, reason, actor)
-        for sid, fence in open_:
-            self.ledger.settle(SubClaim(task, sid, "", fence, "", "", "", 0, 0), None)
+            super(LedgeredQueue, self).cancel(task, reason, actor)
+            for sid, fence in open_:
+                self.ledger.settle(SubClaim(task, sid, "", fence, "", "", "", 0, 0), None)
+        self.store._tx(fn)
 
     def abandon(self, claim, *, spent_usd, outcome="cancelled"):
         """A stopped or cancelled lease (#250 R1-F7) settles its weekly
         reservation too: a known spend frees the rest, an unknown one keeps
         the full allowance counted."""
-        super().abandon(claim, spent_usd=spent_usd, outcome=outcome)
-        self.ledger.settle(claim, spent_usd)
+        def fn(db):                                       # one transaction (#252 N3)
+            super(LedgeredQueue, self).abandon(claim, spent_usd=spent_usd, outcome=outcome)
+            self.ledger.settle(claim, spent_usd)
+        self.store._tx(fn)
 
 
 # -- choosing the backend ----------------------------------------------------

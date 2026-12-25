@@ -440,33 +440,38 @@ def test_the_pool_worker_keeps_using_the_shared_queue(monkeypatch):
     so to that queue, never open a second, local one."""
     import types
     from runtime import elastic_cli as cli
-    shared = LedgeredQueue(Store(":memory:"), WeeklyLedger(Store(":memory:"), 5.0))
-    shared.ledger = WeeklyLedger(shared.store, 5.0)
+    from runtime.budget import Budget, BudgetPolicy
+    store = Store(":memory:")
+    shared = LedgeredQueue(store, WeeklyLedger(store, 5.0))
     shared.enqueue(plan_for(1, task="issue#7"))
+    budget = Budget(Store(":memory:"), BudgetPolicy(weekly_usd=5.0), enabled=True, env={})
+    closed = []
+    store.close = lambda: closed.append(True)
     team = [(v, v + "/m") for v in ("v1", "v2", "v3", "v4")]
     used = []
     monkeypatch.setenv("LEDGERSLAB_WORKER_POOL", "render")
     monkeypatch.setattr(cli, "setup", lambda env: types.SimpleNamespace(
         policy=types.SimpleNamespace(weekly_cap=5.0)))
-    monkeypatch.setattr(cli, "_issue", lambda ctx, n: {"number": n})
-    monkeypatch.setattr(cli, "_providers", lambda *a: (None, team, 5.0, None))
+    monkeypatch.setattr(cli, "_pool_issue", lambda ctx, queue, task: ({"number": 7}, None))
+    monkeypatch.setattr(cli, "_providers", lambda *a, **k: (None, team, 5.0, None, budget))
     monkeypatch.setattr(cli, "open_queue", lambda *a, **k: shared)
-    monkeypatch.setattr(cli, "_weekly_gate", lambda *a: (lambda claim: True))   # #250 R2-F1
-    monkeypatch.setattr(cli, "_agent_fn", lambda ctx, queue, *a: used.append(queue) or (
+    monkeypatch.setattr(cli, "_weekly_gate", lambda *a, **k: (lambda claim: True))   # #250 R2-F1
+    monkeypatch.setattr(cli, "_agent_fn", lambda ctx, queue, *a, **k: used.append(queue) or (
         lambda c, beat: {"outcome": PASS, "spent_usd": 0.01, "branch": "b", "head_sha": SHA}))
     monkeypatch.setattr(cli.signal, "signal", lambda *a: None)
     env = {"LEDGERSLAB_WORKER_POOL": "render", "LEDGERSLAB_WORKER_POOL_MAX": "4"}
     assert cli.worker(types.SimpleNamespace(state=":memory:", agent="w", vendor="v1", task=None,
                                             once=True, poll=0), env) == 0
     assert used == [shared] and shared.models == {m for _, m in team}
+    assert closed == [True]                                   # #252 N2: the shared connection is closed
     assert shared.ledger.totals()["spent_usd"] == pytest.approx(0.01)
 
 
 def test_250_r2f5_a_refused_start_gives_the_weekly_reservation_back(backend):
     q = backend.queue(cap=1.0)
     q.enqueue(plan_for(1))
-    worker_loop(q, lambda c, beat: {"outcome": PASS}, agent="a", vendor="v1", model="v1/m", task="T",
-                reserve_usd=0.5, reserve=lambda c: False)
+    worker_loop(q, lambda c, beat: {"outcome": PASS}, offline=True, agent="a", vendor="v1", model="v1/m",
+                task="T", reserve_usd=0.5, reserve=lambda c: False)
     t = q.ledger.totals()
     assert t["reserved_usd"] == pytest.approx(0) and t["unknown_usd"] == pytest.approx(0)
     assert q.claim("a", "v1", "v1/m", task="T", reserve_usd=0.5) is not None   # v1 still eligible
@@ -479,3 +484,59 @@ def test_250_r2f3_cancel_settles_the_weekly_reservation_of_a_silent_worker(backe
     q.cancel("T", "stop")
     t = q.ledger.totals()
     assert t["reserved_usd"] == pytest.approx(0) and t["unknown_usd"] == pytest.approx(0.5)
+
+
+# -- #252 Grok review of 25424db: F2 and F3, one transaction each --------------
+def test_252_f2_a_cancel_from_another_machine_never_falls_inside_a_claim(backend):
+    a, b = backend.queue(cap=1.0), backend.queue(cap=1.0)
+    a.enqueue(plan_for(1))
+    attach, other = a.ledger.attach, []
+
+    def attach_then_race(rid, claim):
+        t = threading.Thread(target=lambda: b.cancel("T", "stop"))
+        t.start()
+        t.join(0.5)                          # with the fix B waits for A's transaction
+        other.append(t)
+        attach(rid, claim)
+    a.ledger.attach = attach_then_race
+    claim = a.claim("a", "v1", "v1/m", task="T", reserve_usd=0.5)
+    other[0].join(10)
+    assert claim is not None
+    t = a.ledger.totals()
+    assert t["reserved_usd"] == pytest.approx(0)          # nothing left open
+    assert t["unknown_usd"] == pytest.approx(0.5)         # cancelled at its worst case
+
+
+def test_252_f3_a_claim_from_another_machine_never_falls_inside_a_cancel(backend):
+    a, b = backend.queue(cap=1.0), backend.queue(cap=1.0)
+    a.enqueue(plan_for(1))
+    stop, other, got = a.store.stop, [], []
+
+    def race_then_stop(*args, **kw):
+        t = threading.Thread(target=lambda: got.append(b.claim("b", "v1", "v1/m", task="T", reserve_usd=0.5)))
+        t.start()
+        t.join(0.5)
+        other.append(t)
+        return stop(*args, **kw)
+    a.store.stop = race_then_stop
+    a.cancel("T", "stop")
+    other[0].join(10)
+    t = a.ledger.totals()
+    assert t["reserved_usd"] == pytest.approx(0)          # no reservation stuck open
+    if got and got[0] is not None:                        # a claim that won is cancelled and settled
+        assert t["unknown_usd"] == pytest.approx(0.5)
+
+
+def test_252_n1_the_database_url_is_never_kept():
+    store = PgStore.__new__(PgStore)
+    assert "self.url" not in open(edb.__file__).read()
+    assert not hasattr(store, "url")
+
+
+def test_nested_transactions_commit_or_roll_back_together(tmp_path):
+    s = Store(str(tmp_path / "s.db"))
+    with pytest.raises(RuntimeError):
+        s._tx(lambda db: (s._tx(lambda d: s._audit(d, "k", "a", "x")), (_ for _ in ()).throw(RuntimeError())))
+    assert s.db.execute("SELECT count(*) FROM audit WHERE action='x'").fetchone()[0] == 0
+    s._tx(lambda db: s._tx(lambda d: s._audit(d, "k", "a", "y")))
+    assert s.db.execute("SELECT count(*) FROM audit WHERE action='y'").fetchone()[0] == 1
