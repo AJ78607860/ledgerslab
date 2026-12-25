@@ -7,7 +7,7 @@ AJ, 21 Dec 2026: *"A state-of-the-art QA agent that reviews PRs and comments on 
 ## How a pull request goes through it
 
 1. **Who it reviews.** Open, non-draft pull requests into `staging` from this repository's trusted authors. Forks and other authors are never reviewed at Ledger's Lab's expense.
-2. **It waits for CI.** A review covers one exact head. It starts once every run of the required `tests` check from GitHub Actions has finished on that head (the workflow runs it for the push and for the pull request). One failed run is a blocking finding, even if another run passed; a re-run replaces the earlier run of the same check suite. A missing, pending or cancelled run is waited for, never treated as a pass.
+2. **It waits for CI.** A review covers one exact head. It starts once every run of the required `tests` check from GitHub Actions has finished on that head (the workflow runs it once for a pull request, and only while that pull request holds a [CI slot](ci-slots.md)). One failed run is a blocking finding, even if another run passed; a re-run replaces the earlier run of the same check suite. A missing, pending or cancelled run is waited for, never treated as a pass.
    - **The head must not move.** After reading the changed files and before paying for anything, QA checks that the pull request is still at that head. If it moved, nothing is paid for or signed, and the new head is reviewed on a later pass. The mutation check and the fixer also refuse a checkout that is at any other commit.
 3. **It picks an independent reviewer.** The reviewer is never a vendor that wrote the change. Authorship comes from:
    - the branch (`claude/` → anthropic, `codex/` → openai, and one prefix for every other vendor QA may choose);
