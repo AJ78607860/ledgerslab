@@ -1168,6 +1168,39 @@ def _lessons(ctx: Context, pr: dict, names: list) -> str:
         return ""
 
 
+NO_PROGRESS_AFTER = 2       # identical changes-verdicts in a row before QA parks the pull request
+
+
+def _problem_key(item) -> tuple:
+    return (item.get("severity"), item.get("file") or "",
+            " ".join(str(item.get("problem") or "").split()).lower())
+
+
+def _no_progress(ctx: Context, reviews: list, head: str) -> bool:
+    """No progress, no spend (AJ, 25 Dec 2026): when the last NO_PROGRESS_AFTER
+    paid reviews both came back `changes` with the same problems, a third is
+    paid for only if the new head touches a file those problems name. Otherwise
+    the pull request parks for a person: the same stuck item is never paid for
+    again and again. When the comparison itself cannot be read, nothing is
+    spent either: unknown progress is not progress."""
+    changes = [r for r in reviews if r.get("verdict") == "changes"]
+    if len(changes) < NO_PROGRESS_AFTER:
+        return False
+    before, last = changes[-NO_PROGRESS_AFTER], changes[-1]
+    problems = {_problem_key(i) for i in last.get("items") or []}
+    if not problems or {_problem_key(i) for i in before.get("items") or []} != problems:
+        return False
+    named = {k[1] for k in problems if k[1]}
+    if named and last.get("head"):
+        try:
+            diff = ctx.gh.get(f"{ctx.gh.base}/compare/{last['head']}...{head}")
+            if {f.get("filename") for f in diff.get("files") or []} & named:
+                return False           # the new head touches a named problem: progress is plausible
+        except Exception:  # noqa: BLE001  cannot tell: park rather than pay
+            pass
+    return True
+
+
 def _stop(ctx: Context, n: int, head: str, title: str, text: str, reason: str,
           extra: dict | None = None) -> dict:
     """``extra`` carries a step's reservation and what it counted, so stopping
@@ -1288,6 +1321,11 @@ def step(ctx: Context, pr: dict) -> dict:
     ci = ci_state(ctx.gh, head, ctx.required_check, ctx.check_app)
     if ci in ("pending", "missing"):
         return {"pr": n, "status": f"waiting for CI ({ci})"}
+    if _no_progress(ctx, reviews, head):
+        return _stop(ctx, n, head, "a person decides",
+                     f"{NO_PROGRESS_AFTER} reviews in a row found the same problems, and this head "
+                     "touches none of the files they name, so no further review is paid for. "
+                     "The checklist above stands; a person decides.", "no progress")
     try:
         m = material(ctx.gh, pr, head, ctx.trusted)
         m["check"] = ctx.required_check
