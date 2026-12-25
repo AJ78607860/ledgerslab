@@ -35,7 +35,7 @@ class Installed:
     """A review App whose installation matches the configuration exactly."""
 
     def __init__(self, perms=None, selection="selected"):
-        self.perms = perms or {"metadata": "read", "contents": "read", "pull_requests": "read",
+        self.perms = perms or {"metadata": "read", "contents": "read", "pull_requests": "write",
                                "issues": "write", "checks": "read"}
         self.selection = selection
 
@@ -123,7 +123,7 @@ def test_a_limit_above_the_share_is_named(monkeypatch):
 def test_wrong_app_permissions_are_named(monkeypatch):
     from runtime import pilot_spend
     monkeypatch.setattr(pilot_spend, "urllib_transport", transport_for(dict(KEY_META)))
-    app = Installed(perms={"metadata": "read", "contents": "write", "pull_requests": "read",
+    app = Installed(perms={"metadata": "read", "contents": "write", "pull_requests": "write",
                            "issues": "write", "checks": "read"})
     monkeypatch.setattr(qa_repos, "review_app", lambda e: (app, app.installation()))
     found = preflight.problems(dict(GOOD))
@@ -133,3 +133,14 @@ def test_wrong_app_permissions_are_named(monkeypatch):
 def test_an_empty_environment_is_quiet():
     """Nothing configured, nothing to run, nothing to report."""
     assert preflight.problems({}) == []
+
+
+def test_a_network_failure_on_the_key_check_is_listed_and_does_not_end_the_pass(wired, monkeypatch):
+    from runtime import pilot_spend
+
+    def offline(method, url, *_):
+        raise OSError("network unreachable")
+    monkeypatch.setattr(pilot_spend, "urllib_transport", offline)
+    found = preflight.problems(dict(GOOD))
+    assert any(f.startswith("openrouter: OSError") for f in found)
+    assert any(f.startswith("layer: OSError") for f in found)      # the later checks still ran

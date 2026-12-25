@@ -120,7 +120,7 @@ def problems(env) -> list[str]:
         if share is None:
             out.append("settings: QA on the AJ LLM Layer needs agents_weekly_usd in LEDGERSLAB, "
                        "the agents' fixed share of the weekly budget")
-    _openrouter_key(env, out, share)
+    _check(out, "openrouter", lambda: _openrouter_key(env, out, share))
     if qa_mode(env) == "ajllm":
         _layer(env, out)
     _qa_app(env, out)

@@ -591,8 +591,6 @@ def pause_advice(report: dict) -> str:
 def _advance_autonomously(gh, advance, issue: int) -> dict:
     """Retry a failed stage within the journal's attempt bound, then hand the
     task to a human with a visible label instead of retrying forever."""
-    import re
-
     from .github_app import AppAuthError
     from .handover import (MAX_ATTEMPTS, MAX_FAILOVERS, MAX_REASSIGNS, MAX_RECRUITS,
                            MAX_ROUNDS, RECRUIT_ROUNDS)
@@ -608,7 +606,7 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
     except AppAuthError as exc:
         # Runtime-generated reasons only; never model or issue text.
         report = {**report, "error": str(exc)}
-        if re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)):
+        if transient(exc):
             return report  # a transient API failure: the next wake retries
         report["needs_human"] = True
         try:
@@ -622,11 +620,13 @@ def _advance_autonomously(gh, advance, issue: int) -> dict:
 
 
 def transient(exc: BaseException) -> bool:
-    """A GitHub outage or rate limit, or a network failure: worth retrying."""
+    """A GitHub outage or rate limit, or a network failure: worth retrying.
+    A failed write also quotes GitHub's answer after the status; only the status
+    decides, never the quoted text."""
     import re
 
     return isinstance(exc, OSError) or bool(
-        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)", str(exc)))
+        re.fullmatch(r"GitHub \w+ returned HTTP (5\d\d|429)(: .*)?", str(exc)))
 
 
 def discover_with_retry(find, sleep=None, waits=(5, 20)):
