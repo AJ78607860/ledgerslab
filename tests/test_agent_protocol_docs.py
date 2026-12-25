@@ -9,7 +9,7 @@ from runtime import live_pilot
 from runtime.caliber import BLOCKED_LABELS
 from runtime.github_app import AppAuthError
 from runtime.handover import task_digest
-from runtime.store import READY
+from runtime.store import MERGE_READY, READY, REVIEW1, REVIEW2
 from runtime.workspace import Workspace
 
 PROTOCOL = Path(__file__).resolve().parent.parent / "docs" / "agent-protocol.md"
@@ -311,8 +311,10 @@ def test_the_shared_account_never_proves_a_decision_by_aj():
 def test_edited_claim_history_never_decides_who_has_the_work():
     edits = _section(_text(), "**Comments are never edited.**", "6. **Handing over.**")
     assert "An edited comment counts for nothing from the start" in edits
-    assert "nobody has it on that issue any more" in edits
-    assert "the one with the lower number counts" in edits
+    assert "start the claims again on the same issue" in edits and "`Claims reset: <random id>`" in edits
+    assert "Every claim before the newest reset has ended" in edits
+    assert "use that one instead of posting another" in edits
+    assert "Start from the newest `Claims reset`" in _text()
 
 
 def test_the_first_issue_claim_also_wins_an_older_pull_request():
@@ -326,7 +328,7 @@ MERGE_CHECKS = {
     "pr_open": "the pull request is open",
     "base_matches_project_branch": "into the right branch",
     "base_matches_caliber_branch": "into the right branch",
-    "stage_merge_ready": "the commit that was verified",
+    "stage_merge_ready": "the runtime's record of the task has reached the merge-ready stage",
     "head_matches_verified_commit": "its head is exactly the commit that was verified",
     "three_independent_vendors": "three different vendors worked on it",
     "two_independent_ai_reviewers": "at least two that didn't build it reviewed it",
@@ -380,3 +382,62 @@ def test_the_stage_labels_mean_the_same_as_in_the_qa_guide():
     guide = PROTOCOL.with_name("quadrahelm-qa.md").read_text(encoding="utf-8")
     ours = dict(row.findall(_text()))
     assert len(ours) == 3 and ours == dict(row.findall(guide))
+
+
+SHA = "a" * 40
+VENDORS = [("p1", "anthropic", READY), ("p2", "openai", REVIEW1), ("p3", "google", REVIEW2)]
+
+
+def _gate_result(broken=None):
+    """The real merge gate for one task that is ready to merge, with one prerequisite broken."""
+    def run(name, conclusion="success"):
+        return {"name": name, "status": "completed", "conclusion": conclusion, "app": {"slug": "github-actions"}}
+    other = "b" * 40
+    pr = {"state": "closed" if broken == "pr_open" else "open", "mergeable": broken != "mergeable",
+          "base": {"ref": "main" if broken == "base_matches_project_branch" else "staging"},
+          "head": {"sha": SHA}, "labels": [{"name": "hold"}] if broken == "task_released" else []}
+    runs = [run("tests")] + ([run("lint", "failure")] if broken == "repository_checks_green" else [])
+    touches = {"three_independent_vendors": VENDORS[:2],
+               "two_independent_ai_reviewers": [*VENDORS[:2], ("p3", "google", READY)]}.get(broken, VENDORS)
+    flag = {"stop_switch_clear": "team:stop", "trunk_green": "trunk:red"}.get(broken)
+
+    def get(path):
+        if "/check-runs" in path:
+            return {"check_runs": runs}
+        if "/issues?labels=" in path:
+            return [{"number": 1}] if flag and f"labels={flag}&" in path else []
+        return pr if path.endswith("/pulls/15") else _issue(labels=[{"name": "agent-task"}, {"name": "ready"}])
+    task = SimpleNamespace(stage=REVIEW2 if broken == "stage_merge_ready" else MERGE_READY,
+                           head_sha=other if broken == "head_matches_verified_commit" else SHA)
+    store = SimpleNamespace(
+        db=None, task=lambda key: task, touches=lambda key: touches, stopped=lambda *scopes: False,
+        _ci_state=lambda db, sha: "missing" if broken == "runtime_tests_passed_at_head" else "success")
+    handoff = SimpleNamespace(head=SHA, redteam_head=other if broken == "red_team_could_not_break_head" else SHA)
+    return live_pilot._gate(SimpleNamespace(base="/repos/acme/app", get=get), store, "k",
+                            SimpleNamespace(issue=14, pr={"number": 15}),
+                            SimpleNamespace(base_branch="staging", checks={"tests"}), handoff)
+
+
+def test_the_automatic_merge_gate_opens_when_every_prerequisite_holds():
+    gate = _gate_result()
+    assert gate["ready_for_human_approver"] is True
+    assert set(gate["checks"]) == set(MERGE_CHECKS) - {"base_matches_caliber_branch"}
+
+
+@pytest.mark.parametrize("name", sorted(set(MERGE_CHECKS) - {"base_matches_caliber_branch"}))
+def test_each_prerequisite_on_the_page_keeps_the_automatic_merge_gate_shut(name):
+    gate = _gate_result(broken=name)
+    assert gate["ready_for_human_approver"] is False
+    failed = {check for check, passed in gate["checks"].items() if not passed}
+    # Two reviewers who didn't build it already make three vendors, so fewer vendors fail both.
+    implied = {"two_independent_ai_reviewers"} if name == "three_independent_vendors" else set()
+    assert failed == {name} | implied
+
+
+def test_a_session_can_check_the_stop_variable_without_reading_settings():
+    check = _section(_text(), "### The stop-and-hold check", "## 2. While you build")
+    assert "the log of the newest finished job of the `ledgerslab` workflow" in check
+    assert "Don't rely on a job that started more than two hours ago" in check
+    assert "sessions check it either way" in check
+    workflow = PROTOCOL.parent.parent / ".github" / "workflows" / "ledgerslab.yml"
+    assert "LEDGERSLAB_STOP: ${{ vars.LEDGERSLAB_STOP }}" in workflow.read_text(encoding="utf-8")
