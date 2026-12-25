@@ -50,8 +50,8 @@ start if a public item differs from its pins.
 - **Public set** (4 tasks and their 6 review cases): what `bench run` uses.
 - **Held-out set** (3 tasks and their 2 review cases): used only by
   `rsi evaluate`. The manifest, logs and scorecards hold a hash of each id,
-  never the id (RSI-4). Autonomous agents and the QA fixer can neither read, list nor search those files. Their tests run only in the isolated
-  container, which does not hold them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there
+  never the id (RSI-4). Autonomous agents and the QA fixer can neither read,
+  list nor search those files. Their tests run only in the isolated container, which does not hold them (`LEDGERSLAB_HELD_OUT_WITHHELD=1` there
   tells the suite so). A change to one, to a file that copies or names one, or
   to any symbolic link, is left out of the diffs they are shown. No agent may
   then review it: a person does.
