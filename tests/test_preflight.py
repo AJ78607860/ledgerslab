@@ -133,3 +133,14 @@ def test_wrong_app_permissions_are_named(monkeypatch):
 def test_an_empty_environment_is_quiet():
     """Nothing configured, nothing to run, nothing to report."""
     assert preflight.problems({}) == []
+
+
+def test_a_network_failure_on_the_key_check_is_listed_and_does_not_end_the_pass(wired, monkeypatch):
+    from runtime import pilot_spend
+
+    def offline(method, url, *_):
+        raise OSError("network unreachable")
+    monkeypatch.setattr(pilot_spend, "urllib_transport", offline)
+    found = preflight.problems(dict(GOOD))
+    assert any(f.startswith("openrouter: OSError") for f in found)
+    assert any(f.startswith("layer: OSError") for f in found)      # the later checks still ran

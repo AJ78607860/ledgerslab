@@ -169,11 +169,10 @@ def verify_qa_installation(app, installation: dict, targets: list[Target]) -> No
 class ReviewClient(WriteClient):
     """One repository; may read, and may only add comments. No merges, no pushes.
 
-    Comments are sent with a separate token holding issues:write alone. GitHub
-    judges a comment on a pull request by the pull_requests permission whenever
-    the token carries one, so the read token (pull_requests:read) is refused
-    with HTTP 403 even though issues:write would have been accepted on its own
-    (found activating the Caliber pilot, 25 Dec 2026)."""
+    Comments are sent with a separate token that can only comment: issues:write
+    and pull_requests:write, never contents or checks. GitHub judges a comment on
+    a pull request by the pull_requests permission, so issues:write alone is
+    refused with HTTP 403 (both pilot runs of 25 Dec 2026)."""
     ALLOWED = (("POST", re.compile(r"^/issues/\d+/comments$")),)
     merge_base = None
 
@@ -194,7 +193,8 @@ class ReviewClient(WriteClient):
         return "ReviewClient(<redacted>)"
 
 
-# The comments-only token: issues:write and the metadata GitHub always adds.
+# The comments-only token: issues:write and pull_requests:write (a comment on a pull
+# request needs both), and the metadata GitHub always adds.
 COMMENT_SCOPES = {"issues": "write", "pull_requests": "write", "metadata": "read"}
 
 

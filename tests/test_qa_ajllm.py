@@ -389,7 +389,7 @@ def test_each_token_is_one_repository_read_and_comment():
 def test_comments_are_sent_with_a_separate_comments_only_token():
     app = App()
     gh = qa_repos.review_client(app, app.installation(), "AJ78607860/Caliber")
-    # The second mint asks for issues:write alone, on the one repository.
+    # The second mint asks for the two commenting permissions alone, on the one repository.
     assert app.asked[1] == {"permissions": {"issues": "write", "pull_requests": "write"},
                             "repositories": ["Caliber"]}
     seen = []
