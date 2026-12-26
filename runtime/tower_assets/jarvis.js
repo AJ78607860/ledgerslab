@@ -1390,7 +1390,7 @@
     title: "Guide", nav: "guide", sub: "How to give the agents work, what runs on its own, and what each pause means",
     mount(root) {
       // Governing docs live in Ledger's Lab, not whichever connected project is listed first.
-      const repo = "AJ78607860/ledgerslab";
+      const repo = "LedgersLabAI/ledgerslab";
       const doc = (name) => h("a", {href: `https://github.com/${repo}/blob/main/docs/${name}`, target: "_blank", rel: "noopener noreferrer", text: name});
       const li = (head, ...rest) => h("li", {}, h("b", {text: head + " "}), ...rest);
       const pause = (cls, what, fix) => h("tr", {}, h("td", {}, h("code", {text: cls})), h("td", {text: what}), h("td", {text: fix}));
@@ -2451,7 +2451,7 @@
             ["Kill switch", state.capabilities.kill_switch ? "available (Control Centre configured)" : "unavailable"],
             ["Voice", state.voice.provider === "elevenlabs" ? `ElevenLabs (${state.voice.speak_model || "default"} / ${state.voice.listen_model || "default"})` : "browser speech (ELEVENLABS_API_KEY not set)"],
             ["Freshness", state.stale ? "stale" : "live", ],
-            ["Configuration guide", ext("docs/jarvis.md", "https://github.com/AJ78607860/ledgerslab/blob/staging/docs/jarvis.md")],
+            ["Configuration guide", ext("docs/jarvis.md", "https://github.com/LedgersLabAI/ledgerslab/blob/staging/docs/jarvis.md")],
           ]));
           session.replaceChildren(h("p", {class: "muted", text: state.operator ? "You can act: every change asks you to confirm and is checked on GitHub." : "You can look but not act."}),
             h("div", {class: "btn-row"}, h("a", {class: "btn", href: "/admin", text: "Control Centre"}), h("a", {class: "btn", href: "/tower", text: "Classic tables"}),

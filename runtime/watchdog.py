@@ -10,7 +10,7 @@ by email (SMTP over TLS), to a Slack incoming webhook, or both.
 It is meant to run *outside* GitHub Actions, for example as a Render cron job
 every 15 minutes, so a locked or broken Actions account cannot silence it:
 
-    python -m runtime watchdog --repo AJ78607860/ledgerslab
+    python -m runtime watchdog --repo LedgersLabAI/ledgerslab
 
 Checks (each a fixed, explainable rule; unknown is reported as unknown):
 
