@@ -312,6 +312,14 @@ def cmd_agent(args) -> int:
     return 2 if any("error" in r for r in results) else 0
 
 
+def is_ledgerslab(repository: str) -> bool:
+    """The paid pilot runs only on Ledger's Lab. The repository moved to
+    LedgersLabAI on 24 Dec 2026 and the old name redirects: both are Ledger's
+    Lab, nothing else is."""
+    from .qa_repos import LEDGERSLAB_REPOS
+    return (repository or "").strip().lower() in LEDGERSLAB_REPOS
+
+
 def cmd_dispatch(args) -> int:
     """One Ledger's Lab task. Manual: an approved issue and digest. Autonomous
     (``run --issue``): the issue's own digest, pinned for the whole pass."""
@@ -345,7 +353,7 @@ def cmd_dispatch(args) -> int:
         if not 1 <= args.max_steps <= 40 or not 1 <= args.ci_timeout <= 1200:
             raise ValueError("pilot step or CI wait limit out of range")
         project = dispatch_project("ledgerslab")
-        if project.repository.lower() != "aj78607860/ledgerslab":
+        if not is_ledgerslab(project.repository):
             raise ValueError("the paid pilot is restricted to Ledger’s Lab")
         # The durable worker (docs/worker.md) is the one other executor: it
         # proves the same thing, that only main's current head spends money,
@@ -1005,7 +1013,7 @@ def _control_centre(state_path):
     token = os.environ.get("LEDGERSLAB_CONTROL_PUBLISH_TOKEN", "")
     if issue and key and token:
         repo = (os.environ.get("LEDGERSLAB_CONTROL_REPOSITORY")
-                or os.environ.get("LEDGERSLAB_REPOSITORY") or "AJ78607860/ledgerslab")
+                or os.environ.get("LEDGERSLAB_REPOSITORY") or "LedgersLabAI/ledgerslab")
         publisher = Publisher(urllib_transport, repo, int(issue), key.encode(), token)
     models = [f"{p}/{m}" for p, m in DEFAULT_PRICES]
     models += [f"openrouter/{m.strip()}" for m in os.environ.get(
@@ -1808,7 +1816,7 @@ def main(argv=None) -> int:
                    "need and lists everything missing in one go").set_defaults(fn=cmd_preflight)
     s = sub.add_parser("watchdog", help="read-only health check; alerts a person outside GitHub")
     s.add_argument("--repo", default=os.environ.get("LEDGERSLAB_WATCHDOG_REPO",
-                                                    "AJ78607860/ledgerslab"), metavar="OWNER/NAME")
+                                                    "LedgersLabAI/ledgerslab"), metavar="OWNER/NAME")
     s.add_argument("--dry-run", action="store_true", help="print alerts without sending them")
     s.set_defaults(fn=cmd_watchdog)
     s = sub.add_parser("elastic", help="EAMAOL elastic layer: plan a team, show live agents, "
